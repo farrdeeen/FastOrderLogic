@@ -43,7 +43,6 @@ from services.payment_service import (
     PaymentLinkError,
     build_payment_qr_url,
     build_payment_template_button_value,
-    create_payment_qr_details,
     create_payment_link_details,
 )
 from services.ai_order_service import (
@@ -287,6 +286,27 @@ def _looks_confirmation(message: str) -> bool:
     return any(w in t for w in ("confirm", "correct", "address", "right", "done", "sahi", "thik", "theek"))
 
 
+def _session_has_placed_order(db: Session, session_id: int) -> bool:
+    """True if an AI-placed or operator-created order exists for this session."""
+    import json as _json
+    rows = db.execute(
+        text("SELECT meta FROM chat_messages WHERE session_id=:s AND sender='system' "
+             "ORDER BY timestamp DESC LIMIT 10"),
+        {"s": session_id},
+    ).fetchall()
+    for row in rows:
+        if not row[0]:
+            continue
+        try:
+            meta = _json.loads(row[0]) if isinstance(row[0], str) else row[0]
+        except Exception:
+            continue
+        flow = (meta.get("flow") or "") if isinstance(meta, dict) else ""
+        if flow in ("ai_order_placed", "ai_order_json"):
+            return True
+    return False
+
+
 def _template_reply_context(db: Session, session_id: int) -> Optional[str]:
     """If the customer is replying inside a recently-sent template/confirmation
     context, return 'confirmed_dispatch' (order/address confirmation already done →
@@ -308,8 +328,12 @@ def _template_reply_context(db: Session, session_id: int) -> Optional[str]:
         except Exception:
             continue
         flow = (meta.get("flow") or "") if isinstance(meta, dict) else ""
+        # Only fire "confirmed_dispatch" if an actual order exists in this session
+        # (guards against false-triggering during order-detail collection).
         if flow in ("order_confirmation_template", "address_confirm", "payment_received", "order_confirmation"):
-            return "confirmed_dispatch"
+            if _session_has_placed_order(db, session_id):
+                return "confirmed_dispatch"
+            return None
         if flow in ("payment_pending_template", "payment_link", "payment_qr"):
             return "payment_pending"
         # A fresh product card / model-confirm means the context has moved on.
@@ -737,8 +761,12 @@ async def handle_inbound_message(
     #    customers from the orders DB; mirrors Hinglish/Hindi/English style) ──────
     if _looks_like_greeting(text_body):
         try:
-            from services.customer_rag import get_customer_context
+            from services.customer_rag import get_customer_context, retrieve_sales_examples
             cust_ctx = get_customer_context(db, phone)
+            # Sales examples (e.g. operator-taught catalogue-link wording) enhance greetings too.
+            sales_ex = retrieve_sales_examples(text_body, k=2)
+            if sales_ex:
+                cust_ctx = (cust_ctx + "\n\n" + sales_ex).strip() if cust_ctx else sales_ex
         except Exception:
             cust_ctx = ""
         from services.ai_service import generate_greeting
@@ -882,14 +910,29 @@ async def handle_inbound_message(
             logger.error("Order status reply send failed %s: %s", phone, exc)
         return status_reply
 
+    # ── Pre-check: existing customer with pending order → never show product card ─
+    # Build customer context early so we can gate the product-browse path.
+    # If the customer already has an unpaid order, route to AI (which has the
+    # pending-order context injected via RAG) instead of showing a new product card.
+    _early_cust_ctx = ""
+    _has_pending_order = False
+    try:
+        from services.customer_rag import get_customer_context as _gcc
+        _early_cust_ctx = _gcc(db, phone)
+        _has_pending_order = "HAS A PENDING ORDER" in _early_cust_ctx
+    except Exception as _exc:
+        logger.debug("Early customer context lookup failed: %s", _exc)
+
     # ── Route: product recognised → share photo + link + order CTA ─────────────
     # Fires for both "product_browse" and "place_order" intents: as soon as the
     # customer names a specific catalogue product, we share it like the manual
     # product share (card + photo + link) and invite them to order. If the
     # message names no real product (a detail answer / "haan"), generate_product_reply
     # returns None and we fall through to the AI to continue/place the order.
+    # SKIP the product card path if the customer has a pending (unpaid) order — the
+    # AI will remind them to pay instead of suggesting more products.
     address_block = _looks_like_address_block(text_body)
-    if not awaiting_field and not address_block and not support_query and intent in ("product_browse", "place_order"):
+    if not awaiting_field and not address_block and not support_query and not _has_pending_order and intent in ("product_browse", "place_order"):
         logger.info("handle_inbound: %s intent — trying product card+photo for %r", intent, text_body[:60])
         share = None
         if share is None:
@@ -974,8 +1017,15 @@ async def handle_inbound_message(
 
     # ── Route: everything else → full AI reply (with customer + knowledge RAG) ──
     try:
-        from services.customer_rag import build_rag_context
-        rag_context = build_rag_context(db, phone, text_body)
+        from services.customer_rag import build_rag_context, retrieve_knowledge, retrieve_sales_examples
+        # Reuse the customer context already fetched above; only retrieve the knowledge/sales layers.
+        if _early_cust_ctx:
+            knowledge = retrieve_knowledge(text_body)
+            sales_ex  = retrieve_sales_examples(text_body)
+            rag_parts  = [p for p in [_early_cust_ctx, knowledge, sales_ex] if p]
+            rag_context = "\n\n".join(rag_parts)
+        else:
+            rag_context = build_rag_context(db, phone, text_body)
     except Exception as exc:
         logger.warning("RAG context build failed: %s", exc)
         rag_context = ""
@@ -1328,9 +1378,12 @@ async def _send_payment_assets_later(
     try:
         session = get_or_create_session(db, phone)
         session_id = session["id"]
+        _UPI_ID_EARLY = os.getenv("STORE_UPI_ID", "mtm-store@axl")
         pay_msg = (
-            f"💳 Complete your payment to confirm shipment:\n{pay_link}\n\n"
-            "Once paid, we'll dispatch today. Reply here if you need any help! 🙏"
+            f"💳 Aapka order confirm karein — payment complete karein:\n{pay_link}\n\n"
+            f"💡 Razorpay ka convenience charge bachana chahte hain? Seedha UPI pe bhejein:\n"
+            f"UPI ID: {_UPI_ID_EARLY}  |  Amount: {amount}\n\n"
+            "Payment hote hi hum aaj hi dispatch kar denge. Koi help chahiye to yahan reply karein! 🙏"
         )
         try:
             wa_resp = await send_text_message(phone, pay_msg, preview_url=True)
@@ -1340,31 +1393,39 @@ async def _send_payment_assets_later(
         except Exception as exc:
             logger.error("delayed payment link send failed %s %s: %s", phone, order_id, exc)
 
-        qr_url = ""
+        # Send a UPI QR for direct payment to mtm-store@axl (no Razorpay convenience
+        # charge). This acts as a customer bait — they save the extra fee by scanning.
+        # The Razorpay link above covers EMI / card / wallet users.
+        _UPI_ID = os.getenv("STORE_UPI_ID", "mtm-store@axl")
+        _amt_str = parse_amount(amount)
+        _upi_url = (
+            f"upi://pay?pa={_UPI_ID}"
+            f"&am={_amt_str:.2f}"
+            f"&pn=mTm+DaSh+Store"
+            f"&tn=Order+{order_id}"
+            f"&cu=INR"
+        )
+        qr_url = build_payment_qr_url(_upi_url)
         razorpay_qr_id = None
-        try:
-            razorpay_qr = await create_payment_qr_details(
-                order_id=order_id, amount=parse_amount(amount), name=customer_name or "Customer")
-            qr_url = razorpay_qr.get("image_url") or ""
-            razorpay_qr_id = razorpay_qr.get("id")
-        except PaymentLinkError as exc:
-            logger.warning("delayed QR create fallback %s: %s", order_id, exc)
-            qr_url = build_payment_qr_url(pay_link)
-        except Exception as exc:
-            logger.warning("delayed QR create failed %s: %s", order_id, exc)
-            qr_url = build_payment_qr_url(pay_link)
         if qr_url:
+            # Language-aware caption in Hindi/Hinglish encouraging direct UPI payment
+            upi_caption = (
+                f"💸 Razorpay ke convenience charge bachane ke liye seedha UPI se payment karein:\n"
+                f"UPI ID: {_UPI_ID}\n"
+                f"Amount: {amount or 'pending amount'}\n"
+                f"Order: {order_id}\n\n"
+                f"Ya Razorpay link use karein (EMI/Card/Wallet bhi supported hai):\n{pay_link}"
+            )
             try:
-                wa_resp = await send_image_message(
-                    phone, qr_url,
-                    caption=f"Scan this QR to pay {amount or 'the pending amount'} for order {order_id}.")
+                wa_resp = await send_image_message(phone, qr_url, caption=upi_caption)
                 save_message(db, session_id, "system", f"[payment_qr] {order_id}",
                              wa_message_id=_wa_message_id(wa_resp),
                              meta={"order_id": order_id, "flow": "payment_qr", "payment_url": pay_link,
-                                   "qr_url": qr_url, "razorpay_payment_link_id": payment_link_id,
+                                   "qr_url": qr_url, "upi_id": _UPI_ID,
+                                   "razorpay_payment_link_id": payment_link_id,
                                    "razorpay_qr_id": razorpay_qr_id})
             except Exception as exc:
-                logger.error("delayed QR send failed %s %s: %s", phone, order_id, exc)
+                logger.error("delayed UPI QR send failed %s %s: %s", phone, order_id, exc)
     finally:
         db.close()
 
