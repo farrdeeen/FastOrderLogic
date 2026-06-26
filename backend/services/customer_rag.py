@@ -107,6 +107,7 @@ def get_customer_context(db: Session, phone: str) -> str:
 
     products, max_qty = _purchased_products_and_qty(db, tail)
     tags = _customer_tags(orders_n, paid_n, ltv, max_qty, row.get("last_at"))
+    last_addr = _last_order_address(db, tail)
 
     lines = [
         "CUSTOMER CONTEXT (use it to sound like you know them; do NOT read it out verbatim):",
@@ -116,6 +117,17 @@ def get_customer_context(db: Session, phone: str) -> str:
     ]
     if products:
         lines.append(f"- Previously bought: {', '.join(products[:5])}.")
+    # Saved name/email/address from the customer's most recent order. The AI can
+    # REUSE these when the customer says "same address", "same as last order",
+    # "details aapke paas hain" — so it never re-asks a returning buyer for them.
+    if last_addr:
+        if last_addr.get("email"):
+            lines.append(f"- Email on file: {last_addr['email']}.")
+        if last_addr.get("full_address"):
+            lines.append(
+                f"- Last delivery address on file: {last_addr['full_address']}. "
+                "If they say 'same address'/'same as last order', USE this — do NOT re-ask."
+            )
     if "High-Value Customer" in tags or "Wholesale Buyer" in tags:
         lines.append("- Prioritise this customer: offer bulk pricing and faster, attentive help.")
     if "Returning After Long Gap" in tags:
@@ -161,6 +173,43 @@ def _purchased_products_and_qty(db: Session, tail: str) -> tuple[list[str], int]
         except (TypeError, ValueError):
             pass
     return names, max_qty
+
+
+def _last_order_address(db: Session, tail: str) -> dict:
+    """Name / email / full shipping address from the customer's most recent order.
+    Lets the AI honour "same address"/"same as last order" instead of re-asking.
+    Degrades to {} on any error or if no saved address exists."""
+    try:
+        row = db.execute(
+            text("""
+                SELECT a.name AS name, a.email AS email, a.mobile AS mobile,
+                       a.address_line, a.locality, a.landmark, a.city, a.pincode,
+                       oc.email AS oc_email
+                FROM orders o
+                LEFT JOIN address a ON a.address_id = o.address_id
+                LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
+                LEFT JOIN customer c          ON c.customer_id  = o.customer_id
+                WHERE (oc.mobile LIKE :t OR c.mobile LIKE :t)
+                ORDER BY o.created_at DESC
+                LIMIT 1
+            """),
+            {"t": tail},
+        ).mappings().first()
+    except Exception as exc:
+        logger.debug("last-order-address lookup failed: %s", exc)
+        return {}
+    if not row:
+        return {}
+    parts = [
+        row.get("address_line"), row.get("locality"), row.get("landmark"),
+        row.get("city"), (str(row.get("pincode")) if row.get("pincode") else None),
+    ]
+    full = ", ".join(p.strip() for p in parts if p and str(p).strip())
+    return {
+        "name": (row.get("name") or "").strip(),
+        "email": (row.get("email") or row.get("oc_email") or "").strip(),
+        "full_address": full,
+    }
 
 
 def _customer_tags(orders_n: int, paid_n: int, ltv: float, max_qty: int, last_at) -> list[str]:

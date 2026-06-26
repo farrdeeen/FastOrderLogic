@@ -19,6 +19,7 @@ import {
   Search,
   Send,
   Sparkles,
+  Clock,
   Trash2,
   X,
 } from "lucide-react";
@@ -42,6 +43,66 @@ const OPERATOR_FLOWS = [
   "operator", "saved_reply", "operator_product_share", "operator_media",
   "operator_payment_link", "dispatch_saved_reply", "dispatch_tracking", "dispatch_slip",
 ];
+
+// ── 24h WhatsApp service-window countdown ──────────────────────────────────────
+// WhatsApp only delivers free-form (non-template) messages within 24h of the
+// customer's last inbound message. This pill shows the admin a live countdown so
+// they instantly know whether a normal reply will actually be delivered.
+const SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+function ServiceWindowTimer({ lastUserTs }) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 30 * 1000); // refresh every 30s
+    return () => clearInterval(id);
+  }, []);
+
+  if (!lastUserTs) return null;
+  const last = new Date(lastUserTs).getTime();
+  if (Number.isNaN(last)) return null;
+
+  const remaining = SERVICE_WINDOW_MS - (now - last);
+  const open = remaining > 0;
+  const hrs = Math.floor(Math.abs(remaining) / 3_600_000);
+  const mins = Math.floor((Math.abs(remaining) % 3_600_000) / 60_000);
+
+  // Colour: green (>3h left), amber (<3h left), red (window closed).
+  const closed = !open;
+  const warning = open && remaining < 3 * 60 * 60 * 1000;
+  const color = closed ? "#dc2626" : warning ? "#d97706" : "#16a34a";
+  const bg = closed ? "rgba(220,38,38,.12)" : warning ? "rgba(217,119,6,.12)" : "rgba(22,163,74,.12)";
+
+  const label = open
+    ? `${hrs}h ${mins}m left`
+    : "Window closed — template only";
+
+  return (
+    <Box
+      title={
+        open
+          ? "Free-form replies will be delivered. Time left in the 24h WhatsApp service window."
+          : "The 24h window has closed. Only approved WhatsApp templates will be delivered now."
+      }
+      sx={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "5px",
+        px: "9px",
+        height: 26,
+        borderRadius: "13px",
+        background: bg,
+        color,
+        fontSize: 12,
+        fontWeight: 600,
+        whiteSpace: "nowrap",
+        mr: 0.5,
+      }}
+    >
+      <Clock size={13} strokeWidth={2.4} />
+      {label}
+    </Box>
+  );
+}
 
 // The backend's own origin — used to resolve root-relative /media/... paths.
 // VITE_API_URL must point to your FastAPI server, e.g. https://api.example.com
@@ -2256,6 +2317,18 @@ export default function ChatWindow({
     .toUpperCase();
   const grouped = groupByDate(messages);
 
+  // ── 24h WhatsApp service window ──────────────────────────────────────────────
+  // Free-form messages can only be delivered within 24h of the customer's LAST
+  // inbound message. After that, only approved templates go through. Show the
+  // admin a live countdown so they know whether a normal reply will be delivered.
+  let lastUserTs = null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.sender === "user" && messages[i]?.timestamp) {
+      lastUserTs = messages[i].timestamp;
+      break;
+    }
+  }
+
   return (
     <Box
       sx={{
@@ -2293,6 +2366,7 @@ export default function ChatWindow({
           <span>{chat.phone}</span>
         </Box>
         <Box sx={chatStyles.headerActions}>
+          <ServiceWindowTimer lastUserTs={lastUserTs} />
           <Box
             component="button"
             type="button"

@@ -211,6 +211,15 @@ _SERVICE_HINTS = (
     "exchange", "not working", "problem", "issue", "fault", "defect",
     "human", "agent", "support",
 )
+# Phrases that are NEVER a product browse even if they contain a buy-hint word
+# like "available" (e.g. "COD available?"). These are payment / cancellation /
+# policy questions about an EXISTING order — they must not run a catalogue search
+# and return a random product. (Root cause of "COD available?" → random ATM card.)
+_NON_PRODUCT_MARKERS = (
+    "cod", "cash on delivery", "cash on delivary", "cancel", "refund",
+    "emi", "credit card", "debit card", "wallet", "upi", "net banking",
+    "payment kaise", "payment kese", "kaise pay", "kese pay", "how to pay",
+)
 _ORDER_LOOKUP_HINTS = (
     "order status", "tracking", "track", "awb", "delivery", "dispatch",
     "shipped", "delivered", "payment", "paid", "utr", "refund", "status",
@@ -244,6 +253,10 @@ def _looks_like_product_browse(message: str) -> bool:
     raw = (message or "").lower()
     norm = _normalise_english_tokens(message)
     if not norm:
+        return False
+    # COD / cancel / payment-method / refund queries are about an existing order,
+    # never a product browse — even if they contain "available". Block first.
+    if any(marker in raw or marker in norm for marker in _NON_PRODUCT_MARKERS):
         return False
     if any(hint in norm or hint in raw for hint in _ORDER_LOOKUP_HINTS):
         return False

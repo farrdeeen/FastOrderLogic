@@ -360,6 +360,37 @@ def _asks_for_media(message: str) -> bool:
     return any(w in t for w in ("photo", "foto", "pic", "image", "picture", "dikha", "dekh", "bhej", "send", "share"))
 
 
+# Order-cancellation requests — the AI must NOT try to handle these itself (it has
+# no cancel flow and just loops order-status). Escalate to a human immediately.
+_CANCEL_HINTS = (
+    "cancel my order", "cancel order", "cancel the order", "order cancel",
+    "order cancel kar", "order cancel kr", "cancel kar do", "cancel kardo",
+    "cancel krdo", "cancel kr do", "mera order cancel", "order cancel krna",
+    "cancel my purchase", "want to cancel", "i want to cancel", "please cancel",
+    "rad kar", "raddha kar", "order radd", "order wapas", "return my order",
+)
+
+
+def _is_cancel_request(message: str) -> bool:
+    """True when the customer is asking to cancel an order. Routed to a human —
+    the AI has no cancellation flow and otherwise just loops order status."""
+    return any(h in (message or "").lower() for h in _CANCEL_HINTS)
+
+
+# COD / cancel / payment-method / refund — about an existing order, never a
+# product browse. Used to keep the product-card path from firing on "COD available?".
+_NON_PRODUCT_QUERY_WORDS = (
+    "cod", "cash on delivery", "cash on delivary", "cancel", "refund",
+    "emi", "credit card", "debit card", "wallet", "net banking",
+    "payment kaise", "payment kese", "kaise pay", "kese pay", "how to pay",
+)
+
+
+def _is_non_product_query(message: str) -> bool:
+    t = (message or "").lower()
+    return any(w in t for w in _NON_PRODUCT_QUERY_WORDS)
+
+
 def _pending_product_confirm(db: Session, session_id: int) -> Optional[dict]:
     """If the last AI message asked the customer to confirm a model, return its sku/name."""
     import json as _json
@@ -448,6 +479,14 @@ def _service_escalation_reply(language: str) -> str:
     if language == "hi":
         return "Maine aapki chat urgent mark kar di hai. Hamari team jald hi yahin reply karegi."
     return "I've marked this chat as urgent. Our team will reply here shortly."
+
+
+def _cancel_escalation_reply(language: str) -> str:
+    if language == "hi":
+        return ("Aapki cancellation request mil gayi hai. Maine ise hamari team ko bhej diya hai — "
+                "wo jald hi yahin aapse confirm karke aage process karenge. 🙏")
+    return ("I've received your cancellation request and passed it to our team — "
+            "they'll confirm and process it with you here shortly. 🙏")
 
 
 def _mark_session_urgent_for_human(db: Session, session_id: int) -> None:
@@ -794,6 +833,20 @@ async def handle_inbound_message(
 
     support_query = _is_support_query(text_body)
 
+    # ── Route: order cancellation — hand over to a human urgently ──────────────
+    # The AI has no cancellation flow; left to itself it just loops order-status.
+    # Mark the chat urgent + human so the team handles the cancel/refund directly.
+    if _is_cancel_request(text_body):
+        _mark_session_urgent_for_human(db, session_id)
+        reply = _cancel_escalation_reply(language)
+        save_message(db, session_id, "ai", reply,
+                     meta={"flow": "cancel_escalation", "flag": "urgent"})
+        try:
+            await send_text_message(phone, reply)
+        except Exception as exc:
+            logger.error("Cancel escalation reply send failed %s: %s", phone, exc)
+        return reply
+
     # ── Route: service / complaint — hand over to human urgently ───────────────
     if is_service_intent(intent) and not support_query:
         _mark_session_urgent_for_human(db, session_id)
@@ -932,7 +985,10 @@ async def handle_inbound_message(
     # SKIP the product card path if the customer has a pending (unpaid) order — the
     # AI will remind them to pay instead of suggesting more products.
     address_block = _looks_like_address_block(text_body)
-    if not awaiting_field and not address_block and not support_query and not _has_pending_order and intent in ("product_browse", "place_order"):
+    non_product_query = _is_non_product_query(text_body)
+    if (not awaiting_field and not address_block and not support_query
+            and not _has_pending_order and not non_product_query
+            and intent in ("product_browse", "place_order")):
         logger.info("handle_inbound: %s intent — trying product card+photo for %r", intent, text_body[:60])
         share = None
         if share is None:

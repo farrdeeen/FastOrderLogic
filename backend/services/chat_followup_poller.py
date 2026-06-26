@@ -139,6 +139,12 @@ def _recent_order_exists(db: Session, phone: str, hours: int = 12) -> bool:
 
 
 def _has_buying_intent(db: Session, session_id: int) -> bool:
+    """True if the conversation shows buying intent. Covers BOTH the structured
+    product-card path (meta.flow) AND conversational product offers where the LLM
+    listed products/prices inline without any card-flow meta — the latter was the
+    root cause of missed follow-ups (e.g. 8877116522: AI offered Micro ATM options
+    and asked 'order place kar dun?' but no card-flow meta was set, so the old
+    flow-only check returned False and no follow-up was ever sent)."""
     row = db.execute(
         text("""
             SELECT 1 FROM chat_messages
@@ -146,8 +152,18 @@ def _has_buying_intent(db: Session, session_id: int) -> bool:
               AND (
                 JSON_UNQUOTE(JSON_EXTRACT(meta, '$.flow')) IN
                     ('product_image', 'ai_order_json', 'operator_product_share', 'ai_order_placed',
-                     'product_confirm', 'order_cta')
+                     'product_confirm', 'product_confirm_share', 'order_cta', 'greeting')
                 OR message LIKE '%🔗%'
+                -- conversational buying signals from the AI (prices / order CTA)
+                OR (sender = 'ai' AND (
+                       message LIKE '%₹%'
+                    OR message LIKE '%order place kar%'
+                    OR message LIKE '%place the order%'
+                    OR message LIKE '%order karna chah%'
+                    OR message LIKE '%konsa device%'
+                    OR message LIKE '%kitne pieces%'
+                    OR message LIKE '%kitne piece%'
+                ))
               )
             LIMIT 1
         """),
