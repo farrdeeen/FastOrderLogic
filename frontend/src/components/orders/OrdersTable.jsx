@@ -656,6 +656,9 @@ export default function OrdersTable({
             if ("utr_number" in res.data) {
               rowPatch.utr_number = res.data.utr_number;
             }
+            if ("send_whatsapp" in res.data) {
+              rowPatch.send_whatsapp = res.data.send_whatsapp;
+            }
             if (Object.keys(rowPatch).length > 0) {
               applyLocalUpdate(id, rowPatch);
             }

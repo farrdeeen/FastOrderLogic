@@ -1,7 +1,7 @@
 // src/chat/ConversationsList.jsx
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Box, Typography } from "@mui/material";
-import { Bell, Menu, Search, MessageCirclePlus } from "lucide-react";
+import { Bell, Menu, Search, MessageCirclePlus, ExternalLink } from "lucide-react";
 import { fetchConversations } from "./chatApi";
 import {
   ensureChatPushSubscription,
@@ -242,6 +242,21 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
           Chats
         </Box>
         <Box sx={chatStyles.sidebarActions}>
+          <Box
+            component="button"
+            type="button"
+            onClick={() => {
+              const url = new URL(window.location.href);
+              url.searchParams.set("page", "chat");
+              url.searchParams.delete("chat_session");
+              window.open(`${url.pathname}?${url.searchParams.toString()}`, "_blank", "noopener");
+            }}
+            title="Open chat in a new tab (keep Orders open beside it)"
+            aria-label="Open chat in a new tab"
+            sx={chatStyles.iconCircleBtn}
+          >
+            <ExternalLink size={17} strokeWidth={2} />
+          </Box>
           {notificationPermission !== "unsupported" &&
             !pushSubscribed && (
               <Box

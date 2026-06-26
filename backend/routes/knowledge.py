@@ -45,6 +45,11 @@ class TrainingDocUpdate(BaseModel):
     content: str
 
 
+class TeachQA(BaseModel):
+    question: str
+    answer: str
+
+
 async def _reseed_faq_only():
     """Rebuild just the FAQ/policy collection (training doc + labeled docs) off the loop."""
     await asyncio.to_thread(ki.seed_faq_policy)
@@ -126,6 +131,47 @@ def delete_entry(collection: str, entry_id: str, _=Depends(require_user)):
         raise HTTPException(status_code=404, detail="Entry not found")
     n = vs.delete(collection, [entry_id])
     return {"success": bool(n), "id": entry_id}
+
+
+# ── Teach the AI a Q&A (structured sales-learning) ────────────────────────────
+
+@router.post("/teach")
+def teach_qa(body: TeachQA, _=Depends(require_user)):
+    """Operator/admin teaches the AI a clean question → answer pair. Stored in the
+    sales_learning collection (embedded on the QUESTION) so similar future customer
+    questions reuse this exact answer. Deduped by the normalised question — teaching
+    the same question again UPDATES the answer."""
+    import hashlib
+    import re
+
+    _require_available()
+    question = (body.question or "").strip()
+    answer = (body.answer or "").strip()
+    if len(question) < 3:
+        raise HTTPException(status_code=400, detail="Question is too short.")
+    if len(answer) < 2:
+        raise HTTPException(status_code=400, detail="Answer is too short.")
+    if len(question) > 400 or len(answer) > 1200:
+        raise HTTPException(status_code=400, detail="Question/answer too long.")
+
+    norm = re.sub(r"[^0-9a-z]+", " ", question.lower()).strip()
+    if not norm:
+        raise HTTPException(status_code=400, detail="Question has no searchable text.")
+    doc_id = f"sale::{hashlib.sha1(norm.encode('utf-8', 'ignore')).hexdigest()[:12]}"
+
+    n = vs.upsert(
+        vs.SALES_LEARNING,
+        ids=[doc_id],
+        documents=[question[:400]],          # embed the QUESTION → match future questions
+        metadatas=[{
+            "question": question[:300],
+            "answer": answer[:800],
+            "source": "manual_teach",
+        }],
+    )
+    if not n:
+        raise HTTPException(status_code=500, detail="Failed to save the taught answer.")
+    return {"success": True, "id": doc_id, "count": vs.count(vs.SALES_LEARNING)}
 
 
 # ── Training document editor ──────────────────────────────────────────────────

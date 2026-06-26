@@ -17,6 +17,7 @@ import {
 import {
   fetchKnowledgeStats, fetchKnowledgeEntries, updateKnowledgeEntry, deleteKnowledgeEntry,
   reseedKnowledge, getTrainingDoc, saveTrainingDoc, listDocuments, uploadDocument, deleteDocument,
+  teachAnswer,
 } from "./knowledgeApi";
 
 const COLLECTIONS = [
@@ -108,6 +109,59 @@ function EntryCard({ collection, entry, onDelete, onSave }) {
           </Box>
         </Stack>
       )}
+    </Paper>
+  );
+}
+
+function TeachPanel({ onTaught }) {
+  const [question, setQuestion] = useState("");
+  const [answer, setAnswer] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState(null);
+  const flash = (text, type = "success") => { setMsg({ text, type }); setTimeout(() => setMsg(null), 3500); };
+
+  const canSave = question.trim().length >= 3 && answer.trim().length >= 2;
+  const handleTeach = async () => {
+    if (!canSave) return;
+    setBusy(true);
+    try {
+      await teachAnswer(question.trim(), answer.trim());
+      flash("Taught! The AI will reuse this answer for similar questions.");
+      setQuestion(""); setAnswer("");
+      onTaught?.();
+    } catch (e) {
+      flash(e?.response?.data?.detail || "Could not save. Is the knowledge base available?", "error");
+    } finally { setBusy(false); }
+  };
+
+  return (
+    <Paper sx={{ ...CARD, p: 2, mb: 2.5, borderColor: "#e9d5ff" }}>
+      <Stack direction="row" alignItems="center" spacing={1} mb={1.25}>
+        <LearnIcon sx={{ color: "#7c3aed" }} />
+        <Box sx={{ flex: 1 }}>
+          <Typography sx={{ fontSize: 14.5, fontWeight: 800, color: "#1e293b" }}>Teach the AI a Q&amp;A</Typography>
+          <Typography sx={{ fontSize: 12, color: "#64748b" }}>
+            Write a customer question and the ideal reply. The bot reuses it for similar questions —
+            Hinglish is fine. For facts (warranty, RD service, prices) prefer the training document below.
+          </Typography>
+        </Box>
+      </Stack>
+      {msg && <Box mb={1.5}><Banner msg={msg} /></Box>}
+      <Stack spacing={1.25}>
+        <TextField size="small" fullWidth label="Customer question"
+          placeholder="e.g. Morpho L1 me kitne saal ki RD service aati hai?"
+          value={question} onChange={(e) => setQuestion(e.target.value)} />
+        <TextField size="small" fullWidth multiline minRows={2} label="Ideal reply (taught answer)"
+          placeholder="e.g. Morpho L1 1 saal ki RD service ke saath aata hai, uske baad renew hoti hai."
+          value={answer} onChange={(e) => setAnswer(e.target.value)} />
+        <Box sx={{ textAlign: "right" }}>
+          <Button variant="contained" size="small" startIcon={<LearnIcon />}
+            onClick={handleTeach} disabled={!canSave || busy}
+            sx={{ bgcolor: "#7c3aed", "&:hover": { bgcolor: "#6d28d9" } }}>
+            {busy ? "Teaching…" : "Teach AI"}
+          </Button>
+        </Box>
+      </Stack>
     </Paper>
   );
 }
@@ -301,6 +355,10 @@ export default function KnowledgeBasePage() {
       {banner && <Box mb={1.5}><Banner msg={banner} /></Box>}
       {unavailable && (
         <Box mb={2}><Banner msg={{ type: "error", text: "Knowledge base is unavailable on the server (chromadb/fastembed not installed). The bot is using keyword fallback." }} /></Box>
+      )}
+
+      {!unavailable && (
+        <TeachPanel onTaught={() => { loadStats(); setCollection("sales_learning"); loadItems("sales_learning", ""); }} />
       )}
 
       {!unavailable && <DocsAndTrainingPanel onChanged={() => { loadStats(); loadItems(collection, query); }} />}

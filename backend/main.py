@@ -31,7 +31,7 @@ from services.chat_followup_poller import start_chat_followup_poller
 
 
 
-app = FastAPI(title="FastOrderLogic Backend")
+app = FastAPI(title="mTm DaSh CRM Backend")
 
 app.add_middleware(
     CORSMiddleware,

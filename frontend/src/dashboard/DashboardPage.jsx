@@ -947,20 +947,11 @@ export default function DashboardPage() {
   };
 
   const s = stats || {};
-  const refreshedAt = s.generated_at
-    ? new Date(s.generated_at).toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-      })
-    : null;
   const pageStyle = isMobile
     ? { ...styles.page, ...styles.pageMobile }
     : isWide
       ? { ...styles.page, maxWidth: "none" } // fill the full screen on 27"+ monitors
       : styles.page;
-  const headerStyle = isMobile
-    ? { ...styles.header, ...styles.headerMobile }
-    : styles.header;
   const tabsStyle = isMobile ? { ...styles.tabs, ...styles.tabsMobile } : styles.tabs;
   const statGridStyle = isMobile
     ? { ...styles.statGrid, ...styles.statGridMobile }
@@ -970,25 +961,7 @@ export default function DashboardPage() {
 
   return (
     <div style={pageStyle}>
-      {/* ── Header ── */}
-      <div style={headerStyle}>
-        <div>
-          <div style={styles.headerTitle}>Agent Dashboard</div>
-          <div style={styles.headerSub}>
-            Aria · NVIDIA Nemotron 3 Nano Omni
-            {refreshedAt && (
-              <span style={{ marginLeft: 12, opacity: 0.6, fontSize: 11 }}>
-                Updated {refreshedAt}
-              </span>
-            )}
-          </div>
-        </div>
-        <button onClick={load} style={styles.refreshBtn} disabled={loading}>
-          {loading ? "Refreshing…" : "↻ Refresh"}
-        </button>
-      </div>
-
-      {/* ── Tabs ── */}
+      {/* ── Tabs + refresh (header removed for more room) ── */}
       <div style={tabsStyle}>
         {[
           { id: "overview", label: "Sales Overview" },
@@ -1017,6 +990,14 @@ export default function DashboardPage() {
             {tab.label}
           </button>
         ))}
+        <button
+          onClick={load}
+          style={styles.refreshBtn}
+          disabled={loading}
+          title="Refresh dashboard data"
+        >
+          {loading ? "Refreshing…" : "↻ Refresh"}
+        </button>
       </div>
 
       {/* ══════════ SALES OVERVIEW TAB ══════════ */}
@@ -1470,11 +1451,13 @@ const styles = {
     display: "flex",
     alignItems: "flex-start",
     justifyContent: "space-between",
-    background: "#0f172a",
+    background: "linear-gradient(120deg, #0b1220 0%, #15233b 55%, #1e293b 100%)",
     color: "#f8fafc",
-    borderRadius: 12,
-    padding: "20px 24px",
-    marginBottom: 20,
+    borderRadius: 16,
+    padding: "22px 26px",
+    marginBottom: 22,
+    boxShadow: "0 10px 30px -12px rgba(15,23,42,0.45)",
+    border: "1px solid rgba(148,163,184,0.12)",
   },
   headerMobile: {
     flexDirection: "column",
@@ -1484,9 +1467,9 @@ const styles = {
     marginBottom: 14,
   },
   headerTitle: {
-    fontSize: 20,
-    fontWeight: 700,
-    letterSpacing: "-0.3px",
+    fontSize: 21,
+    fontWeight: 800,
+    letterSpacing: "-0.4px",
     marginBottom: 4,
   },
   headerSub: {
@@ -1499,21 +1482,28 @@ const styles = {
     flexWrap: "wrap",
   },
   refreshBtn: {
+    marginLeft: "auto",
+    alignSelf: "center",
+    marginBottom: 6,
     fontSize: 12,
-    padding: "7px 16px",
-    borderRadius: 8,
-    border: "1px solid #334155",
-    background: "transparent",
-    color: "#94a3b8",
+    fontWeight: 600,
+    padding: "7px 15px",
+    borderRadius: 9,
+    border: "1px solid #e2e8f0",
+    background: "#ffffff",
+    color: "#475569",
     cursor: "pointer",
     fontFamily: "inherit",
-    marginTop: 2,
+    whiteSpace: "nowrap",
+    boxShadow: "0 1px 2px rgba(16,24,40,0.04)",
   },
   tabs: {
     display: "flex",
+    alignItems: "center",
     gap: 4,
-    marginBottom: 20,
-    borderBottom: "1.5px solid #e2e8f0",
+    marginTop: 4,
+    marginBottom: 22,
+    borderBottom: "1.5px solid #eef1f6",
     paddingBottom: 0,
   },
   tabsMobile: {
@@ -1524,8 +1514,8 @@ const styles = {
   },
   tab: {
     fontSize: 13,
-    fontWeight: 500,
-    padding: "8px 18px",
+    fontWeight: 600,
+    padding: "9px 18px",
     border: "none",
     background: "transparent",
     color: "#64748b",
@@ -1533,14 +1523,14 @@ const styles = {
     borderBottom: "2px solid transparent",
     marginBottom: -1.5,
     fontFamily: "inherit",
-    borderRadius: "6px 6px 0 0",
-    transition: "color 0.15s",
+    borderRadius: "8px 8px 0 0",
+    transition: "all 0.15s",
     whiteSpace: "nowrap",
   },
   tabActive: {
-    color: "#0f172a",
-    borderBottom: "2.5px solid #0f172a",
-    background: "#f8fafc",
+    color: "#4f46e5",
+    borderBottom: "2.5px solid #4f46e5",
+    background: "linear-gradient(180deg, rgba(79,70,229,0.06) 0%, rgba(79,70,229,0) 100%)",
   },
   statGrid: {
     display: "grid",
@@ -1555,9 +1545,10 @@ const styles = {
   },
   statCard: {
     background: "#ffffff",
-    border: "1px solid #e2e8f0",
-    borderRadius: 12,
-    padding: "16px 20px",
+    border: "1px solid #eef1f6",
+    borderRadius: 16,
+    padding: "18px 20px",
+    boxShadow: "0 1px 2px rgba(16,24,40,0.04), 0 6px 18px -10px rgba(16,24,40,0.12)",
   },
   statCardTop: {
     display: "flex",
@@ -1565,9 +1556,9 @@ const styles = {
     gap: 14,
   },
   statIcon: {
-    width: 40,
-    height: 40,
-    borderRadius: 10,
+    width: 42,
+    height: 42,
+    borderRadius: 12,
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
@@ -1599,10 +1590,11 @@ const styles = {
   },
   card: {
     background: "#ffffff",
-    border: "1px solid #e2e8f0",
-    borderRadius: 12,
-    padding: "20px 24px",
-    marginBottom: 16,
+    border: "1px solid #eef1f6",
+    borderRadius: 16,
+    padding: "22px 24px",
+    marginBottom: 18,
+    boxShadow: "0 1px 2px rgba(16,24,40,0.04), 0 8px 24px -14px rgba(16,24,40,0.12)",
   },
   cardMobile: {
     padding: "14px 12px",
@@ -1619,10 +1611,13 @@ const styles = {
     flexWrap: "wrap",
   },
   sectionTitle: {
-    fontSize: 14,
-    fontWeight: 700,
+    fontSize: 14.5,
+    fontWeight: 800,
     color: "#0f172a",
-    letterSpacing: "-0.1px",
+    letterSpacing: "-0.2px",
+    borderLeft: "3px solid #4f46e5",
+    paddingLeft: 10,
+    lineHeight: 1.2,
   },
   sectionMeta: {
     fontSize: 12,
@@ -1638,10 +1633,11 @@ const styles = {
     display: "flex",
     flexDirection: "column",
     gap: 12,
-    border: "1px solid #e2e8f0",
-    borderRadius: 10,
-    padding: "14px 16px",
+    border: "1px solid #eef1f6",
+    borderRadius: 12,
+    padding: "16px 18px",
     background: "#ffffff",
+    boxShadow: "0 1px 2px rgba(16,24,40,0.04)",
   },
   invoiceHeaderRow: {
     display: "flex",
@@ -1722,14 +1718,15 @@ const styles = {
   },
   invoiceBulkBtn: {
     border: "none",
-    borderRadius: 8,
-    background: "#0f766e",
+    borderRadius: 10,
+    background: "linear-gradient(135deg, #0f766e 0%, #0d9488 100%)",
     color: "#ffffff",
-    padding: "9px 14px",
+    padding: "10px 16px",
     fontSize: 12,
     fontWeight: 800,
     cursor: "pointer",
     whiteSpace: "nowrap",
+    boxShadow: "0 6px 16px -8px rgba(13,148,136,0.6)",
   },
   invoiceBulkBtnDisabled: {
     opacity: 0.55,
@@ -1900,14 +1897,15 @@ const styles = {
   },
   reconPrimaryBtn: {
     border: "none",
-    background: "#0f172a",
+    background: "linear-gradient(135deg, #4f46e5 0%, #4338ca 100%)",
     color: "#ffffff",
-    borderRadius: 8,
-    padding: "10px 16px",
+    borderRadius: 10,
+    padding: "10px 18px",
     fontFamily: "inherit",
     fontSize: 13,
     fontWeight: 700,
     cursor: "pointer",
+    boxShadow: "0 6px 16px -8px rgba(79,70,229,0.6)",
   },
   reconStopBtn: {
     border: "1px solid #fecaca",
@@ -1998,10 +1996,11 @@ const styles = {
     gap: 10,
   },
   reconLogCard: {
-    border: "1px solid #e2e8f0",
-    borderRadius: 10,
-    padding: "12px 14px",
+    border: "1px solid #eef1f6",
+    borderRadius: 12,
+    padding: "14px 16px",
     background: "#ffffff",
+    boxShadow: "0 1px 2px rgba(16,24,40,0.04)",
   },
   reconLogHeader: {
     display: "flex",
@@ -2079,14 +2078,14 @@ const styles = {
   },
   th: {
     textAlign: "left",
-    padding: "8px 12px",
+    padding: "10px 12px",
     fontSize: 11,
-    fontWeight: 600,
-    color: "#94a3b8",
+    fontWeight: 700,
+    color: "#64748b",
     textTransform: "uppercase",
     letterSpacing: "0.05em",
-    borderBottom: "1.5px solid #f1f5f9",
-    background: "#f8fafc",
+    borderBottom: "1px solid #eef1f6",
+    background: "#fafbfc",
   },
   tr: {
     borderBottom: "1px solid #f8fafc",
@@ -2171,14 +2170,15 @@ const styles = {
   },
   uploadBtn: {
     fontSize: 13,
-    fontWeight: 600,
-    padding: "9px 18px",
-    borderRadius: 8,
+    fontWeight: 700,
+    padding: "10px 18px",
+    borderRadius: 10,
     border: "none",
-    background: "#0f172a",
+    background: "linear-gradient(135deg, #4f46e5 0%, #4338ca 100%)",
     color: "#f8fafc",
     cursor: "pointer",
     fontFamily: "inherit",
+    boxShadow: "0 6px 16px -8px rgba(79,70,229,0.6)",
   },
   deleteBtn: {
     fontSize: 13,
@@ -2210,7 +2210,7 @@ const styles = {
     width: 28,
     height: 28,
     borderRadius: "50%",
-    background: "#0f172a",
+    background: "linear-gradient(135deg, #4f46e5 0%, #4338ca 100%)",
     color: "#f8fafc",
     display: "flex",
     alignItems: "center",

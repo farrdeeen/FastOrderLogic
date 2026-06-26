@@ -15,7 +15,7 @@ from models import Order
 from sqlalchemy import Table, MetaData
 from services.chat_service import notify_order_shipped
 from services.order_notification_poller import notify_order_created_and_mark
-from services.order_preferences import ensure_order_preference_columns
+from services.order_preferences import ensure_order_preference_columns, order_allows_whatsapp
 from services.chat_service import normalize_phone
 
 
@@ -191,6 +191,9 @@ class AWBUpdate(BaseModel):
 class InvoiceNumberUpdate(BaseModel):
     invoice_number: str
 
+class WhatsAppUpdate(BaseModel):
+    send_whatsapp: bool
+
 class DeliveryUpdate(BaseModel):
     status: str
 
@@ -244,6 +247,7 @@ _ORDER_SELECT_SQL = """
         o.created_at,
         o.updated_at,
         o.payment_type,
+        COALESCE(o.send_whatsapp, 1) AS send_whatsapp,
         COALESCE(c.name,  oc.name)    AS cust_name,
         COALESCE(c.mobile, oc.mobile) AS cust_mobile,
         COALESCE(c.email,  oc.email)  AS cust_email,
@@ -1138,6 +1142,7 @@ def get_order_details(order_id: str, db: Session = Depends(get_db)):
         "invoice_number": order.invoice_number,
         "fulfillment_status": order.fulfillment_status,
         "order_status": order.order_status,
+        "send_whatsapp": bool(order_allows_whatsapp(db, order.order_id)),
     }
 
 
@@ -1470,3 +1475,25 @@ def update_invoice_number(order_id: str, payload: InvoiceNumberUpdate, db: Sessi
         "order_id": order_id,
         "invoice_number": order.invoice_number,
     }
+
+
+# ================================
+# TOGGLE WHATSAPP NOTIFICATIONS FOR AN ORDER
+# ================================
+@router.put("/{order_id}/update-whatsapp")
+def update_whatsapp_pref(order_id: str, payload: WhatsAppUpdate, db: Session = Depends(get_db)):
+    """Turn the order's WhatsApp notifications ON/OFF after placement. The channel
+    (Create-Order form / WIX-AI / mTm-Store) sets the initial value; this lets an
+    admin override it at any time. Broadcasts via WS so the table updates live."""
+    if not ensure_order_preference_columns(db):
+        raise HTTPException(status_code=503, detail="send_whatsapp column unavailable")
+    order = db.query(Order).filter(Order.order_id == order_id).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    db.execute(
+        text("UPDATE orders SET send_whatsapp = :v WHERE order_id = :oid"),
+        {"v": 1 if payload.send_whatsapp else 0, "oid": order_id},
+    )
+    db.commit()
+    notify_order_change(order_id, "updated")
+    return {"success": True, "order_id": order_id, "send_whatsapp": payload.send_whatsapp}

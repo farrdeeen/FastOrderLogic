@@ -13,6 +13,8 @@ import AddAddressForm from "./AddAddressForm";
 import AddProductPanel from "./AddProductPanel";
 import ProductSearchInput from "./ProductSearchInput";
 import OfflinePOD from "./OfflinePOD";
+import DelhiveryPushModal from "./DelhiveryPushModal";
+import TrackingModal from "./TrackingModal";
 
 /* ─── Derive order lifecycle status automatically ──────────────────────────
    Rules (checked in order):
@@ -129,12 +131,24 @@ export default function OrderLightbox({
   const [showPOD, setShowPOD] = useState(false);
   const [podData, setPodData] = useState(null);
 
+  // Delhivery push / track modals (parity with the Orders table row)
+  const [showPush, setShowPush] = useState(false);
+  const [showTrack, setShowTrack] = useState(false);
+
+  // WhatsApp notifications toggle — defaults from the order's channel-set value,
+  // but the admin can flip it ON/OFF here at any time after placement.
+  const [whatsappOn, setWhatsappOn] = useState(
+    (details?.send_whatsapp ?? order.send_whatsapp ?? true) ? true : false,
+  );
+  const [whatsappSaving, setWhatsappSaving] = useState(false);
+
   // Sync fields when details arrive
   useEffect(() => {
     if (details?.remarks != null) setRemarksVal(details.remarks);
     if (details?.utr_number != null) setUtrFieldVal(details.utr_number || "");
     if (details?.invoice_number != null)
       setInvoiceFieldVal(details.invoice_number || "");
+    if (details?.send_whatsapp != null) setWhatsappOn(!!details.send_whatsapp);
   }, [details]);
 
   useEffect(() => {
@@ -580,6 +594,28 @@ export default function OrderLightbox({
       onAction && onAction(order.order_id, "refresh");
     } catch {
       toast.error("Failed to update invoice number");
+    }
+  };
+
+  const toggleWhatsapp = async () => {
+    const next = !whatsappOn;
+    setWhatsappOn(next); // optimistic
+    setWhatsappSaving(true);
+    try {
+      await api.put(
+        `/orders/${encodeURIComponent(order.order_id)}/update-whatsapp`,
+        { send_whatsapp: next },
+      );
+      toast.success(
+        next ? "WhatsApp notifications ON" : "WhatsApp notifications OFF",
+      );
+      // Refresh row + details (WS also broadcasts to other clients).
+      onAction && onAction(order.order_id, "refresh");
+    } catch {
+      setWhatsappOn(!next); // revert
+      toast.error("Failed to update WhatsApp setting");
+    } finally {
+      setWhatsappSaving(false);
     }
   };
 
@@ -1760,6 +1796,41 @@ export default function OrderLightbox({
               ⬇️ Download POD
             </button>
 
+            {/* ── Delhivery: Push (no AWB) or Track (has AWB) ── */}
+            {awbFieldVal && awbFieldVal !== "To be assigned" ? (
+              <button
+                className="lb-btn lb-btn-secondary"
+                onClick={() => setShowTrack(true)}
+                title={`Track ${awbFieldVal}`}
+              >
+                📡 Track Delhivery
+              </button>
+            ) : (
+              <button
+                className="lb-btn lb-btn-orange"
+                onClick={() => setShowPush(true)}
+                disabled={currentOrderStatus === "REJECTED"}
+                title="Push to Delhivery"
+              >
+                🚚 Push to Delhivery
+              </button>
+            )}
+
+            {/* ── WhatsApp notifications toggle (manual override) ── */}
+            <button
+              className={`lb-btn ${whatsappOn ? "lb-btn-success" : "lb-btn-secondary"}`}
+              onClick={toggleWhatsapp}
+              disabled={whatsappSaving}
+              title={
+                whatsappOn
+                  ? "WhatsApp notifications are ON — click to turn OFF"
+                  : "WhatsApp notifications are OFF — click to turn ON"
+              }
+              style={{ display: "flex", alignItems: "center", gap: 5 }}
+            >
+              💬 WhatsApp: {whatsappOn ? "ON" : "OFF"}
+            </button>
+
             {/*
               ── PRINT INVOICE ──
               Only shown when a Zoho invoice has been generated for this order
@@ -1824,6 +1895,27 @@ export default function OrderLightbox({
 
       {showPOD && podData && (
         <OfflinePOD data={podData} onClose={() => setShowPOD(false)} />
+      )}
+
+      {showPush && (
+        <DelhiveryPushModal
+          order={order}
+          onClose={() => setShowPush(false)}
+          onSuccess={(waybill) => {
+            setAwbFieldVal(waybill);
+            setShowPush(false);
+            onAction && onAction(order.order_id, "refresh");
+          }}
+        />
+      )}
+
+      {showTrack && (
+        <TrackingModal
+          waybill={awbFieldVal}
+          orderId={order.order_id}
+          onClose={() => setShowTrack(false)}
+          onPrintPOD={handlePrintOfflinePOD}
+        />
       )}
     </>
   );

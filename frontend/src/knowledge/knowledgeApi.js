@@ -35,6 +35,12 @@ export async function reseedKnowledge() {
   return res.data;
 }
 
+// Teach the AI a clean Q&A pair (stored in sales_learning, embedded on the question).
+export async function teachAnswer(question, answer) {
+  const res = await api.post("/knowledge/teach", { question, answer });
+  return res.data;
+}
+
 export async function getTrainingDoc() {
   const res = await api.get("/knowledge/training-doc");
   return res.data?.content || "";

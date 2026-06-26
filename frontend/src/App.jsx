@@ -281,7 +281,9 @@ export default function App() {
   useEffect(() => {
     if (!isLoaded || !isSignedIn || !canAccess("chat")) return;
     const params = new URLSearchParams(window.location.search);
-    if (params.get("chat_session")) setActivePage("chat");
+    // ?chat_session=… (a deep link to one conversation) or ?page=chat (open the
+    // chat workspace in a standalone tab, so operators can keep Orders open beside it).
+    if (params.get("chat_session") || params.get("page") === "chat") setActivePage("chat");
   }, [canAccess, isLoaded, isSignedIn]);
 
   const pageTitle = {

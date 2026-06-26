@@ -288,7 +288,7 @@ def send_test_push_notification(user_id: str) -> dict:
         subscriptions = _subscriptions_for_user(db, user_id)
         payload = {
             "type": "test",
-            "title": "FastOrderLogic notification test",
+            "title": "mTm DaSh CRM notification test",
             "body": "Chrome/Web Push is working on this device.",
             "tag": "fol-test-notification",
             "url": "/",

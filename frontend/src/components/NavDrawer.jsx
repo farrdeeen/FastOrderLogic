@@ -86,7 +86,7 @@ export default function NavDrawer({
             variant="h6"
             sx={{ fontWeight: 600, color: "#1e3a8a", textAlign: "center" }}
           >
-            🧾 FastOrderLogic
+            🧾 mTm DaSh CRM
           </Typography>
         ) : (
           <Tooltip title="Expand Menu" placement="right">
