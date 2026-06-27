@@ -133,6 +133,42 @@ def _wa_message_id(response: Optional[dict]) -> Optional[str]:
         return None
 
 
+async def _send_text_and_save_ai(
+    db: Session,
+    session_id: int,
+    phone: str,
+    message: str,
+    *,
+    meta: Optional[dict] = None,
+    preview_url: bool = False,
+    log_label: str = "AI reply",
+) -> Optional[str]:
+    """Send an AI/operator-system text reply and save the returned WA id.
+
+    Quote resolution depends on outbound `wa_message_id` being present. Older
+    paths saved first and sent later, leaving text replies unmatchable when a
+    customer quote-replied to them.
+    """
+    wa_id = None
+    meta_payload = dict(meta or {})
+    try:
+        wa_resp = await send_text_message(phone, message, preview_url=preview_url)
+        wa_id = _wa_message_id(wa_resp)
+    except Exception as exc:
+        logger.error("%s send failed %s: %s", log_label, phone, exc)
+        meta_payload["wa_send_status"] = "failed"
+        meta_payload["error"] = str(exc)
+    save_message(
+        db,
+        session_id,
+        "ai",
+        message,
+        wa_message_id=wa_id,
+        meta=meta_payload or None,
+    )
+    return wa_id
+
+
 def parse_amount(amount):
     if not amount:
         return 0.0
@@ -801,11 +837,14 @@ async def handle_inbound_media(
                 reply = ("Payment screenshot ke liye dhanyavaad 🙏 Hamari team ise verify karke "
                          "aapko jaldi confirm karegi. Confirm hote hi order dispatch ho jayega.")
                 _mark_session_urgent_for_human(db, session_id)
-                save_message(db, session_id, "ai", reply, meta={"flow": "payment_proof", "flag": "urgent"})
-                try:
-                    await send_text_message(phone, reply)
-                except Exception as exc:
-                    logger.error("payment-proof ack send failed %s: %s", phone, exc)
+                await _send_text_and_save_ai(
+                    db,
+                    session_id,
+                    phone,
+                    reply,
+                    meta={"flow": "payment_proof", "flag": "urgent"},
+                    log_label="payment-proof ack",
+                )
                 return reply
         except Exception as exc:
             logger.warning("payment screenshot check failed for %s: %s", phone, exc)
@@ -815,12 +854,14 @@ async def handle_inbound_media(
     # their concern so the AI (or an agent) can help.
     language = _chat_language(db, session_id)
     reply = _media_type_request(language, media_kind)
-    save_message(db, session_id, "ai", reply, meta={"flow": "media_type_request"})
-
-    try:
-        await send_text_message(phone, reply)
-    except Exception as exc:
-        logger.error("Media reply send failed %s: %s", phone, exc)
+    await _send_text_and_save_ai(
+        db,
+        session_id,
+        phone,
+        reply,
+        meta={"flow": "media_type_request"},
+        log_label="Media reply",
+    )
 
     return reply
 
@@ -976,22 +1017,18 @@ async def handle_inbound_message(
     if order_id:
         status_text = await build_status_reply_for_order_id(db, order_id, language=language)
         if status_text:
-            save_message(db, session_id, "ai", status_text)
-            try:
-                await send_text_message(phone, status_text)
-            except Exception as exc:
-                logger.error("Failed to send order status to %s: %s", phone, exc)
+            await _send_text_and_save_ai(
+                db, session_id, phone, status_text, log_label="Order status reply"
+            )
             return status_text
         not_found = (
             "Mujhe ye Order ID nahi mila. Please Order ID dobara check karke bhej dein."
             if language == "hi"
             else "I couldn't find that Order ID. Please check it once and send it again."
         )
-        save_message(db, session_id, "ai", not_found)
-        try:
-            await send_text_message(phone, not_found)
-        except Exception as exc:
-            logger.error("Order ID not-found reply failed %s: %s", phone, exc)
+        await _send_text_and_save_ai(
+            db, session_id, phone, not_found, log_label="Order ID not-found reply"
+        )
         return not_found
 
     # ── Greeting → personalised, language-aware welcome (recognises returning
@@ -1010,11 +1047,14 @@ async def handle_inbound_message(
         first_contact = not any(t.get("role") == "assistant" for t in history_for_context)
         greeting = await generate_greeting(history_for_context, language=language,
                                            customer_context=cust_ctx, include_catalogue=first_contact)
-        save_message(db, session_id, "ai", greeting, meta={"flow": "greeting"})
-        try:
-            await send_text_message(phone, greeting)
-        except Exception as exc:
-            logger.error("Greeting send failed %s: %s", phone, exc)
+        await _send_text_and_save_ai(
+            db,
+            session_id,
+            phone,
+            greeting,
+            meta={"flow": "greeting"},
+            log_label="Greeting",
+        )
         return greeting
 
     # ── LLM understanding (intent + product the customer means + context ref) ──
@@ -1060,12 +1100,14 @@ async def handle_inbound_message(
     if _is_cancel_request(text_body):
         _mark_session_urgent_for_human(db, session_id)
         reply = _cancel_escalation_reply(language)
-        save_message(db, session_id, "ai", reply,
-                     meta={"flow": "cancel_escalation", "flag": "urgent"})
-        try:
-            await send_text_message(phone, reply)
-        except Exception as exc:
-            logger.error("Cancel escalation reply send failed %s: %s", phone, exc)
+        await _send_text_and_save_ai(
+            db,
+            session_id,
+            phone,
+            reply,
+            meta={"flow": "cancel_escalation", "flag": "urgent"},
+            log_label="Cancel escalation reply",
+        )
         return reply
 
     # ── Route: COD / cash-on-delivery question — explain prepaid-only policy ───
@@ -1073,22 +1115,28 @@ async def handle_inbound_message(
     # order-status reply ("Payment: Pending") instead of answering the COD question.
     if _is_cod_query(text_body):
         reply = _cod_reply(language)
-        save_message(db, session_id, "ai", reply, meta={"flow": "cod_policy"})
-        try:
-            await send_text_message(phone, reply)
-        except Exception as exc:
-            logger.error("COD policy reply send failed %s: %s", phone, exc)
+        await _send_text_and_save_ai(
+            db,
+            session_id,
+            phone,
+            reply,
+            meta={"flow": "cod_policy"},
+            log_label="COD policy reply",
+        )
         return reply
 
     # ── Route: service / complaint — hand over to human urgently ───────────────
     if is_service_intent(intent) and not support_query:
         _mark_session_urgent_for_human(db, session_id)
         reply = _service_escalation_reply(language)
-        save_message(db, session_id, "ai", reply, meta={"flow": "service_escalation", "flag": "urgent"})
-        try:
-            await send_text_message(phone, reply)
-        except Exception as exc:
-            logger.error("Service escalation reply send failed %s: %s", phone, exc)
+        await _send_text_and_save_ai(
+            db,
+            session_id,
+            phone,
+            reply,
+            meta={"flow": "service_escalation", "flag": "urgent"},
+            log_label="Service escalation reply",
+        )
         return reply
 
     # ── Confirmed model → share photo + card + CTA ─────────────────────────────
@@ -1145,13 +1193,14 @@ async def handle_inbound_message(
                 except Exception as exc:
                     logger.error("confirmed product image+caption send failed %s: %s", phone, exc)
             # No image (or send failed) → still deliver the caption as text.
-            try:
-                wa_resp = await send_text_message(phone, caption)
-                save_message(db, session_id, "ai", caption,
-                             wa_message_id=_wa_message_id(wa_resp),
-                             meta={"flow": "product_confirm_share", "sku": sku_meta})
-            except Exception as exc:
-                logger.error("confirmed product caption send failed %s: %s", phone, exc)
+            await _send_text_and_save_ai(
+                db,
+                session_id,
+                phone,
+                caption,
+                meta={"flow": "product_confirm_share", "sku": sku_meta},
+                log_label="confirmed product caption",
+            )
             return caption
 
     # ── Route: reply to a sent template (order_confirmation / payment_pending) ──
@@ -1167,11 +1216,14 @@ async def handle_inbound_message(
                      else "Thank you! Your order and address are confirmed ✅ "
                           "Please wait a little while — our dispatch team will share your "
                           "dispatch and tracking details here shortly. 🙏")
-            save_message(db, session_id, "ai", reply, meta={"flow": "address_confirmed_ack"})
-            try:
-                await send_text_message(phone, reply)
-            except Exception as exc:
-                logger.error("confirmed-dispatch ack send failed %s: %s", phone, exc)
+            await _send_text_and_save_ai(
+                db,
+                session_id,
+                phone,
+                reply,
+                meta={"flow": "address_confirmed_ack"},
+                log_label="confirmed-dispatch ack",
+            )
             return reply
         if tctx == "payment_pending":
             reply = ("Aapka order place ho chuka hai 🙏 Kripya payment complete kar dein "
@@ -1179,22 +1231,26 @@ async def handle_inbound_message(
                      if (language or "en").lower() != "en"
                      else "Your order is placed 🙏 Please complete the payment so we can "
                           "dispatch your hardware the same day.")
-            save_message(db, session_id, "ai", reply, meta={"flow": "payment_nudge"})
-            try:
-                await send_text_message(phone, reply)
-            except Exception as exc:
-                logger.error("payment-nudge send failed %s: %s", phone, exc)
+            await _send_text_and_save_ai(
+                db,
+                session_id,
+                phone,
+                reply,
+                meta={"flow": "payment_nudge"},
+                log_label="payment-nudge",
+            )
             return reply
 
     # ── Route: order management ────────────────────────────────────────────────
     if not awaiting_field and is_order_management_intent(intent):
         status_reply = await build_status_reply_for_phone(db, phone, language=language)
-
-        save_message(db, session_id, "ai", status_reply)
-        try:
-            await send_text_message(phone, status_reply)
-        except Exception as exc:
-            logger.error("Order status reply send failed %s: %s", phone, exc)
+        await _send_text_and_save_ai(
+            db,
+            session_id,
+            phone,
+            status_reply,
+            log_label="Order status reply",
+        )
         return status_reply
 
     # ── Pre-check: existing customer with pending order → never show product card ─
@@ -1249,12 +1305,19 @@ async def handle_inbound_message(
                     await asyncio.sleep(0.3)
                 except Exception as exc:
                     logger.error("context reshare image failed %s: %s", phone, exc)
-            save_message(db, session_id, "ai", share["text"], meta={"flow": "product_confirm_share",
-                         "sku": current_product["sku"], "product": current_product.get("name", "")})
-            try:
-                await send_text_message(phone, share["text"], preview_url=True)
-            except Exception as exc:
-                logger.error("context reshare text failed %s: %s", phone, exc)
+            await _send_text_and_save_ai(
+                db,
+                session_id,
+                phone,
+                share["text"],
+                meta={
+                    "flow": "product_confirm_share",
+                    "sku": current_product["sku"],
+                    "product": current_product.get("name", ""),
+                },
+                preview_url=True,
+                log_label="context reshare text",
+            )
             return share["text"]
 
     if (not awaiting_field and not address_block and not support_query
@@ -1269,13 +1332,18 @@ async def handle_inbound_message(
                 from services.ai_service import generate_model_confirm
                 _set_current_product(db, session_id, product_result["sku"], product_result.get("product", ""))
                 confirm = await generate_model_confirm(history_for_context, product_result.get("product", ""))
-                save_message(db, session_id, "ai", confirm,
-                             meta={"flow": "product_confirm", "sku": product_result["sku"],
-                                   "product": product_result.get("product", "")})
-                try:
-                    await send_text_message(phone, confirm)
-                except Exception as exc:
-                    logger.error("Model confirm send failed %s: %s", phone, exc)
+                await _send_text_and_save_ai(
+                    db,
+                    session_id,
+                    phone,
+                    confirm,
+                    meta={
+                        "flow": "product_confirm",
+                        "sku": product_result["sku"],
+                        "product": product_result.get("product", ""),
+                    },
+                    log_label="Model confirm",
+                )
                 return confirm
             if product_result:
                 share = product_result   # category list (no sku) → show directly
@@ -1319,11 +1387,14 @@ async def handle_inbound_message(
                     logger.error("handle_inbound: image send failed phone=%s url=%s err=%s", phone, img_url[:60], exc)
 
             # Now the details + purchase link (after the photo).
-            save_message(db, session_id, "ai", text_msg)
-            try:
-                await send_text_message(phone, text_msg, preview_url=True)
-            except Exception as exc:
-                logger.error("Product text send failed %s: %s", phone, exc)
+            await _send_text_and_save_ai(
+                db,
+                session_id,
+                phone,
+                text_msg,
+                preview_url=True,
+                log_label="Product text",
+            )
 
             # Separate, style + language matched message asking them to order
             # (only for a single-product share, not the category list).
@@ -1446,12 +1517,25 @@ async def handle_inbound_message(
                     "order_data": order_data,
                 }
                 _mark_session_urgent_for_human(db, session_id)
-            save_message(db, session_id, "system", confirm_msg, meta=confirm_meta)
-
+            confirm_wa_id = None
             try:
-                await send_text_message(phone, confirm_msg)
+                confirm_wa_resp = await send_text_message(phone, confirm_msg)
+                confirm_wa_id = _wa_message_id(confirm_wa_resp)
             except Exception as exc:
                 logger.error("Order confirm send failed %s: %s", phone, exc)
+                confirm_meta = {
+                    **confirm_meta,
+                    "wa_send_status": "failed",
+                    "error": str(exc),
+                }
+            save_message(
+                db,
+                session_id,
+                "system",
+                confirm_msg,
+                wa_message_id=confirm_wa_id,
+                meta=confirm_meta,
+            )
 
             if result.get("success") and order_id and not result.get("duplicate"):
                 # Email the customer + admin (sales@mtm-store.com) — off-thread so
@@ -1489,35 +1573,38 @@ async def handle_inbound_message(
                 "hamari team turant aapse yahin connect karegi."
             )
             # Tag with ai_failure markers so it shows on the dashboard AI-failure log.
-            save_message(
-                db, session_id, "ai", fallback,
+            await _send_text_and_save_ai(
+                db,
+                session_id,
+                phone,
+                fallback,
                 meta={
                     "flow": "ai_failure",
                     "ai_failure": True,
                     "error_response": f"AI order placement crashed: {exc}",
                     "order_data": order_data,
                 },
+                log_label="AI order fallback",
             )
-            try:
-                await send_text_message(phone, fallback)
-            except Exception as send_exc:
-                logger.error("AI order fallback send failed %s: %s", phone, send_exc)
             return fallback
 
     # ── Normal AI reply ────────────────────────────────────────────────────────
     from services.ai_service import get_last_ai_usage
     _usage = get_last_ai_usage() or {}
     _reply_meta = {**(ai_failure_context or {}), **_usage} or None
-    save_message(db, session_id, "ai", ai_reply, meta=_reply_meta)
 
     clean_reply = ai_reply.strip()
     if "CONFIRMED_ADDRESS" in clean_reply:
         clean_reply = "✅ Address confirmed! Your order is being processed."
 
-    try:
-        await send_text_message(phone, clean_reply)
-    except Exception as exc:
-        logger.error("Failed to send WA reply to %s: %s", phone, exc)
+    await _send_text_and_save_ai(
+        db,
+        session_id,
+        phone,
+        clean_reply,
+        meta=_reply_meta,
+        log_label="WA reply",
+    )
 
     return ai_reply
 
