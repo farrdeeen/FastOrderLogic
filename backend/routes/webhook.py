@@ -111,6 +111,7 @@ async def _process_inbound(incoming: dict):
             text_body=incoming["text"],
             contact_name=incoming.get("contact_name", ""),
             wa_message_id=incoming["wa_message_id"],
+            reply_to_wa_id=incoming.get("reply_to_wa_id", ""),
         )
     except Exception:
         logger.exception("Error processing inbound WA message from %s", incoming.get("phone"))
@@ -238,7 +239,7 @@ def extract_incoming_media(webhook_body: dict) -> Optional[dict]:
             return None
         msg      = messages[0]
         msg_type = msg.get("type", "")
-        if msg_type not in ("image", "document", "audio"):
+        if msg_type not in ("image", "document", "audio", "video", "voice", "sticker"):
             return None
         media_obj  = msg.get(msg_type) or {}
         media_id   = media_obj.get("id") or ""

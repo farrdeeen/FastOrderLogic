@@ -68,10 +68,12 @@ export async function fetchMessages(
 }
 
 // POST /chat/send  (plain text — manual agent message)
-export async function sendChatMessage(sessionId, message) {
+// replyToWaId quote-replies (tags) an earlier message by its WhatsApp id.
+export async function sendChatMessage(sessionId, message, replyToWaId = null) {
   const res = await api.post("/chat/send", {
     session_id: sessionId,
     message,
+    reply_to_wa_id: replyToWaId || null,
   });
   return res.data;
 }

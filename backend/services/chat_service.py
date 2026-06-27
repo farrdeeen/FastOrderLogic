@@ -170,6 +170,10 @@ def ensure_chat_session_columns(db: Session) -> None:
         "flag": "VARCHAR(20) NULL",
         "preferred_language": "VARCHAR(10) NULL",
         "last_followup_at": "DATETIME NULL",
+        # Conversation state — the product the customer is currently discussing, so
+        # contextless follow-ups ("photo bhejo", "iska price") stay on-topic.
+        "current_product_sku": "VARCHAR(120) NULL",
+        "current_product_name": "VARCHAR(255) NULL",
     }
     for name, definition in columns.items():
         if name in existing:
@@ -377,6 +381,53 @@ def _is_cancel_request(message: str) -> bool:
     return any(h in (message or "").lower() for h in _CANCEL_HINTS)
 
 
+# COD / cash-on-delivery — we are PREPAID only. Detect it explicitly so the bot
+# explains the policy (and pitches direct UPI) instead of dumping an order status.
+_COD_HINTS = (
+    "cod", "c.o.d", "cash on delivery", "cash on delivary", "cash on dilivery",
+    "cash on delievery", "cashondelivery", "delivery par payment", "delivery pe payment",
+    "ghar par payment", "saman milne par", "maal milne par", "cash payment",
+)
+
+
+def _is_cod_query(message: str) -> bool:
+    t = (message or "").lower()
+    return any(h in t for h in _COD_HINTS)
+
+
+def _cod_reply(language: str) -> str:
+    upi = os.getenv("STORE_UPI_ID", "mtm-store@axl")
+    if (language or "en").lower() != "en":
+        return (
+            "Filhaal Cash on Delivery (COD) available nahi hai 🙏 Hum sirf prepaid orders lete hain "
+            "taaki delivery fast aur secure rahe. Aap aaraam se pay kar sakte hain:\n"
+            "• Razorpay link se — UPI, Credit/Debit Card, EMI ya Wallet\n"
+            f"• Ya seedha UPI se: {upi} (Razorpay convenience charge bachega)\n\n"
+            "Payment hote hi hum aaj hi order dispatch kar dete hain. 🚚"
+        )
+    return (
+        "We currently don't offer Cash on Delivery (COD) 🙏 We accept prepaid orders only, for faster and "
+        "secure delivery. You can pay easily:\n"
+        "• Via the Razorpay link — UPI, Credit/Debit Card, EMI or Wallet\n"
+        f"• Or directly via UPI: {upi} (saves the Razorpay convenience charge)\n\n"
+        "We dispatch the same day once payment is received. 🚚"
+    )
+
+
+def _media_type_request(language: str, media_kind: str = "file") -> str:
+    """Ask the customer to TYPE their concern, in the chat's language. Used for any
+    non-payment media (audio / video / photo / document) the bot can't act on."""
+    if (language or "en").lower() == "en":
+        return (
+            "Thanks for sharing! 🙏 I'm not able to listen to/view media here. "
+            "Please TYPE your question or concern in a message and I'll help you right away."
+        )
+    return (
+        "Share karne ke liye dhanyavaad! 🙏 Main yahan audio/video/photo nahi sun/dekh paati. "
+        "Kripya apni baat ya sawaal TYPE karke bhej dein, main turant aapki madad karungi."
+    )
+
+
 # COD / cancel / payment-method / refund — about an existing order, never a
 # product browse. Used to keep the product-card path from firing on "COD available?".
 _NON_PRODUCT_QUERY_WORDS = (
@@ -406,6 +457,37 @@ def _pending_product_confirm(db: Session, session_id: int) -> Optional[dict]:
         return None
     if isinstance(meta, dict) and meta.get("flow") == "product_confirm" and meta.get("sku"):
         return {"sku": meta.get("sku"), "product": meta.get("product", "")}
+    return None
+
+
+def _set_current_product(db: Session, session_id: int, sku: str, name: str) -> None:
+    """Remember the product the customer is discussing (conversation state)."""
+    sku = (sku or "").strip()
+    if not sku:
+        return
+    try:
+        db.execute(
+            text("UPDATE chat_sessions SET current_product_sku = :s, current_product_name = :n "
+                 "WHERE id = :sid"),
+            {"s": sku[:120], "n": (name or "")[:255], "sid": session_id},
+        )
+        db.commit()
+    except Exception as exc:
+        logger.debug("set_current_product failed for %s: %s", session_id, exc)
+        db.rollback()
+
+
+def _get_current_product(db: Session, session_id: int) -> Optional[dict]:
+    """The product currently in context for this session, or None."""
+    try:
+        row = db.execute(
+            text("SELECT current_product_sku, current_product_name FROM chat_sessions WHERE id = :sid"),
+            {"sid": session_id},
+        ).first()
+    except Exception:
+        return None
+    if row and row[0]:
+        return {"sku": row[0], "name": row[1] or ""}
     return None
 
 
@@ -699,8 +781,12 @@ async def handle_inbound_media(
         except Exception as exc:
             logger.warning("payment screenshot check failed for %s: %s", phone, exc)
 
-    reply = await analyze_media(local_media_url or media_url, local_mime_type)
-    save_message(db, session_id, "ai", reply)
+    # Any other media (audio / video / photo / document that isn't a payment proof):
+    # we can't reliably act on it — ask the customer, in their chat language, to TYPE
+    # their concern so the AI (or an agent) can help.
+    language = _chat_language(db, session_id)
+    reply = _media_type_request(language, media_kind)
+    save_message(db, session_id, "ai", reply, meta={"flow": "media_type_request"})
 
     try:
         await send_text_message(phone, reply)
@@ -714,12 +800,33 @@ async def handle_inbound_media(
 # Main inbound handler
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _resolve_quoted_message(db: Session, reply_to_wa_id: str) -> Optional[dict]:
+    """Look up the message the customer quote-replied to (by its WA id). Returns
+    {wa_id, text, sender} or None. Used to show the tag + make the AI aware."""
+    if not reply_to_wa_id:
+        return None
+    try:
+        row = db.execute(
+            text("SELECT sender, message FROM chat_messages WHERE wa_message_id = :wid LIMIT 1"),
+            {"wid": reply_to_wa_id},
+        ).first()
+    except Exception:
+        return None
+    if not row:
+        return None
+    text_val = (row[1] or "").strip()
+    if text_val.startswith("[media") or text_val.startswith("[image"):
+        text_val = "(media message)"
+    return {"wa_id": reply_to_wa_id, "text": text_val[:400], "sender": row[0]}
+
+
 async def handle_inbound_message(
     db: Session,
     phone: str,
     text_body: str,
     contact_name: str = "",
     wa_message_id: Optional[str] = None,
+    reply_to_wa_id: str = "",
 ) -> str:
     phone      = normalize_phone(phone)
     session    = get_or_create_session(db, phone, contact_name)
@@ -735,7 +842,13 @@ async def handle_inbound_message(
             logger.info("Duplicate WA message %s — skipping", wa_message_id)
             return ""
 
-    save_message(db, session_id, "user", text_body, wa_message_id=wa_message_id)
+    # If the customer quote-replied to an older message, record it on the user
+    # message so the dashboard shows the tag and the AI knows the context.
+    quoted = _resolve_quoted_message(db, reply_to_wa_id)
+    save_message(
+        db, session_id, "user", text_body, wa_message_id=wa_message_id,
+        meta=({"reply_to": quoted} if quoted else None),
+    )
 
     if session.get("is_human"):
         logger.info("Human mode ON for session %s — skipping AI", session_id)
@@ -819,16 +932,39 @@ async def handle_inbound_message(
             logger.error("Greeting send failed %s: %s", phone, exc)
         return greeting
 
-    # ── LLM intent classification ──────────────────────────────────────────────
-    intent = await classify_intent(text_body, history_for_context[-5:])
+    # ── LLM understanding (intent + product the customer means + context ref) ──
+    # The model extracts meaning from the conversation; the keyword classifier is
+    # only a fallback so behaviour never regresses if the LLM call fails.
+    current_product = _get_current_product(db, session_id)
+    understanding = None
+    try:
+        from services.ai_service import understand_message
+        understanding = await understand_message(
+            text_body, history_for_context[-6:],
+            current_product_name=(current_product or {}).get("name", ""),
+        )
+    except Exception as exc:
+        logger.debug("understand_message call failed: %s", exc)
+
+    if understanding:
+        intent = understanding["intent"]
+        llm_product_query = understanding.get("product_query") or ""
+        refers_current = understanding.get("refers_to_current_product", False)
+        wants_photo = understanding.get("wants_photo", False)
+    else:
+        intent = await classify_intent(text_body, history_for_context[-5:])
+        llm_product_query = ""
+        refers_current = False
+        wants_photo = False
+
     # When the last AI message asked for a personal field (name/mobile/address/
     # pincode/confirm), this message is the ANSWER — don't divert it to product
     # browse or order status. A product-CHOICE answer ("Mantra iris") is NOT a
     # personal field, so naming a product still shows its photo + link.
     awaiting_field = _awaiting_personal_field(history_for_context)
     logger.info(
-        "handle_inbound: session=%s phone=%s intent=%s awaiting_field=%s msg=%r",
-        session_id, phone, intent, awaiting_field, text_body[:60],
+        "handle_inbound: session=%s phone=%s intent=%s awaiting_field=%s refers_current=%s q=%r msg=%r",
+        session_id, phone, intent, awaiting_field, refers_current, llm_product_query, text_body[:60],
     )
 
     support_query = _is_support_query(text_body)
@@ -845,6 +981,18 @@ async def handle_inbound_message(
             await send_text_message(phone, reply)
         except Exception as exc:
             logger.error("Cancel escalation reply send failed %s: %s", phone, exc)
+        return reply
+
+    # ── Route: COD / cash-on-delivery question — explain prepaid-only policy ───
+    # Must run before order-management routing, which would otherwise just dump an
+    # order-status reply ("Payment: Pending") instead of answering the COD question.
+    if _is_cod_query(text_body):
+        reply = _cod_reply(language)
+        save_message(db, session_id, "ai", reply, meta={"flow": "cod_policy"})
+        try:
+            await send_text_message(phone, reply)
+        except Exception as exc:
+            logger.error("COD policy reply send failed %s: %s", phone, exc)
         return reply
 
     # ── Route: service / complaint — hand over to human urgently ───────────────
@@ -872,6 +1020,7 @@ async def handle_inbound_message(
         from services.ai_service import product_card_by_sku, generate_order_cta
         share = await product_card_by_sku(pending.get("sku"))
         if share:
+            _set_current_product(db, session_id, pending.get("sku"), share.get("product", ""))
             # ONE primary photo, with a caption carrying the price, the ₹delivery
             # charge and a style-matched order-confirmation CTA.
             primary = next(iter(share.get("images") or []), None)
@@ -986,16 +1135,49 @@ async def handle_inbound_message(
     # AI will remind them to pay instead of suggesting more products.
     address_block = _looks_like_address_block(text_body)
     non_product_query = _is_non_product_query(text_body)
+
+    # ── Context reshare: customer asks about the CURRENT product without naming a
+    # new one ("photo bhejo", "iska price", "share catalogue") → re-share its
+    # card+photo instead of searching filler words. Driven by the LLM understanding.
+    # Fires on a photo/details request for the current product, whatever the intent
+    # label (these often classify as "general").
+    if (not awaiting_field and not _has_pending_order and not non_product_query
+            and refers_current and not llm_product_query
+            and current_product and current_product.get("sku")
+            and (wants_photo or intent in ("product_browse", "place_order"))):
+        from services.ai_service import product_card_by_sku, generate_order_cta
+        share = await product_card_by_sku(current_product["sku"])
+        if share:
+            logger.info("handle_inbound: context reshare of current product %r", current_product.get("name"))
+            for img_url in (share.get("images") or [])[:2]:
+                try:
+                    wa_resp = await asyncio.wait_for(send_image_message(phone, img_url), timeout=10.0)
+                    save_message(db, session_id, "ai", "[image] Product photo",
+                                 wa_message_id=_wa_message_id(wa_resp),
+                                 meta={"flow": "product_image", "media_type": "image",
+                                       "mime_type": "image/jpeg", "media_url": img_url, "download_url": img_url})
+                    await asyncio.sleep(0.3)
+                except Exception as exc:
+                    logger.error("context reshare image failed %s: %s", phone, exc)
+            save_message(db, session_id, "ai", share["text"], meta={"flow": "product_confirm_share",
+                         "sku": current_product["sku"], "product": current_product.get("name", "")})
+            try:
+                await send_text_message(phone, share["text"], preview_url=True)
+            except Exception as exc:
+                logger.error("context reshare text failed %s: %s", phone, exc)
+            return share["text"]
+
     if (not awaiting_field and not address_block and not support_query
             and not _has_pending_order and not non_product_query
             and intent in ("product_browse", "place_order")):
         logger.info("handle_inbound: %s intent — trying product card+photo for %r", intent, text_body[:60])
         share = None
         if share is None:
-            product_result = await generate_product_reply(text_body)
+            product_result = await generate_product_reply(text_body, explicit_query=llm_product_query)
             if product_result and product_result.get("sku"):
                 # Specific model named → CONFIRM the model before sharing photo+card.
                 from services.ai_service import generate_model_confirm
+                _set_current_product(db, session_id, product_result["sku"], product_result.get("product", ""))
                 confirm = await generate_model_confirm(history_for_context, product_result.get("product", ""))
                 save_message(db, session_id, "ai", confirm,
                              meta={"flow": "product_confirm", "sku": product_result["sku"],
@@ -1085,6 +1267,14 @@ async def handle_inbound_message(
     except Exception as exc:
         logger.warning("RAG context build failed: %s", exc)
         rag_context = ""
+    # Make the AI aware of the quoted/tagged message the customer is replying to.
+    if quoted and quoted.get("text"):
+        who = "your earlier message" if quoted.get("sender") != "user" else "their own earlier message"
+        quote_note = (
+            f"NOTE: The customer is replying to {who}: \"{quoted['text']}\". "
+            "Answer their new message in the context of that quoted message."
+        )
+        rag_context = (rag_context + "\n\n" + quote_note).strip() if rag_context else quote_note
     ai_reply = await generate_reply(history_for_context, text_body, language=language, extra_context=rag_context)
     ai_failure_context = get_last_ai_failure_context()
     if ai_failure_context:
@@ -1418,6 +1608,61 @@ async def notify_order_created(
     return report
 
 
+def _chat_language(db: Session, session_id: int) -> str:
+    """Resolve the chat's language: the session's saved preferred_language, else
+    inferred from the customer's most recent message. Defaults to 'en'."""
+    try:
+        pref = db.execute(
+            text("SELECT preferred_language FROM chat_sessions WHERE id = :sid"),
+            {"sid": session_id},
+        ).scalar()
+        if pref:
+            return str(pref).lower()
+        last_user = db.execute(
+            text("SELECT message FROM chat_messages WHERE session_id = :sid AND sender = 'user' "
+                 "ORDER BY timestamp DESC LIMIT 1"),
+            {"sid": session_id},
+        ).scalar()
+        return _infer_language(last_user or "")
+    except Exception:
+        return "en"
+
+
+def _payment_assets_text(language: str, upi_id: str, amount: str, order_id: str) -> tuple[str, str]:
+    """Return (pay_msg, qr_caption) in the customer's language. English for 'en',
+    Hinglish for everything else (the vast majority of chats are Hindi/Hinglish)."""
+    amt = amount or "pending amount"
+    if (language or "en").lower() == "en":
+        pay_msg = (
+            f"💳 To confirm your order, please complete the payment directly via UPI:\n"
+            f"UPI ID: {upi_id}\n"
+            f"Amount: {amount}\n"
+            f"Order: {order_id}\n\n"
+            "We'll dispatch the same day once payment is received. Reply here if you need any help! 🙏"
+        )
+        qr_caption = (
+            f"💸 Pay directly via UPI (saves the Razorpay convenience charge):\n"
+            f"UPI ID: {upi_id}\n"
+            f"Amount: {amt}\n"
+            f"Order: {order_id}"
+        )
+    else:
+        pay_msg = (
+            f"💳 Aapka order confirm karne ke liye payment complete karein — seedha UPI se bhejein:\n"
+            f"UPI ID: {upi_id}\n"
+            f"Amount: {amount}\n"
+            f"Order: {order_id}\n\n"
+            "Payment hote hi hum aaj hi dispatch kar denge. Koi help chahiye to yahan reply karein! 🙏"
+        )
+        qr_caption = (
+            f"💸 Seedha UPI se payment karein (Razorpay convenience charge bachega):\n"
+            f"UPI ID: {upi_id}\n"
+            f"Amount: {amt}\n"
+            f"Order: {order_id}"
+        )
+    return pay_msg, qr_caption
+
+
 async def _send_payment_assets_later(
     phone: str, order_id: str, customer_name: str, amount: str,
     pay_link: str, payment_link_id: Optional[str], delay: int,
@@ -1434,15 +1679,11 @@ async def _send_payment_assets_later(
     try:
         session = get_or_create_session(db, phone)
         session_id = session["id"]
-        _UPI_ID_EARLY = os.getenv("STORE_UPI_ID", "mtm-store@axl")
-        pay_msg = (
-            f"💳 Aapka order confirm karein — payment complete karein:\n{pay_link}\n\n"
-            f"💡 Razorpay ka convenience charge bachana chahte hain? Seedha UPI pe bhejein:\n"
-            f"UPI ID: {_UPI_ID_EARLY}  |  Amount: {amount}\n\n"
-            "Payment hote hi hum aaj hi dispatch kar denge. Koi help chahiye to yahan reply karein! 🙏"
-        )
+        _UPI_ID = os.getenv("STORE_UPI_ID", "mtm-store@axl")
+        language = _chat_language(db, session_id)
+        pay_msg, upi_caption = _payment_assets_text(language, _UPI_ID, amount, order_id)
         try:
-            wa_resp = await send_text_message(phone, pay_msg, preview_url=True)
+            wa_resp = await send_text_message(phone, pay_msg, preview_url=False)
             save_message(db, session_id, "system", pay_msg, wa_message_id=_wa_message_id(wa_resp),
                          meta={"order_id": order_id, "flow": "payment_link",
                                "payment_url": pay_link, "razorpay_payment_link_id": payment_link_id})
@@ -1451,8 +1692,6 @@ async def _send_payment_assets_later(
 
         # Send a UPI QR for direct payment to mtm-store@axl (no Razorpay convenience
         # charge). This acts as a customer bait — they save the extra fee by scanning.
-        # The Razorpay link above covers EMI / card / wallet users.
-        _UPI_ID = os.getenv("STORE_UPI_ID", "mtm-store@axl")
         _amt_str = parse_amount(amount)
         _upi_url = (
             f"upi://pay?pa={_UPI_ID}"
@@ -1464,14 +1703,7 @@ async def _send_payment_assets_later(
         qr_url = build_payment_qr_url(_upi_url)
         razorpay_qr_id = None
         if qr_url:
-            # Language-aware caption in Hindi/Hinglish encouraging direct UPI payment
-            upi_caption = (
-                f"💸 Razorpay ke convenience charge bachane ke liye seedha UPI se payment karein:\n"
-                f"UPI ID: {_UPI_ID}\n"
-                f"Amount: {amount or 'pending amount'}\n"
-                f"Order: {order_id}\n\n"
-                f"Ya Razorpay link use karein (EMI/Card/Wallet bhi supported hai):\n{pay_link}"
-            )
+            # QR message carries ONLY the UPI ID + order amount, in the chat's language.
             try:
                 wa_resp = await send_image_message(phone, qr_url, caption=upi_caption)
                 save_message(db, session_id, "system", f"[payment_qr] {order_id}",

@@ -1628,9 +1628,43 @@ function ProductPickerPanel({
 }
 
 // ── Message bubble ────────────────────────────────────────────────────────────
-function MessageBubble({ msg, onPreview, operatorImage }) {
+function QuotedReply({ replyTo }) {
+  if (!replyTo) return null;
+  const who = replyTo.sender === "user" ? "Customer" : "You";
+  return (
+    <Box
+      sx={{
+        borderLeft: `3px solid ${WA.greenDark}`,
+        background: "rgba(0,0,0,0.04)",
+        borderRadius: "6px",
+        px: "8px",
+        py: "4px",
+        mb: "4px",
+        maxWidth: "100%",
+      }}
+    >
+      <Box sx={{ fontSize: 11, fontWeight: 700, color: WA.greenDark }}>{who}</Box>
+      <Box
+        sx={{
+          fontSize: 12,
+          color: WA.textSub,
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+          maxWidth: 240,
+        }}
+      >
+        {replyTo.text || "(message)"}
+      </Box>
+    </Box>
+  );
+}
+
+function MessageBubble({ msg, onPreview, operatorImage, onReply }) {
   const { sender } = msg;
   const meta = parseMeta(msg.meta);
+  const replyTo = meta.reply_to || null;
+  const canReply = sender !== "system" && msg.wa_message_id && onReply;
   const isOperator =
     sender === "ai" &&
     (meta.operator === true || meta.operator === 1 || OPERATOR_FLOWS.includes(meta.flow));
@@ -1730,7 +1764,12 @@ function MessageBubble({ msg, onPreview, operatorImage }) {
     : "";
 
   return (
-    <Box sx={chatStyles.msgWrapper(sender)}>
+    <Box
+      sx={{
+        ...chatStyles.msgWrapper(sender),
+        "&:hover .fol-reply-btn": { opacity: 1 },
+      }}
+    >
       <Box
         sx={{
           ...chatStyles.bubble(sender),
@@ -1743,6 +1782,7 @@ function MessageBubble({ msg, onPreview, operatorImage }) {
               : chatStyles.bubble(sender).padding,
         }}
       >
+        {replyTo && <QuotedReply replyTo={replyTo} />}
         {showText && (
           <span style={{ padding: hasMedia || hasProductLinkPreview ? "2px 4px" : 0 }}>
             {msg.message}
@@ -1751,6 +1791,28 @@ function MessageBubble({ msg, onPreview, operatorImage }) {
         {hasMedia && <MediaAttachment meta={meta} onPreview={onPreview} />}
         {hasProductLinkPreview && <ProductLinkPreview meta={meta} />}
       </Box>
+      {canReply && (
+        <Box
+          component="button"
+          type="button"
+          className="fol-reply-btn"
+          onClick={() => onReply(msg)}
+          title="Reply to this message"
+          sx={{
+            opacity: 0,
+            transition: "opacity .12s",
+            border: "none",
+            background: "transparent",
+            cursor: "pointer",
+            color: WA.textSub,
+            fontSize: 15,
+            px: "4px",
+            alignSelf: "center",
+          }}
+        >
+          ↩
+        </Box>
+      )}
       <Box sx={chatStyles.msgMeta(sender)}>
         {sender === "ai" &&
           (isOperator ? (
@@ -1836,6 +1898,7 @@ export default function ChatWindow({
   const [typing, setTyping] = useState(false);
   const typingTimerRef = useRef(null);
   const [input, setInput] = useState("");
+  const [replyTo, setReplyTo] = useState(null); // message being quote-replied to
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -2040,6 +2103,16 @@ export default function ChatWindow({
       return;
     }
     const tempId = Date.now();
+    const replyWaId = replyTo?.wa_message_id || null;
+    const replyMeta = replyTo
+      ? {
+          reply_to: {
+            wa_id: replyTo.wa_message_id,
+            text: replyTo.message,
+            sender: replyTo.sender,
+          },
+        }
+      : null;
     setMessages((prev) => [
       ...prev,
       {
@@ -2049,13 +2122,15 @@ export default function ChatWindow({
         message: msg,
         timestamp: new Date().toISOString(),
         status: "sent",
+        meta: replyMeta ? JSON.stringify(replyMeta) : null,
       },
     ]);
     setInput("");
+    setReplyTo(null);
     if (textareaRef.current) textareaRef.current.style.height = "24px";
     setSending(true);
     try {
-      await sendChatMessage(chat.id, msg);
+      await sendChatMessage(chat.id, msg, replyWaId);
       await loadMessages(chat.id, false);
     } catch {
       setMessages((prev) => prev.filter((m) => m.id !== tempId));
@@ -2409,6 +2484,10 @@ export default function ChatWindow({
               msg={item.msg}
               onPreview={setMediaPreview}
               operatorImage={user?.imageUrl}
+              onReply={(m) => {
+                setReplyTo(m);
+                textareaRef.current?.focus();
+              }}
             />
           ),
         )}
@@ -2492,6 +2571,61 @@ export default function ChatWindow({
           }}
           onClose={() => setAttachMenuOpen(false)}
         />
+      )}
+
+      {/* ── Reply / tag preview ── */}
+      {replyTo && (
+        <Box
+          sx={{
+            display: "flex",
+            alignItems: "center",
+            gap: "8px",
+            px: "14px",
+            py: "8px",
+            borderTop: `1px solid ${WA.border}`,
+            background: WA.bgHeader,
+          }}
+        >
+          <Box
+            sx={{
+              flex: 1,
+              minWidth: 0,
+              borderLeft: `3px solid ${WA.greenDark}`,
+              pl: "8px",
+            }}
+          >
+            <Box sx={{ fontSize: 11, fontWeight: 700, color: WA.greenDark }}>
+              Replying to {replyTo.sender === "user" ? "Customer" : "You"}
+            </Box>
+            <Box
+              sx={{
+                fontSize: 12.5,
+                color: WA.textSub,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {replyTo.message || "(message)"}
+            </Box>
+          </Box>
+          <Box
+            component="button"
+            type="button"
+            onClick={() => setReplyTo(null)}
+            aria-label="Cancel reply"
+            title="Cancel reply"
+            sx={{
+              border: "none",
+              background: "transparent",
+              cursor: "pointer",
+              color: WA.textSub,
+              fontSize: 16,
+            }}
+          >
+            ✕
+          </Box>
+        </Box>
       )}
 
       {/* ── Input bar ── */}

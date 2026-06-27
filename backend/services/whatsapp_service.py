@@ -59,8 +59,10 @@ async def _post(payload: dict) -> dict:
         return data
 
 
-async def send_text_message(to: str, body: str, preview_url: bool = False) -> dict:
-    """Send a plain-text WhatsApp message. Returns the API response JSON."""
+async def send_text_message(to: str, body: str, preview_url: bool = False,
+                            context_message_id: str = "") -> dict:
+    """Send a plain-text WhatsApp message. Returns the API response JSON.
+    If context_message_id is given, the message is sent as a quote-reply to it."""
     if not _check_credentials():
         return {"status": "skipped", "reason": "credentials_missing"}
 
@@ -71,6 +73,8 @@ async def send_text_message(to: str, body: str, preview_url: bool = False) -> di
         "type": "text",
         "text": {"preview_url": bool(preview_url), "body": body},
     }
+    if context_message_id:
+        payload["context"] = {"message_id": context_message_id}
     return await _post(payload)
 
 
@@ -227,6 +231,9 @@ def extract_incoming_message(webhook_body: dict) -> Optional[dict]:
             "text":          msg["text"]["body"],
             "contact_name":  contact_name,
             "timestamp":     int(msg.get("timestamp", 0)),
+            # When the customer quote-replies to an earlier message, WhatsApp sends
+            # the quoted message's id in context.id — used to show + AI-tag the reply.
+            "reply_to_wa_id": (msg.get("context") or {}).get("id") or "",
         }
     except (KeyError, IndexError, TypeError):
         return None

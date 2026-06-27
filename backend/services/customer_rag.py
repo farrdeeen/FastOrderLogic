@@ -91,6 +91,19 @@ def get_customer_context(db: Session, phone: str) -> str:
             """),
             {"t": tail},
         ).mappings().first()
+        # Latest order overall (paid or not) + its UTR — so the AI knows the real
+        # payment state and never re-asks for payment on an already-paid order.
+        latest = db.execute(
+            text("""
+                SELECT o.order_id, o.total_amount, o.payment_status, o.utr_number
+                FROM orders o
+                LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
+                LEFT JOIN customer c          ON c.customer_id  = o.customer_id
+                WHERE (oc.mobile LIKE :t OR c.mobile LIKE :t)
+                ORDER BY o.created_at DESC LIMIT 1
+            """),
+            {"t": tail},
+        ).mappings().first()
     except Exception as exc:
         logger.warning("customer context lookup failed: %s", exc)
         return ""
@@ -132,6 +145,30 @@ def get_customer_context(db: Session, phone: str) -> str:
         lines.append("- Prioritise this customer: offer bulk pricing and faster, attentive help.")
     if "Returning After Long Gap" in tags:
         lines.append("- They're back after a long gap — welcome them back warmly.")
+    # Latest order's true payment state (source of truth = orders row).
+    if latest:
+        lpay = str(latest.get("payment_status") or "").strip().lower()
+        lutr = (latest.get("utr_number") or "").strip()
+        loid = latest.get("order_id")
+        litems = _order_items_text(db, loid)
+        if litems:
+            lines.append(f"- Latest order {loid} contains: {litems}. "
+                         "Use this to answer questions about what they ordered.")
+        if lpay in ("paid", "success", "accepted"):
+            lines.append(
+                f"- Latest order {loid} is ALREADY PAID"
+                + (f" (UTR/Ref: {lutr})" if lutr else "")
+                + ". Do NOT ask for payment again or send payment reminders — "
+                "thank them and reassure that dispatch is being arranged."
+            )
+        else:
+            lines.append(
+                f"- Latest order {loid} payment is PENDING"
+                + (f", but a UTR/Ref ({lutr}) is on record — payment is under verification" if lutr else "")
+                + ". If the customer says they have PAID/'payment done', do NOT deny it: thank them, "
+                "say the team is verifying the payment, and that dispatch follows once confirmed. "
+                "Do NOT keep pushing the pay link if they already claim payment."
+            )
     if pend:
         lines.append(
             f"- HAS A PENDING ORDER {pend['order_id']} (payment pending). Do NOT place a new order — "
@@ -173,6 +210,35 @@ def _purchased_products_and_qty(db: Session, tail: str) -> tuple[list[str], int]
         except (TypeError, ValueError):
             pass
     return names, max_qty
+
+
+def _order_items_text(db: Session, order_id: str) -> str:
+    """'2× Mantra MFS110, 1× DaSh GeoNova GPS' for an order, from order_items.
+    Lets the AI answer 'what did I order?' accurately. '' on error/empty."""
+    if not order_id:
+        return ""
+    try:
+        rows = db.execute(
+            text("""
+                SELECT COALESCE(p.name, 'Item') AS pname, oi.quantity AS qty
+                FROM order_items oi
+                LEFT JOIN products p ON p.product_id = oi.product_id
+                WHERE oi.order_id = :oid
+            """),
+            {"oid": order_id},
+        ).mappings().all()
+    except Exception as exc:
+        logger.debug("order-items lookup failed for %s: %s", order_id, exc)
+        return ""
+    parts = []
+    for r in rows:
+        nm = (r.get("pname") or "Item").strip()
+        try:
+            q = int(r.get("qty") or 0)
+        except (TypeError, ValueError):
+            q = 0
+        parts.append(f"{q}× {nm}" if q else nm)
+    return ", ".join(p for p in parts if p)
 
 
 def _last_order_address(db: Session, tail: str) -> dict:

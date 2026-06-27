@@ -121,6 +121,7 @@ def get_db():
 class SendMessagePayload(BaseModel):
     session_id: int
     message: str
+    reply_to_wa_id: Optional[str] = None
 
 
 class DispatchSlipPayload(BaseModel):
@@ -1168,9 +1169,27 @@ async def send_message(
     if not msg:
         raise HTTPException(status_code=400, detail="Message cannot be empty")
 
+    # If replying to a specific (tagged) message, resolve it so the dashboard shows
+    # the quote and WhatsApp threads the reply to that message.
+    reply_to_meta = None
+    reply_to_wa_id = (payload.reply_to_wa_id or "").strip()
+    if reply_to_wa_id:
+        qrow = db.execute(
+            text("SELECT sender, message FROM chat_messages WHERE wa_message_id = :wid LIMIT 1"),
+            {"wid": reply_to_wa_id},
+        ).first()
+        if qrow:
+            qtext = (qrow[1] or "").strip()
+            if qtext.startswith("[media") or qtext.startswith("[image"):
+                qtext = "(media message)"
+            reply_to_meta = {"wa_id": reply_to_wa_id, "text": qtext[:400], "sender": qrow[0]}
+
     # Tag as an OPERATOR (human) message so it's distinguishable from the bot,
     # and learn the (customer query → operator reply) rule for future queries.
-    save_message(db, payload.session_id, "ai", msg, meta={"flow": "operator", "operator": True})
+    op_meta = {"flow": "operator", "operator": True}
+    if reply_to_meta:
+        op_meta["reply_to"] = reply_to_meta
+    save_message(db, payload.session_id, "ai", msg, meta=op_meta)
     try:
         from services.customer_rag import learn_from_operator
         learn_from_operator(db, payload.session_id, msg)
@@ -1178,14 +1197,14 @@ async def send_message(
         logger.warning("learn_from_operator failed for session %s", payload.session_id, exc_info=True)
 
     # Dispatch WhatsApp in background so the dashboard doesn't block
-    background.add_task(_dispatch_wa, phone, msg)
+    background.add_task(_dispatch_wa, phone, msg, reply_to_wa_id)
 
     return {"success": True, "phone": phone}
 
 
-async def _dispatch_wa(phone: str, msg: str) -> None:
+async def _dispatch_wa(phone: str, msg: str, context_message_id: str = "") -> None:
     try:
-        await send_text_message(phone, msg)
+        await send_text_message(phone, msg, context_message_id=context_message_id)
     except Exception:
         logger.exception("Failed to dispatch manual WA message to %s", phone)
 
