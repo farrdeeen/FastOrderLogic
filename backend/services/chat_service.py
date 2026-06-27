@@ -1663,7 +1663,8 @@ def _payment_assets_text(language: str, upi_id: str, amount: str, order_id: str)
     amt = amount or "pending amount"
     if (language or "en").lower() == "en":
         pay_msg = (
-            f"💳 To confirm your order, please complete the payment directly via UPI:\n"
+            f"💳 To save Razorpay charges, make the payment directly via UPI ID or QR code:\n"
+            f"💳 Razotpay ke charges bachayein firect humare QR/UPI ID pr payment karein\n"
             f"UPI ID: {upi_id}\n"
             f"Amount: {amount}\n"
             f"Order: {order_id}\n\n"
@@ -1671,6 +1672,7 @@ def _payment_assets_text(language: str, upi_id: str, amount: str, order_id: str)
         )
         qr_caption = (
             f"💸 Pay directly via UPI (saves the Razorpay convenience charge):\n"
+            f"💸 QR Code pr Direct Payment karne se aapke razorpay charges bachenge:\n"
             f"UPI ID: {upi_id}\n"
             f"Amount: {amt}\n"
             f"Order: {order_id}"
