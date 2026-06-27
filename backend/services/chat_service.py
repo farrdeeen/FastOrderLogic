@@ -67,6 +67,18 @@ _PAYMENT_ASSETS_DELAY = int(os.getenv("PAYMENT_LINK_DELAY_SECONDS", "600"))
 # AI reads them together. Tracks the latest wa_message_id per session.
 _INBOUND_DEBOUNCE = float(os.getenv("INBOUND_DEBOUNCE_SECONDS", "2"))
 _INBOUND_LATEST: dict[int, str] = {}
+_QUOTE_APPROX_FALLBACK = os.getenv("WA_QUOTE_APPROX_FALLBACK", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+_QUOTE_SHOW_UNRESOLVED = os.getenv("WA_QUOTE_SHOW_UNRESOLVED", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
 
 
 def _email_order_bg(order_id: str) -> None:
@@ -861,7 +873,7 @@ def _resolve_quoted_message(
     if row:
         return _quoted_preview(row[0], row[1], row[2], reply_to_wa_id)
 
-    if session_id:
+    if session_id and _QUOTE_APPROX_FALLBACK:
         try:
             fallback = db.execute(
                 text("""
@@ -883,12 +895,14 @@ def _resolve_quoted_message(
             preview["matched_wa_id"] = fallback[0]
             return preview
 
-    return {
-        "wa_id": reply_to_wa_id,
-        "text": "Quoted message unavailable",
-        "sender": "unknown",
-        "missing": True,
-    }
+    if _QUOTE_SHOW_UNRESOLVED:
+        return {
+            "wa_id": reply_to_wa_id,
+            "text": "Quoted message unavailable",
+            "sender": "unknown",
+            "missing": True,
+        }
+    return None
 
 
 async def handle_inbound_message(

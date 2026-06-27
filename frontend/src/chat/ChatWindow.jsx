@@ -1630,9 +1630,9 @@ function ProductPickerPanel({
 // ── Message bubble ────────────────────────────────────────────────────────────
 function QuotedReply({ replyTo }) {
   if (!replyTo) return null;
-  const who = replyTo.matched_approximately
-    ? "Likely quoted message"
-    : replyTo.sender === "user"
+  if (replyTo.missing || replyTo.matched_approximately) return null;
+  const who =
+    replyTo.sender === "user"
       ? "Customer"
       : replyTo.sender === "unknown"
         ? "Quoted message"
