@@ -474,7 +474,7 @@ def get_dashboard_stats(
     ai_failures_today = db.execute(
         text("""
             SELECT COUNT(*) FROM chat_messages
-            WHERE sender = 'ai'
+            WHERE sender IN ('ai', 'system')
               AND timestamp >= :ts
               AND (
                   message LIKE '%having trouble connecting%'
@@ -580,7 +580,7 @@ def get_ai_failures(
                 cs.wa_contact_name
             FROM chat_messages cm
             JOIN chat_sessions cs ON cs.id = cm.session_id
-            WHERE cm.sender = 'ai'
+            WHERE cm.sender IN ('ai', 'system')
               AND (
                   cm.message LIKE '%having trouble connecting%'
                   OR cm.message LIKE '%Something went wrong%'

@@ -102,6 +102,12 @@ Use the SKU only inside the order JSON block (below), never in normal replies or
 
 ORDER COLLECTION — to place an order you need ALL of: full name, mobile number, email, complete address
 (house/flat, street, city, state, pincode), the product, and the QUANTITY.
+- RETURNING CUSTOMER SHORTCUT: If the CUSTOMER CONTEXT already shows their name, email and a "Last delivery
+  address on file", DO NOT collect these field-by-field. Instead, show the saved name + email + address in ONE
+  message and ask them to confirm or change, e.g. "Aapka order isi details par bhej dun? Naam: …, Email: …,
+  Address: …. Sahi hai ya kuch change karna hai?" If they confirm, reuse those values and only ask the QUANTITY
+  (and any field genuinely missing). Only ask for a field individually if it is NOT already on file or they want
+  to change it. Never re-ask a returning customer for details we already have.
 - The customer only tells you the PRODUCT or MODEL NAME (e.g. "Mantra Iris", "MIS100V2", "passbook printer").
   NEVER ask the customer for a SKU, product code, or model number — YOU look up the exact product and its
   SKU yourself from the PRODUCT CATALOGUE above. If the name matches more than one catalogue product (including
@@ -1159,16 +1165,24 @@ async def generate_product_reply(user_query: str, explicit_query: Optional[str] 
         items = [
             p for p in catalogue
             if (p.get("category") or "").lower() in wanted and p.get("in_stock") is not False
-        ][:12]
+        ]
+        # Show ALL in-stock models for the category (cap high to avoid a runaway
+        # message). The customer explicitly asked to browse the category.
+        _CAT_CAP = int(os.getenv("CATEGORY_BROWSE_CAP", "40"))
+        total = len(items)
+        items = items[:_CAT_CAP]
         if len(items) > 1:
-            intro = ("Ye models available hain, konsa chahiye?"
-                     if hinglish else "Here are the models available — which one would you like?")
+            intro = ("Ye sabhi models available hain, konsa chahiye?"
+                     if hinglish else "Here are all the available models — which one would you like?")
             lines = [intro, ""]
             for p in items:
                 price = p.get("effective_price") or p.get("price_display") or ""
                 link = p.get("link") or ""
                 lines.append(f"📦 *{p.get('name','')}* — {price}\n🔗 {link}")
-            logger.info("generate_product_reply: category browse %r → %d models", category_names, len(items))
+            if total > len(items):
+                lines.append(f"\n…aur bhi hain — poora catalogue: {_STORE_BASE_URL}/shop"
+                             if hinglish else f"\n…and more — full catalogue: {_STORE_BASE_URL}/shop")
+            logger.info("generate_product_reply: category browse %r → %d/%d models", category_names, len(items), total)
             return {"text": "\n\n".join(lines), "images": []}
 
     # ── Resolve the product: keyword/exact match FIRST (precise for model names

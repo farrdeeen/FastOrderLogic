@@ -571,6 +571,19 @@ def _cancel_escalation_reply(language: str) -> str:
             "they'll confirm and process it with you here shortly. 🙏")
 
 
+def _log_ai_failure(db: Session, session_id: int, reason: str, extra: Optional[dict] = None) -> None:
+    """Record a non-fatal AI issue (e.g. a photo that couldn't be shared) as an
+    internal system note so it surfaces in the dashboard 'AI Failures' tab for
+    later review. NOT sent to the customer — no silent failing."""
+    meta = {"flow": "ai_failure", "ai_failure": True, "error_response": reason[:1000]}
+    if extra:
+        meta.update(extra)
+    try:
+        save_message(db, session_id, "system", f"[ai_failure] {reason[:180]}", meta=meta)
+    except Exception as exc:
+        logger.debug("could not log ai_failure for %s: %s", session_id, exc)
+
+
 def _mark_session_urgent_for_human(db: Session, session_id: int) -> None:
     ensure_chat_session_columns(db)
     db.execute(
@@ -1141,12 +1154,17 @@ async def handle_inbound_message(
     # card+photo instead of searching filler words. Driven by the LLM understanding.
     # Fires on a photo/details request for the current product, whatever the intent
     # label (these often classify as "general").
-    if (not awaiting_field and not _has_pending_order and not non_product_query
+    if (not awaiting_field and not non_product_query
             and refers_current and not llm_product_query
             and current_product and current_product.get("sku")
             and (wants_photo or intent in ("product_browse", "place_order"))):
         from services.ai_service import product_card_by_sku, generate_order_cta
         share = await product_card_by_sku(current_product["sku"])
+        if share and not (share.get("images") or []) and wants_photo:
+            _log_ai_failure(db, session_id,
+                            f"Photo requested but no image found for current product "
+                            f"{current_product.get('name')} (sku={current_product.get('sku')})",
+                            extra={"sku": current_product.get("sku")})
         if share:
             logger.info("handle_inbound: context reshare of current product %r", current_product.get("name"))
             for img_url in (share.get("images") or [])[:2]:
@@ -1168,7 +1186,7 @@ async def handle_inbound_message(
             return share["text"]
 
     if (not awaiting_field and not address_block and not support_query
-            and not _has_pending_order and not non_product_query
+            and not non_product_query
             and intent in ("product_browse", "place_order")):
         logger.info("handle_inbound: %s intent — trying product card+photo for %r", intent, text_body[:60])
         share = None
@@ -1252,6 +1270,17 @@ async def handle_inbound_message(
             return text_msg
 
         logger.info("handle_inbound: product intent had no usable search term, falling through to AI reply")
+
+    # Photo was requested but NO structured path actually sent an image — the LLM
+    # reply below cannot attach photos, so log it for review instead of silently
+    # letting the model claim "photo bhej raha hoon" without sending one.
+    if wants_photo:
+        _log_ai_failure(
+            db, session_id,
+            "Customer asked for a product photo but none was sent (no current product "
+            f"resolved). msg={text_body[:120]!r}; current_product={(current_product or {}).get('name')}",
+            extra={"wants_photo": True},
+        )
 
     # ── Route: everything else → full AI reply (with customer + knowledge RAG) ──
     try:

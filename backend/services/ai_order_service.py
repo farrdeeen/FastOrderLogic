@@ -338,8 +338,10 @@ def build_order_confirmation_message(result: dict, customer_name: str) -> str:
         f"🛒 {product_name} × {quantity}\n"
         f"💰 Total: ₹{total:,.0f}\n"
         f"💳 Payment: Pending\n\n"
-        f"Please complete your payment at {_STORE_URL} to confirm shipment.\n"
-        f"Once paid, we'll ship within 1–2 business days 🚀\n\n"
+        f"Neeche diye gaye pay now button prr click krke payment complete karein\n"
+        f"Payemnt complete hone ke baad aapko tracking details share krdi jayegi\n"
+        f"Please complete your payment using below Pay Now Button\n"
+        f"Once paid, we'll ship within 1 business days 🚀\n\n"
         f"Powered by mTm AI Assistant[DāSh Store]"
     )
 
