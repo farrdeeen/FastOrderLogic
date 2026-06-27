@@ -1189,7 +1189,7 @@ async def send_message(
     op_meta = {"flow": "operator", "operator": True}
     if reply_to_meta:
         op_meta["reply_to"] = reply_to_meta
-    save_message(db, payload.session_id, "ai", msg, meta=op_meta)
+    message_id = save_message(db, payload.session_id, "ai", msg, meta=op_meta)
     try:
         from services.customer_rag import learn_from_operator
         learn_from_operator(db, payload.session_id, msg)
@@ -1197,16 +1197,48 @@ async def send_message(
         logger.warning("learn_from_operator failed for session %s", payload.session_id, exc_info=True)
 
     # Dispatch WhatsApp in background so the dashboard doesn't block
-    background.add_task(_dispatch_wa, phone, msg, reply_to_wa_id)
+    background.add_task(_dispatch_wa, phone, msg, reply_to_wa_id, message_id)
 
     return {"success": True, "phone": phone}
 
 
-async def _dispatch_wa(phone: str, msg: str, context_message_id: str = "") -> None:
+async def _dispatch_wa(
+    phone: str,
+    msg: str,
+    context_message_id: str = "",
+    saved_message_id: Optional[int] = None,
+) -> None:
+    db = SessionLocal()
     try:
-        await send_text_message(phone, msg, context_message_id=context_message_id)
-    except Exception:
+        wa_resp = await send_text_message(phone, msg, context_message_id=context_message_id)
+        wa_id = _wa_message_id(wa_resp)
+        if saved_message_id and wa_id:
+            db.execute(
+                text("""
+                    UPDATE chat_messages
+                    SET wa_message_id = :wid, status = 'sent'
+                    WHERE id = :mid
+                """),
+                {"wid": wa_id, "mid": saved_message_id},
+            )
+            db.commit()
+    except Exception as exc:
+        if saved_message_id:
+            try:
+                db.execute(
+                    text("""
+                        UPDATE chat_messages
+                        SET status = 'failed'
+                        WHERE id = :mid
+                    """),
+                    {"mid": saved_message_id},
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
         logger.exception("Failed to dispatch manual WA message to %s", phone)
+    finally:
+        db.close()
 
 
 # ─── POST /chat/send-media ───────────────────────────────────────────────────

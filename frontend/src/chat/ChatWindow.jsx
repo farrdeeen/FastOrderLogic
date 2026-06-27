@@ -1630,7 +1630,15 @@ function ProductPickerPanel({
 // ── Message bubble ────────────────────────────────────────────────────────────
 function QuotedReply({ replyTo }) {
   if (!replyTo) return null;
-  const who = replyTo.sender === "user" ? "Customer" : "You";
+  const who =
+    replyTo.sender === "user"
+      ? "Customer"
+      : replyTo.sender === "unknown"
+        ? "Quoted message"
+        : "You";
+  const text =
+    replyTo.text ||
+    (replyTo.wa_id ? `WhatsApp message ${String(replyTo.wa_id).slice(-10)}` : "(message)");
   return (
     <Box
       sx={{
@@ -1654,7 +1662,7 @@ function QuotedReply({ replyTo }) {
           maxWidth: 240,
         }}
       >
-        {replyTo.text || "(message)"}
+        {text}
       </Box>
     </Box>
   );

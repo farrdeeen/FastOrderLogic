@@ -719,6 +719,7 @@ async def handle_inbound_media(
     filename: str = "",
     contact_name: str = "",
     wa_message_id: Optional[str] = None,
+    reply_to_wa_id: str = "",
 ) -> str:
     phone      = normalize_phone(phone)
     session    = get_or_create_session(db, phone, contact_name)
@@ -767,6 +768,9 @@ async def handle_inbound_media(
         "file_size": local_file_size,
         "wa_media_id": media_id,
     }
+    quoted = _resolve_quoted_message(db, reply_to_wa_id)
+    if quoted:
+        meta["reply_to"] = quoted
     save_message(
         db,
         session_id,
@@ -824,9 +828,19 @@ def _resolve_quoted_message(db: Session, reply_to_wa_id: str) -> Optional[dict]:
             {"wid": reply_to_wa_id},
         ).first()
     except Exception:
-        return None
+        return {
+            "wa_id": reply_to_wa_id,
+            "text": "Quoted message unavailable",
+            "sender": "unknown",
+            "missing": True,
+        }
     if not row:
-        return None
+        return {
+            "wa_id": reply_to_wa_id,
+            "text": "Quoted message unavailable",
+            "sender": "unknown",
+            "missing": True,
+        }
     text_val = (row[1] or "").strip()
     if text_val.startswith("[media") or text_val.startswith("[image"):
         text_val = "(media message)"
