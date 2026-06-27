@@ -768,7 +768,7 @@ async def handle_inbound_media(
         "file_size": local_file_size,
         "wa_media_id": media_id,
     }
-    quoted = _resolve_quoted_message(db, reply_to_wa_id)
+    quoted = _resolve_quoted_message(db, reply_to_wa_id, session_id=session_id)
     if quoted:
         meta["reply_to"] = quoted
     save_message(
@@ -817,34 +817,78 @@ async def handle_inbound_media(
 # Main inbound handler
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _resolve_quoted_message(db: Session, reply_to_wa_id: str) -> Optional[dict]:
+def _quoted_preview(sender: str, message: str, meta_value=None, wa_id: str = "") -> dict:
+    import json as _json
+
+    meta = {}
+    if meta_value:
+        try:
+            meta = _json.loads(meta_value) if isinstance(meta_value, str) else meta_value
+        except Exception:
+            meta = {}
+    text_val = (message or "").strip()
+    if isinstance(meta, dict):
+        if meta.get("product_name"):
+            text_val = f"Product: {meta.get('product_name')}"
+        elif meta.get("file_name") and (
+            text_val.startswith("[media") or text_val.startswith("[image") or text_val.startswith("[file")
+        ):
+            media_label = "Photo" if meta.get("media_type") == "image" else "File"
+            text_val = f"{media_label}: {meta.get('file_name')}"
+    if text_val.startswith("[media") or text_val.startswith("[image"):
+        text_val = "(media message)"
+    if not text_val:
+        text_val = "(message)"
+    return {"wa_id": wa_id, "text": text_val[:400], "sender": sender}
+
+
+def _resolve_quoted_message(
+    db: Session,
+    reply_to_wa_id: str,
+    session_id: Optional[int] = None,
+) -> Optional[dict]:
     """Look up the message the customer quote-replied to (by its WA id). Returns
     {wa_id, text, sender} or None. Used to show the tag + make the AI aware."""
     if not reply_to_wa_id:
         return None
     try:
         row = db.execute(
-            text("SELECT sender, message FROM chat_messages WHERE wa_message_id = :wid LIMIT 1"),
+            text("SELECT sender, message, meta FROM chat_messages WHERE wa_message_id = :wid LIMIT 1"),
             {"wid": reply_to_wa_id},
         ).first()
     except Exception:
-        return {
-            "wa_id": reply_to_wa_id,
-            "text": "Quoted message unavailable",
-            "sender": "unknown",
-            "missing": True,
-        }
-    if not row:
-        return {
-            "wa_id": reply_to_wa_id,
-            "text": "Quoted message unavailable",
-            "sender": "unknown",
-            "missing": True,
-        }
-    text_val = (row[1] or "").strip()
-    if text_val.startswith("[media") or text_val.startswith("[image"):
-        text_val = "(media message)"
-    return {"wa_id": reply_to_wa_id, "text": text_val[:400], "sender": row[0]}
+        row = None
+    if row:
+        return _quoted_preview(row[0], row[1], row[2], reply_to_wa_id)
+
+    if session_id:
+        try:
+            fallback = db.execute(
+                text("""
+                    SELECT wa_message_id, sender, message, meta
+                    FROM chat_messages
+                    WHERE session_id = :sid
+                      AND sender IN ('ai', 'system')
+                      AND wa_message_id IS NOT NULL
+                    ORDER BY timestamp DESC, id DESC
+                    LIMIT 1
+                """),
+                {"sid": session_id},
+            ).first()
+        except Exception:
+            fallback = None
+        if fallback:
+            preview = _quoted_preview(fallback[1], fallback[2], fallback[3], reply_to_wa_id)
+            preview["matched_approximately"] = True
+            preview["matched_wa_id"] = fallback[0]
+            return preview
+
+    return {
+        "wa_id": reply_to_wa_id,
+        "text": "Quoted message unavailable",
+        "sender": "unknown",
+        "missing": True,
+    }
 
 
 async def handle_inbound_message(
@@ -871,7 +915,7 @@ async def handle_inbound_message(
 
     # If the customer quote-replied to an older message, record it on the user
     # message so the dashboard shows the tag and the AI knows the context.
-    quoted = _resolve_quoted_message(db, reply_to_wa_id)
+    quoted = _resolve_quoted_message(db, reply_to_wa_id, session_id=session_id)
     save_message(
         db, session_id, "user", text_body, wa_message_id=wa_message_id,
         meta=({"reply_to": quoted} if quoted else None),
