@@ -142,16 +142,36 @@ def _local_delivery_label(order: dict, language: str) -> str:
     return "Not dispatched yet. Estimated delivery is 4-5 days."
 
 
+_PAID_STATUSES = {"paid", "success", "accepted"}
+
+
+def _payment_nudge(pay_status: str, amount: str, language: str) -> str:
+    """One-line payment reminder appended to status when payment is genuinely pending.
+    Empty string for paid/verified orders."""
+    if pay_status in _PAID_STATUSES:
+        return ""
+    if language == "hi":
+        return (
+            f"⚠️ Payment {amount} abhi pending hai. Sirf prepaid orders dispatch hote hain — "
+            "please secure pay link se payment complete kar dein taaki hum aaj hi dispatch kar sakein."
+        )
+    return (
+        f"⚠️ Payment of {amount} is pending. We only dispatch prepaid orders — "
+        "please complete payment via the secure pay link so we can dispatch today."
+    )
+
+
 def _format_order_status(order: dict, tracking: Optional[dict], language: str = "en") -> str:
     oid = order.get("order_id") or "—"
-    pay = (order.get("payment_status") or "pending").title()
+    pay_status = (order.get("payment_status") or "pending").lower().strip()
+    pay_label = pay_status.title()
     amount = _money(order.get("total_amount"))
     awb = order.get("awb_number") or ""
 
     if language == "hi":
         lines = [
             f"Order: {oid}",
-            f"Payment: {pay} ({amount})",
+            f"Payment: {pay_label} ({amount})",
         ]
         if tracking and tracking.get("status"):
             lines.append(f"Delhivery status: {tracking['status']}")
@@ -163,11 +183,14 @@ def _format_order_status(order: dict, tracking: Optional[dict], language: str = 
                 lines.append(f"AWB: {awb}")
         else:
             lines.append(f"Delivery: {_local_delivery_label(order, language)}")
+        nudge = _payment_nudge(pay_status, amount, language)
+        if nudge:
+            lines.append(nudge)
         return "\n".join(lines)
 
     lines = [
         f"Order: {oid}",
-        f"Payment: {pay} ({amount})",
+        f"Payment: {pay_label} ({amount})",
     ]
     if tracking and tracking.get("status"):
         lines.append(f"Delhivery status: {tracking['status']}")
@@ -179,6 +202,9 @@ def _format_order_status(order: dict, tracking: Optional[dict], language: str = 
             lines.append(f"AWB: {awb}")
     else:
         lines.append(f"Delivery: {_local_delivery_label(order, language)}")
+    nudge = _payment_nudge(pay_status, amount, language)
+    if nudge:
+        lines.append(nudge)
     return "\n".join(lines)
 
 

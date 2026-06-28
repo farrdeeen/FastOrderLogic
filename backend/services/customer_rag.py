@@ -146,14 +146,20 @@ def get_customer_context(db: Session, phone: str) -> str:
     if "Returning After Long Gap" in tags:
         lines.append("- They're back after a long gap — welcome them back warmly.")
     # Latest order's true payment state (source of truth = orders row).
+    # All-channel order items — covers AI, Wix, offline, mTm-store so the AI can
+    # answer "what did I order?" regardless of which channel the order came from.
+    all_items_ctx = _all_order_items_context(db, tail)
+    if all_items_ctx:
+        lines.append(
+            "- Order history (all channels — AI/Wix/offline/mTm-store):\n"
+            + all_items_ctx
+            + "\n  Use this to answer questions about past orders and items."
+        )
+
     if latest:
         lpay = str(latest.get("payment_status") or "").strip().lower()
         lutr = (latest.get("utr_number") or "").strip()
         loid = latest.get("order_id")
-        litems = _order_items_text(db, loid)
-        if litems:
-            lines.append(f"- Latest order {loid} contains: {litems}. "
-                         "Use this to answer questions about what they ordered.")
         if lpay in ("paid", "success", "accepted"):
             lines.append(
                 f"- Latest order {loid} is ALREADY PAID"
@@ -213,8 +219,7 @@ def _purchased_products_and_qty(db: Session, tail: str) -> tuple[list[str], int]
 
 
 def _order_items_text(db: Session, order_id: str) -> str:
-    """'2× Mantra MFS110, 1× DaSh GeoNova GPS' for an order, from order_items.
-    Lets the AI answer 'what did I order?' accurately. '' on error/empty."""
+    """'2× Mantra MFS110, 1× DaSh GeoNova GPS' for one order. '' on error/empty."""
     if not order_id:
         return ""
     try:
@@ -239,6 +244,44 @@ def _order_items_text(db: Session, order_id: str) -> str:
             q = 0
         parts.append(f"{q}× {nm}" if q else nm)
     return ", ".join(p for p in parts if p)
+
+
+def _all_order_items_context(db: Session, tail: str) -> str:
+    """Summarise items from the last 5 orders across ALL channels (AI, Wix, offline,
+    mTm-store). The AI uses this to answer 'what did I order?' for any channel.
+    Returns '' on error or empty."""
+    try:
+        rows = db.execute(
+            text("""
+                SELECT o.order_id, o.channel, COALESCE(p.name,'Item') AS pname,
+                       oi.quantity, o.payment_status
+                FROM orders o
+                JOIN order_items oi ON oi.order_id = o.order_id
+                LEFT JOIN products p ON p.product_id = oi.product_id
+                LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
+                LEFT JOIN customer c ON c.customer_id = o.customer_id
+                WHERE (oc.mobile LIKE :t OR c.mobile LIKE :t)
+                ORDER BY o.created_at DESC
+                LIMIT 30
+            """),
+            {"t": tail},
+        ).mappings().all()
+    except Exception as exc:
+        logger.debug("all-order-items lookup failed: %s", exc)
+        return ""
+    if not rows:
+        return ""
+    from collections import OrderedDict
+    by_order: dict = OrderedDict()
+    for r in rows:
+        oid = r["order_id"]
+        if oid not in by_order:
+            by_order[oid] = {"ch": r["channel"] or "?", "pay": r["payment_status"] or "pending", "items": []}
+        by_order[oid]["items"].append(f"{r['quantity']}× {(r['pname'] or 'Item').strip()}")
+    lines = []
+    for oid, info in list(by_order.items())[:5]:
+        lines.append(f"  {oid} [{info['ch']}] {info['pay']}: {', '.join(info['items'])}")
+    return "\n".join(lines)
 
 
 def _last_order_address(db: Session, tail: str) -> dict:

@@ -1242,16 +1242,25 @@ async def handle_inbound_message(
             return reply
 
     # ── Route: order management ────────────────────────────────────────────────
+    # Only dump the structured order status for the FIRST request per message burst.
+    # If the customer has ALREADY received a status in the last 3 turns and is now
+    # asking a follow-up ("will it be delivered?", "why is payment pending?"), route
+    # to the general AI (with status in context) so it can actually answer the question
+    # instead of looping the same status block.
     if not awaiting_field and is_order_management_intent(intent):
-        status_reply = await build_status_reply_for_phone(db, phone, language=language)
-        await _send_text_and_save_ai(
-            db,
-            session_id,
-            phone,
-            status_reply,
-            log_label="Order status reply",
+        recent_status_count = sum(
+            1 for t in history_for_context[-6:]
+            if t.get("role") == "assistant"
+            and ("Order:" in (t.get("content") or "") and "Payment:" in (t.get("content") or ""))
         )
-        return status_reply
+        if recent_status_count == 0:
+            status_reply = await build_status_reply_for_phone(db, phone, language=language)
+            await _send_text_and_save_ai(
+                db, session_id, phone, status_reply, log_label="Order status reply",
+            )
+            return status_reply
+        # Customer already has the status — fall through to full AI reply
+        # so it can answer their actual follow-up question with context.
 
     # ── Pre-check: existing customer with pending order → never show product card ─
     # Build customer context early so we can gate the product-browse path.
@@ -1320,8 +1329,13 @@ async def handle_inbound_message(
             )
             return share["text"]
 
+    # Pending-order gate: if the customer has an unpaid order AND has not yet chosen
+    # a specific product in this conversation, redirect to the general AI (which
+    # will remind them to pay). Once they have a current_product set (they are mid-
+    # browse), let them continue so they can compare and eventually place a new order.
+    _block_for_pending = _has_pending_order and not (current_product and current_product.get("sku"))
     if (not awaiting_field and not address_block and not support_query
-            and not non_product_query
+            and not non_product_query and not _block_for_pending
             and intent in ("product_browse", "place_order")):
         logger.info("handle_inbound: %s intent — trying product card+photo for %r", intent, text_body[:60])
         share = None

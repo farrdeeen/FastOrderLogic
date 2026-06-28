@@ -61,6 +61,7 @@ function KpiCard({ title, value, accent = "#6366f1", rows = [], children, big = 
 function GroupedChannelChart({ series, bucket, totals }) {
   const big = useBig();
   const [hover, setHover] = useState(null);
+  const hideTimer = useRef(null);
   const [wrapRef, W] = useMeasure();
   if (!series.length) return <div ref={wrapRef}><Empty /></div>;
   const H = big ? 300 : 230, PL = 8, PR = 8, PT = 10, PB = big ? 30 : 24;
@@ -78,6 +79,7 @@ function GroupedChannelChart({ series, bucket, totals }) {
   const tmap = Object.fromEntries((totals || []).map((t) => [t.channel, t]));
 
   const onMove = (e) => {
+    if (hideTimer.current) { clearTimeout(hideTimer.current); hideTimer.current = null; }
     const rect = wrapRef.current?.getBoundingClientRect();
     if (!rect) return;
     const cx = e.clientX ?? e.touches?.[0]?.clientX, cy = e.clientY ?? e.touches?.[0]?.clientY;
@@ -86,11 +88,12 @@ function GroupedChannelChart({ series, bucket, totals }) {
     const i = Math.max(0, Math.min(n - 1, Math.floor(((px / rect.width) * W - PL) / colW)));
     setHover({ i, x: px, y: (cy - rect.top) });
   };
+  const onLeave = () => { hideTimer.current = setTimeout(() => setHover(null), 2000); };
 
   const hb = hover != null ? series[hover.i] : null;
   return (
     <div ref={wrapRef} style={{ position: "relative" }}
-      onPointerMove={onMove} onPointerDown={onMove} onPointerLeave={() => setHover(null)}>
+      onPointerMove={onMove} onPointerDown={onMove} onPointerLeave={onLeave}>
       <div style={{ display: "flex", gap: big ? 20 : 14, marginBottom: 8, fontSize: legFs, fontWeight: 700, flexWrap: "wrap" }}>
         {CH.map((ch) => (
           <span key={ch.k} style={{ display: "inline-flex", alignItems: "center", gap: 5, color: "#475569" }}>
@@ -141,6 +144,7 @@ function GroupedChannelChart({ series, bucket, totals }) {
 function OrdersChart({ series, bucket }) {
   const big = useBig();
   const [hover, setHover] = useState(null);
+  const hideTimer = useRef(null);
   const [wrapRef, W] = useMeasure();
   if (!series.length) return <div ref={wrapRef}><Empty /></div>;
   const H = big ? 280 : 210, PL = 6, PR = 6, PT = 10, PB = big ? 30 : 26;
@@ -159,6 +163,7 @@ function OrdersChart({ series, bucket }) {
   const showEvery = Math.ceil(n / (big ? 14 : 8));
 
   const onMove = (e) => {
+    if (hideTimer.current) { clearTimeout(hideTimer.current); hideTimer.current = null; }
     const rect = wrapRef.current?.getBoundingClientRect();
     if (!rect) return;
     const cxp = e.clientX ?? e.touches?.[0]?.clientX, cyp = e.clientY ?? e.touches?.[0]?.clientY;
@@ -167,11 +172,12 @@ function OrdersChart({ series, bucket }) {
     const i = Math.max(0, Math.min(n - 1, Math.floor(((px / rect.width) * W - PL) / colW)));
     setHover({ i, x: px, y: cyp - rect.top });
   };
+  const onLeave = () => { hideTimer.current = setTimeout(() => setHover(null), 2000); };
   const hd = hover != null ? series[hover.i] : null;
 
   return (
     <div ref={wrapRef} style={{ position: "relative" }}
-      onPointerMove={onMove} onPointerDown={onMove} onPointerLeave={() => setHover(null)}>
+      onPointerMove={onMove} onPointerDown={onMove} onPointerLeave={onLeave}>
       <div style={{ display: "flex", gap: big ? 20 : 14, marginBottom: 8, fontSize: legFs, fontWeight: 700, flexWrap: "wrap" }}>
         <Lg c="#4f46e5" s text="Approved" /><Lg c="#c7d2fe" s text="Pending / rejected" />
         <Lg c="#10b981" text="New customers" /><Lg c="#f59e0b" text="Repeat customers" />

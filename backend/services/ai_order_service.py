@@ -66,6 +66,9 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
     pincode  = v["pincode"]
     sku      = v["sku"]
     quantity = v["quantity"]
+    # Variant/combo confirmed by the customer (e.g. "without antenna", "with RD service").
+    # Stored in order remarks so the warehouse picks the right item.
+    variant  = (order_data.get("variant") or "").strip()
 
     # ── 1. Product lookup (mirrors wix_sync: sku_id first, then name) ─────────
     product = _fetch_product_by_sku(sku, db)
@@ -199,6 +202,7 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
                     payment_type,
                     gst,
                     order_index,
+                    remarks,
                     created_at,
                     updated_at
                 ) VALUES (
@@ -216,6 +220,7 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
                     'online',
                     :gst,
                     :order_index,
+                    :remarks,
                     :now,
                     :now
                 )
@@ -231,6 +236,7 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
                 "total_amount":        float(total_amount),
                 "gst":                 float(gst_amount),
                 "order_index":         order_index,
+                "remarks":             f"Variant: {variant}" if variant else None,
                 "now":                 now,
             },
         )
