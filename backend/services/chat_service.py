@@ -388,8 +388,10 @@ def _template_reply_context(db: Session, session_id: int) -> Optional[str]:
             return None
         if flow in ("payment_pending_template", "payment_link", "payment_qr"):
             return "payment_pending"
-        # A fresh product card / model-confirm means the context has moved on.
-        if flow in ("product_confirm", "product_confirm_share", "product_image", "order_cta"):
+        # A fresh product card, model-confirm, or follow-up nudge means the
+        # context has moved on — don't lock into a payment/dispatch shortcut.
+        if flow in ("product_confirm", "product_confirm_share", "product_image",
+                    "order_cta", "ai_followup", "cod_policy", "media_type_request"):
             return None
     return None
 
@@ -1248,19 +1250,36 @@ async def handle_inbound_message(
     # to the general AI (with status in context) so it can actually answer the question
     # instead of looping the same status block.
     if not awaiting_field and is_order_management_intent(intent):
+        # Don't run status lookup if the customer is replying to an ai_followup nudge
+        # (e.g. nudge: "want to place order?", customer: "Ha") — no order may exist yet.
+        recent_followup = db.execute(
+            text("SELECT 1 FROM chat_messages WHERE session_id=:s AND sender IN ('ai','system') "
+                 "AND JSON_UNQUOTE(JSON_EXTRACT(meta,'$.flow'))='ai_followup' "
+                 "ORDER BY timestamp DESC LIMIT 1"),
+            {"s": session_id},
+        ).first()
+        last_msg_after_followup = db.execute(
+            text("SELECT COUNT(*) FROM chat_messages WHERE session_id=:s AND sender='user' "
+                 "AND timestamp>(SELECT MAX(timestamp) FROM chat_messages "
+                 "WHERE session_id=:s AND sender IN ('ai','system') "
+                 "AND JSON_UNQUOTE(JSON_EXTRACT(meta,'$.flow'))='ai_followup')"),
+            {"s": session_id},
+        ).scalar() if recent_followup else 2
+
+        # Also skip if we already sent status in last 3 turns (prevents loop)
         recent_status_count = sum(
             1 for t in history_for_context[-6:]
             if t.get("role") == "assistant"
             and ("Order:" in (t.get("content") or "") and "Payment:" in (t.get("content") or ""))
         )
-        if recent_status_count == 0:
+        if recent_status_count == 0 and (last_msg_after_followup or 2) > 1:
             status_reply = await build_status_reply_for_phone(db, phone, language=language)
             await _send_text_and_save_ai(
                 db, session_id, phone, status_reply, log_label="Order status reply",
             )
             return status_reply
-        # Customer already has the status — fall through to full AI reply
-        # so it can answer their actual follow-up question with context.
+        # Customer already has the status or is replying to a followup nudge —
+        # fall through to full AI reply so context is preserved.
 
     # ── Pre-check: existing customer with pending order → never show product card ─
     # Build customer context early so we can gate the product-browse path.

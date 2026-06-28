@@ -888,8 +888,10 @@ _FOLLOWUP_FALLBACK = {
         "hi": "Namaste! Aapke order ka payment pending hai — complete kar dein to hum turant dispatch kar denge. Koi help chahiye? 🙏",
     },
     "order_nudge": {
-        "en": "Hi! Would you like to go ahead and place the order? I'm here if you have any questions 😊",
-        "hi": "Namaste! Kya aap order place karna chahenge? Koi sawaal ho to main yahin hoon 😊",
+        # Never mention "payment link" here — no order exists yet. The nudge is
+        # purely to resume the interrupted purchase conversation.
+        "en": "Hi! You were looking at one of our products earlier. Would you like to go ahead and place the order? 😊",
+        "hi": "Namaste! Aap pehle ek product dekh rahe the — kya ab order place karna chahenge? Batayein! 😊",
     },
 }
 
@@ -909,8 +911,10 @@ async def generate_followup_message(
         )
     else:
         goal = (
-            "The customer showed interest in a product/order but went quiet. Send ONE short, friendly message "
-            "asking if they'd like to go ahead and place the order, and offering help. Don't repeat product details."
+            "The customer showed interest in a product but NO order has been placed yet — there is NO payment link. "
+            "Send ONE short, friendly message asking if they'd like to go ahead and PLACE the order, and offer to help. "
+            "Do NOT mention payment, payment link, or paying anything — the order doesn't exist yet. "
+            "Just invite them to continue the conversation and place the order."
         )
     system = (
         "You are Aria, the WhatsApp sales agent for mTm DaSh Store. "
