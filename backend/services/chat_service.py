@@ -1128,7 +1128,11 @@ async def handle_inbound_message(
         return reply
 
     # ── Route: service / complaint — hand over to human urgently ───────────────
-    if is_service_intent(intent) and not support_query:
+    # Guard: do NOT escalate when the customer is simply providing order details —
+    # an address block or an answer to a field we just asked for ("Aapka address
+    # kya hai?") can be mis-classified as service_request and wrongly escalated.
+    if (is_service_intent(intent) and not support_query
+            and not awaiting_field and not _looks_like_address_block(text_body)):
         _mark_session_urgent_for_human(db, session_id)
         reply = _service_escalation_reply(language)
         await _send_text_and_save_ai(
@@ -1865,7 +1869,7 @@ def _payment_assets_text(language: str, upi_id: str, amount: str, order_id: str)
     if (language or "en").lower() == "en":
         pay_msg = (
             f"💳 To save Razorpay charges, make the payment directly via UPI ID or QR code:\n"
-            f"💳 Razotpay ke charges bachayein firect humare QR/UPI ID pr payment karein\n"
+            f"💳 Razorpay ke charges bachayein direct humare QR/UPI ID pr payment karein\n"
             f"UPI ID: {upi_id}\n"
             f"Amount: {amount}\n"
             f"Order: {order_id}\n\n"

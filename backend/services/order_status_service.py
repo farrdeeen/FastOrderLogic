@@ -45,6 +45,7 @@ def _order_select_sql(where_clause: str) -> str:
         FROM orders o
         LEFT JOIN customer c ON c.customer_id = o.customer_id
         LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
+        LEFT JOIN address a ON a.address_id = o.address_id
         WHERE {where_clause}
     """
 
@@ -55,7 +56,9 @@ def find_orders_by_phone(db, phone: str, limit: int = 3) -> list[dict]:
         return []
 
     rows = db.execute(
-        text(_order_select_sql("(c.mobile LIKE :tail OR oc.mobile LIKE :tail)") + """
+        text(_order_select_sql(
+            "(c.mobile LIKE :tail OR oc.mobile LIKE :tail OR a.mobile LIKE :tail)"
+        ) + """
             ORDER BY o.created_at DESC
             LIMIT :limit
         """),
