@@ -1291,19 +1291,35 @@ async def handle_inbound_message(
     # card+photo instead of searching filler words. Driven by the LLM understanding.
     # Fires on a photo/details request for the current product, whatever the intent
     # label (these often classify as "general").
+    #
+    # ALSO fires when refers_current=True AND the LLM supplied a product_query —
+    # this covers the case where the AI suggested a product conversationally (no
+    # structured card was sent) so current_product is None but the LLM still knows
+    # which product the conversation is about (e.g. "Epson Eco Tank → Full details
+    # or image"). In that case we use the LLM query to resolve and share the card.
+    _reshare_sku = current_product.get("sku") if current_product else None
+    if (not awaiting_field and not non_product_query
+            and refers_current and not _reshare_sku and llm_product_query
+            and (wants_photo or intent in ("product_browse", "place_order", "general"))):
+        from services.ai_service import generate_product_reply as _gpr
+        _resolved = await _gpr(text_body, explicit_query=llm_product_query)
+        if _resolved and _resolved.get("sku"):
+            _reshare_sku = _resolved["sku"]
+            _set_current_product(db, session_id, _resolved["sku"], _resolved.get("product", ""))
+
     if (not awaiting_field and not non_product_query
             and refers_current and not llm_product_query
-            and current_product and current_product.get("sku")
+            and _reshare_sku
             and (wants_photo or intent in ("product_browse", "place_order"))):
         from services.ai_service import product_card_by_sku, generate_order_cta
-        share = await product_card_by_sku(current_product["sku"])
+        share = await product_card_by_sku(_reshare_sku)
         if share and not (share.get("images") or []) and wants_photo:
             _log_ai_failure(db, session_id,
-                            f"Photo requested but no image found for current product "
-                            f"{current_product.get('name')} (sku={current_product.get('sku')})",
-                            extra={"sku": current_product.get("sku")})
+                            f"Photo requested but no image found for product "
+                            f"{share.get('product')} (sku={_reshare_sku})",
+                            extra={"sku": _reshare_sku})
         if share:
-            logger.info("handle_inbound: context reshare of current product %r", current_product.get("name"))
+            logger.info("handle_inbound: context reshare of product %r (sku=%s)", share.get("product"), _reshare_sku)
             for img_url in (share.get("images") or [])[:2]:
                 try:
                     wa_resp = await asyncio.wait_for(send_image_message(phone, img_url), timeout=10.0)
@@ -1315,15 +1331,8 @@ async def handle_inbound_message(
                 except Exception as exc:
                     logger.error("context reshare image failed %s: %s", phone, exc)
             await _send_text_and_save_ai(
-                db,
-                session_id,
-                phone,
-                share["text"],
-                meta={
-                    "flow": "product_confirm_share",
-                    "sku": current_product["sku"],
-                    "product": current_product.get("name", ""),
-                },
+                db, session_id, phone, share["text"],
+                meta={"flow": "product_confirm_share", "sku": _reshare_sku, "product": share.get("product", "")},
                 preview_url=True,
                 log_label="context reshare text",
             )

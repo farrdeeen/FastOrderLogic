@@ -521,7 +521,7 @@ async def understand_message(
         return None
 
 
-async def resolve_product_semantic(query: str, max_distance: float = 0.5) -> Optional[dict]:
+async def resolve_product_semantic(query: str, max_distance: float = 0.58) -> Optional[dict]:
     """Resolve a free-text product query to a catalogue product using the live
     ChromaDB product_knowledge vectors (reflects any KB edits/reseeds instantly).
     Returns the full catalogue product dict for the best confident match, or None

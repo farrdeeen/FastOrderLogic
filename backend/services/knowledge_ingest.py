@@ -337,7 +337,7 @@ def seed_faq_policy() -> int:
         seen.add(cid)
         ids.append(cid)
         docs.append(chunk)
-        metas.append({"source": "product_faq", "product": pname})
+        metas.append({"source": "product_faq", "label": "product_faq", "product": pname})
         faq_n += 1
 
     n = vs.replace_all(vs.FAQ_POLICY, ids=ids, documents=docs, metadatas=metas)
