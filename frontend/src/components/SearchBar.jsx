@@ -187,6 +187,9 @@ export default function SearchBar({ filters, setFilters }) {
   injectSearchBarStyles();
 
   const [localSearch, setLocalSearch] = useState(filters.search || "");
+  const [showDates, setShowDates] = useState(
+    Boolean(filters.date_from || filters.date_to),
+  );
 
   // Debounce search input → push to filters
   useEffect(() => {
@@ -233,13 +236,42 @@ export default function SearchBar({ filters, setFilters }) {
   const handleFilterChange = useCallback(
     (e) => {
       const { name, value } = e.target;
-      setFilters((prev) => ({ ...prev, [name]: value }));
+      setFilters((prev) => ({
+        ...prev,
+        [name]: value,
+        // Picking a manual date supersedes the rolling "last N days" window
+        ...(name === "date_from" || name === "date_to" ? { last_days: "" } : {}),
+      }));
+    },
+    [setFilters],
+  );
+
+  const toggleRejected = useCallback(
+    () =>
+      setFilters((prev) => ({
+        ...prev,
+        order_status: prev.order_status === "rejected" ? "" : "rejected",
+      })),
+    [setFilters],
+  );
+
+  // "Last N days" rolling window. Selecting it clears any manual date range.
+  const handleLastDays = useCallback(
+    (e) => {
+      const value = e.target.value;
+      setFilters((prev) => ({
+        ...prev,
+        last_days: value,
+        ...(value ? { date_from: "", date_to: "" } : {}),
+      }));
+      if (value) setShowDates(false);
     },
     [setFilters],
   );
 
   const handleReset = useCallback(() => {
     setLocalSearch("");
+    setShowDates(false);
     setFilters({
       search: "",
       payment_status: "",
@@ -247,6 +279,8 @@ export default function SearchBar({ filters, setFilters }) {
       channel: "",
       date_from: "",
       date_to: "",
+      last_days: "",
+      order_status: "",
       pending_invoice: false,
     });
   }, [setFilters]);
@@ -258,6 +292,8 @@ export default function SearchBar({ filters, setFilters }) {
     filters.channel ||
     filters.date_from ||
     filters.date_to ||
+    filters.last_days ||
+    filters.order_status ||
     filters.pending_invoice;
 
   return (
@@ -319,6 +355,14 @@ export default function SearchBar({ filters, setFilters }) {
         🧾 Pending Invoice
       </button>
 
+      {/* Cancelled Filter */}
+      <button
+        className={`sb-filter-btn ${filters.order_status === "rejected" ? "active" : ""}`}
+        onClick={toggleRejected}
+      >
+        ✕ Cancelled
+      </button>
+
       {/* Channel Dropdown */}
       <select
         name="channel"
@@ -333,27 +377,58 @@ export default function SearchBar({ filters, setFilters }) {
         <option value="mtm-store">mTm Store</option>
       </select>
 
-      {/* Date Range */}
-      <div className="sb-date-group">
-        <label>From</label>
-        <input
-          type="date"
-          name="date_from"
-          value={filters.date_from || ""}
-          onChange={handleFilterChange}
-          className="sb-date-input"
-        />
-      </div>
-      <div className="sb-date-group">
-        <label>To</label>
-        <input
-          type="date"
-          name="date_to"
-          value={filters.date_to || ""}
-          onChange={handleFilterChange}
-          className="sb-date-input"
-        />
-      </div>
+      {/* Last N days */}
+      <select
+        name="last_days"
+        value={filters.last_days || ""}
+        onChange={handleLastDays}
+        className={`sb-filter-btn ${filters.last_days ? "active" : ""}`}
+      >
+        <option value="">Any time</option>
+        <option value="2">Last 2 days</option>
+        <option value="3">Last 3 days</option>
+        <option value="4">Last 4 days</option>
+      </select>
+
+      {/* Date Range — collapsed behind a + button to reduce clutter */}
+      {!showDates ? (
+        <button
+          className={`sb-filter-btn ${filters.date_from || filters.date_to ? "active" : ""}`}
+          onClick={() => setShowDates(true)}
+        >
+          + Date range
+        </button>
+      ) : (
+        <>
+          <div className="sb-date-group">
+            <label>From</label>
+            <input
+              type="date"
+              name="date_from"
+              value={filters.date_from || ""}
+              onChange={handleFilterChange}
+              className="sb-date-input"
+            />
+          </div>
+          <div className="sb-date-group">
+            <label>To</label>
+            <input
+              type="date"
+              name="date_to"
+              value={filters.date_to || ""}
+              onChange={handleFilterChange}
+              className="sb-date-input"
+            />
+          </div>
+          <button
+            className="sb-filter-btn"
+            onClick={() => setShowDates(false)}
+            title="Hide date range"
+          >
+            −
+          </button>
+        </>
+      )}
 
       {/* Clear All */}
       {hasActiveFilter && (

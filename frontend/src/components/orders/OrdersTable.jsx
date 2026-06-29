@@ -11,7 +11,14 @@ import OrderLightbox from "./OrderLightbox";
    Priority: invoice_number → awb_number → utr_number → Pending
    ─────────────────────────────────────────────────────────────────────────── */
 function LifecycleBadge({ order }) {
-  const { invoice_number, awb_number, utr_number } = order;
+  const { invoice_number, awb_number, utr_number, order_status } = order;
+  if (
+    order_status &&
+    ["REJECTED", "REJ", "CANCELLED", "CANCELED"].includes(
+      order_status.toUpperCase(),
+    )
+  )
+    return <span className="badge badge-red">Cancelled</span>;
   if (invoice_number && invoice_number !== "NA" && invoice_number.trim() !== "")
     return <span className="badge badge-green">Fulfilled</span>;
   if (awb_number && awb_number !== "To be assigned" && awb_number.trim() !== "")
@@ -247,11 +254,18 @@ function applyFilters(orders, filters) {
     channel = "",
     date_from = "",
     date_to = "",
+    last_days = "",
     // Legacy compat — kept so parent components that still pass old shape work
     payment_status = "",
     delivery_status = "",
     pending_invoice = false,
+    order_status = "",
   } = filters;
+
+  const isRejected = (o) =>
+    ["REJECTED", "REJ", "CANCELLED", "CANCELED"].includes(
+      (o.order_status || "").toUpperCase(),
+    );
 
   return orders.filter((o) => {
     const cust = o.customer || {};
@@ -304,6 +318,15 @@ function applyFilters(orders, filters) {
       }
     }
 
+    // ── Order status (e.g. "rejected") ──
+    if (order_status) {
+      if (order_status.toLowerCase() === "rejected") {
+        if (!isRejected(o)) return false;
+      } else if ((o.order_status || "").toUpperCase() !== order_status.toUpperCase()) {
+        return false;
+      }
+    }
+
     // ── Legacy compat filters (still work if passed) ──
     if (
       payment_status &&
@@ -328,6 +351,17 @@ function applyFilters(orders, filters) {
         if (!["online", "wix", "website"].includes(ch)) return false;
       } else {
         if (ch !== target) return false;
+      }
+    }
+
+    // ── Last N days (rolling window) ──
+    if (last_days) {
+      const days = parseInt(last_days, 10);
+      if (days > 0) {
+        const cutoff = new Date();
+        cutoff.setHours(0, 0, 0, 0);
+        cutoff.setDate(cutoff.getDate() - (days - 1));
+        if (new Date(o.created_at) < cutoff) return false;
       }
     }
 
@@ -703,10 +737,10 @@ export default function OrdersTable({
             <div className="ot-table-scroll">
               <table className="ot-table">
                 <colgroup>
+                  <col className="col-date" />
                   <col className="col-orderid" />
                   <col className="col-customer" />
                   <col className="col-mobile" />
-                  <col className="col-date ot-col-hide-sm" />
                   <col className="col-items ot-col-hide-md" />
                   <col className="col-amount" />
                   <col className="col-channel ot-col-hide-sm" />
@@ -717,10 +751,10 @@ export default function OrdersTable({
                 </colgroup>
                 <thead>
                   <tr>
+                    <th>Date</th>
                     <th>Order ID</th>
                     <th>Customer</th>
                     <th>Mobile</th>
-                    <th className="ot-col-hide-sm">Date</th>
                     <th
                       className="ot-col-hide-md"
                       style={{ textAlign: "center" }}
@@ -740,6 +774,9 @@ export default function OrdersTable({
                     const cust = order.customer || {};
                     return (
                       <tr key={order.order_id} onClick={() => openOrder(order)}>
+                        <td style={{ color: "var(--text2)" }}>
+                          {fmtDate(order.created_at)}
+                        </td>
                         <td>
                           <span className="order-id">{order.order_id}</span>
                         </td>
@@ -752,12 +789,6 @@ export default function OrdersTable({
                           }}
                         >
                           {cust.mobile || "—"}
-                        </td>
-                        <td
-                          className="ot-col-hide-sm"
-                          style={{ color: "var(--text2)" }}
-                        >
-                          {fmtDate(order.created_at)}
                         </td>
                         <td
                           className="ot-col-hide-md"

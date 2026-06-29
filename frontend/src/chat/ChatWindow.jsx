@@ -40,8 +40,14 @@ import { useUser } from "@clerk/clerk-react";
 import { chatStyles, avatarColor, WA } from "./styles";
 
 const OPERATOR_FLOWS = [
-  "operator", "saved_reply", "operator_product_share", "operator_media",
-  "operator_payment_link", "dispatch_saved_reply", "dispatch_tracking", "dispatch_slip",
+  "operator",
+  "saved_reply",
+  "operator_product_share",
+  "operator_media",
+  "operator_payment_link",
+  "dispatch_saved_reply",
+  "dispatch_tracking",
+  "dispatch_slip",
 ];
 
 // ── 24h WhatsApp service-window countdown ──────────────────────────────────────
@@ -70,11 +76,13 @@ function ServiceWindowTimer({ lastUserTs }) {
   const closed = !open;
   const warning = open && remaining < 3 * 60 * 60 * 1000;
   const color = closed ? "#dc2626" : warning ? "#d97706" : "#16a34a";
-  const bg = closed ? "rgba(220,38,38,.12)" : warning ? "rgba(217,119,6,.12)" : "rgba(22,163,74,.12)";
+  const bg = closed
+    ? "rgba(220,38,38,.12)"
+    : warning
+      ? "rgba(217,119,6,.12)"
+      : "rgba(22,163,74,.12)";
 
-  const label = open
-    ? `${hrs}h ${mins}m left`
-    : "Window closed — template only";
+  const label = open ? `${hrs}h ${mins}m left` : "Chat Timeout — template only";
 
   return (
     <Box
@@ -623,7 +631,11 @@ function ProductLinkPreview({ meta }) {
             whiteSpace: "nowrap",
           }}
         >
-          {[sku, price, stock === true ? "In stock" : stock === false ? "Out of stock" : ""]
+          {[
+            sku,
+            price,
+            stock === true ? "In stock" : stock === false ? "Out of stock" : "",
+          ]
             .filter(Boolean)
             .join(" · ")}
         </Typography>
@@ -775,7 +787,9 @@ function SavedRepliesPanel({
           borderBottom: `1px solid ${WA.border}`,
         }}
       >
-        <Typography sx={{ fontSize: 14, fontWeight: 700, color: WA.textPrimary }}>
+        <Typography
+          sx={{ fontSize: 14, fontWeight: 700, color: WA.textPrimary }}
+        >
           Saved replies
         </Typography>
         <Box
@@ -822,7 +836,9 @@ function SavedRepliesPanel({
                   borderRadius: "8px",
                   "&:hover": { background: WA.bgHeader },
                   "@media (max-width: 520px)": {
-                    gridTemplateColumns: mediaUrl ? "40px minmax(0, 1fr) auto" : "minmax(0, 1fr) auto",
+                    gridTemplateColumns: mediaUrl
+                      ? "40px minmax(0, 1fr) auto"
+                      : "minmax(0, 1fr) auto",
                     gap: "8px",
                   },
                 }}
@@ -892,7 +908,8 @@ function SavedRepliesPanel({
                       padding: "0 11px",
                       fontSize: 12,
                       fontWeight: 700,
-                      cursor: mediaUrl || reply.message ? "pointer" : "not-allowed",
+                      cursor:
+                        mediaUrl || reply.message ? "pointer" : "not-allowed",
                       opacity: mediaUrl || reply.message ? 1 : 0.45,
                     }}
                   >
@@ -1124,7 +1141,9 @@ function SlashSavedReplyPanel({ query, replies, sendingReplyId, onSend }) {
   const filtered = replies
     .filter((reply) => {
       if (!needle) return true;
-      return String(reply.title || "").toLowerCase().includes(needle);
+      return String(reply.title || "")
+        .toLowerCase()
+        .includes(needle);
     })
     .slice(0, 6);
 
@@ -1159,7 +1178,9 @@ function SlashSavedReplyPanel({ query, replies, sendingReplyId, onSend }) {
         }}
       >
         <Search size={14} />
-        <span>{needle ? `Saved replies matching "${query}"` : "Saved replies"}</span>
+        <span>
+          {needle ? `Saved replies matching "${query}"` : "Saved replies"}
+        </span>
       </Box>
       {filtered.length === 0 ? (
         <Typography sx={{ p: "10px 12px", fontSize: 13, color: WA.textSub }}>
@@ -1289,12 +1310,7 @@ function AttachMenu({ onProduct, onPayment, onFile, onClose }) {
         },
       }}
     >
-      <Box
-        component="button"
-        type="button"
-        onClick={onProduct}
-        sx={itemSx}
-      >
+      <Box component="button" type="button" onClick={onProduct} sx={itemSx}>
         <Package size={18} color={WA.greenDark} />
         Product
       </Box>
@@ -1302,12 +1318,7 @@ function AttachMenu({ onProduct, onPayment, onFile, onClose }) {
         <QrCode size={18} color={WA.greenDark} />
         Payment
       </Box>
-      <Box
-        component="button"
-        type="button"
-        onClick={onFile}
-        sx={itemSx}
-      >
+      <Box component="button" type="button" onClick={onFile} sx={itemSx}>
         <FolderOpen size={18} color={WA.greenDark} />
         File
       </Box>
@@ -1378,7 +1389,9 @@ function PaymentRequestPanel({
         }}
       >
         <QrCode size={17} color={WA.greenDark} />
-        <Typography sx={{ flex: 1, fontSize: 14, fontWeight: 700, color: WA.textPrimary }}>
+        <Typography
+          sx={{ flex: 1, fontSize: 14, fontWeight: 700, color: WA.textPrimary }}
+        >
           Razorpay payment
         </Typography>
         <Box
@@ -1568,7 +1581,9 @@ function ProductPickerPanel({
                   cursor: isSending ? "wait" : "pointer",
                   "&:hover": { background: WA.bgHeader },
                   "@media (max-width: 520px)": {
-                    gridTemplateColumns: imageUrl ? "38px minmax(0, 1fr) 28px" : "minmax(0, 1fr) 28px",
+                    gridTemplateColumns: imageUrl
+                      ? "38px minmax(0, 1fr) 28px"
+                      : "minmax(0, 1fr) 28px",
                     padding: "8px 9px",
                     gap: "8px",
                   },
@@ -1614,7 +1629,8 @@ function ProductPickerPanel({
                       textOverflow: "ellipsis",
                     }}
                   >
-                    {product.sku || "No SKU"} · {product.price_display || "Price unavailable"}
+                    {product.sku || "No SKU"} ·{" "}
+                    {product.price_display || "Price unavailable"}
                   </Typography>
                 </Box>
                 <Send size={15} color={WA.greenDark} />
@@ -1639,7 +1655,9 @@ function QuotedReply({ replyTo }) {
         : "You";
   const text =
     replyTo.text ||
-    (replyTo.wa_id ? `WhatsApp message ${String(replyTo.wa_id).slice(-10)}` : "(message)");
+    (replyTo.wa_id
+      ? `WhatsApp message ${String(replyTo.wa_id).slice(-10)}`
+      : "(message)");
   return (
     <Box
       sx={{
@@ -1652,7 +1670,9 @@ function QuotedReply({ replyTo }) {
         maxWidth: "100%",
       }}
     >
-      <Box sx={{ fontSize: 11, fontWeight: 700, color: WA.greenDark }}>{who}</Box>
+      <Box sx={{ fontSize: 11, fontWeight: 700, color: WA.greenDark }}>
+        {who}
+      </Box>
       <Box
         sx={{
           fontSize: 12,
@@ -1676,7 +1696,9 @@ function MessageBubble({ msg, onPreview, operatorImage, onReply }) {
   const canReply = sender !== "system" && msg.wa_message_id && onReply;
   const isOperator =
     sender === "ai" &&
-    (meta.operator === true || meta.operator === 1 || OPERATOR_FLOWS.includes(meta.flow));
+    (meta.operator === true ||
+      meta.operator === 1 ||
+      OPERATOR_FLOWS.includes(meta.flow));
   const hasMedia = Boolean(
     meta.media_url ||
     meta.public_url ||
@@ -1687,9 +1709,7 @@ function MessageBubble({ msg, onPreview, operatorImage, onReply }) {
     meta.qr_url,
   );
   const hasProductLinkPreview =
-    meta.flow === "operator_product_share" &&
-    meta.product_link &&
-    !hasMedia;
+    meta.flow === "operator_product_share" && meta.product_link && !hasMedia;
   // Only show the text if it's NOT a pure media placeholder string
   const showText =
     msg.message && (!hasMedia || !isMediaPlaceholder(msg.message));
@@ -1793,7 +1813,11 @@ function MessageBubble({ msg, onPreview, operatorImage, onReply }) {
       >
         {replyTo && <QuotedReply replyTo={replyTo} />}
         {showText && (
-          <span style={{ padding: hasMedia || hasProductLinkPreview ? "2px 4px" : 0 }}>
+          <span
+            style={{
+              padding: hasMedia || hasProductLinkPreview ? "2px 4px" : 0,
+            }}
+          >
             {msg.message}
           </span>
         )}
@@ -1825,16 +1849,45 @@ function MessageBubble({ msg, onPreview, operatorImage, onReply }) {
       <Box sx={chatStyles.msgMeta(sender)}>
         {sender === "ai" &&
           (isOperator ? (
-            <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: "3px", mr: "2px" }}
-              title="Sent by a human agent">
+            <Box
+              component="span"
+              sx={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "3px",
+                mr: "2px",
+              }}
+              title="Sent by a human agent"
+            >
               {operatorImage ? (
-                <Box component="img" src={operatorImage} alt="agent"
-                  sx={{ width: 13, height: 13, borderRadius: "50%", objectFit: "cover" }} />
+                <Box
+                  component="img"
+                  src={operatorImage}
+                  alt="agent"
+                  sx={{
+                    width: 13,
+                    height: 13,
+                    borderRadius: "50%",
+                    objectFit: "cover",
+                  }}
+                />
               ) : null}
-              <span style={{ fontSize: 9, fontWeight: 800, color: WA.greenDark }}>Agent</span>
+              <span
+                style={{ fontSize: 9, fontWeight: 800, color: WA.greenDark }}
+              >
+                Agent
+              </span>
             </Box>
           ) : (
-            <span title="Sent by AI" style={{ fontSize: 9, fontWeight: 800, color: "#7C3AED", marginRight: 2 }}>
+            <span
+              title="Sent by AI"
+              style={{
+                fontSize: 9,
+                fontWeight: 800,
+                color: "#7C3AED",
+                marginRight: 2,
+              }}
+            >
               🤖 AI
             </span>
           ))}
@@ -2101,7 +2154,9 @@ export default function ChatWindow({
       const match = savedReplies
         .filter((reply) => {
           if (!needle) return true;
-          return String(reply.title || "").toLowerCase().includes(needle);
+          return String(reply.title || "")
+            .toLowerCase()
+            .includes(needle);
         })
         .slice(0, 1)[0];
       if (match) {
@@ -2280,7 +2335,8 @@ export default function ChatWindow({
       await loadMessages(chat.id, false);
       setSavedRepliesOpen(false);
       if (options.clearInput) setInput("");
-      if (textareaRef.current && options.clearInput) textareaRef.current.style.height = "24px";
+      if (textareaRef.current && options.clearInput)
+        textareaRef.current.style.height = "24px";
       if (!result?.success) {
         setError("Saved reply logged, but WhatsApp send failed.");
         showToast("Saved reply logged, but WhatsApp send failed.", "error");
@@ -2288,7 +2344,8 @@ export default function ChatWindow({
         showToast("Saved reply sent.");
       }
     } catch (err) {
-      const detail = err?.response?.data?.detail || "Failed to send saved reply.";
+      const detail =
+        err?.response?.data?.detail || "Failed to send saved reply.";
       setError(detail);
       showToast(detail, "error");
     } finally {
@@ -2305,7 +2362,8 @@ export default function ChatWindow({
       setSavedReplies((prev) => prev.filter((item) => item.id !== reply.id));
       showToast("Saved reply deleted.");
     } catch (err) {
-      const detail = err?.response?.data?.detail || "Failed to delete saved reply.";
+      const detail =
+        err?.response?.data?.detail || "Failed to delete saved reply.";
       setError(detail);
       showToast(detail, "error");
     }
@@ -2346,14 +2404,17 @@ export default function ChatWindow({
       setPaymentPanelOpen(false);
       setPaymentAmount("");
       if (!result?.success) {
-        const detail = result?.errors?.join(", ") || "Payment request saved, but WhatsApp send failed.";
+        const detail =
+          result?.errors?.join(", ") ||
+          "Payment request saved, but WhatsApp send failed.";
         setError(detail);
         showToast(detail, "error");
       } else {
         showToast("Payment link and QR sent.");
       }
     } catch (err) {
-      const detail = err?.response?.data?.detail || "Failed to send payment request.";
+      const detail =
+        err?.response?.data?.detail || "Failed to send payment request.";
       setError(detail);
       showToast(detail, "error");
     } finally {
@@ -2503,9 +2564,23 @@ export default function ChatWindow({
 
         {typing && (
           <Box sx={chatStyles.msgWrapper("ai")}>
-            <Box sx={{ ...chatStyles.bubble("ai"), display: "inline-flex", alignItems: "center", gap: "6px" }}>
-              <span style={{ fontSize: 12, color: WA.textSub }}>AI is typing</span>
-              <span className="fol-typing-dots" style={{ fontSize: 16, color: WA.textSub, letterSpacing: 1 }}>…</span>
+            <Box
+              sx={{
+                ...chatStyles.bubble("ai"),
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "6px",
+              }}
+            >
+              <span style={{ fontSize: 12, color: WA.textSub }}>
+                AI is typing
+              </span>
+              <span
+                className="fol-typing-dots"
+                style={{ fontSize: 16, color: WA.textSub, letterSpacing: 1 }}
+              >
+                …
+              </span>
             </Box>
           </Box>
         )}
