@@ -354,14 +354,28 @@ function applyFilters(orders, filters) {
       }
     }
 
-    // ── Last N days (rolling window) ──
+    // ── Today / Yesterday / Last N days (rolling window) ──
     if (last_days) {
-      const days = parseInt(last_days, 10);
-      if (days > 0) {
-        const cutoff = new Date();
-        cutoff.setHours(0, 0, 0, 0);
-        cutoff.setDate(cutoff.getDate() - (days - 1));
-        if (new Date(o.created_at) < cutoff) return false;
+      if (last_days === "today") {
+        const start = new Date();
+        start.setHours(0, 0, 0, 0); // 00:00 today
+        if (new Date(o.created_at) < start) return false;
+      } else if (last_days === "yesterday") {
+        const start = new Date();
+        start.setHours(0, 0, 0, 0);
+        start.setDate(start.getDate() - 1); // 00:00 yesterday
+        const end = new Date();
+        end.setHours(0, 0, 0, 0); // 00:00 today
+        const d = new Date(o.created_at);
+        if (d < start || d >= end) return false;
+      } else {
+        const days = parseInt(last_days, 10);
+        if (days > 0) {
+          const cutoff = new Date();
+          cutoff.setHours(0, 0, 0, 0);
+          cutoff.setDate(cutoff.getDate() - (days - 1));
+          if (new Date(o.created_at) < cutoff) return false;
+        }
       }
     }
 

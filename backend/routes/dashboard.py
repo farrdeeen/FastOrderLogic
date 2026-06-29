@@ -283,6 +283,7 @@ def todays_orders(_=Depends(require_user)):
         orders = db.execute(text("""
             SELECT o.order_id, o.created_at, o.total_amount, o.total_items,
                    o.awb_number, o.invoice_number, o.utr_number, o.payment_status, o.order_status, o.channel,
+                   o.remarks,
                    COALESCE(c.name, oc.name) AS cust_name
             FROM orders o
             LEFT JOIN customer c          ON c.customer_id  = o.customer_id
@@ -317,6 +318,7 @@ def todays_orders(_=Depends(require_user)):
                 "payment_status": o["payment_status"] or "",
                 "order_status": o["order_status"] or "",
                 "channel": o["channel"] or "",
+                "remarks": o["remarks"] or "",
                 "items": items_by_order.get(o["order_id"], []),
             })
         return {"date": str(date.today()), "count": len(out), "orders": out}

@@ -86,6 +86,11 @@ export default function TodaysOrders() {
                 {o.utr && <span>UTR: <b style={{ color: "#15803d" }}>{o.utr}</b></span>}
                 <span style={{ marginLeft: "auto" }}>{payChip(o)}</span>
               </div>
+              {o.remarks && (
+                <div style={{ fontSize: 11.5, color: "#475569", marginTop: 8, paddingTop: 8, borderTop: "1px dashed #eef1f6", lineHeight: 1.4 }}>
+                  <b style={{ color: "#94a3b8", fontWeight: 700 }}>Remarks:</b> {o.remarks}
+                </div>
+              )}
             </div>
           ))}
         </div>
@@ -99,11 +104,11 @@ export default function TodaysOrders() {
     <div>{header}
       <div style={{ ...card, overflow: "hidden" }}>
         <div style={{ overflowX: "auto" }}>
-          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 720 }}>
+          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 860 }}>
             <thead><tr>
               <th style={th}>Order ID</th><th style={th}>Customer</th><th style={th}>Item(s)</th>
               <th style={{ ...th, textAlign: "center" }}>Qty</th><th style={{ ...th, textAlign: "right" }}>Amount</th>
-              <th style={th}>AWB</th><th style={th}>Invoice</th><th style={th}>Payment</th>
+              <th style={th}>AWB</th><th style={th}>Invoice</th><th style={th}>Payment</th><th style={th}>Remarks</th>
             </tr></thead>
             <tbody>
               {orders.map((o) => (
@@ -118,6 +123,9 @@ export default function TodaysOrders() {
                   <td style={td}>
                     {payChip(o)}
                     {o.utr && <div style={{ fontFamily: "ui-monospace,monospace", fontSize: 10.5, color: "#15803d", marginTop: 3 }}>UTR {o.utr}</div>}
+                  </td>
+                  <td style={{ ...td, maxWidth: 200, whiteSpace: "normal", color: o.remarks ? "#475569" : "#cbd5e1" }} title={o.remarks || ""}>
+                    {o.remarks || "—"}
                   </td>
                 </tr>
               ))}

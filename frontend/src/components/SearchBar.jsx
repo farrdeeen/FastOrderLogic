@@ -385,6 +385,8 @@ export default function SearchBar({ filters, setFilters }) {
         className={`sb-filter-btn ${filters.last_days ? "active" : ""}`}
       >
         <option value="">Any time</option>
+        <option value="today">Today</option>
+        <option value="yesterday">Yesterday</option>
         <option value="2">Last 2 days</option>
         <option value="3">Last 3 days</option>
         <option value="4">Last 4 days</option>

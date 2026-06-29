@@ -12,6 +12,55 @@ const PERIODS = [{ id: "today", label: "Today" }, { id: "15d", label: "15 Days" 
 const inr = (n) => "₹" + Number(n || 0).toLocaleString("en-IN", { maximumFractionDigits: 0 });
 const num = (n) => Number(n || 0).toLocaleString("en-IN");
 
+/* ── CHART TWEAKS (2026-06) — see CHART_CHANGES_NOTES.md to revert ──
+   Helpers added for: MMM-DD x-axis labels + numeric "Orders" Y-axis. */
+const MON = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+// "2026-06-19" → "JUN-19" (day) ; "2026-06" → "JUN-26" (month)
+const fmtBucketLabel = (b, bucket) => {
+  const [Y, M, D] = String(b).split("-");
+  const mi = (parseInt(M, 10) || 1) - 1;
+  return bucket === "day" ? `${MON[mi]}-${D}` : `${MON[mi]}-${(Y || "").slice(2)}`;
+};
+// Compact axis tick: 1240 → "1.2k", keeps Y labels narrow.
+const axisTick = (v) => {
+  const r = Math.round(v);
+  return r >= 1000 ? (r / 1000).toFixed(r >= 10000 ? 0 : 1).replace(/\.0$/, "") + "k" : String(r);
+};
+// "Nice" rounded axis max (multiple of a 1/2/5/10 step ×4) — gives clean ticks
+// AND a little headroom above the tallest bar so the growth % label never clips.
+const niceMax = (m) => {
+  if (!(m > 0)) return 1;
+  const raw = m / 4;
+  const pow = Math.pow(10, Math.floor(Math.log10(raw)));
+  const n = raw / pow;
+  const step = (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * pow;
+  return step * 4;
+};
+// Period-over-period growth label. Greens/reds reused from the existing palette
+// (#16a34a = mTm Store, #ef4444 = Wix) — no new chart colours introduced.
+const GROW_UP = "#16a34a", GROW_DOWN = "#ef4444", GROW_FLAT = "#94a3b8";
+const growthPct = (cur, prev) => {
+  if (prev == null) return null;                       // first bucket has no baseline
+  if (prev === 0) return cur > 0 ? { txt: "New", col: GROW_UP } : null;
+  const p = Math.round(((cur - prev) / prev) * 100);
+  if (p === 0) return { txt: "0%", col: GROW_FLAT };
+  return p > 0 ? { txt: `▲${p}%`, col: GROW_UP } : { txt: `▼${Math.abs(p)}%`, col: GROW_DOWN };
+};
+// Reusable left Y-axis: 0/¼/½/¾/max numeric ticks. Colour reuses the existing
+// #94a3b8 axis grey (no new colours introduced). The rotated "Orders" title was
+// removed — it ate horizontal space on both mobile and desktop.
+function YAxis({ PL, max, y, fs }) {
+  return (
+    <g>
+      {[0, 0.25, 0.5, 0.75, 1].map((f) => (
+        <text key={f} x={PL - 6} y={y(max * f) + fs * 0.34} textAnchor="end" style={{ fontSize: fs, fill: "#94a3b8" }}>
+          {axisTick(max * f)}
+        </text>
+      ))}
+    </g>
+  );
+}
+
 const card = { background: "#fff", border: "1px solid #e8eaf0", borderRadius: 16, padding: 16, minWidth: 0, boxShadow: "0 1px 3px rgba(16,24,40,0.04)" };
 const lab = { fontSize: 11, fontWeight: 800, letterSpacing: 0.4, textTransform: "uppercase", color: "#94a3b8" };
 
@@ -64,18 +113,20 @@ function GroupedChannelChart({ series, bucket, totals }) {
   const hideTimer = useRef(null);
   const [wrapRef, W] = useMeasure();
   if (!series.length) return <div ref={wrapRef}><Empty /></div>;
-  const H = big ? 300 : 230, PL = 8, PR = 8, PT = 10, PB = big ? 30 : 24;
+  // PL widened (was 8) to fit the numeric Y-axis — see CHART_CHANGES_NOTES.md
+  const H = big ? 300 : 230, PL = big ? 38 : 26, PR = 8, PT = 10, PB = big ? 30 : 24;
   const axisFs = big ? 13 : 9, legFs = big ? 14 : 11.5;
   const n = series.length;
   const max = Math.max(1, ...series.flatMap((s) => CH.map((ch) => s.ch?.[ch.k]?.orders || 0)));
+  const axisMax = niceMax(max);            // clean ticks + headroom (matches OrdersChart)
   const innerW = W - PL - PR, innerH = H - PT - PB;
   const colW = innerW / n;
   const groupW = Math.min(colW * 0.82, big ? 80 : 48);
   const bw = Math.max(2, groupW / CH.length - 1);
   const x0 = (i) => PL + colW * i + (colW - groupW) / 2;
-  const y = (v) => PT + innerH - (v / max) * innerH;
-  const fmt = (b) => (bucket === "day" ? b.slice(5) : b.slice(2));
-  const showEvery = Math.ceil(n / 9);
+  const y = (v) => PT + innerH - (v / axisMax) * innerH;
+  const fmt = (b) => fmtBucketLabel(b, bucket);
+  const showEvery = Math.ceil(n / (big ? 12 : 6));
   const tmap = Object.fromEntries((totals || []).map((t) => [t.channel, t]));
 
   const onMove = (e) => {
@@ -88,7 +139,12 @@ function GroupedChannelChart({ series, bucket, totals }) {
     const i = Math.max(0, Math.min(n - 1, Math.floor(((px / rect.width) * W - PL) / colW)));
     setHover({ i, x: px, y: (cy - rect.top) });
   };
-  const onLeave = () => { hideTimer.current = setTimeout(() => setHover(null), 2000); };
+  // Desktop (mouse): hide immediately. Touch: keep the 2s lingering tooltip.
+  const onLeave = (e) => {
+    if (hideTimer.current) { clearTimeout(hideTimer.current); hideTimer.current = null; }
+    if (e?.pointerType === "mouse") { setHover(null); return; }
+    hideTimer.current = setTimeout(() => setHover(null), 2000);
+  };
 
   const hb = hover != null ? series[hover.i] : null;
   return (
@@ -104,14 +160,16 @@ function GroupedChannelChart({ series, bucket, totals }) {
       </div>
       <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{ display: "block", touchAction: "pan-y" }}>
         {[0.25, 0.5, 0.75, 1].map((f) => (
-          <line key={f} x1={PL} x2={W - PR} y1={y(max * f)} y2={y(max * f)} stroke="#f1f5f9" strokeWidth="1" />
+          <line key={f} x1={PL} x2={W - PR} y1={y(axisMax * f)} y2={y(axisMax * f)} stroke="#f1f5f9" strokeWidth="1" />
         ))}
+        <line x1={PL} x2={W - PR} y1={y(0)} y2={y(0)} stroke="#e2e8f0" strokeWidth="1" />
+        <YAxis PL={PL} max={axisMax} y={y} fs={axisFs} />
         {hover != null && <rect x={PL + colW * hover.i} y={PT} width={colW} height={innerH} fill="#6366f1" opacity="0.06" />}
         {series.map((s, i) => (
           <g key={i}>
             {CH.map((ch, j) => {
               const v = s.ch?.[ch.k]?.orders || 0;
-              const h = (v / max) * innerH;
+              const h = (v / axisMax) * innerH;
               return <rect key={ch.k} x={x0(i) + j * (bw + 1)} y={PT + innerH - h} width={bw} height={h} rx="1.5" fill={ch.c} />;
             })}
             {i % showEvery === 0 && <text x={PL + colW * (i + 0.5)} y={H - 7} textAnchor="middle" style={{ fontSize: axisFs, fill: "#94a3b8" }}>{fmt(s.bucket)}</text>}
@@ -147,20 +205,26 @@ function OrdersChart({ series, bucket }) {
   const hideTimer = useRef(null);
   const [wrapRef, W] = useMeasure();
   if (!series.length) return <div ref={wrapRef}><Empty /></div>;
-  const H = big ? 280 : 210, PL = 6, PR = 6, PT = 10, PB = big ? 30 : 26;
+  // PL widened (was 6) to fit the numeric Y-axis — see CHART_CHANGES_NOTES.md
+  const H = big ? 280 : 210, PL = big ? 38 : 26, PR = 6, PT = 10, PB = big ? 30 : 26;
   const axisFs = big ? 13 : 9, legFs = big ? 14 : 11.5;
   const n = series.length;
   const maxBar = Math.max(1, ...series.map((d) => d.total));
   const maxLine = Math.max(1, ...series.flatMap((d) => [d.new_orders, d.repeat_orders]));
   const max = Math.max(maxBar, maxLine);
+  const axisMax = niceMax(max);            // headroom for the on-bar growth % labels
   const innerW = W - PL - PR, innerH = H - PT - PB;
   const colW = innerW / n;
   const bw = Math.min(big ? 64 : 40, Math.max(4, colW * 0.62));
   const cx = (i) => PL + colW * (i + 0.5);
-  const y = (v) => PT + innerH - (v / max) * innerH;
-  const fmtLabel = (b) => bucket === "day" ? b.slice(5) : b.slice(2);
+  const y = (v) => PT + innerH - (v / axisMax) * innerH;
+  const fmtLabel = (b) => fmtBucketLabel(b, bucket);
   const line = (key) => series.map((d, i) => `${i ? "L" : "M"}${cx(i).toFixed(1)},${y(d[key]).toFixed(1)}`).join(" ");
-  const showEvery = Math.ceil(n / (big ? 14 : 8));
+  const showEvery = Math.ceil(n / (big ? 12 : 6));
+  // Only print growth % when columns are wide enough to avoid label collisions
+  // (dense mobile day-views skip them; the value still shows in the tooltip).
+  const showPct = colW >= (big ? 44 : 30);
+  const pctFs = big ? 12 : 8.5;
 
   const onMove = (e) => {
     if (hideTimer.current) { clearTimeout(hideTimer.current); hideTimer.current = null; }
@@ -172,7 +236,12 @@ function OrdersChart({ series, bucket }) {
     const i = Math.max(0, Math.min(n - 1, Math.floor(((px / rect.width) * W - PL) / colW)));
     setHover({ i, x: px, y: cyp - rect.top });
   };
-  const onLeave = () => { hideTimer.current = setTimeout(() => setHover(null), 2000); };
+  // Desktop (mouse): hide immediately. Touch: keep the 2s lingering tooltip.
+  const onLeave = (e) => {
+    if (hideTimer.current) { clearTimeout(hideTimer.current); hideTimer.current = null; }
+    if (e?.pointerType === "mouse") { setHover(null); return; }
+    hideTimer.current = setTimeout(() => setHover(null), 2000);
+  };
   const hd = hover != null ? series[hover.i] : null;
 
   return (
@@ -184,17 +253,24 @@ function OrdersChart({ series, bucket }) {
       </div>
       <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{ display: "block", touchAction: "pan-y" }}>
         {[0.25, 0.5, 0.75, 1].map((f) => (
-          <line key={f} x1={PL} x2={W - PR} y1={y(max * f)} y2={y(max * f)} stroke="#f1f5f9" strokeWidth="1" />
+          <line key={f} x1={PL} x2={W - PR} y1={y(axisMax * f)} y2={y(axisMax * f)} stroke="#f1f5f9" strokeWidth="1" />
         ))}
+        <line x1={PL} x2={W - PR} y1={y(0)} y2={y(0)} stroke="#e2e8f0" strokeWidth="1" />
+        <YAxis PL={PL} max={axisMax} y={y} fs={axisFs} />
         {hover != null && <rect x={PL + colW * hover.i} y={PT} width={colW} height={innerH} fill="#4f46e5" opacity="0.06" />}
         {series.map((d, i) => {
           const x = cx(i) - bw / 2;
-          const hTotal = (d.total / max) * innerH;
-          const hAppr = (d.approved / max) * innerH;
+          const hTotal = (d.total / axisMax) * innerH;
+          const hAppr = (d.approved / axisMax) * innerH;
+          const g = showPct && i > 0 ? growthPct(d.total, series[i - 1].total) : null;
           return (
             <g key={i}>
               <rect x={x} y={y(d.total)} width={bw} height={hTotal} rx="2" fill="#c7d2fe" />
               <rect x={x} y={PT + innerH - hAppr} width={bw} height={hAppr} rx="2" fill="#4f46e5" />
+              {g && (
+                <text x={cx(i)} y={Math.max(y(d.total) - 5, PT + pctFs)} textAnchor="middle"
+                  style={{ fontSize: pctFs, fontWeight: 700, fill: g.col }}>{g.txt}</text>
+              )}
               {i % showEvery === 0 && (
                 <text x={cx(i)} y={H - 8} textAnchor="middle" style={{ fontSize: axisFs, fill: "#94a3b8" }}>{fmtLabel(d.bucket)}</text>
               )}
@@ -216,6 +292,17 @@ function OrdersChart({ series, bucket }) {
           boxShadow: "0 8px 24px rgba(0,0,0,0.25)",
         }}>
           <div style={{ fontWeight: 800, marginBottom: 5 }}>{hd.bucket}</div>
+          {hover.i > 0 && (() => {
+            const g = growthPct(hd.total, series[hover.i - 1].total);
+            if (!g) return null;
+            const tc = g.txt.startsWith("▲") || g.txt === "New" ? "#6ee7b7" : g.txt.startsWith("▼") ? "#fca5a5" : "#cbd5e1";
+            return (
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginBottom: 5 }}>
+                <span style={{ color: "#cbd5e1" }}>vs prev {bucket === "day" ? "day" : "month"}</span>
+                <span style={{ fontWeight: 800, color: tc }}>{g.txt}</span>
+              </div>
+            );
+          })()}
           {[
             { k: "Total orders", v: hd.total, c: "#fff" },
             { k: "Approved", v: hd.approved, c: "#a5b4fc" },
