@@ -4,26 +4,57 @@
 // Single pane stack on mobile with animated transitions.
 
 // ── Colour tokens ─────────────────────────────────────────────────────────────
+// Values point at CSS variables so the whole chat re-themes (light ⇆ dark) just
+// by flipping <html data-fol-theme>. The variables (and their dark values) are
+// injected below by injectChatTheme(). Light values match the originals exactly.
 export const WA = {
-  greenDark: "#075E54",
-  greenMid: "#128C7E",
-  greenAccent: "#25D366",
-  greenLight: "#D9FDD3",
-  teal: "#00BCD4",
-  bgChat: "#EBE5DC", // WhatsApp canvas tan
-  bgSidebar: "#FFFFFF",
-  bgHeader: "#F0F2F5",
-  bgInput: "#F0F2F5",
-  bubbleOut: "#D9FDD3",
-  bubbleIn: "#FFFFFF",
-  textPrimary: "#111B21",
-  textSub: "#667781",
-  textTick: "#53BDEB",
-  border: "#E9EDEF",
-  borderMid: "#D1D7DB",
-  unread: "#25D366",
-  system: "#FFF3CD",
+  greenDark: "var(--wa-greenDark)",
+  greenMid: "var(--wa-greenMid)",
+  greenAccent: "var(--wa-greenAccent)",
+  greenLight: "var(--wa-greenLight)",
+  teal: "var(--wa-teal)",
+  bgChat: "var(--wa-bgChat)",
+  bgSidebar: "var(--wa-bgSidebar)",
+  bgHeader: "var(--wa-bgHeader)",
+  bgInput: "var(--wa-bgInput)",
+  bubbleOut: "var(--wa-bubbleOut)",
+  bubbleIn: "var(--wa-bubbleIn)",
+  textPrimary: "var(--wa-textPrimary)",
+  textSub: "var(--wa-textSub)",
+  textTick: "var(--wa-textTick)",
+  border: "var(--wa-border)",
+  borderMid: "var(--wa-borderMid)",
+  unread: "var(--wa-unread)",
+  system: "var(--wa-system)",
+  greenTint: "var(--wa-greenTint)", // subtle green wash (replaces `${greenDark}12`)
 };
+
+const WA_THEME_CSS = `
+:root {
+  --wa-greenDark:#075E54; --wa-greenMid:#128C7E; --wa-greenAccent:#25D366; --wa-greenLight:#D9FDD3;
+  --wa-teal:#00BCD4; --wa-bgChat:#EBE5DC; --wa-bgSidebar:#FFFFFF; --wa-bgHeader:#F0F2F5; --wa-bgInput:#F0F2F5;
+  --wa-bubbleOut:#D9FDD3; --wa-bubbleIn:#FFFFFF; --wa-textPrimary:#111B21; --wa-textSub:#667781;
+  --wa-textTick:#53BDEB; --wa-border:#E9EDEF; --wa-borderMid:#D1D7DB; --wa-unread:#25D366; --wa-system:#FFF3CD;
+  --wa-greenTint: rgba(7,94,84,0.07);
+}
+:root[data-fol-theme="dark"] {
+  --wa-greenDark:#00a884; --wa-greenMid:#06cf9c; --wa-greenAccent:#25D366; --wa-greenLight:#16332c;
+  --wa-teal:#22d3ee; --wa-bgChat:#0b141a; --wa-bgSidebar:#111b21; --wa-bgHeader:#202c33; --wa-bgInput:#2a3942;
+  --wa-bubbleOut:#005c4b; --wa-bubbleIn:#202c33; --wa-textPrimary:#e9edef; --wa-textSub:#8696a0;
+  --wa-textTick:#53bdeb; --wa-border:#222d34; --wa-borderMid:#2a3942; --wa-unread:#25D366; --wa-system: rgba(255,213,79,0.10);
+  --wa-greenTint: rgba(0,168,132,0.12);
+}
+`;
+
+export function injectChatTheme() {
+  if (typeof document === "undefined") return;
+  if (document.getElementById("wa-theme-vars")) return;
+  const s = document.createElement("style");
+  s.id = "wa-theme-vars";
+  s.textContent = WA_THEME_CSS;
+  document.head.appendChild(s);
+}
+injectChatTheme();
 
 // ── Flag / status colour maps ─────────────────────────────────────────────────
 export const FLAG_COLORS = {

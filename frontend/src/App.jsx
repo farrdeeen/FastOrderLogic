@@ -191,10 +191,19 @@ function AppInner() {
 
   const [activePage, setActivePage] = useState("dashboard");
   const { dark } = useThemeController();
-  // Dark theme is owned by the dashboard; the app shell only goes dark there so
-  // the (still-light) Orders/Chat/Knowledge pages keep their original surround.
-  const shellDark = dark && activePage === "dashboard";
+  // Dashboard, Orders and Chat are dark-aware; the shell goes dark on those pages
+  // (Knowledge keeps its original light surround for now).
+  const shellDark = dark && ["dashboard", "orders", "chat"].includes(activePage);
   const shellBg = shellDark ? "#070b16" : "#f7f6f3";
+
+  // Drive the global theme attribute that the Orders + Chat stylesheets key off
+  // (their CSS variables flip under :root[data-fol-theme="dark"]).
+  useEffect(() => {
+    document.documentElement.setAttribute(
+      "data-fol-theme",
+      dark ? "dark" : "light",
+    );
+  }, [dark]);
 
   // Paint the <body> too, so the light `bg-gray-100` never peeks at the edges
   // (this was the thin light "border" around the dark dashboard).

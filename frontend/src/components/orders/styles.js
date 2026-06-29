@@ -923,6 +923,38 @@ export const STYLES = `
     .lb-header > div:last-child { max-width: 52%; }
     .lb-btn { flex-basis: 100%; }
   }
+
+  /* ── Dark theme — driven by <html data-fol-theme="dark"> (set app-wide by the
+     shared theme store). Only re-points the tokens + a few hard-coded colours;
+     the printable .pod-* label is intentionally left light. ── */
+  :root[data-fol-theme="dark"] {
+    --bg: #0c111c;
+    --surface: #141b2a;
+    --surface2: #1b2333;
+    --border: #2a3346;
+    --border2: #3a4459;
+    --text: #e9eef8;
+    --text2: #aab6cf;
+    --text3: #828ea7;
+    --accent: #6ea8ff;
+    --accent-light: rgba(110,168,255,0.16);
+    --accent-dark: #a8c8ff;
+    --green: #34d399; --green-bg: rgba(52,211,153,0.15);
+    --red: #fb7185;   --red-bg: rgba(251,113,133,0.15);
+    --amber: #fbbf24; --amber-bg: rgba(251,191,36,0.15);
+    --purple: #c4b5fd; --purple-bg: rgba(196,181,253,0.16);
+    --shadow-sm: 0 1px 2px rgba(0,0,0,.5);
+    --shadow-md: 0 4px 10px -2px rgba(0,0,0,.55);
+    --shadow-xl: 0 20px 30px -8px rgba(0,0,0,.7);
+  }
+  :root[data-fol-theme="dark"] .ot-table tbody tr:hover td { background: rgba(255,255,255,0.04); }
+  :root[data-fol-theme="dark"] .badge-green  { color: #6ee7b7; }
+  :root[data-fol-theme="dark"] .badge-red    { color: #fda4af; }
+  :root[data-fol-theme="dark"] .badge-amber  { color: #fcd34d; }
+  :root[data-fol-theme="dark"] .badge-purple { color: #d8b4fe; }
+  :root[data-fol-theme="dark"] .badge-orange { background: rgba(251,146,60,0.16); color: #fdba74; }
+  :root[data-fol-theme="dark"] .lb-btn-teal   { background: rgba(45,212,191,0.14); color: #5eead4; border-color: rgba(45,212,191,0.30); }
+  :root[data-fol-theme="dark"] .lb-btn-orange { background: rgba(251,146,60,0.14); color: #fdba74; border-color: rgba(251,146,60,0.30); }
 `;
 
 export function injectStyles() {
