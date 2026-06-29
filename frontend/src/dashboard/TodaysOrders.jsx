@@ -20,11 +20,11 @@ function useIsMobile(bp = 720) {
   return m;
 }
 
-const card = { background: "#fff", border: "1px solid #e8eaf0", borderRadius: 16, minWidth: 0, boxShadow: "0 1px 3px rgba(16,24,40,0.04)" };
+const card = { background: "var(--dt-surface)", border: "1px solid var(--dt-border2)", borderRadius: 16, minWidth: 0, boxShadow: "0 1px 3px rgba(16,24,40,0.04)" };
 
 function payChip(o) {
   const paid = PAID.includes((o.payment_status || "").toLowerCase());
-  const c = paid ? { bg: "#dcfce7", fg: "#15803d", t: "Paid" } : { bg: "#fef3c7", fg: "#b45309", t: "Pending" };
+  const c = paid ? { bg: "var(--dt-okBg)", fg: "var(--dt-successFg)", t: "Paid" } : { bg: "var(--dt-warnBg)", fg: "var(--dt-warnFg)", t: "Pending" };
   return <span style={{ fontSize: 10.5, fontWeight: 800, padding: "2px 8px", borderRadius: 99, background: c.bg, color: c.fg }}>{c.t}</span>;
 }
 const itemsText = (o) => (o.items || []).map((i) => `${i.name} ×${i.qty}`).join(", ") || "—";
@@ -55,17 +55,17 @@ export default function TodaysOrders() {
   const orders = data?.orders || [];
   const header = (
     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
-      <h3 style={{ fontSize: 16, fontWeight: 800, color: "#0f172a", margin: 0 }}>
-        Today’s Orders <span style={{ color: "#94a3b8", fontWeight: 700, fontSize: 13 }}>({orders.length})</span>
+      <h3 style={{ fontSize: 16, fontWeight: 800, color: "var(--dt-text)", margin: 0 }}>
+        Today’s Orders <span style={{ color: "var(--dt-text5)", fontWeight: 700, fontSize: 13 }}>({orders.length})</span>
       </h3>
-      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "#10b981", fontWeight: 700 }}>
-        <span style={{ width: 7, height: 7, borderRadius: "50%", background: "#10b981", display: "inline-block" }} /> Live
+      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--dt-green)", fontWeight: 700 }}>
+        <span style={{ width: 7, height: 7, borderRadius: "50%", background: "var(--dt-green)", display: "inline-block" }} /> Live
       </span>
     </div>
   );
 
-  if (loading && !data) return <div>{header}<div style={{ ...card, padding: 24, textAlign: "center", color: "#94a3b8", fontSize: 13 }}>Loading…</div></div>;
-  if (!orders.length) return <div>{header}<div style={{ ...card, padding: 24, textAlign: "center", color: "#94a3b8", fontSize: 13 }}>No orders yet today.</div></div>;
+  if (loading && !data) return <div>{header}<div style={{ ...card, padding: 24, textAlign: "center", color: "var(--dt-text5)", fontSize: 13 }}>Loading…</div></div>;
+  if (!orders.length) return <div>{header}<div style={{ ...card, padding: 24, textAlign: "center", color: "var(--dt-text5)", fontSize: 13 }}>No orders yet today.</div></div>;
 
   if (isMobile) {
     return (
@@ -74,21 +74,21 @@ export default function TodaysOrders() {
           {orders.map((o) => (
             <div key={o.order_id} style={{ ...card, padding: 12 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                <span style={{ fontFamily: "ui-monospace,monospace", fontSize: 12.5, fontWeight: 800, color: "#1e293b" }}>{o.order_id}</span>
-                <span style={{ fontSize: 15, fontWeight: 800, color: "#0f172a" }}>{inr(o.amount)}</span>
+                <span style={{ fontFamily: "ui-monospace,monospace", fontSize: 12.5, fontWeight: 800, color: "var(--dt-text2)" }}>{o.order_id}</span>
+                <span style={{ fontSize: 15, fontWeight: 800, color: "var(--dt-text)" }}>{inr(o.amount)}</span>
               </div>
-              <div style={{ fontSize: 12.5, color: "#475569", marginTop: 4 }}>{o.customer}</div>
-              <div style={{ fontSize: 12.5, color: "#334155", marginTop: 6, lineHeight: 1.4 }}>{itemsText(o)}</div>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 8, fontSize: 11.5, color: "#64748b" }}>
-                <span>Qty: <b style={{ color: "#334155" }}>{qtyTotal(o)}</b></span>
-                <span>AWB: <b style={{ color: o.awb ? "#334155" : "#cbd5e1" }}>{o.awb || "—"}</b></span>
-                <span>Inv: <b style={{ color: o.invoice ? "#334155" : "#cbd5e1" }}>{o.invoice || "—"}</b></span>
-                {o.utr && <span>UTR: <b style={{ color: "#15803d" }}>{o.utr}</b></span>}
+              <div style={{ fontSize: 12.5, color: "var(--dt-text3)", marginTop: 4 }}>{o.customer}</div>
+              <div style={{ fontSize: 12.5, color: "var(--dt-text2)", marginTop: 6, lineHeight: 1.4 }}>{itemsText(o)}</div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 8, fontSize: 11.5, color: "var(--dt-text4)" }}>
+                <span>Qty: <b style={{ color: "var(--dt-text2)" }}>{qtyTotal(o)}</b></span>
+                <span>AWB: <b style={{ color: o.awb ? "var(--dt-text2)" : "var(--dt-border3)" }}>{o.awb || "—"}</b></span>
+                <span>Inv: <b style={{ color: o.invoice ? "var(--dt-text2)" : "var(--dt-border3)" }}>{o.invoice || "—"}</b></span>
+                {o.utr && <span>UTR: <b style={{ color: "var(--dt-successFg)" }}>{o.utr}</b></span>}
                 <span style={{ marginLeft: "auto" }}>{payChip(o)}</span>
               </div>
               {o.remarks && (
-                <div style={{ fontSize: 11.5, color: "#475569", marginTop: 8, paddingTop: 8, borderTop: "1px dashed #eef1f6", lineHeight: 1.4 }}>
-                  <b style={{ color: "#94a3b8", fontWeight: 700 }}>Remarks:</b> {o.remarks}
+                <div style={{ fontSize: 11.5, color: "var(--dt-text3)", marginTop: 8, paddingTop: 8, borderTop: "1px dashed var(--dt-border)", lineHeight: 1.4 }}>
+                  <b style={{ color: "var(--dt-text5)", fontWeight: 700 }}>Remarks:</b> {o.remarks}
                 </div>
               )}
             </div>
@@ -98,8 +98,8 @@ export default function TodaysOrders() {
     );
   }
 
-  const th = { textAlign: "left", padding: "10px 12px", fontSize: 11, fontWeight: 800, letterSpacing: 0.3, textTransform: "uppercase", color: "#94a3b8", borderBottom: "1px solid #eef1f6" };
-  const td = { padding: "10px 12px", fontSize: 12.5, color: "#334155", borderBottom: "1px solid #f4f6f9", verticalAlign: "top" };
+  const th = { textAlign: "left", padding: "10px 12px", fontSize: 11, fontWeight: 800, letterSpacing: 0.3, textTransform: "uppercase", color: "var(--dt-text5)", borderBottom: "1px solid var(--dt-border)" };
+  const td = { padding: "10px 12px", fontSize: 12.5, color: "var(--dt-text2)", borderBottom: "1px solid var(--dt-borderSoft)", verticalAlign: "top" };
   return (
     <div>{header}
       <div style={{ ...card, overflow: "hidden" }}>
@@ -117,14 +117,14 @@ export default function TodaysOrders() {
                   <td style={{ ...td, fontWeight: 600 }}>{o.customer}</td>
                   <td style={{ ...td, maxWidth: 240 }}>{itemsText(o)}</td>
                   <td style={{ ...td, textAlign: "center" }}>{qtyTotal(o)}</td>
-                  <td style={{ ...td, textAlign: "right", fontWeight: 800, color: "#0f172a" }}>{inr(o.amount)}</td>
-                  <td style={{ ...td, fontFamily: "ui-monospace,monospace", color: o.awb ? "#334155" : "#cbd5e1" }}>{o.awb || "—"}</td>
-                  <td style={{ ...td, color: o.invoice ? "#334155" : "#cbd5e1" }}>{o.invoice || "—"}</td>
+                  <td style={{ ...td, textAlign: "right", fontWeight: 800, color: "var(--dt-text)" }}>{inr(o.amount)}</td>
+                  <td style={{ ...td, fontFamily: "ui-monospace,monospace", color: o.awb ? "var(--dt-text2)" : "var(--dt-border3)" }}>{o.awb || "—"}</td>
+                  <td style={{ ...td, color: o.invoice ? "var(--dt-text2)" : "var(--dt-border3)" }}>{o.invoice || "—"}</td>
                   <td style={td}>
                     {payChip(o)}
-                    {o.utr && <div style={{ fontFamily: "ui-monospace,monospace", fontSize: 10.5, color: "#15803d", marginTop: 3 }}>UTR {o.utr}</div>}
+                    {o.utr && <div style={{ fontFamily: "ui-monospace,monospace", fontSize: 10.5, color: "var(--dt-successFg)", marginTop: 3 }}>UTR {o.utr}</div>}
                   </td>
-                  <td style={{ ...td, maxWidth: 200, whiteSpace: "normal", color: o.remarks ? "#475569" : "#cbd5e1" }} title={o.remarks || ""}>
+                  <td style={{ ...td, maxWidth: 200, whiteSpace: "normal", color: o.remarks ? "var(--dt-text3)" : "var(--dt-border3)" }} title={o.remarks || ""}>
                     {o.remarks || "—"}
                   </td>
                 </tr>

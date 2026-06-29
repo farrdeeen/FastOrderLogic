@@ -3,6 +3,12 @@ import { useEffect, useState, useCallback, useRef } from "react";
 import SalesOverviewSection from "./SalesOverviewSection";
 import TodaysOrders from "./TodaysOrders";
 import {
+  useThemeController,
+  DashThemeContext,
+  injectDashChrome,
+} from "./theme";
+import { ThemeToggle, DashFx } from "./ThemeFx";
+import {
   fetchDashboardStats,
   fetchAiFailures,
   fetchRecentConversations,
@@ -114,11 +120,11 @@ function SectionHeader({ title, action }) {
 // ─── Badge ────────────────────────────────────────────────────────────────────
 function Badge({ label, variant = "default" }) {
   const colors = {
-    default: { bg: "#f1f5f9", color: "#475569" },
-    success: { bg: "#dcfce7", color: "#166534" },
-    danger: { bg: "#fee2e2", color: "#991b1b" },
-    warning: { bg: "#fef3c7", color: "#92400e" },
-    info: { bg: "#dbeafe", color: "#1e40af" },
+    default: { bg: "var(--dt-surface2)", color: "var(--dt-text3)" },
+    success: { bg: "var(--dt-okBg)", color: "var(--dt-successFg)" },
+    danger: { bg: "var(--dt-dangerBg)", color: "var(--dt-dangerFg)" },
+    warning: { bg: "var(--dt-warnBg)", color: "var(--dt-warnFg)" },
+    info: { bg: "var(--dt-infoBg)", color: "var(--dt-infoFg)" },
   };
   const c = colors[variant] || colors.default;
   return (
@@ -584,7 +590,7 @@ function StockReconSection({
                               style={{
                                 ...styles.reconMismatchCount,
                                 color:
-                                  log.log_type === "extra" ? "#0369a1" : "#b91c1c",
+                                  log.log_type === "extra" ? "var(--dt-infoFg)" : "var(--dt-redText)",
                               }}
                             >
                               {log.log_type === "extra" ? "Extra" : "Missing"}{" "}
@@ -607,6 +613,8 @@ function StockReconSection({
 
 // ─── Main Dashboard ───────────────────────────────────────────────────────────
 export default function DashboardPage() {
+  injectDashChrome();
+  const { mode, setMode, dark } = useThemeController();
   const isMobile = useIsMobile();
   const isWide = !useIsMobile(1700); // large monitor (27") — use full screen width
   const [stats, setStats] = useState(null);
@@ -960,7 +968,10 @@ export default function DashboardPage() {
   const tableStyle = isMobile ? { ...styles.table, ...styles.tableMobile } : styles.table;
 
   return (
-    <div style={pageStyle}>
+    <DashThemeContext.Provider value={dark}>
+      <div className="fol-dash" data-theme={dark ? "dark" : "light"}>
+        {dark && <DashFx />}
+        <div style={{ ...pageStyle, position: "relative", zIndex: 1 }}>
       {/* ── Tabs + refresh (header removed for more room) ── */}
       <div style={tabsStyle}>
         {[
@@ -990,14 +1001,17 @@ export default function DashboardPage() {
             {tab.label}
           </button>
         ))}
-        <button
-          onClick={load}
-          style={styles.refreshBtn}
-          disabled={loading}
-          title="Refresh dashboard data"
-        >
-          {loading ? "Refreshing…" : "↻ Refresh"}
-        </button>
+        <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8 }}>
+          <ThemeToggle mode={mode} setMode={setMode} />
+          <button
+            onClick={load}
+            style={{ ...styles.refreshBtn, marginLeft: 0 }}
+            disabled={loading}
+            title="Refresh dashboard data"
+          >
+            {loading ? "Refreshing…" : "↻ Refresh"}
+          </button>
+        </div>
       </div>
 
       {/* ══════════ SALES OVERVIEW TAB ══════════ */}
@@ -1011,6 +1025,7 @@ export default function DashboardPage() {
 
       {/* Old overview body retired — Sales Overview only shows the merged KPIs,
           charts and today's orders. */}
+      {/* eslint-disable-next-line no-constant-binary-expression */}
       {false && (
         <div>
           {/* KPI row */}
@@ -1021,7 +1036,7 @@ export default function DashboardPage() {
               sub="Orders created today"
               sparkData={s.weekly_leads}
               sparkColor="#6ee7b7"
-              accent="#10b981"
+              accent="var(--dt-green)"
               icon="📦"
               loading={loading}
             />
@@ -1067,7 +1082,7 @@ export default function DashboardPage() {
                   ? `Avg response: ${s.avg_response_time_s}s`
                   : "No errors detected"
               }
-              accent={s.ai_failures_today > 0 ? "#ef4444" : "#10b981"}
+              accent={s.ai_failures_today > 0 ? "#ef4444" : "var(--dt-green)"}
               icon="🤖"
               loading={loading}
             />
@@ -1149,13 +1164,13 @@ export default function DashboardPage() {
                             textOverflow: "ellipsis",
                             whiteSpace: "nowrap",
                             fontSize: 12,
-                            color: "#64748b",
+                            color: "var(--dt-text4)",
                           }}
                         >
                           {conv.last_message || "—"}
                         </td>
                         <td
-                          style={{ ...styles.td, fontSize: 11, color: "#94a3b8" }}
+                          style={{ ...styles.td, fontSize: 11, color: "var(--dt-text5)" }}
                         >
                           {conv.created_at
                             ? new Date(conv.created_at).toLocaleDateString([], {
@@ -1180,7 +1195,7 @@ export default function DashboardPage() {
           <SectionHeader
             title="AI Failure Log"
             action={
-              <span style={{ fontSize: 12, color: "#94a3b8" }}>
+              <span style={{ fontSize: 12, color: "var(--dt-text5)" }}>
                 Messages where Aria returned an error
               </span>
             }
@@ -1188,7 +1203,7 @@ export default function DashboardPage() {
           {loading ? (
             <div style={styles.emptyState}>Loading…</div>
           ) : failures.length === 0 ? (
-            <div style={{ ...styles.emptyState, color: "#10b981" }}>
+            <div style={{ ...styles.emptyState, color: "var(--dt-green)" }}>
               ✅ No AI failures detected
             </div>
           ) : (
@@ -1207,13 +1222,13 @@ export default function DashboardPage() {
                   {failures.map((f) => (
                     <tr
                       key={f.id}
-                      style={{ ...styles.tr, background: "#fff5f5" }}
+                      style={{ ...styles.tr, background: "var(--dt-errRowBg)" }}
                     >
                       <td
                         style={{
                           ...styles.td,
                           fontSize: 11,
-                          color: "#94a3b8",
+                          color: "var(--dt-text5)",
                           whiteSpace: "nowrap",
                         }}
                       >
@@ -1231,7 +1246,7 @@ export default function DashboardPage() {
                       <td
                         style={{
                           ...styles.td,
-                          color: "#dc2626",
+                          color: "var(--dt-danger)",
                           fontSize: 12,
                           maxWidth: 520,
                         }}
@@ -1297,7 +1312,7 @@ export default function DashboardPage() {
                         {docInfo.filename}
                       </div>
                       <div
-                        style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}
+                        style={{ fontSize: 12, color: "var(--dt-text4)", marginTop: 2 }}
                       >
                         {docInfo.size_bytes
                           ? `${(docInfo.size_bytes / 1024).toFixed(1)} KB`
@@ -1322,8 +1337,8 @@ export default function DashboardPage() {
                     <div
                       style={{
                         ...styles.docIcon,
-                        background: "#f1f5f9",
-                        color: "#94a3b8",
+                        background: "var(--dt-surface2)",
+                        color: "var(--dt-text5)",
                       }}
                     >
                       📭
@@ -1333,13 +1348,13 @@ export default function DashboardPage() {
                         style={{
                           fontWeight: 500,
                           fontSize: 14,
-                          color: "#64748b",
+                          color: "var(--dt-text4)",
                         }}
                       >
                         No training document uploaded
                       </div>
                       <div
-                        style={{ fontSize: 12, color: "#94a3b8", marginTop: 2 }}
+                        style={{ fontSize: 12, color: "var(--dt-text5)", marginTop: 2 }}
                       >
                         Aria will use only the base system prompt.
                       </div>
@@ -1375,9 +1390,9 @@ export default function DashboardPage() {
               <div
                 style={{
                   ...styles.docMsg,
-                  background: docMsg.type === "success" ? "#f0fdf4" : "#fef2f2",
-                  color: docMsg.type === "success" ? "#166534" : "#991b1b",
-                  border: `1px solid ${docMsg.type === "success" ? "#bbf7d0" : "#fecaca"}`,
+                  background: docMsg.type === "success" ? "var(--dt-okBg)" : "var(--dt-errBg)",
+                  color: docMsg.type === "success" ? "var(--dt-successFg)" : "var(--dt-dangerFg)",
+                  border: `1px solid ${docMsg.type === "success" ? "var(--dt-successBorder)" : "var(--dt-dangerBorder)"}`,
                 }}
               >
                 {docMsg.type === "success" ? "✅ " : "❌ "}
@@ -1418,7 +1433,7 @@ export default function DashboardPage() {
                     <div
                       style={{
                         fontSize: 12,
-                        color: "#64748b",
+                        color: "var(--dt-text4)",
                         lineHeight: 1.6,
                       }}
                     >
@@ -1431,7 +1446,9 @@ export default function DashboardPage() {
           </div>
         </div>
       )}
-    </div>
+        </div>
+      </div>
+    </DashThemeContext.Provider>
   );
 }
 
@@ -1451,8 +1468,8 @@ const styles = {
     display: "flex",
     alignItems: "flex-start",
     justifyContent: "space-between",
-    background: "linear-gradient(120deg, #0b1220 0%, #15233b 55%, #1e293b 100%)",
-    color: "#f8fafc",
+    background: "linear-gradient(120deg, #0b1220 0%, #15233b 55%, var(--dt-text2) 100%)",
+    color: "#f7f9ff",
     borderRadius: 16,
     padding: "22px 26px",
     marginBottom: 22,
@@ -1474,7 +1491,7 @@ const styles = {
   },
   headerSub: {
     fontSize: 12,
-    color: "#94a3b8",
+    color: "var(--dt-text5)",
     fontFamily: "'IBM Plex Mono', monospace",
     display: "flex",
     alignItems: "center",
@@ -1489,9 +1506,9 @@ const styles = {
     fontWeight: 600,
     padding: "7px 15px",
     borderRadius: 9,
-    border: "1px solid #e2e8f0",
-    background: "#ffffff",
-    color: "#475569",
+    border: "1px solid var(--dt-border2)",
+    background: "var(--dt-surface)",
+    color: "var(--dt-text3)",
     cursor: "pointer",
     fontFamily: "inherit",
     whiteSpace: "nowrap",
@@ -1503,7 +1520,7 @@ const styles = {
     gap: 4,
     marginTop: 4,
     marginBottom: 22,
-    borderBottom: "1.5px solid #eef1f6",
+    borderBottom: "1.5px solid var(--dt-border)",
     paddingBottom: 0,
   },
   tabsMobile: {
@@ -1518,7 +1535,7 @@ const styles = {
     padding: "9px 18px",
     border: "none",
     background: "transparent",
-    color: "#64748b",
+    color: "var(--dt-text4)",
     cursor: "pointer",
     borderBottom: "2px solid transparent",
     marginBottom: -1.5,
@@ -1528,8 +1545,8 @@ const styles = {
     whiteSpace: "nowrap",
   },
   tabActive: {
-    color: "#4f46e5",
-    borderBottom: "2.5px solid #4f46e5",
+    color: "var(--dt-accent)",
+    borderBottom: "2.5px solid var(--dt-accent)",
     background: "linear-gradient(180deg, rgba(79,70,229,0.06) 0%, rgba(79,70,229,0) 100%)",
   },
   statGrid: {
@@ -1544,8 +1561,8 @@ const styles = {
     marginBottom: 14,
   },
   statCard: {
-    background: "#ffffff",
-    border: "1px solid #eef1f6",
+    background: "var(--dt-surface)",
+    border: "1px solid var(--dt-border)",
     borderRadius: 16,
     padding: "18px 20px",
     boxShadow: "0 1px 2px rgba(16,24,40,0.04), 0 6px 18px -10px rgba(16,24,40,0.12)",
@@ -1568,7 +1585,7 @@ const styles = {
   statLabel: {
     fontSize: 11,
     fontWeight: 600,
-    color: "#64748b",
+    color: "var(--dt-text4)",
     textTransform: "uppercase",
     letterSpacing: "0.05em",
     marginBottom: 4,
@@ -1576,21 +1593,21 @@ const styles = {
   statValue: {
     fontSize: 28,
     fontWeight: 700,
-    color: "#0f172a",
+    color: "var(--dt-text)",
     lineHeight: 1,
     letterSpacing: "-0.5px",
   },
   statSub: {
     fontSize: 11,
-    color: "#94a3b8",
+    color: "var(--dt-text5)",
     marginTop: 5,
   },
   skeleton: {
-    color: "#e2e8f0",
+    color: "var(--dt-border2)",
   },
   card: {
-    background: "#ffffff",
-    border: "1px solid #eef1f6",
+    background: "var(--dt-surface)",
+    border: "1px solid var(--dt-border)",
     borderRadius: 16,
     padding: "22px 24px",
     marginBottom: 18,
@@ -1613,15 +1630,15 @@ const styles = {
   sectionTitle: {
     fontSize: 14.5,
     fontWeight: 800,
-    color: "#0f172a",
+    color: "var(--dt-text)",
     letterSpacing: "-0.2px",
-    borderLeft: "3px solid #4f46e5",
+    borderLeft: "3px solid var(--dt-accent)",
     paddingLeft: 10,
     lineHeight: 1.2,
   },
   sectionMeta: {
     fontSize: 12,
-    color: "#64748b",
+    color: "var(--dt-text4)",
     fontWeight: 500,
   },
   invoiceList: {
@@ -1633,10 +1650,10 @@ const styles = {
     display: "flex",
     flexDirection: "column",
     gap: 12,
-    border: "1px solid #eef1f6",
+    border: "1px solid var(--dt-border)",
     borderRadius: 12,
     padding: "16px 18px",
-    background: "#ffffff",
+    background: "var(--dt-surface)",
     boxShadow: "0 1px 2px rgba(16,24,40,0.04)",
   },
   invoiceHeaderRow: {
@@ -1653,7 +1670,7 @@ const styles = {
   invoiceName: {
     display: "block",
     fontSize: 14,
-    color: "#0f172a",
+    color: "var(--dt-text)",
     marginBottom: 3,
     overflow: "hidden",
     textOverflow: "ellipsis",
@@ -1665,7 +1682,7 @@ const styles = {
   },
   invoiceSub: {
     fontSize: 12,
-    color: "#64748b",
+    color: "var(--dt-text4)",
   },
   orderPills: {
     display: "flex",
@@ -1676,9 +1693,9 @@ const styles = {
     fontFamily: "'IBM Plex Mono', monospace",
     fontSize: 10,
     fontWeight: 600,
-    color: "#334155",
-    background: "#f8fafc",
-    border: "1px solid #e2e8f0",
+    color: "var(--dt-text2)",
+    background: "var(--dt-surface2)",
+    border: "1px solid var(--dt-border2)",
     borderRadius: 6,
     padding: "3px 7px",
   },
@@ -1687,8 +1704,8 @@ const styles = {
     gridTemplateColumns: "minmax(190px, 1fr) minmax(160px, 220px) auto",
     alignItems: "center",
     gap: 10,
-    background: "#f8fafc",
-    border: "1px solid #e2e8f0",
+    background: "var(--dt-surface2)",
+    border: "1px solid var(--dt-border2)",
     borderRadius: 9,
     padding: "10px 12px",
   },
@@ -1702,25 +1719,25 @@ const styles = {
     gap: 2,
     minWidth: 0,
     fontSize: 12,
-    color: "#334155",
+    color: "var(--dt-text2)",
   },
   invoiceBulkInput: {
     width: "100%",
     minWidth: 0,
     boxSizing: "border-box",
-    border: "1px solid #cbd5e1",
+    border: "1px solid var(--dt-border3)",
     borderRadius: 8,
     padding: "9px 10px",
     outline: "none",
     fontSize: 14,
-    color: "#0f172a",
-    background: "#ffffff",
+    color: "var(--dt-text)",
+    background: "var(--dt-surface)",
   },
   invoiceBulkBtn: {
     border: "none",
     borderRadius: 10,
     background: "linear-gradient(135deg, #0f766e 0%, #0d9488 100%)",
-    color: "#ffffff",
+    color: "#f7f9ff",
     padding: "10px 16px",
     fontSize: 12,
     fontWeight: 800,
@@ -1740,14 +1757,14 @@ const styles = {
     padding: "8px 10px",
   },
   invoiceBulkMsgSuccess: {
-    background: "#ecfdf3",
-    color: "#166534",
-    border: "1px solid #bbf7d0",
+    background: "var(--dt-okBg)",
+    color: "var(--dt-successFg)",
+    border: "1px solid var(--dt-successBorder)",
   },
   invoiceBulkMsgError: {
-    background: "#fef2f2",
-    color: "#991b1b",
-    border: "1px solid #fecaca",
+    background: "var(--dt-errBg)",
+    color: "var(--dt-dangerFg)",
+    border: "1px solid var(--dt-dangerBorder)",
   },
   invoiceTotals: {
     display: "flex",
@@ -1763,23 +1780,23 @@ const styles = {
   },
   totalQtyLabel: {
     fontSize: 11,
-    color: "#64748b",
+    color: "var(--dt-text4)",
     fontWeight: 600,
     textTransform: "uppercase",
   },
   totalQtyValue: {
     fontSize: 22,
-    color: "#0f172a",
+    color: "var(--dt-text)",
     fontWeight: 800,
     lineHeight: 1.1,
   },
   totalAmount: {
     fontSize: 12,
-    color: "#64748b",
+    color: "var(--dt-text4)",
     fontWeight: 600,
   },
   deviceBreakdown: {
-    border: "1px solid #e2e8f0",
+    border: "1px solid var(--dt-border2)",
     borderRadius: 8,
     overflow: "hidden",
   },
@@ -1788,8 +1805,8 @@ const styles = {
     gridTemplateColumns: "48px minmax(0, 1fr) minmax(92px, 0.65fr)",
     gap: 10,
     padding: "7px 10px",
-    background: "#f8fafc",
-    color: "#64748b",
+    background: "var(--dt-surface2)",
+    color: "var(--dt-text4)",
     fontSize: 10,
     fontWeight: 700,
     textTransform: "uppercase",
@@ -1803,7 +1820,7 @@ const styles = {
     gap: 10,
     alignItems: "center",
     padding: "9px 10px",
-    borderTop: "1px solid #f1f5f9",
+    borderTop: "1px solid var(--dt-surface2)",
   },
   deviceLineMobile: {
     gridTemplateColumns: "42px minmax(0, 1fr)",
@@ -1812,7 +1829,7 @@ const styles = {
   },
   deviceQty: {
     fontSize: 14,
-    color: "#0f172a",
+    color: "var(--dt-text)",
   },
   deviceNameWrap: {
     display: "flex",
@@ -1822,7 +1839,7 @@ const styles = {
   },
   deviceName: {
     fontSize: 13,
-    color: "#1e293b",
+    color: "var(--dt-text2)",
     fontWeight: 600,
     overflow: "hidden",
     textOverflow: "ellipsis",
@@ -1831,12 +1848,12 @@ const styles = {
   deviceSku: {
     fontFamily: "'IBM Plex Mono', monospace",
     fontSize: 10,
-    color: "#64748b",
+    color: "var(--dt-text4)",
   },
   deviceOrders: {
     fontFamily: "'IBM Plex Mono', monospace",
     fontSize: 11,
-    color: "#475569",
+    color: "var(--dt-text3)",
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
@@ -1851,9 +1868,9 @@ const styles = {
   },
   emptyInline: {
     fontSize: 12,
-    color: "#94a3b8",
-    background: "#f8fafc",
-    border: "1px solid #e2e8f0",
+    color: "var(--dt-text5)",
+    background: "var(--dt-surface2)",
+    border: "1px solid var(--dt-border2)",
     borderRadius: 8,
     padding: "10px 12px",
   },
@@ -1865,14 +1882,14 @@ const styles = {
     marginBottom: 12,
   },
   reconMsgSuccess: {
-    background: "#f0fdf4",
-    color: "#166534",
-    border: "1px solid #bbf7d0",
+    background: "var(--dt-okBg)",
+    color: "var(--dt-successFg)",
+    border: "1px solid var(--dt-successBorder)",
   },
   reconMsgError: {
-    background: "#fef2f2",
-    color: "#991b1b",
-    border: "1px solid #fecaca",
+    background: "var(--dt-errBg)",
+    color: "var(--dt-dangerFg)",
+    border: "1px solid var(--dt-dangerBorder)",
   },
   reconStartPanel: {
     display: "flex",
@@ -1880,8 +1897,8 @@ const styles = {
     justifyContent: "space-between",
     gap: 14,
     flexWrap: "wrap",
-    background: "#f8fafc",
-    border: "1px solid #e2e8f0",
+    background: "var(--dt-surface2)",
+    border: "1px solid var(--dt-border2)",
     borderRadius: 10,
     padding: "14px 16px",
   },
@@ -1889,7 +1906,7 @@ const styles = {
     display: "flex",
     flexDirection: "column",
     gap: 4,
-    color: "#334155",
+    color: "var(--dt-text2)",
     fontSize: 12,
     lineHeight: 1.45,
     minWidth: 0,
@@ -1897,8 +1914,8 @@ const styles = {
   },
   reconPrimaryBtn: {
     border: "none",
-    background: "linear-gradient(135deg, #4f46e5 0%, #4338ca 100%)",
-    color: "#ffffff",
+    background: "linear-gradient(135deg, var(--dt-accent) 0%, var(--dt-accent2) 100%)",
+    color: "#f7f9ff",
     borderRadius: 10,
     padding: "10px 18px",
     fontFamily: "inherit",
@@ -1908,9 +1925,9 @@ const styles = {
     boxShadow: "0 6px 16px -8px rgba(79,70,229,0.6)",
   },
   reconStopBtn: {
-    border: "1px solid #fecaca",
-    background: "#ffffff",
-    color: "#b91c1c",
+    border: "1px solid var(--dt-dangerBorder)",
+    background: "var(--dt-surface)",
+    color: "var(--dt-redText)",
     borderRadius: 8,
     padding: "10px 16px",
     fontFamily: "inherit",
@@ -1923,9 +1940,9 @@ const styles = {
     alignItems: "center",
     justifyContent: "space-between",
     gap: 12,
-    border: "1px solid #fde68a",
-    background: "#fffbeb",
-    color: "#92400e",
+    border: "1px solid var(--dt-warnBorder)",
+    background: "var(--dt-warnBg)",
+    color: "var(--dt-warnFg)",
     borderRadius: 10,
     padding: "12px 14px",
     marginBottom: 12,
@@ -1935,7 +1952,7 @@ const styles = {
   reconProgressText: {
     fontFamily: "'IBM Plex Mono', monospace",
     fontWeight: 700,
-    color: "#78350f",
+    color: "var(--dt-warnDeep)",
   },
   reconInputGrid: {
     display: "grid",
@@ -1947,10 +1964,10 @@ const styles = {
     gridTemplateColumns: "minmax(0, 1fr) 94px",
     alignItems: "center",
     gap: 10,
-    border: "1px solid #e2e8f0",
+    border: "1px solid var(--dt-border2)",
     borderRadius: 9,
     padding: "10px 12px",
-    background: "#ffffff",
+    background: "var(--dt-surface)",
   },
   reconInputRowMobile: {
     gridTemplateColumns: "1fr",
@@ -1959,18 +1976,18 @@ const styles = {
   reconModelName: {
     fontSize: 13,
     fontWeight: 700,
-    color: "#0f172a",
+    color: "var(--dt-text)",
     overflowWrap: "anywhere",
   },
   reconCountInput: {
     width: "100%",
     boxSizing: "border-box",
-    border: "1px solid #cbd5e1",
+    border: "1px solid var(--dt-border3)",
     borderRadius: 8,
     padding: "9px 10px",
     fontSize: 14,
     fontFamily: "inherit",
-    color: "#0f172a",
+    color: "var(--dt-text)",
     outline: "none",
   },
   reconFooter: {
@@ -1981,9 +1998,9 @@ const styles = {
     marginTop: 14,
   },
   reconEmptyWarning: {
-    border: "1px solid #fde68a",
-    background: "#fffbeb",
-    color: "#92400e",
+    border: "1px solid var(--dt-warnBorder)",
+    background: "var(--dt-warnBg)",
+    color: "var(--dt-warnFg)",
     borderRadius: 8,
     padding: "12px",
     fontSize: 12,
@@ -1996,10 +2013,10 @@ const styles = {
     gap: 10,
   },
   reconLogCard: {
-    border: "1px solid #eef1f6",
+    border: "1px solid var(--dt-border)",
     borderRadius: 12,
     padding: "14px 16px",
-    background: "#ffffff",
+    background: "var(--dt-surface)",
     boxShadow: "0 1px 2px rgba(16,24,40,0.04)",
   },
   reconLogHeader: {
@@ -2012,18 +2029,18 @@ const styles = {
   },
   reconWeekTitle: {
     display: "block",
-    color: "#0f172a",
+    color: "var(--dt-text)",
     fontSize: 13,
   },
   reconLogSub: {
     fontSize: 11,
-    color: "#64748b",
+    color: "var(--dt-text4)",
     marginTop: 3,
   },
   reconCleanState: {
-    border: "1px solid #bbf7d0",
-    background: "#f0fdf4",
-    color: "#166534",
+    border: "1px solid var(--dt-successBorder)",
+    background: "var(--dt-okBg)",
+    color: "var(--dt-successFg)",
     borderRadius: 8,
     padding: "9px 10px",
     fontSize: 12,
@@ -2039,15 +2056,15 @@ const styles = {
     justifyContent: "space-between",
     alignItems: "center",
     gap: 12,
-    border: "1px solid #f1f5f9",
+    border: "1px solid var(--dt-surface2)",
     borderRadius: 8,
     padding: "8px 10px",
-    background: "#f8fafc",
+    background: "var(--dt-surface2)",
   },
   reconMismatchModel: {
     fontSize: 12,
     fontWeight: 700,
-    color: "#1e293b",
+    color: "var(--dt-text2)",
     overflowWrap: "anywhere",
   },
   reconMismatchCount: {
@@ -2055,9 +2072,9 @@ const styles = {
     whiteSpace: "nowrap",
   },
   reconMissedLine: {
-    border: "1px solid #fecaca",
-    background: "#fef2f2",
-    color: "#991b1b",
+    border: "1px solid var(--dt-dangerBorder)",
+    background: "var(--dt-errBg)",
+    color: "var(--dt-dangerFg)",
     borderRadius: 8,
     padding: "9px 10px",
     fontSize: 12,
@@ -2081,26 +2098,26 @@ const styles = {
     padding: "10px 12px",
     fontSize: 11,
     fontWeight: 700,
-    color: "#64748b",
+    color: "var(--dt-text4)",
     textTransform: "uppercase",
     letterSpacing: "0.05em",
-    borderBottom: "1px solid #eef1f6",
-    background: "#fafbfc",
+    borderBottom: "1px solid var(--dt-border)",
+    background: "var(--dt-surfaceAlt)",
   },
   tr: {
-    borderBottom: "1px solid #f8fafc",
+    borderBottom: "1px solid var(--dt-surface2)",
   },
   td: {
     padding: "10px 12px",
     verticalAlign: "middle",
-    color: "#1e293b",
+    color: "var(--dt-text2)",
   },
   tdMono: {
     padding: "10px 12px",
     verticalAlign: "middle",
     fontFamily: "'IBM Plex Mono', monospace",
     fontSize: 12,
-    color: "#475569",
+    color: "var(--dt-text3)",
   },
   badge: {
     display: "inline-block",
@@ -2114,11 +2131,11 @@ const styles = {
   msgCount: {
     fontFamily: "'IBM Plex Mono', monospace",
     fontSize: 11,
-    color: "#64748b",
-    background: "#f8fafc",
+    color: "var(--dt-text4)",
+    background: "var(--dt-surface2)",
     padding: "2px 7px",
     borderRadius: 6,
-    border: "1px solid #e2e8f0",
+    border: "1px solid var(--dt-border2)",
   },
   errorText: {
     margin: 0,
@@ -2127,13 +2144,13 @@ const styles = {
     fontFamily: "'IBM Plex Mono', monospace",
     fontSize: 11,
     lineHeight: 1.5,
-    color: "#b91c1c",
+    color: "var(--dt-redText)",
   },
   emptyState: {
     textAlign: "center",
     padding: "32px 0",
     fontSize: 13,
-    color: "#94a3b8",
+    color: "var(--dt-text5)",
   },
   trainingInfo: {
     display: "flex",
@@ -2141,10 +2158,10 @@ const styles = {
     justifyContent: "space-between",
     gap: 16,
     flexWrap: "wrap",
-    background: "#f8fafc",
+    background: "var(--dt-surface2)",
     borderRadius: 10,
     padding: "16px 20px",
-    border: "1px solid #e2e8f0",
+    border: "1px solid var(--dt-border2)",
     marginBottom: 12,
   },
   trainingStatus: {
@@ -2155,7 +2172,7 @@ const styles = {
   docIcon: {
     width: 44,
     height: 44,
-    background: "#dbeafe",
+    background: "var(--dt-infoBg)",
     borderRadius: 10,
     display: "flex",
     alignItems: "center",
@@ -2174,8 +2191,8 @@ const styles = {
     padding: "10px 18px",
     borderRadius: 10,
     border: "none",
-    background: "linear-gradient(135deg, #4f46e5 0%, #4338ca 100%)",
-    color: "#f8fafc",
+    background: "linear-gradient(135deg, var(--dt-accent) 0%, var(--dt-accent2) 100%)",
+    color: "#f7f9ff",
     cursor: "pointer",
     fontFamily: "inherit",
     boxShadow: "0 6px 16px -8px rgba(79,70,229,0.6)",
@@ -2184,9 +2201,9 @@ const styles = {
     fontSize: 13,
     padding: "9px 16px",
     borderRadius: 8,
-    border: "1px solid #fecaca",
+    border: "1px solid var(--dt-dangerBorder)",
     background: "transparent",
-    color: "#dc2626",
+    color: "var(--dt-danger)",
     cursor: "pointer",
     fontFamily: "inherit",
   },
@@ -2210,8 +2227,8 @@ const styles = {
     width: 28,
     height: 28,
     borderRadius: "50%",
-    background: "linear-gradient(135deg, #4f46e5 0%, #4338ca 100%)",
-    color: "#f8fafc",
+    background: "linear-gradient(135deg, var(--dt-accent) 0%, var(--dt-accent2) 100%)",
+    color: "#f7f9ff",
     display: "flex",
     alignItems: "center",
     justifyContent: "center",

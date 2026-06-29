@@ -5,10 +5,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import { fetchSalesOverview } from "./dashboardApi";
+import { useDashDark, chartTheme } from "./theme";
 
-const CH_COLORS = { "Wix": "#ef4444", "mTm Store": "#16a34a", "AI Assistant": "#111827", "Offline": "#2563eb", "Other": "#94a3b8" };
-const CH = [{ k: "Wix", c: "#ef4444" }, { k: "mTm Store", c: "#16a34a" }, { k: "AI Assistant", c: "#111827" }, { k: "Offline", c: "#2563eb" }];
-const PERIODS = [{ id: "today", label: "Today" }, { id: "15d", label: "15 Days" }, { id: "3m", label: "3 Months" }, { id: "6m", label: "6 Months" }, { id: "12m", label: "12 Months" }];
+// Channel order/colours now come from chartTheme().CH (theme-aware — the near-
+// black "AI Assistant" swatch becomes legible in dark mode). See ./theme.js.
+const PERIODS =[{ id: "today", label: "Today" }, { id: "15d", label: "15 Days" }, { id: "3m", label: "3 Months" }, { id: "6m", label: "6 Months" }, { id: "12m", label: "12 Months" }];
 const inr = (n) => "₹" + Number(n || 0).toLocaleString("en-IN", { maximumFractionDigits: 0 });
 const num = (n) => Number(n || 0).toLocaleString("en-IN");
 
@@ -36,24 +37,24 @@ const niceMax = (m) => {
   const step = (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * pow;
   return step * 4;
 };
-// Period-over-period growth label. Greens/reds reused from the existing palette
-// (#16a34a = mTm Store, #ef4444 = Wix) — no new chart colours introduced.
-const GROW_UP = "#16a34a", GROW_DOWN = "#ef4444", GROW_FLAT = "#94a3b8";
+// Period-over-period growth label. Returns a direction; the actual up/down/flat
+// colour is resolved from the active (light/dark) chart theme at render time.
 const growthPct = (cur, prev) => {
   if (prev == null) return null;                       // first bucket has no baseline
-  if (prev === 0) return cur > 0 ? { txt: "New", col: GROW_UP } : null;
+  if (prev === 0) return cur > 0 ? { txt: "New", dir: "up" } : null;
   const p = Math.round(((cur - prev) / prev) * 100);
-  if (p === 0) return { txt: "0%", col: GROW_FLAT };
-  return p > 0 ? { txt: `▲${p}%`, col: GROW_UP } : { txt: `▼${Math.abs(p)}%`, col: GROW_DOWN };
+  if (p === 0) return { txt: "0%", dir: "flat" };
+  return p > 0 ? { txt: `▲${p}%`, dir: "up" } : { txt: `▼${Math.abs(p)}%`, dir: "down" };
 };
+const growColor = (ct, dir) => (dir === "down" ? ct.growDown : dir === "flat" ? ct.growFlat : ct.growUp);
 // Reusable left Y-axis: 0/¼/½/¾/max numeric ticks. Colour reuses the existing
 // #94a3b8 axis grey (no new colours introduced). The rotated "Orders" title was
 // removed — it ate horizontal space on both mobile and desktop.
-function YAxis({ PL, max, y, fs }) {
+function YAxis({ PL, max, y, fs, fill }) {
   return (
     <g>
       {[0, 0.25, 0.5, 0.75, 1].map((f) => (
-        <text key={f} x={PL - 6} y={y(max * f) + fs * 0.34} textAnchor="end" style={{ fontSize: fs, fill: "#94a3b8" }}>
+        <text key={f} x={PL - 6} y={y(max * f) + fs * 0.34} textAnchor="end" style={{ fontSize: fs, fill }}>
           {axisTick(max * f)}
         </text>
       ))}
@@ -63,6 +64,9 @@ function YAxis({ PL, max, y, fs }) {
 
 const card = { background: "#fff", border: "1px solid #e8eaf0", borderRadius: 16, padding: 16, minWidth: 0, boxShadow: "0 1px 3px rgba(16,24,40,0.04)" };
 const lab = { fontSize: 11, fontWeight: 800, letterSpacing: 0.4, textTransform: "uppercase", color: "#94a3b8" };
+// Theme overlays for the card/label so dark mode gets glassy surfaces.
+const themedCard = (ct) => ({ ...card, background: ct.cardBg, border: ct.cardBorder, boxShadow: ct.cardShadow });
+const themedLab = (ct) => ({ ...lab, color: ct.labMuted });
 
 // Measure a container's px width so charts fill it crisply at a fixed height
 // (1 svg unit = 1px) instead of scaling the whole viewBox taller on big screens.
@@ -91,13 +95,14 @@ function useBig() {
 }
 
 function KpiCard({ title, value, accent = "#6366f1", rows = [], children, big = false }) {
+  const ct = chartTheme(useDashDark());
   return (
-    <div style={{ ...card, padding: big ? 22 : 16, display: "flex", flexDirection: "column", gap: big ? 11 : 8 }}>
-      <span style={{ ...lab, fontSize: big ? 13 : 11 }}>{title}</span>
-      {value != null && <span style={{ fontSize: big ? 32 : 24, fontWeight: 800, color: "#0f172a", lineHeight: 1 }}>{value}</span>}
+    <div style={{ ...themedCard(ct), padding: big ? 22 : 16, display: "flex", flexDirection: "column", gap: big ? 11 : 8 }}>
+      <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>{title}</span>
+      {value != null && <span style={{ fontSize: big ? 32 : 24, fontWeight: 800, color: ct.kpiValue, lineHeight: 1 }}>{value}</span>}
       {rows.map((r, i) => (
         <div key={i} style={{ display: "flex", justifyContent: "space-between", fontSize: big ? 15 : 12.5 }}>
-          <span style={{ color: "#64748b" }}>{r.k}</span>
+          <span style={{ color: ct.kpiRow }}>{r.k}</span>
           <span style={{ fontWeight: 800, color: r.c || accent }}>{r.v}</span>
         </div>
       ))}
@@ -109,6 +114,8 @@ function KpiCard({ title, value, accent = "#6366f1", rows = [], children, big = 
 /* Sales by channel — grouped bars per day/month (4 colored bars), hover/touch tooltip */
 function GroupedChannelChart({ series, bucket, totals }) {
   const big = useBig();
+  const ct = chartTheme(useDashDark());
+  const CHt = ct.CH;
   const [hover, setHover] = useState(null);
   const hideTimer = useRef(null);
   const [wrapRef, W] = useMeasure();
@@ -117,12 +124,12 @@ function GroupedChannelChart({ series, bucket, totals }) {
   const H = big ? 300 : 230, PL = big ? 38 : 26, PR = 8, PT = 10, PB = big ? 30 : 24;
   const axisFs = big ? 13 : 9, legFs = big ? 14 : 11.5;
   const n = series.length;
-  const max = Math.max(1, ...series.flatMap((s) => CH.map((ch) => s.ch?.[ch.k]?.orders || 0)));
+  const max = Math.max(1, ...series.flatMap((s) => CHt.map((ch) => s.ch?.[ch.k]?.orders || 0)));
   const axisMax = niceMax(max);            // clean ticks + headroom (matches OrdersChart)
   const innerW = W - PL - PR, innerH = H - PT - PB;
   const colW = innerW / n;
   const groupW = Math.min(colW * 0.82, big ? 80 : 48);
-  const bw = Math.max(2, groupW / CH.length - 1);
+  const bw = Math.max(2, groupW / CHt.length - 1);
   const x0 = (i) => PL + colW * i + (colW - groupW) / 2;
   const y = (v) => PT + innerH - (v / axisMax) * innerH;
   const fmt = (b) => fmtBucketLabel(b, bucket);
@@ -151,28 +158,28 @@ function GroupedChannelChart({ series, bucket, totals }) {
     <div ref={wrapRef} style={{ position: "relative" }}
       onPointerMove={onMove} onPointerDown={onMove} onPointerLeave={onLeave}>
       <div style={{ display: "flex", gap: big ? 20 : 14, marginBottom: 8, fontSize: legFs, fontWeight: 700, flexWrap: "wrap" }}>
-        {CH.map((ch) => (
-          <span key={ch.k} style={{ display: "inline-flex", alignItems: "center", gap: 5, color: "#475569" }}>
+        {CHt.map((ch) => (
+          <span key={ch.k} style={{ display: "inline-flex", alignItems: "center", gap: 5, color: ct.legend }}>
             <span style={{ width: big ? 13 : 11, height: big ? 13 : 11, borderRadius: 3, background: ch.c }} />
-            {ch.k}<span style={{ color: "#94a3b8" }}>({num(tmap[ch.k]?.orders || 0)})</span>
+            {ch.k}<span style={{ color: ct.labMuted }}>({num(tmap[ch.k]?.orders || 0)})</span>
           </span>
         ))}
       </div>
       <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{ display: "block", touchAction: "pan-y" }}>
         {[0.25, 0.5, 0.75, 1].map((f) => (
-          <line key={f} x1={PL} x2={W - PR} y1={y(axisMax * f)} y2={y(axisMax * f)} stroke="#f1f5f9" strokeWidth="1" />
+          <line key={f} x1={PL} x2={W - PR} y1={y(axisMax * f)} y2={y(axisMax * f)} stroke={ct.grid} strokeWidth="1" />
         ))}
-        <line x1={PL} x2={W - PR} y1={y(0)} y2={y(0)} stroke="#e2e8f0" strokeWidth="1" />
-        <YAxis PL={PL} max={axisMax} y={y} fs={axisFs} />
-        {hover != null && <rect x={PL + colW * hover.i} y={PT} width={colW} height={innerH} fill="#6366f1" opacity="0.06" />}
+        <line x1={PL} x2={W - PR} y1={y(0)} y2={y(0)} stroke={ct.baseline} strokeWidth="1" />
+        <YAxis PL={PL} max={axisMax} y={y} fs={axisFs} fill={ct.axis} />
+        {hover != null && <rect x={PL + colW * hover.i} y={PT} width={colW} height={innerH} fill={ct.hover} opacity="0.06" />}
         {series.map((s, i) => (
           <g key={i}>
-            {CH.map((ch, j) => {
+            {CHt.map((ch, j) => {
               const v = s.ch?.[ch.k]?.orders || 0;
               const h = (v / axisMax) * innerH;
               return <rect key={ch.k} x={x0(i) + j * (bw + 1)} y={PT + innerH - h} width={bw} height={h} rx="1.5" fill={ch.c} />;
             })}
-            {i % showEvery === 0 && <text x={PL + colW * (i + 0.5)} y={H - 7} textAnchor="middle" style={{ fontSize: axisFs, fill: "#94a3b8" }}>{fmt(s.bucket)}</text>}
+            {i % showEvery === 0 && <text x={PL + colW * (i + 0.5)} y={H - 7} textAnchor="middle" style={{ fontSize: axisFs, fill: ct.axis }}>{fmt(s.bucket)}</text>}
           </g>
         ))}
       </svg>
@@ -180,11 +187,11 @@ function GroupedChannelChart({ series, bucket, totals }) {
         <div style={{
           position: "absolute", left: Math.min(Math.max(hover.x - 70, 0), W - (big ? 200 : 160)),
           top: Math.max(hover.y - (big ? 116 : 96), 0), width: big ? 190 : 150, pointerEvents: "none", zIndex: 5,
-          background: "#0f172a", color: "#fff", borderRadius: 10, padding: big ? "10px 12px" : "8px 10px", fontSize: big ? 13.5 : 11.5,
-          boxShadow: "0 8px 24px rgba(0,0,0,0.25)",
+          background: ct.tipBg, color: "#fff", borderRadius: 10, padding: big ? "10px 12px" : "8px 10px", fontSize: big ? 13.5 : 11.5,
+          boxShadow: "0 8px 24px rgba(0,0,0,0.45)", border: "1px solid rgba(148,163,184,0.18)",
         }}>
           <div style={{ fontWeight: 800, marginBottom: 5 }}>{hb.bucket}</div>
-          {CH.map((ch) => (
+          {CHt.map((ch) => (
             <div key={ch.k} style={{ display: "flex", justifyContent: "space-between", gap: 8, opacity: (hb.ch?.[ch.k]?.orders || 0) ? 1 : 0.5 }}>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                 <span style={{ width: 8, height: 8, borderRadius: 2, background: ch.c }} />{ch.k}
@@ -201,6 +208,7 @@ function GroupedChannelChart({ series, bucket, totals }) {
 /* Total orders — stacked bars (approved dark + rest light) + new/repeat trend lines */
 function OrdersChart({ series, bucket }) {
   const big = useBig();
+  const ct = chartTheme(useDashDark());
   const [hover, setHover] = useState(null);
   const hideTimer = useRef(null);
   const [wrapRef, W] = useMeasure();
@@ -248,16 +256,16 @@ function OrdersChart({ series, bucket }) {
     <div ref={wrapRef} style={{ position: "relative" }}
       onPointerMove={onMove} onPointerDown={onMove} onPointerLeave={onLeave}>
       <div style={{ display: "flex", gap: big ? 20 : 14, marginBottom: 8, fontSize: legFs, fontWeight: 700, flexWrap: "wrap" }}>
-        <Lg c="#4f46e5" s text="Approved" /><Lg c="#c7d2fe" s text="Pending / rejected" />
-        <Lg c="#10b981" text="New customers" /><Lg c="#f59e0b" text="Repeat customers" />
+        <Lg c={ct.apprBar} s text="Approved" /><Lg c={ct.pendBar} s text="Pending / rejected" />
+        <Lg c={ct.newLine} text="New customers" /><Lg c={ct.repeatLine} text="Repeat customers" />
       </div>
       <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{ display: "block", touchAction: "pan-y" }}>
         {[0.25, 0.5, 0.75, 1].map((f) => (
-          <line key={f} x1={PL} x2={W - PR} y1={y(axisMax * f)} y2={y(axisMax * f)} stroke="#f1f5f9" strokeWidth="1" />
+          <line key={f} x1={PL} x2={W - PR} y1={y(axisMax * f)} y2={y(axisMax * f)} stroke={ct.grid} strokeWidth="1" />
         ))}
-        <line x1={PL} x2={W - PR} y1={y(0)} y2={y(0)} stroke="#e2e8f0" strokeWidth="1" />
-        <YAxis PL={PL} max={axisMax} y={y} fs={axisFs} />
-        {hover != null && <rect x={PL + colW * hover.i} y={PT} width={colW} height={innerH} fill="#4f46e5" opacity="0.06" />}
+        <line x1={PL} x2={W - PR} y1={y(0)} y2={y(0)} stroke={ct.baseline} strokeWidth="1" />
+        <YAxis PL={PL} max={axisMax} y={y} fs={axisFs} fill={ct.axis} />
+        {hover != null && <rect x={PL + colW * hover.i} y={PT} width={colW} height={innerH} fill={ct.hover} opacity="0.06" />}
         {series.map((d, i) => {
           const x = cx(i) - bw / 2;
           const hTotal = (d.total / axisMax) * innerH;
@@ -265,31 +273,31 @@ function OrdersChart({ series, bucket }) {
           const g = showPct && i > 0 ? growthPct(d.total, series[i - 1].total) : null;
           return (
             <g key={i}>
-              <rect x={x} y={y(d.total)} width={bw} height={hTotal} rx="2" fill="#c7d2fe" />
-              <rect x={x} y={PT + innerH - hAppr} width={bw} height={hAppr} rx="2" fill="#4f46e5" />
+              <rect x={x} y={y(d.total)} width={bw} height={hTotal} rx="2" fill={ct.pendBar} />
+              <rect x={x} y={PT + innerH - hAppr} width={bw} height={hAppr} rx="2" fill={ct.apprBar} />
               {g && (
                 <text x={cx(i)} y={Math.max(y(d.total) - 5, PT + pctFs)} textAnchor="middle"
-                  style={{ fontSize: pctFs, fontWeight: 700, fill: g.col }}>{g.txt}</text>
+                  style={{ fontSize: pctFs, fontWeight: 700, fill: growColor(ct, g.dir) }}>{g.txt}</text>
               )}
               {i % showEvery === 0 && (
-                <text x={cx(i)} y={H - 8} textAnchor="middle" style={{ fontSize: axisFs, fill: "#94a3b8" }}>{fmtLabel(d.bucket)}</text>
+                <text x={cx(i)} y={H - 8} textAnchor="middle" style={{ fontSize: axisFs, fill: ct.axis }}>{fmtLabel(d.bucket)}</text>
               )}
             </g>
           );
         })}
-        <path d={line("new_orders")} fill="none" stroke="#10b981" strokeWidth="2" />
-        <path d={line("repeat_orders")} fill="none" stroke="#f59e0b" strokeWidth="2" />
+        <path d={line("new_orders")} fill="none" stroke={ct.newLine} strokeWidth="2" />
+        <path d={line("repeat_orders")} fill="none" stroke={ct.repeatLine} strokeWidth="2" />
         {series.map((d, i) => (<g key={"p" + i}>
-          <circle cx={cx(i)} cy={y(d.new_orders)} r="2.4" fill="#10b981" />
-          <circle cx={cx(i)} cy={y(d.repeat_orders)} r="2.4" fill="#f59e0b" />
+          <circle cx={cx(i)} cy={y(d.new_orders)} r="2.4" fill={ct.newLine} />
+          <circle cx={cx(i)} cy={y(d.repeat_orders)} r="2.4" fill={ct.repeatLine} />
         </g>))}
       </svg>
       {hd && (
         <div style={{
           position: "absolute", left: Math.min(Math.max(hover.x - 75, 0), W - (big ? 210 : 170)),
           top: Math.max(hover.y - (big ? 132 : 112), 0), width: big ? 200 : 162, pointerEvents: "none", zIndex: 5,
-          background: "#0f172a", color: "#fff", borderRadius: 10, padding: big ? "10px 12px" : "8px 10px", fontSize: big ? 13.5 : 11.5,
-          boxShadow: "0 8px 24px rgba(0,0,0,0.25)",
+          background: ct.tipBg, color: "#fff", borderRadius: 10, padding: big ? "10px 12px" : "8px 10px", fontSize: big ? 13.5 : 11.5,
+          boxShadow: "0 8px 24px rgba(0,0,0,0.45)", border: "1px solid rgba(148,163,184,0.18)",
         }}>
           <div style={{ fontWeight: 800, marginBottom: 5 }}>{hd.bucket}</div>
           {hover.i > 0 && (() => {
@@ -320,12 +328,18 @@ function OrdersChart({ series, bucket }) {
   );
 }
 
-const Lg = ({ c, text, s }) => (
-  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, color: "#475569" }}>
-    <span style={{ width: s ? 11 : 14, height: s ? 11 : 3, borderRadius: s ? 3 : 2, background: c }} /> {text}
-  </span>
-);
-const Empty = () => <div style={{ color: "#94a3b8", fontSize: 13, padding: 24, textAlign: "center" }}>No data in this period.</div>;
+const Lg = ({ c, text, s }) => {
+  const ct = chartTheme(useDashDark());
+  return (
+    <span style={{ display: "inline-flex", alignItems: "center", gap: 5, color: ct.legend }}>
+      <span style={{ width: s ? 11 : 14, height: s ? 11 : 3, borderRadius: s ? 3 : 2, background: c }} /> {text}
+    </span>
+  );
+};
+const Empty = () => {
+  const ct = chartTheme(useDashDark());
+  return <div style={{ color: ct.labMuted, fontSize: 13, padding: 24, textAlign: "center" }}>No data in this period.</div>;
+};
 const slash = (a, b) => `${num(a)} / ${num(b)}`;
 
 export default function SalesOverviewSection() {
@@ -359,18 +373,19 @@ export default function SalesOverviewSection() {
   }, [period]);
 
   const big = useBig();
+  const ct = chartTheme(useDashDark());
   const o = d?.orders || {}, nc = d?.new_customers || {}, rc = d?.repeat_customers || {}, ld = d?.leads || {}, ai = d?.ai || {};
 
   return (
     <div>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14, flexWrap: "wrap", gap: 8 }}>
-        <h3 style={{ fontSize: big ? 24 : 17, fontWeight: 800, color: "#0f172a", margin: 0 }}>Sales Overview</h3>
+        <h3 style={{ fontSize: big ? 24 : 17, fontWeight: 800, color: ct.heading, margin: 0 }}>Sales Overview</h3>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           {PERIODS.map((p) => (
             <button key={p.id} onClick={() => setPeriod(p.id)} style={{
               fontSize: big ? 14 : 12, fontWeight: 700, padding: big ? "8px 16px" : "6px 12px", borderRadius: 8, cursor: "pointer",
-              border: "1px solid " + (period === p.id ? "#6366f1" : "#e2e8f0"),
-              background: period === p.id ? "#6366f1" : "#fff", color: period === p.id ? "#fff" : "#475569",
+              border: "1px solid " + (period === p.id ? ct.periodActiveBorder : ct.periodBorder),
+              background: period === p.id ? ct.periodActiveBg : ct.cardBg, color: period === p.id ? ct.periodActiveText : ct.periodText,
             }}>{p.label}</button>
           ))}
         </div>
@@ -397,15 +412,15 @@ export default function SalesOverviewSection() {
 
       {/* ── Bar charts (hidden for the single-day "Today" view) ── */}
       {period === "today" ? null : loading ? (
-        <div style={{ ...card, textAlign: "center", color: "#94a3b8", fontSize: 13, padding: 28 }}>Loading…</div>
+        <div style={{ ...themedCard(ct), textAlign: "center", color: ct.labMuted, fontSize: 13, padding: 28 }}>Loading…</div>
       ) : (
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(min(100%,320px),1fr))", gap: 14 }}>
-          <div style={{ ...card, gridColumn: "1 / -1" }}>
-            <div style={{ ...lab, marginBottom: 12 }}>Sales by Channel — {d?.bucket === "day" ? "per day" : "per month"} (hover/tap for details)</div>
+          <div className="dash-card" style={{ ...themedCard(ct), gridColumn: "1 / -1" }}>
+            <div style={{ ...themedLab(ct), marginBottom: 12 }}>Sales by Channel — {d?.bucket === "day" ? "per day" : "per month"} (hover/tap for details)</div>
             <GroupedChannelChart series={d?.channel_series || []} bucket={d?.bucket} totals={d?.channels || []} />
           </div>
-          <div style={{ ...card, gridColumn: "1 / -1" }}>
-            <div style={{ ...lab, marginBottom: 8 }}>
+          <div className="dash-card" style={{ ...themedCard(ct), gridColumn: "1 / -1" }}>
+            <div style={{ ...themedLab(ct), marginBottom: 8 }}>
               Total Orders {d?.bucket === "day" ? "per day" : "per month"} — approved vs pending, with new/repeat trend
             </div>
             <OrdersChart series={d?.timeseries || []} bucket={d?.bucket} />

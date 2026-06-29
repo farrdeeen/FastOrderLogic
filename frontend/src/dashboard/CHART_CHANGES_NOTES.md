@@ -5,6 +5,28 @@ changed (Wix/mTm/AI/Offline bars, Approved/Pending bars, New/Repeat trend lines
 all keep their original hex values). New text/lines reuse the existing axis-grey
 `#94a3b8` and border-grey `#e2e8f0` already used elsewhere in the file.
 
+## Dark mode (2026-06-30) — separate feature, see `theme.js` + `ThemeFx.jsx`
+
+A dashboard-wide light/dark/system theme was added. Mechanics:
+- `theme.js` — controller (`useThemeController`, persisted to `localStorage`,
+  matches the OS via `prefers-color-scheme`), `DashThemeContext`/`useDashDark`,
+  `injectDashChrome()` (CSS variables for light+dark + the sci-fi animations),
+  and `chartTheme(dark)` (the chart palette — SVG fills are attributes so the
+  colours come from JS, not CSS vars).
+- `ThemeFx.jsx` — the `ThemeToggle` button (next to Refresh) + animated `DashFx`
+  backdrop (aurora glow, drifting grid, twinkling stars, scanline; disabled under
+  `prefers-reduced-motion`).
+- `DashboardPage.jsx` / `TodaysOrders.jsx` — hard-coded hexes were mapped to
+  `var(--dt-*)` tokens (light values == the originals, so light mode is
+  unchanged); wrapped in `<div className="fol-dash" data-theme=…>`.
+- `SalesOverviewSection.jsx` — charts read `chartTheme(dark)`; in dark the bars
+  brighten and the near-black "AI Assistant" channel becomes `#a5b4fc` so it is
+  readable. Tooltips stay dark in both themes.
+- **Revert dark mode:** remove the theme imports + wrapper/toggle in
+  `DashboardPage.jsx`, the `useDashDark`/`chartTheme` usage in the other two
+  files, and delete `theme.js` + `ThemeFx.jsx`. Light mode keeps working because
+  the `--dt-*` tokens fall back to the original hex values.
+
 ## What changed & how to revert
 
 ### 1. Numeric "Orders" Y-axis on both charts

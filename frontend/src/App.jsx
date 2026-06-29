@@ -13,6 +13,7 @@ import DeviceTransactionForm from "./components/DeviceTransactionForm";
 import DashboardPage from "./dashboard/DashboardPage";
 import SerialSearchPage from "./components/SerialSearchPage";
 import KnowledgeBasePage from "./knowledge/KnowledgeBasePage";
+import { useThemeController } from "./dashboard/theme";
 import {
   accessFromServer,
   canAccessPage,
@@ -161,12 +162,17 @@ function AppToast({ toast, onClose }) {
 }
 
 export default function App() {
-  const { isLoaded, isSignedIn } = useAuth();
-  const { user } = useUser();
-
+  // Payment redirect is a standalone page — render it before the main app so the
+  // app's hooks never run on that path (keeps hook order stable in AppInner).
   if (window.location.pathname.startsWith("/pay")) {
     return <PaymentRedirectPage />;
   }
+  return <AppInner />;
+}
+
+function AppInner() {
+  const { isLoaded, isSignedIn } = useAuth();
+  const { user } = useUser();
 
   // ── Orders state ──────────────────────────────────────────────────────────
   const [orders, setOrders] = useState([]);
@@ -184,6 +190,20 @@ export default function App() {
   });
 
   const [activePage, setActivePage] = useState("dashboard");
+  const { dark } = useThemeController();
+  // Dark theme is owned by the dashboard; the app shell only goes dark there so
+  // the (still-light) Orders/Chat/Knowledge pages keep their original surround.
+  const shellDark = dark && activePage === "dashboard";
+  const shellBg = shellDark ? "#070b16" : "#f7f6f3";
+
+  // Paint the <body> too, so the light `bg-gray-100` never peeks at the edges
+  // (this was the thin light "border" around the dark dashboard).
+  useEffect(() => {
+    document.body.style.background = shellDark ? "#05070f" : "";
+    return () => {
+      document.body.style.background = "";
+    };
+  }, [shellDark]);
   const [invoiceLoading, setInvoiceLoading] = useState({});
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [serverAccess, setServerAccess] = useState(null);
@@ -686,6 +706,7 @@ export default function App() {
             minHeight: "100dvh",
             width: "100%",
             maxWidth: "100vw",
+            background: shellBg,
             overflow: activePage === "chat" ? "hidden" : "hidden auto",
           }}
         >
@@ -701,7 +722,8 @@ export default function App() {
             sx={{
               flexGrow: 1,
               p: activePage === "chat" ? 0 : { xs: 1, sm: 3, md: 4 },
-              background: "#f7f6f3",
+              background: shellBg,
+              transition: "background 0.4s ease",
               boxSizing: "border-box",
               display: "flex",
               flexDirection: "column",
@@ -729,7 +751,7 @@ export default function App() {
                   position: "sticky",
                   top: 0,
                   zIndex: 20,
-                  background: "#f7f6f3",
+                  background: shellBg,
                   py: 1,
                 },
                 ...(activePage === "chat" && {
@@ -744,7 +766,7 @@ export default function App() {
                   sx={{
                     display: "none",
                     mr: 0.75,
-                    color: "#264653",
+                    color: shellDark ? "#c6d0e4" : "#264653",
                     "@media (max-width: 768px)": { display: "inline-flex" },
                   }}
                 >
@@ -755,6 +777,7 @@ export default function App() {
                   sx={{
                     fontWeight: 600,
                     fontFamily: "IBM Plex Sans, sans-serif",
+                    color: shellDark ? "#e9eef8" : "#1f2937",
                     minWidth: 0,
                     overflow: "hidden",
                     textOverflow: "ellipsis",

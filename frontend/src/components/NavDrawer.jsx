@@ -25,6 +25,39 @@ import {
   Psychology as PsychologyIcon,
   Logout as LogoutIcon,
 } from "@mui/icons-material";
+import { useThemeController } from "../dashboard/theme";
+
+// Sidebar palette — follows the same shared light/dark theme as the dashboard.
+const navPalette = (dark) =>
+  dark
+    ? {
+        bg: "linear-gradient(180deg, #0d1426 0%, #080d18 100%)",
+        paper: "#0a1120",
+        border: "rgba(148,163,184,0.16)",
+        divider: "rgba(148,163,184,0.16)",
+        logo: "#a5b4fc",
+        iconCollapsed: "#c6d0e4",
+        icon: "#c6d0e4",
+        text: "#e9eef8",
+        hover: "rgba(129,140,248,0.14)",
+        toggleBg: "rgba(148,163,184,0.06)",
+        toggleHover: "rgba(129,140,248,0.18)",
+        signout: "#ff8fa0",
+      }
+    : {
+        bg: "#f9fafb",
+        paper: "#f9fafb",
+        border: "#e5e7eb",
+        divider: "#e5e7eb",
+        logo: "#1e3a8a",
+        iconCollapsed: "#264653",
+        icon: "#000000ff",
+        text: "#1f2937",
+        hover: "rgba(0,0,0,0.04)",
+        toggleBg: "#f3f4f6",
+        toggleHover: "#e0e7ff",
+        signout: "#991b1b",
+      };
 
 const drawerWidth = 220;
 const collapsedWidth = 70;
@@ -38,6 +71,8 @@ export default function NavDrawer({
 }) {
   const [open, setOpen] = useState(false);
   const { signOut } = useClerk();
+  const { dark } = useThemeController();
+  const c = navPalette(dark);
 
   const handleCollapseToggle = () => setOpen(!open);
 
@@ -64,8 +99,9 @@ export default function NavDrawer({
         display: "flex",
         flexDirection: "column",
         justifyContent: "space-between",
-        backgroundColor: "#f9fafb",
-        borderRight: "1px solid #e5e7eb",
+        background: c.bg,
+        borderRight: `1px solid ${c.border}`,
+        transition: "background 0.4s ease",
       }}
     >
       {/* Top Logo / Header */}
@@ -84,18 +120,18 @@ export default function NavDrawer({
         {expanded ? (
           <Typography
             variant="h6"
-            sx={{ fontWeight: 600, color: "#1e3a8a", textAlign: "center" }}
+            sx={{ fontWeight: 600, color: c.logo, textAlign: "center" }}
           >
             🧾 mTm DaSh CRM
           </Typography>
         ) : (
           <Tooltip title="Expand Menu" placement="right">
-            <MenuIcon sx={{ color: "#264653" }} />
+            <MenuIcon sx={{ color: c.iconCollapsed }} />
           </Tooltip>
         )}
       </Toolbar>
 
-      <Divider />
+      <Divider sx={{ borderColor: c.divider }} />
 
       {/* Menu Items */}
       <List sx={{ flexGrow: 1 }}>
@@ -116,6 +152,7 @@ export default function NavDrawer({
                   minHeight: 48,
                   justifyContent: expanded ? "initial" : "center",
                   px: 2.5,
+                  "&:hover": { backgroundColor: c.hover },
                 }}
               >
                 <ListItemIcon
@@ -123,7 +160,7 @@ export default function NavDrawer({
                     minWidth: 0,
                     mr: expanded ? 2 : "auto",
                     justifyContent: "center",
-                    color: "#000000ff",
+                    color: c.icon,
                   }}
                 >
                   {item.icon}
@@ -134,7 +171,7 @@ export default function NavDrawer({
                     primary={item.text}
                     primaryTypographyProps={{
                       fontWeight: 500,
-                      color: "#1f2937",
+                      color: c.text,
                     }}
                   />
                 )}
@@ -144,7 +181,7 @@ export default function NavDrawer({
         ))}
       </List>
 
-      <Divider />
+      <Divider sx={{ borderColor: c.divider }} />
 
       <List>
         <Tooltip
@@ -159,6 +196,7 @@ export default function NavDrawer({
                 minHeight: 48,
                 justifyContent: expanded ? "initial" : "center",
                 px: 2.5,
+                "&:hover": { backgroundColor: c.hover },
               }}
             >
               <ListItemIcon
@@ -166,7 +204,7 @@ export default function NavDrawer({
                   minWidth: 0,
                   mr: expanded ? 2 : "auto",
                   justifyContent: "center",
-                  color: "#991b1b",
+                  color: c.signout,
                 }}
               >
                 <LogoutIcon />
@@ -176,7 +214,7 @@ export default function NavDrawer({
                   primary="Sign out"
                   primaryTypographyProps={{
                     fontWeight: 600,
-                    color: "#991b1b",
+                    color: c.signout,
                   }}
                 />
               )}
@@ -185,7 +223,7 @@ export default function NavDrawer({
         </Tooltip>
       </List>
 
-      <Divider />
+      <Divider sx={{ borderColor: c.divider }} />
 
       {/* Bottom Toggle */}
       {!isMobile && (
@@ -196,13 +234,13 @@ export default function NavDrawer({
             alignItems: "center",
             py: 1.5,
             cursor: "pointer",
-            borderTop: "1px solid #e5e7eb",
-            backgroundColor: "#f3f4f6",
-            "&:hover": { backgroundColor: "#e0e7ff" },
+            borderTop: `1px solid ${c.border}`,
+            backgroundColor: c.toggleBg,
+            "&:hover": { backgroundColor: c.toggleHover },
           }}
           onClick={handleCollapseToggle}
         >
-          <IconButton>
+          <IconButton sx={{ color: c.icon }}>
             {open ? <ChevronLeftIcon /> : <ChevronRightIcon />}
           </IconButton>
         </Box>
@@ -228,8 +266,10 @@ export default function NavDrawer({
           [mobileBreakpoint]: { display: "none" },
           "& .MuiDrawer-paper": {
             width: open ? drawerWidth : collapsedWidth,
-            transition: "width 0.3s ease",
+            transition: "width 0.3s ease, background-color 0.4s ease",
             overflowX: "hidden",
+            backgroundColor: c.paper,
+            borderRight: "none",
           },
         }}
       >
@@ -250,6 +290,8 @@ export default function NavDrawer({
             width: "min(86vw, 300px)",
             maxWidth: "100vw",
             height: "100dvh",
+            backgroundColor: c.paper,
+            borderRight: "none",
           },
         }}
       >
