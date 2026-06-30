@@ -199,11 +199,15 @@ def get_catalogue_summary_for_prompt() -> str:
     if not _catalogue:
         return "Product catalogue not loaded yet."
 
-    lines = ["PRODUCT CATALOGUE (use this to answer product questions):"]
+    lines = [
+        "PRODUCT CATALOGUE (use this to answer product questions). When sharing a product link, use the "
+        "EXACT link shown for that product below — NEVER the generic mtm-store.com/shop:",
+    ]
     for p in _catalogue[:60]:   # cap at 60 to keep prompt lean
         name  = p.get("name") or "?"
         sku   = p.get("sku") or "?"
         stock = "In Stock" if p.get("in_stock") else "Out of Stock"
+        link  = p.get("link") or ""
 
         # Always show the effective customer-facing price
         on_sale    = p.get("on_sale", False)
@@ -211,7 +215,10 @@ def get_catalogue_summary_for_prompt() -> str:
         reg_price  = p.get("price_display") or "?"
         price_str  = sale_price if (on_sale and sale_price) else reg_price
 
-        lines.append(f"- {name} | SKU: {sku} | {price_str} | {stock}")
+        line = f"- {name} | SKU: {sku} | {price_str} | {stock}"
+        if link:
+            line += f" | {link}"
+        lines.append(line)
 
     if len(_catalogue) > 60:
         lines.append(f"... and {len(_catalogue) - 60} more products.")

@@ -1430,12 +1430,21 @@ async def handle_inbound_message(
         logger.info("handle_inbound: %s intent — trying product card+photo for %r", intent, text_body[:60])
         share = None
         if share is None:
-            product_result = await generate_product_reply(text_body, explicit_query=llm_product_query)
+            # LLM-primary: if the understanding extracted NO specific product name,
+            # the customer asked a general/recommendation question ("koi or model
+            # he?", "SBI ke liye kya hai?") — defer to the AI (which recommends from
+            # the catalogue + product FAQ) instead of fuzzy-matching raw text to a
+            # wrong single product. Only keyword-fall-back when the LLM was down.
+            if understanding and not llm_product_query:
+                product_result = None
+            else:
+                product_result = await generate_product_reply(text_body, explicit_query=llm_product_query)
             if product_result and product_result.get("sku"):
                 # Specific model named → CONFIRM the model before sharing photo+card.
                 from services.ai_service import generate_model_confirm
                 _set_current_product(db, session_id, product_result["sku"], product_result.get("product", ""))
-                confirm = await generate_model_confirm(history_for_context, product_result.get("product", ""))
+                confirm = await generate_model_confirm(
+                    history_for_context, product_result.get("product", ""), language=language)
                 await _send_text_and_save_ai(
                     db,
                     session_id,

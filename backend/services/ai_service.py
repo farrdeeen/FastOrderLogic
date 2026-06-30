@@ -1280,21 +1280,16 @@ async def product_card_by_sku(sku: str) -> Optional[dict]:
     }
 
 
-async def generate_model_confirm(history: list[dict], product_name: str) -> str:
-    """Short message confirming the model BEFORE sharing the photo+card, in the customer's style."""
-    system = (
-        "You are Aria, WhatsApp sales agent for mTm DaSh Store. Write EXACTLY ONE very short message asking the "
-        f"customer to confirm they mean *{product_name}* before you share its photo and details. "
-        "Reply in the SAME language AND script as the customer's recent messages (Hinglish/romanized if they used "
-        "it; do NOT switch to formal English or Devanagari unless they did). Output only the message."
-    )
-    try:
-        msg = await _call_openrouter(system, history[-6:], "(write the confirm question now)")
-        if msg:
-            return msg.strip()
-    except Exception as exc:
-        logger.warning("generate_model_confirm failed (%s) — fallback", exc)
-    return f"Aap *{product_name}* ki baat kar rahe hain? Confirm karein to main photo aur details bhej dun 🙂"
+async def generate_model_confirm(history: list[dict], product_name: str, language: str = "en") -> str:
+    """DETERMINISTIC confirm — always names the EXACT product whose SKU we will share
+    on 'yes'. Previously this used an LLM, which could drift to a different product
+    from the chat history (e.g. confirm text said 'Ingenico Move 2500' while the
+    stored SKU was 'Epson Passbook Printer'), causing a bait-and-switch on confirm.
+    A template guarantees the confirm names the same product the customer receives."""
+    name = (product_name or "this product").strip()
+    if (language or "en").lower() == "en":
+        return f"Do you mean *{name}*? Please confirm and I'll share its photo and details. 🙂"
+    return f"Aap *{name}* ki baat kar rahe hain? Confirm karein, phir main iska photo aur details bhej dun 🙂"
 
 
 async def generate_order_cta(history: list[dict], language: str = "en", product_name: str = "") -> str:

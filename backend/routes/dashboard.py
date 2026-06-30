@@ -134,6 +134,14 @@ _APPROVED = (
     "AND o.invoice_number<>'' AND UPPER(o.invoice_number)<>'NA' AND INSTR(LOWER(o.invoice_number),'replace')=0"
 )
 _REJECTED = "LEFT(UPPER(COALESCE(o.order_status,'')),3)='REJ'"
+# Fulfilled = mTm-series invoice, paid, and not rejected (UTR may be null/empty).
+# Drives the "approved" (dark) portion + conversion % of the Total Orders chart so
+# it matches the Sales-by-Channel graph. (The KPI keeps the looser _APPROVED.)
+_FULFILLED = (
+    "INSTR(LOWER(o.invoice_number),'mtm')>0 "
+    "AND LOWER(o.payment_status) IN ('paid','success','accepted') "
+    "AND LEFT(UPPER(COALESCE(o.order_status,'')),3)<>'REJ'"
+)
 _PERIODS = {"today": (1, "day"), "15d": (15, "day"), "3m": (90, "month"), "6m": (180, "month"), "12m": (365, "month")}
 
 _fx_cache = {"rate": None, "ts": 0.0}
@@ -172,6 +180,7 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
         om_cte = (
             f"WITH om AS (SELECT o.order_id, o.created_at, o.total_amount, o.channel, "
             f"CASE WHEN {_APPROVED} THEN 1 ELSE 0 END approved, "
+            f"CASE WHEN {_FULFILLED} THEN 1 ELSE 0 END fulfilled, "
             f"CASE WHEN {_REJECTED} THEN 1 ELSE 0 END rejected, {_OKEY} mob "
             f"FROM orders o LEFT JOIN customer c ON c.customer_id=o.customer_id "
             f"LEFT JOIN offline_customer oc ON oc.customer_id=o.offline_customer_id), "
@@ -189,7 +198,7 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
 
         bucket_expr = "DATE(p.created_at)" if bucket == "day" else "DATE_FORMAT(p.created_at,'%Y-%m')"
         ts = db.execute(text(om_cte + f"""
-            SELECT {bucket_expr} bucket, COUNT(*) total, SUM(approved) approved,
+            SELECT {bucket_expr} bucket, COUNT(*) total, SUM(fulfilled) approved,
               SUM(CASE WHEN life=1 THEN 1 ELSE 0 END) new_orders,
               SUM(CASE WHEN life>=2 THEN 1 ELSE 0 END) repeat_orders
             FROM p GROUP BY bucket ORDER BY bucket""")).mappings().all()
@@ -203,12 +212,11 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
         # exchange invoices — which use a different number series — don't inflate it.
         rev = "SUM(CASE WHEN LOWER(payment_status) IN ('paid','success','accepted') AND LOWER(invoice_number) LIKE '%mtm%' THEN total_amount ELSE 0 END)"
         # The Sales-by-Channel graph counts only FULFILLED orders: mTm-series
-        # invoice, paid with a UTR, and not rejected. (The Total Orders KPI below
-        # keeps using the unfiltered breakdown — see chan_kpi.)
+        # invoice, paid, and not rejected (UTR may be null/empty). (The Total Orders
+        # KPI below keeps using the unfiltered breakdown — see chan_kpi.)
         fulfilled = (
             "LOWER(invoice_number) LIKE '%mtm%' "
             "AND LOWER(payment_status) IN ('paid','success','accepted') "
-            "AND utr_number IS NOT NULL AND TRIM(utr_number) <> '' "
             "AND UPPER(COALESCE(order_status,'')) <> 'REJECTED'"
         )
         chan = db.execute(text(
