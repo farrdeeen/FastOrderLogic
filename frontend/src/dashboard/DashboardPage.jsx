@@ -987,14 +987,6 @@ export default function DashboardPage({ onOpenNav }) {
   const controls = (
     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
       <ThemeToggle mode={mode} setMode={setMode} />
-      <button
-        onClick={load}
-        style={{ ...styles.refreshBtn, marginLeft: 0 }}
-        disabled={loading}
-        title="Refresh dashboard data"
-      >
-        {loading ? "Refreshing…" : "↻ Refresh"}
-      </button>
       <span style={{ display: "inline-flex", alignItems: "center", marginLeft: 2 }}>
         <UserButton afterSignOutUrl="/" />
       </span>

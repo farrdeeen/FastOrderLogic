@@ -199,9 +199,26 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
             "WHEN LOWER(channel)='offline' THEN 'Offline' WHEN LOWER(channel)='wix' THEN 'Wix' "
             "WHEN LOWER(channel) IN ('mtm-store','online','website') THEN 'mTm Store' ELSE 'Other' END"
         )
-        rev = "SUM(CASE WHEN LOWER(payment_status) IN ('paid','success','accepted') THEN total_amount ELSE 0 END)"
+        # Revenue counts only mTm-series invoices (LIKE '%mtm%') so replacement /
+        # exchange invoices — which use a different number series — don't inflate it.
+        rev = "SUM(CASE WHEN LOWER(payment_status) IN ('paid','success','accepted') AND LOWER(invoice_number) LIKE '%mtm%' THEN total_amount ELSE 0 END)"
+        # The Sales-by-Channel graph counts only FULFILLED orders: mTm-series
+        # invoice, paid with a UTR, and not rejected. (The Total Orders KPI below
+        # keeps using the unfiltered breakdown — see chan_kpi.)
+        fulfilled = (
+            "LOWER(invoice_number) LIKE '%mtm%' "
+            "AND LOWER(payment_status) IN ('paid','success','accepted') "
+            "AND utr_number IS NOT NULL AND TRIM(utr_number) <> '' "
+            "AND UPPER(COALESCE(order_status,'')) <> 'REJECTED'"
+        )
         chan = db.execute(text(
             f"SELECT {ch_case} ch, COUNT(*) orders, {rev} revenue "
+            f"FROM orders WHERE created_at >= {since} AND {fulfilled} GROUP BY ch ORDER BY orders DESC"
+        )).mappings().all()
+
+        # Unfiltered channel counts — feeds the Total Orders KPI distribution only.
+        chan_kpi = db.execute(text(
+            f"SELECT {ch_case} ch, COUNT(*) orders "
             f"FROM orders WHERE created_at >= {since} GROUP BY ch ORDER BY orders DESC"
         )).mappings().all()
 
@@ -209,7 +226,7 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
         ch_bucket = "DATE(created_at)" if bucket == "day" else "DATE_FORMAT(created_at,'%Y-%m')"
         crows = db.execute(text(
             f"SELECT {ch_bucket} b, {ch_case} ch, COUNT(*) o, {rev} r "
-            f"FROM orders WHERE created_at >= {since} GROUP BY b, ch ORDER BY b"
+            f"FROM orders WHERE created_at >= {since} AND {fulfilled} GROUP BY b, ch ORDER BY b"
         )).mappings().all()
         CH_ORDER = ["Wix", "mTm Store", "AI Assistant", "Offline"]
         smap: dict = {}
@@ -262,6 +279,7 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
             "leads": {"total": g(leads, "total"), "no_response": g(leads, "no_response"),
                       "new": g(leads, "new_sess"), "repeat": g(leads, "repeat_sess"), "escalated": g(leads, "escalated")},
             "channels": [{"channel": r["ch"], "orders": int(r["orders"] or 0), "revenue": float(r["revenue"] or 0)} for r in chan],
+            "channels_kpi": [{"channel": r["ch"], "orders": int(r["orders"] or 0)} for r in chan_kpi],
             "channel_series": channel_series,
             "timeseries": [{"bucket": str(r["bucket"]), "total": int(r["total"] or 0), "approved": int(r["approved"] or 0),
                             "new_orders": int(r["new_orders"] or 0), "repeat_orders": int(r["repeat_orders"] or 0)} for r in ts],

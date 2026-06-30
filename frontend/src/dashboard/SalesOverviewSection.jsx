@@ -456,7 +456,7 @@ export default function SalesOverviewSection() {
             { k: "Approved", v: `${num(o.approved)} · ${pctOf(o.approved, o.total)}%`, c: "#10b981" },
             { k: "Rejected", v: `${num(o.rejected)} · ${pctOf(o.rejected, o.total)}%`, c: "#ef4444" },
           ]}>
-          <ChannelDistribution channels={d?.channels || []} big={big} />
+          <ChannelDistribution channels={d?.channels_kpi || d?.channels || []} big={big} />
         </KpiCard>
         <KpiCard big={big} title="New Customers" value={slash(nc.placed, nc.approved)} accent="#6366f1"
           rows={[{ k: "placed / approved", v: "1 order ever", c: "#94a3b8" }]} />

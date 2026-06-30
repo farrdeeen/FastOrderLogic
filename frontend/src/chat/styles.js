@@ -27,6 +27,7 @@ export const WA = {
   unread: "var(--wa-unread)",
   system: "var(--wa-system)",
   greenTint: "var(--wa-greenTint)", // subtle green wash (replaces `${greenDark}12`)
+  bgField: "var(--wa-bgField)", // composer input field (white in light, dark in dark)
 };
 
 const WA_THEME_CSS = `
@@ -35,14 +36,14 @@ const WA_THEME_CSS = `
   --wa-teal:#00BCD4; --wa-bgChat:#EBE5DC; --wa-bgSidebar:#FFFFFF; --wa-bgHeader:#F0F2F5; --wa-bgInput:#F0F2F5;
   --wa-bubbleOut:#D9FDD3; --wa-bubbleIn:#FFFFFF; --wa-textPrimary:#111B21; --wa-textSub:#667781;
   --wa-textTick:#53BDEB; --wa-border:#E9EDEF; --wa-borderMid:#D1D7DB; --wa-unread:#25D366; --wa-system:#FFF3CD;
-  --wa-greenTint: rgba(7,94,84,0.07);
+  --wa-greenTint: rgba(7,94,84,0.07); --wa-bgField:#ffffff;
 }
 :root[data-fol-theme="dark"] {
   --wa-greenDark:#00a884; --wa-greenMid:#06cf9c; --wa-greenAccent:#25D366; --wa-greenLight:#16332c;
   --wa-teal:#22d3ee; --wa-bgChat:#0b141a; --wa-bgSidebar:#111b21; --wa-bgHeader:#202c33; --wa-bgInput:#2a3942;
   --wa-bubbleOut:#005c4b; --wa-bubbleIn:#202c33; --wa-textPrimary:#e9edef; --wa-textSub:#8696a0;
   --wa-textTick:#53bdeb; --wa-border:#222d34; --wa-borderMid:#2a3942; --wa-unread:#25D366; --wa-system: rgba(255,213,79,0.10);
-  --wa-greenTint: rgba(0,168,132,0.12);
+  --wa-greenTint: rgba(0,168,132,0.12); --wa-bgField:#2a3942;
 }
 /* Dark mode: make every chat field's typed text + placeholder legible (some
    inline inputs don't set a colour, so they'd otherwise render dark-on-dark). */
@@ -712,7 +713,7 @@ export const chatStyles = {
     "@media (max-width: 768px)": {
       width: "40px",
       height: "40px",
-      background: "#fff",
+      background: WA.bgField,
       border: `1px solid ${WA.border}`,
       boxShadow: "0 1px 2px rgba(17,27,33,0.04)",
     },
@@ -720,7 +721,7 @@ export const chatStyles = {
 
   textareaWrap: {
     flex: 1,
-    background: "#fff",
+    background: WA.bgField,
     borderRadius: "24px",
     border: `1px solid ${WA.border}`,
     display: "flex",
