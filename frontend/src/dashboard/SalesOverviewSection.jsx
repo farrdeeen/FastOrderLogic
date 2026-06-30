@@ -37,16 +37,16 @@ const niceMax = (m) => {
   const step = (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * pow;
   return step * 4;
 };
-// Period-over-period growth label. Returns a direction; the actual up/down/flat
-// colour is resolved from the active (light/dark) chart theme at render time.
-const growthPct = (cur, prev) => {
-  if (prev == null) return null;                       // first bucket has no baseline
-  if (prev === 0) return cur > 0 ? { txt: "New", dir: "up" } : null;
-  const p = Math.round(((cur - prev) / prev) * 100);
-  if (p === 0) return { txt: "0%", dir: "flat" };
-  return p > 0 ? { txt: `▲${p}%`, dir: "up" } : { txt: `▼${Math.abs(p)}%`, dir: "down" };
+// Conversion rate for a bucket = approved ÷ received (total orders). Shown on top
+// of each bar so the chart reads "tall bar = orders received, % = converted".
+const conversionPct = (approved, total) => {
+  const t = Number(total) || 0;
+  if (t <= 0) return null;
+  return Math.round((Number(approved || 0) / t) * 100);
 };
-const growColor = (ct, dir) => (dir === "down" ? ct.growDown : dir === "flat" ? ct.growFlat : ct.growUp);
+// Colour-coded by health so the rate is readable at a glance.
+const convColor = (ct, pct) =>
+  pct >= 60 ? ct.convHigh : pct >= 30 ? ct.convMid : ct.convLow;
 // Reusable left Y-axis: 0/¼/½/¾/max numeric ticks. Colour reuses the existing
 // #94a3b8 axis grey (no new colours introduced). The rotated "Orders" title was
 // removed — it ate horizontal space on both mobile and desktop.
@@ -92,6 +92,19 @@ function useBig() {
     return () => q.removeEventListener("change", f);
   }, []);
   return b;
+}
+
+// Phone-sized viewport — desktop always paints the on-bar % (no tooltip needed),
+// phones fall back to the tap tooltip when columns are too tight.
+function useIsMobile() {
+  const [m, setM] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width:768px)").matches);
+  useEffect(() => {
+    const q = window.matchMedia("(max-width:768px)");
+    const f = (e) => setM(e.matches);
+    q.addEventListener("change", f);
+    return () => q.removeEventListener("change", f);
+  }, []);
+  return m;
 }
 
 function KpiCard({ title, value, accent = "#6366f1", rows = [], children, big = false }) {
@@ -208,6 +221,7 @@ function GroupedChannelChart({ series, bucket, totals }) {
 /* Total orders — stacked bars (approved dark + rest light) + new/repeat trend lines */
 function OrdersChart({ series, bucket }) {
   const big = useBig();
+  const isMobile = useIsMobile();
   const ct = chartTheme(useDashDark());
   const [hover, setHover] = useState(null);
   const hideTimer = useRef(null);
@@ -229,9 +243,10 @@ function OrdersChart({ series, bucket }) {
   const fmtLabel = (b) => fmtBucketLabel(b, bucket);
   const line = (key) => series.map((d, i) => `${i ? "L" : "M"}${cx(i).toFixed(1)},${y(d[key]).toFixed(1)}`).join(" ");
   const showEvery = Math.ceil(n / (big ? 12 : 6));
-  // Only print growth % when columns are wide enough to avoid label collisions
-  // (dense mobile day-views skip them; the value still shows in the tooltip).
-  const showPct = colW >= (big ? 44 : 30);
+  // Desktop ALWAYS shows the on-bar conversion % (per request — no tooltip needed
+  // there). Phones only paint it when columns are wide enough, else the tap
+  // tooltip carries it.
+  const showPct = !isMobile || colW >= 30;
   const pctFs = big ? 12 : 8.5;
 
   const onMove = (e) => {
@@ -270,14 +285,14 @@ function OrdersChart({ series, bucket }) {
           const x = cx(i) - bw / 2;
           const hTotal = (d.total / axisMax) * innerH;
           const hAppr = (d.approved / axisMax) * innerH;
-          const g = showPct && i > 0 ? growthPct(d.total, series[i - 1].total) : null;
+          const conv = showPct ? conversionPct(d.approved, d.total) : null;
           return (
             <g key={i}>
               <rect x={x} y={y(d.total)} width={bw} height={hTotal} rx="2" fill={ct.pendBar} />
               <rect x={x} y={PT + innerH - hAppr} width={bw} height={hAppr} rx="2" fill={ct.apprBar} />
-              {g && (
+              {conv != null && (
                 <text x={cx(i)} y={Math.max(y(d.total) - 5, PT + pctFs)} textAnchor="middle"
-                  style={{ fontSize: pctFs, fontWeight: 700, fill: growColor(ct, g.dir) }}>{g.txt}</text>
+                  style={{ fontSize: pctFs, fontWeight: 700, fill: convColor(ct, conv) }}>{conv}%</text>
               )}
               {i % showEvery === 0 && (
                 <text x={cx(i)} y={H - 8} textAnchor="middle" style={{ fontSize: axisFs, fill: ct.axis }}>{fmtLabel(d.bucket)}</text>
@@ -300,19 +315,19 @@ function OrdersChart({ series, bucket }) {
           boxShadow: "0 8px 24px rgba(0,0,0,0.45)", border: "1px solid rgba(148,163,184,0.18)",
         }}>
           <div style={{ fontWeight: 800, marginBottom: 5 }}>{hd.bucket}</div>
-          {hover.i > 0 && (() => {
-            const g = growthPct(hd.total, series[hover.i - 1].total);
-            if (!g) return null;
-            const tc = g.txt.startsWith("▲") || g.txt === "New" ? "#6ee7b7" : g.txt.startsWith("▼") ? "#fca5a5" : "#cbd5e1";
+          {(() => {
+            const conv = conversionPct(hd.approved, hd.total);
+            if (conv == null) return null;
+            const cc = conv >= 60 ? "#6ee7b7" : conv >= 30 ? "#fcd34d" : "#fca5a5";
             return (
-              <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginBottom: 5 }}>
-                <span style={{ color: "#cbd5e1" }}>vs prev {bucket === "day" ? "day" : "month"}</span>
-                <span style={{ fontWeight: 800, color: tc }}>{g.txt}</span>
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginBottom: 5, paddingBottom: 5, borderBottom: "1px solid rgba(148,163,184,0.22)" }}>
+                <span style={{ color: "#cbd5e1" }}>Conversion rate</span>
+                <span style={{ fontWeight: 800, color: cc }}>{conv}%</span>
               </div>
             );
           })()}
           {[
-            { k: "Total orders", v: hd.total, c: "#fff" },
+            { k: "Total received", v: hd.total, c: "#fff" },
             { k: "Approved", v: hd.approved, c: "#a5b4fc" },
             { k: "Pending / rejected", v: hd.total - hd.approved, c: "#c7d2fe" },
             { k: "New customers", v: hd.new_orders, c: "#6ee7b7" },
@@ -341,6 +356,44 @@ const Empty = () => {
   return <div style={{ color: ct.labMuted, fontSize: 13, padding: 24, textAlign: "center" }}>No data in this period.</div>;
 };
 const slash = (a, b) => `${num(a)} / ${num(b)}`;
+const pctOf = (a, b) => {
+  const t = Number(b) || 0;
+  return t > 0 ? Math.round((Number(a || 0) / t) * 100) : 0;
+};
+
+/* Channel-wise share, colour-coded — a thin stacked bar + a compact % legend.
+   Lives inside the Total Orders KPI card. Mobile + desktop safe (it wraps). */
+function ChannelDistribution({ channels = [], big = false }) {
+  const ct = chartTheme(useDashDark());
+  const colorOf = (name) => ct.CH.find((c) => c.k === name)?.c || ct.chOther;
+  const rows = (channels || [])
+    .map((c) => ({ name: c.channel, orders: Number(c.orders) || 0 }))
+    .filter((c) => c.orders > 0)
+    .sort((a, b) => b.orders - a.orders);
+  const sum = rows.reduce((s, r) => s + r.orders, 0);
+  if (sum <= 0) return null;
+  return (
+    <div style={{ marginTop: 6 }}>
+      <div style={{ fontSize: big ? 12 : 10.5, fontWeight: 700, letterSpacing: 0.3, textTransform: "uppercase", color: ct.labMuted, marginBottom: 6 }}>
+        By channel
+      </div>
+      <div style={{ display: "flex", height: big ? 10 : 8, borderRadius: 99, overflow: "hidden", background: ct.track }}>
+        {rows.map((r) => (
+          <div key={r.name} title={`${r.name}: ${Math.round((r.orders / sum) * 100)}%`}
+            style={{ width: `${(r.orders / sum) * 100}%`, background: colorOf(r.name) }} />
+        ))}
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 12px", marginTop: 7, fontSize: big ? 12 : 11 }}>
+        {rows.map((r) => (
+          <span key={r.name} style={{ display: "inline-flex", alignItems: "center", gap: 5, color: ct.kpiRow }}>
+            <span style={{ width: 8, height: 8, borderRadius: 2, background: colorOf(r.name) }} />
+            {r.name} <b style={{ color: ct.kpiValue, fontWeight: 700 }}>{Math.round((r.orders / sum) * 100)}%</b>
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 export default function SalesOverviewSection() {
   const [d, setD] = useState(null);
@@ -399,7 +452,12 @@ export default function SalesOverviewSection() {
             { k: "Spent (period)", v: `${inr(ai.spent_inr)} ($${Number(ai.spent_usd || 0).toFixed(2)})`, c: "#6366f1" },
           ]} />
         <KpiCard big={big} title="Total Orders" value={num(o.total)}
-          rows={[{ k: "Approved", v: num(o.approved), c: "#10b981" }, { k: "Rejected", v: num(o.rejected), c: "#ef4444" }]} />
+          rows={[
+            { k: "Approved", v: `${num(o.approved)} · ${pctOf(o.approved, o.total)}%`, c: "#10b981" },
+            { k: "Rejected", v: `${num(o.rejected)} · ${pctOf(o.rejected, o.total)}%`, c: "#ef4444" },
+          ]}>
+          <ChannelDistribution channels={d?.channels || []} big={big} />
+        </KpiCard>
         <KpiCard big={big} title="New Customers" value={slash(nc.placed, nc.approved)} accent="#6366f1"
           rows={[{ k: "placed / approved", v: "1 order ever", c: "#94a3b8" }]} />
         <KpiCard big={big} title="Repeat Customers" value={slash(rc.placed, rc.approved)} accent="#8b5cf6"
@@ -421,7 +479,7 @@ export default function SalesOverviewSection() {
           </div>
           <div className="dash-card" style={{ ...themedCard(ct), gridColumn: "1 / -1" }}>
             <div style={{ ...themedLab(ct), marginBottom: 8 }}>
-              Total Orders {d?.bucket === "day" ? "per day" : "per month"} — approved vs pending, with new/repeat trend
+              Total Orders {d?.bucket === "day" ? "per day" : "per month"} — bar = received, % on top = converted (approved ÷ received)
             </div>
             <OrdersChart series={d?.timeseries || []} bucket={d?.bucket} />
           </div>

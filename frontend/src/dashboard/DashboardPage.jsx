@@ -1,5 +1,6 @@
 // src/dashboard/DashboardPage.jsx
 import { useEffect, useState, useCallback, useRef } from "react";
+import { UserButton } from "@clerk/clerk-react";
 import SalesOverviewSection from "./SalesOverviewSection";
 import TodaysOrders from "./TodaysOrders";
 import {
@@ -612,7 +613,7 @@ function StockReconSection({
 }
 
 // ─── Main Dashboard ───────────────────────────────────────────────────────────
-export default function DashboardPage() {
+export default function DashboardPage({ onOpenNav }) {
   injectDashChrome();
   const { mode, setMode, dark } = useThemeController();
   const isMobile = useIsMobile();
@@ -967,52 +968,93 @@ export default function DashboardPage() {
   const cardStyle = isMobile ? { ...styles.card, ...styles.cardMobile } : styles.card;
   const tableStyle = isMobile ? { ...styles.table, ...styles.tableMobile } : styles.table;
 
+  const tabButtons = [
+    { id: "overview", label: "Sales Overview" },
+    { id: "failures", label: `AI Failures${failures.length ? ` (${failures.length})` : ""}` },
+    { id: "invoice_pending", label: `Invoice Pending${invoicePending.length ? ` (${invoicePending.length})` : ""}` },
+    { id: "stock_recon", label: `Stock Recon${stockReconStatus?.in_progress ? " (Live)" : ""}` },
+    { id: "training", label: "Training Docs" },
+  ].map((tab) => (
+    <button
+      key={tab.id}
+      onClick={() => setActiveTab(tab.id)}
+      style={{ ...styles.tab, ...(activeTab === tab.id ? styles.tabActive : {}) }}
+    >
+      {tab.label}
+    </button>
+  ));
+
+  const controls = (
+    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+      <ThemeToggle mode={mode} setMode={setMode} />
+      <button
+        onClick={load}
+        style={{ ...styles.refreshBtn, marginLeft: 0 }}
+        disabled={loading}
+        title="Refresh dashboard data"
+      >
+        {loading ? "Refreshing…" : "↻ Refresh"}
+      </button>
+      <span style={{ display: "inline-flex", alignItems: "center", marginLeft: 2 }}>
+        <UserButton afterSignOutUrl="/" />
+      </span>
+    </div>
+  );
+
+  const hamburger = onOpenNav ? (
+    <button
+      onClick={onOpenNav}
+      aria-label="Open navigation"
+      style={{ ...styles.refreshBtn, marginLeft: 0, padding: "6px 9px", lineHeight: 0 }}
+      title="Menu"
+    >
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+        <path d="M3 6h18M3 12h18M3 18h18" />
+      </svg>
+    </button>
+  ) : null;
+
   return (
     <DashThemeContext.Provider value={dark}>
       <div className="fol-dash" data-theme={dark ? "dark" : "light"}>
         {dark && <DashFx />}
-        <div style={{ ...pageStyle, position: "relative", zIndex: 1 }}>
-      {/* ── Tabs + refresh (header removed for more room) ── */}
-      <div style={tabsStyle}>
-        {[
-          { id: "overview", label: "Sales Overview" },
-          {
-            id: "failures",
-            label: `AI Failures${failures.length ? ` (${failures.length})` : ""}`,
-          },
-          {
-            id: "invoice_pending",
-            label: `Invoice Pending${invoicePending.length ? ` (${invoicePending.length})` : ""}`,
-          },
-          {
-            id: "stock_recon",
-            label: `Stock Recon${stockReconStatus?.in_progress ? " (Live)" : ""}`,
-          },
-          { id: "training", label: "Training Docs" },
-        ].map((tab) => (
-          <button
-            key={tab.id}
-            onClick={() => setActiveTab(tab.id)}
+        <div
+          style={{
+            ...pageStyle,
+            position: "relative",
+            zIndex: 1,
+            boxSizing: "border-box",
+            maxWidth: pageStyle.maxWidth ? pageStyle.maxWidth : "100%",
+            overflowX: "hidden",
+            padding: isMobile ? "12px 12px 28px" : "18px 24px 30px",
+          }}
+        >
+      {/* ── Header ──
+          Mobile: a dedicated top bar (hamburger + controls) ABOVE the scrollable
+          tab slider, so the nav button is clearly separate from the tabs.
+          Desktop: a single row (tabs + controls on the right). */}
+      {isMobile ? (
+        <>
+          <div
             style={{
-              ...styles.tab,
-              ...(activeTab === tab.id ? styles.tabActive : {}),
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              marginBottom: 10,
             }}
           >
-            {tab.label}
-          </button>
-        ))}
-        <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8 }}>
-          <ThemeToggle mode={mode} setMode={setMode} />
-          <button
-            onClick={load}
-            style={{ ...styles.refreshBtn, marginLeft: 0 }}
-            disabled={loading}
-            title="Refresh dashboard data"
-          >
-            {loading ? "Refreshing…" : "↻ Refresh"}
-          </button>
+            {hamburger || <span />}
+            {controls}
+          </div>
+          <div style={tabsStyle}>{tabButtons}</div>
+        </>
+      ) : (
+        <div style={tabsStyle}>
+          {tabButtons}
+          <div style={{ marginLeft: "auto" }}>{controls}</div>
         </div>
-      </div>
+      )}
 
       {/* ══════════ SALES OVERVIEW TAB ══════════ */}
       {activeTab === "overview" && (

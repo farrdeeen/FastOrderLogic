@@ -109,7 +109,7 @@ export default function ChatPage({ onOpenNav }) {
   const closeInfoPanel = () => setInfoPanelOpen(false);
 
   return (
-    <Box sx={chatStyles.layout}>
+    <Box className="fol-chat" sx={chatStyles.layout}>
       {/* ── Left sidebar / conversation list ─────────────────────────────── */}
       <Box
         sx={{

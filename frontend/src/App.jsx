@@ -730,7 +730,10 @@ function AppInner() {
             component="main"
             sx={{
               flexGrow: 1,
-              p: activePage === "chat" ? 0 : { xs: 1, sm: 3, md: 4 },
+              p:
+                activePage === "chat" || activePage === "dashboard"
+                  ? 0
+                  : { xs: 1, sm: 3, md: 4 },
               background: shellBg,
               transition: "background 0.4s ease",
               boxSizing: "border-box",
@@ -747,7 +750,10 @@ function AppInner() {
               }),
             }}
           >
-            {/* TOP BAR */}
+            {/* TOP BAR — hidden on the dashboard (it renders its own header row
+                with the nav + theme toggle + refresh + account button, giving the
+                charts the full screen with no surrounding chrome). */}
+            {activePage !== "dashboard" && (
             <Box
               sx={{
                 display: "flex",
@@ -799,6 +805,7 @@ function AppInner() {
               </Box>
               <UserButton afterSignOutUrl="/" />
             </Box>
+            )}
 
             {/* ═══════════ ORDERS PAGE ═══════════ */}
             {!hasAnyAccess && (
@@ -975,7 +982,7 @@ function AppInner() {
               unmountOnExit
             >
               <div style={{ width: "100%", minWidth: 0 }}>
-                <DashboardPage />
+                <DashboardPage onOpenNav={() => setMobileNavOpen(true)} />
               </div>
             </Fade>
 

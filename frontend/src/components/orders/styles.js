@@ -924,6 +924,18 @@ export const STYLES = `
     .lb-btn { flex-basis: 100%; }
   }
 
+  /* All editable fields get explicit surface + text colours so they stay legible
+     in dark mode (identical to before in light mode). */
+  .form-input, .form-select, .inline-edit-input, .inline-edit-select,
+  .qty-edit-input, .utr-input, .serial-input, .remarks-input {
+    background: var(--surface);
+    color: var(--text);
+  }
+  .form-input::placeholder, .utr-input::placeholder, .serial-input::placeholder,
+  .remarks-input::placeholder, .inline-edit-input::placeholder {
+    color: var(--text3);
+  }
+
   /* ── Dark theme — driven by <html data-fol-theme="dark"> (set app-wide by the
      shared theme store). Only re-points the tokens + a few hard-coded colours;
      the printable .pod-* label is intentionally left light. ── */

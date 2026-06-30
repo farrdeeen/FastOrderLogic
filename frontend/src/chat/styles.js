@@ -44,6 +44,18 @@ const WA_THEME_CSS = `
   --wa-textTick:#53bdeb; --wa-border:#222d34; --wa-borderMid:#2a3942; --wa-unread:#25D366; --wa-system: rgba(255,213,79,0.10);
   --wa-greenTint: rgba(0,168,132,0.12);
 }
+/* Dark mode: make every chat field's typed text + placeholder legible (some
+   inline inputs don't set a colour, so they'd otherwise render dark-on-dark). */
+:root[data-fol-theme="dark"] .fol-chat input,
+:root[data-fol-theme="dark"] .fol-chat textarea {
+  color: var(--wa-textPrimary);
+  caret-color: var(--wa-greenAccent);
+}
+:root[data-fol-theme="dark"] .fol-chat input::placeholder,
+:root[data-fol-theme="dark"] .fol-chat textarea::placeholder {
+  color: var(--wa-textSub);
+  opacity: 1;
+}
 `;
 
 export function injectChatTheme() {

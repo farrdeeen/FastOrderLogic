@@ -296,7 +296,11 @@ _PERSONAL_FIELD_MARKERS = (
     "mobile number", "mobile kya", "phone number", "contact number",
     "address", "pincode", "pin code", "aapka city", "aapka state",
     "ye sahi hai", "yeh sahi hai", "sahi hai", "confirm", "order summary",
-    "house/flat",
+    "house/flat", "email",
+    # Quantity question — the answer ("Ek", "1", "do") is an order field, NOT a new
+    # product search, so it must route to order collection (not product discovery).
+    "kitne pieces", "kitne piece", "kitne pcs", "kitni quantity", "kitne chahiye",
+    "kitne units", "how many", "quantity chahiye", "pieces chahiye",
 )
 
 
@@ -316,6 +320,8 @@ _AFFIRMATIVE = {
     "haan", "han", "ha", "ji", "ji haan", "haan ji", "yes", "y", "ya", "yep", "yeah",
     "ok", "okay", "sahi", "sahi hai", "theek", "thik", "bilkul", "confirm", "correct",
     "right", "हाँ", "हां", "हा", "जी",
+    # Common Hinglish/Urdu spellings of "ji/yes" — "Jee", "Jii", "g", "gee", "haan ji".
+    "jee", "jii", "jee haan", "jee han", "g", "gee", "g haan", "jee g", "okk", "okey",
 }
 
 
@@ -326,7 +332,8 @@ def _is_affirmative(message: str) -> bool:
     if t in _AFFIRMATIVE:
         return True
     toks = t.split()
-    return any(w in toks for w in ("haan", "yes", "confirm", "bilkul", "sahi", "ok", "okay", "theek", "bhejo", "bhej"))
+    return any(w in toks for w in ("haan", "yes", "confirm", "bilkul", "sahi", "ok", "okay",
+                                   "theek", "bhejo", "bhej", "jee", "jii", "ji"))
 
 
 def _looks_confirmation(message: str) -> bool:
@@ -412,6 +419,30 @@ def _is_support_query(message: str) -> bool:
 def _asks_for_media(message: str) -> bool:
     t = (message or "").lower()
     return any(w in t for w in ("photo", "foto", "pic", "image", "picture", "dikha", "dekh", "bhej", "send", "share"))
+
+
+def _product_already_shared(db: Session, session_id: int, sku: str) -> bool:
+    """True if a product card for this SKU was ALREADY shared in this session
+    (product_confirm_share). Used to stop the AI re-confirming the same product on
+    an affirmative ('Yes') and instead move to order collection."""
+    import json as _json
+    if not sku:
+        return False
+    rows = db.execute(
+        text("SELECT meta FROM chat_messages WHERE session_id=:s AND sender IN ('ai','system') "
+             "ORDER BY timestamp DESC LIMIT 15"),
+        {"s": session_id},
+    ).fetchall()
+    for row in rows:
+        if not row[0]:
+            continue
+        try:
+            meta = _json.loads(row[0]) if isinstance(row[0], str) else row[0]
+        except Exception:
+            continue
+        if isinstance(meta, dict) and meta.get("flow") == "product_confirm_share" and meta.get("sku") == sku:
+            return True
+    return False
 
 
 # Order-cancellation requests — the AI must NOT try to handle these itself (it has
@@ -1073,33 +1104,49 @@ async def handle_inbound_message(
     except Exception as exc:
         logger.debug("understand_message call failed: %s", exc)
 
+    # PRIMARY decision signals come from the LLM understanding. The keyword helpers
+    # (_is_affirmative, _awaiting_personal_field, _is_cod_query, _is_cancel_request)
+    # survive ONLY as a fallback for when the LLM call fails — so a customer's
+    # spelling/typing style never has to be added to any list.
+    cod_query = False
+    cancel_request = False
     if understanding:
-        intent = understanding["intent"]
+        u_intent = understanding["intent"]
         llm_product_query = understanding.get("product_query") or ""
         refers_current = understanding.get("refers_to_current_product", False)
         wants_photo = understanding.get("wants_photo", False)
+        is_affirmative = understanding.get("is_affirmative", False)
+        field_answer = understanding.get("field_answer") or ""
+        confidence = understanding.get("confidence", "medium")
+        # Map the new intent labels onto the existing routing vocabulary.
+        cod_query = (u_intent == "cod_inquiry")
+        cancel_request = (u_intent == "cancel_request")
+        intent = {"cod_inquiry": "general", "cancel_request": "general"}.get(u_intent, u_intent)
+        # The customer is answering a field the agent asked for → treat as awaiting_field.
+        awaiting_field = bool(field_answer)
     else:
+        # ── Fallback: LLM unavailable → keyword heuristics (degraded mode) ──
         intent = await classify_intent(text_body, history_for_context[-5:])
         llm_product_query = ""
         refers_current = False
         wants_photo = False
+        is_affirmative = _is_affirmative(text_body)
+        field_answer = ""
+        confidence = "medium"
+        cod_query = _is_cod_query(text_body)
+        cancel_request = _is_cancel_request(text_body)
+        awaiting_field = _awaiting_personal_field(history_for_context)
 
-    # When the last AI message asked for a personal field (name/mobile/address/
-    # pincode/confirm), this message is the ANSWER — don't divert it to product
-    # browse or order status. A product-CHOICE answer ("Mantra iris") is NOT a
-    # personal field, so naming a product still shows its photo + link.
-    awaiting_field = _awaiting_personal_field(history_for_context)
     logger.info(
-        "handle_inbound: session=%s phone=%s intent=%s awaiting_field=%s refers_current=%s q=%r msg=%r",
-        session_id, phone, intent, awaiting_field, refers_current, llm_product_query, text_body[:60],
+        "handle_inbound: session=%s intent=%s awaiting_field=%s(%s) affirm=%s conf=%s refers=%s q=%r msg=%r",
+        session_id, intent, awaiting_field, field_answer, is_affirmative, confidence,
+        refers_current, llm_product_query, text_body[:60],
     )
 
     support_query = _is_support_query(text_body)
 
     # ── Route: order cancellation — hand over to a human urgently ──────────────
-    # The AI has no cancellation flow; left to itself it just loops order-status.
-    # Mark the chat urgent + human so the team handles the cancel/refund directly.
-    if _is_cancel_request(text_body):
+    if cancel_request:
         _mark_session_urgent_for_human(db, session_id)
         reply = _cancel_escalation_reply(language)
         await _send_text_and_save_ai(
@@ -1113,9 +1160,7 @@ async def handle_inbound_message(
         return reply
 
     # ── Route: COD / cash-on-delivery question — explain prepaid-only policy ───
-    # Must run before order-management routing, which would otherwise just dump an
-    # order-status reply ("Payment: Pending") instead of answering the COD question.
-    if _is_cod_query(text_body):
+    if cod_query:
         reply = _cod_reply(language)
         await _send_text_and_save_ai(
             db,
@@ -1155,7 +1200,7 @@ async def handle_inbound_message(
     # A truthy `pending` (meta.flow == "product_confirm" + sku) is a precise signal
     # that we're confirming a model, so an affirmative MUST trigger the photo share.
     pending = _pending_product_confirm(db, session_id)
-    if pending and (_is_affirmative(text_body) or _asks_for_media(text_body)):
+    if pending and (is_affirmative or wants_photo or _asks_for_media(text_body)):
         from services.ai_service import product_card_by_sku, generate_order_cta
         share = await product_card_by_sku(pending.get("sku"))
         if share:
@@ -1366,8 +1411,21 @@ async def handle_inbound_message(
     # will remind them to pay). Once they have a current_product set (they are mid-
     # browse), let them continue so they can compare and eventually place a new order.
     _block_for_pending = _has_pending_order and not (current_product and current_product.get("sku"))
+    # Stop the re-confirm loop: once the current product's card was already shown and
+    # the customer is NOT naming a new product (refers_current / affirmative), do NOT
+    # re-enter product discovery — fall through to the AI for ORDER COLLECTION.
+    _already_shared = bool(
+        current_product and current_product.get("sku")
+        and _product_already_shared(db, session_id, current_product["sku"])
+    )
+    _skip_for_collection = _already_shared and (refers_current or is_affirmative)
+    # Confidence layer: if the LLM is UNSURE and the customer named no clear product
+    # (e.g. a bare "Ek"/"5"/one-word reply), don't fire deterministic product
+    # discovery — let the context-aware AI reply clarify instead of misrouting.
+    _low_conf_ambiguous = (confidence == "low" and not llm_product_query)
     if (not awaiting_field and not address_block and not support_query
-            and not non_product_query and not _block_for_pending
+            and not non_product_query and not _block_for_pending and not _skip_for_collection
+            and not _low_conf_ambiguous
             and intent in ("product_browse", "place_order")):
         logger.info("handle_inbound: %s intent — trying product card+photo for %r", intent, text_body[:60])
         share = None
@@ -1506,14 +1564,27 @@ async def handle_inbound_message(
         # "is number pe" instead of typing it, and the AI copies that text into the
         # JSON. Any value that isn't a clean 10-digit number falls back to the
         # customer's own WhatsApp number.
+        # CRITICAL: only trust a 10-digit number the customer ACTUALLY typed in chat.
+        # If the LLM put a number the customer never gave (hallucination), use the
+        # WhatsApp number — never place an order against an unconfirmed mobile.
         wa_digits = re.sub(r"\D", "", phone)[-10:]
         mob_digits = re.sub(r"\D", "", str(order_data.get("mobile") or ""))
         if len(mob_digits) > 10:
             mob_digits = mob_digits[-10:]
-        if len(mob_digits) != 10:
-            order_data["mobile"] = wa_digits
-        else:
+        typed_digits = "".join(
+            re.sub(r"\D", "", (t.get("content") or ""))
+            for t in history_for_context if t.get("role") == "user"
+        ) + re.sub(r"\D", "", text_body or "")
+        customer_typed_it = len(mob_digits) == 10 and mob_digits in typed_digits
+        if len(mob_digits) == 10 and (mob_digits == wa_digits or customer_typed_it):
             order_data["mobile"] = mob_digits
+        else:
+            if len(mob_digits) == 10 and not customer_typed_it:
+                logger.warning(
+                    "AI order: JSON mobile %s not typed by customer — using WhatsApp number %s",
+                    mob_digits, wa_digits,
+                )
+            order_data["mobile"] = wa_digits
 
         # Wrap the whole placement so a failure NEVER leaves the customer with no
         # reply — they always get a confirmation or a graceful fallback message.

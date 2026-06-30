@@ -433,20 +433,27 @@ async def classify_intent(message: str, recent_history: list[dict]) -> IntentLab
 
 _UNDERSTAND_SYSTEM = (
     "You are the understanding engine for a WhatsApp sales bot (mTm DaSh Store, banking/Aadhaar "
-    "devices). Read the conversation and the customer's NEW message and output ONLY a compact JSON "
-    "object (no prose) with these keys:\n"
-    '  "intent": one of order_status | order_payment | order_dispatch | service_request | '
-    "product_browse | place_order | general\n"
-    '  "product_query": the product/model the customer is asking about as a short search string '
-    '(e.g. "tatvik gps", "morpho l1", "passbook printer"), or "" if none is named in THIS message\n'
+    "devices). Read the conversation (especially the AGENT's last message — what it asked) and the "
+    "customer's NEW message, then output ONLY a compact JSON object (no prose) with these keys:\n"
+    '  "intent": one of order_status | order_payment | order_dispatch | service_request | cod_inquiry | '
+    "cancel_request | product_browse | place_order | general\n"
+    '  "product_query": the product/model named in THIS message as a short search string '
+    '(e.g. "tatvik gps", "morpho l1"), or "" if none is named\n'
     '  "refers_to_current_product": true if THIS message has no new product name but is about the '
-    "product already being discussed (e.g. 'photo bhejo', 'iska price?', 'share catalogue', 'details', "
-    "'yes'), else false\n"
-    '  "wants_photo": true if they are asking for a photo/image/catalogue, else false\n'
-    "Rules: Understand Hinglish, Hindi, typos and short replies. A message like 'please share photo and "
-    "catalog' names NO product — set product_query \"\" and refers_to_current_product true. Only put a "
-    "real catalogue-style product name in product_query when the customer actually names one. "
-    "Output strictly valid JSON and nothing else."
+    "product already being discussed ('photo bhejo', 'iska price?', 'details', 'yes'), else false\n"
+    '  "wants_photo": true if asking for a photo/image/catalogue, else false\n'
+    '  "is_affirmative": true if the message means YES/agree/confirm/proceed in ANY language, spelling or '
+    "style (e.g. yes, haan, ji, jee, jii, g, ok, theek, sahi, bilkul, 👍, ✓), else false\n"
+    '  "is_negative": true if it means NO/disagree/stop (no, nahi, nhi, mat, cancel), else false\n'
+    '  "field_answer": if the customer is ANSWERING a detail the agent just asked for, the field name — '
+    "one of name | email | mobile | address | pincode | quantity | confirmation — else null. "
+    "(e.g. agent asked 'kitne pieces?' and customer says 'Ek'/'1'/'do' → \"quantity\"; agent asked address "
+    "and customer pastes an address → \"address\")\n"
+    '  "confidence": "high" | "medium" | "low" — how sure you are of intent + field_answer. Use "low" when '
+    "the message is ambiguous (a bare number, a one-word reply that could mean several things).\n"
+    "Rules: Understand Hinglish, Hindi, regional spellings, typos, emojis and very short replies. Use the "
+    "AGENT's last question to decide field_answer. Only put a real product name in product_query when the "
+    "customer actually names one. Output strictly valid JSON and nothing else."
 )
 
 
@@ -471,9 +478,10 @@ async def understand_message(
     user_content = "\n".join(ctx_lines)
 
     valid = {
-        "order_status", "order_payment", "order_dispatch",
-        "service_request", "product_browse", "place_order", "general",
+        "order_status", "order_payment", "order_dispatch", "service_request",
+        "cod_inquiry", "cancel_request", "product_browse", "place_order", "general",
     }
+    valid_fields = {"name", "email", "mobile", "address", "pincode", "quantity", "confirmation"}
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.post(
@@ -484,7 +492,7 @@ async def understand_message(
                         {"role": "system", "content": _UNDERSTAND_SYSTEM},
                         {"role": "user", "content": user_content},
                     ],
-                    "max_tokens": 120,
+                    "max_tokens": 160,
                     "temperature": 0.0,
                     "response_format": {"type": "json_object"},
                 },
@@ -505,11 +513,21 @@ async def understand_message(
         intent = str(data.get("intent") or "").strip().lower()
         if intent not in valid:
             intent = "general"
+        field = str(data.get("field_answer") or "").strip().lower()
+        if field not in valid_fields:
+            field = ""
+        conf = str(data.get("confidence") or "medium").strip().lower()
+        if conf not in ("high", "medium", "low"):
+            conf = "medium"
         out = {
             "intent": intent,
             "product_query": str(data.get("product_query") or "").strip(),
             "refers_to_current_product": bool(data.get("refers_to_current_product")),
             "wants_photo": bool(data.get("wants_photo")),
+            "is_affirmative": bool(data.get("is_affirmative")),
+            "is_negative": bool(data.get("is_negative")),
+            "field_answer": field,
+            "confidence": conf,
         }
         logger.info("understand_message: %s | msg=%r", out, message[:60])
         return out
