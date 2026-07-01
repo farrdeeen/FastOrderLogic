@@ -52,12 +52,18 @@ from services.ai_order_service import (
 from services.order_status_service import (
     build_status_reply_for_order_id,
     build_status_reply_for_phone,
+    find_orders_by_phone,
 )
 
 logger = logging.getLogger(__name__)
 
 _TEMPLATE_ORDER_CONFIRMED = "order_confirmation"
 _TEMPLATE_PAYMENT_PENDING = "payment_pending"
+# Sentinel the AI appends (per its system prompt) to the order-summary confirmation
+# message only — lets us tag that message with flow=order_summary_confirm so a
+# customer's "yes/sahi hai" reply goes straight back to the AI to emit the order
+# JSON, instead of being misrouted by intent classification (e.g. into order-status).
+_ORDER_SUMMARY_MARKER = "<<ORDER_SUMMARY_PENDING>>"
 _RAZORPAY_BASE = os.getenv("RAZORPAY_BASE_URL", "https://rzp.io/l")
 # Delay (seconds) before sending the pay-link text + QR image, AFTER the order
 # confirmation + payment_pending template — avoids bombarding the customer.
@@ -539,6 +545,27 @@ def _pending_product_confirm(db: Session, session_id: int) -> Optional[dict]:
     if isinstance(meta, dict) and meta.get("flow") == "product_confirm" and meta.get("sku"):
         return {"sku": meta.get("sku"), "product": meta.get("product", "")}
     return None
+
+
+def _pending_order_summary_confirm(db: Session, session_id: int) -> bool:
+    """True if the last AI/system message was the order-summary confirmation the
+    AI shows just before placing the order (flow=order_summary_confirm, tagged via
+    _ORDER_SUMMARY_MARKER). Used so a customer's "yes/sahi hai" reply goes straight
+    back to the AI to emit the order JSON, instead of being misrouted by intent
+    classification into order-status/order-dispatch lookups."""
+    import json as _json
+    row = db.execute(
+        text("SELECT meta FROM chat_messages WHERE session_id = :sid AND sender IN ('ai','system') "
+             "ORDER BY timestamp DESC LIMIT 1"),
+        {"sid": session_id},
+    ).first()
+    if not row or not row[0]:
+        return False
+    try:
+        meta = _json.loads(row[0]) if isinstance(row[0], str) else row[0]
+    except Exception:
+        return False
+    return isinstance(meta, dict) and meta.get("flow") == "order_summary_confirm"
 
 
 def _set_current_product(db: Session, session_id: int, sku: str, name: str) -> None:
@@ -1298,7 +1325,11 @@ async def handle_inbound_message(
     # asking a follow-up ("will it be delivered?", "why is payment pending?"), route
     # to the general AI (with status in context) so it can actually answer the question
     # instead of looping the same status block.
-    if not awaiting_field and is_order_management_intent(intent):
+    # Don't run order-status routing when the customer is confirming the order
+    # summary we just showed — that must go straight back to the AI to emit the
+    # order JSON, not into an order-status/dispatch lookup (see _pending_order_summary_confirm).
+    _confirming_order_summary = is_affirmative and _pending_order_summary_confirm(db, session_id)
+    if not awaiting_field and not _confirming_order_summary and is_order_management_intent(intent):
         # Don't run status lookup if the customer is replying to an ai_followup nudge
         # (e.g. nudge: "want to place order?", customer: "Ha") — no order may exist yet.
         recent_followup = db.execute(
@@ -1322,13 +1353,19 @@ async def handle_inbound_message(
             and ("Order:" in (t.get("content") or "") and "Payment:" in (t.get("content") or ""))
         )
         if recent_status_count == 0 and (last_msg_after_followup or 2) > 1:
-            status_reply = await build_status_reply_for_phone(db, phone, language=language)
-            await _send_text_and_save_ai(
-                db, session_id, phone, status_reply, log_label="Order status reply",
-            )
-            return status_reply
-        # Customer already has the status or is replying to a followup nudge —
-        # fall through to full AI reply so context is preserved.
+            # Only show a status block if an order actually exists for this phone —
+            # otherwise this dead-ends with "couldn't find an order" for a customer
+            # who simply hasn't ordered yet. Fall through to the general AI reply
+            # (FAQ/RAG-aware) instead, so e.g. a delivery-timing question gets a
+            # real answer rather than a hard miss.
+            if find_orders_by_phone(db, phone):
+                status_reply = await build_status_reply_for_phone(db, phone, language=language)
+                await _send_text_and_save_ai(
+                    db, session_id, phone, status_reply, log_label="Order status reply",
+                )
+                return status_reply
+        # Customer already has the status, is replying to a followup nudge, or has
+        # no order yet — fall through to full AI reply so context is preserved.
 
     # ── Pre-check: existing customer with pending order → never show product card ─
     # Build customer context early so we can gate the product-browse path.
@@ -1717,18 +1754,25 @@ async def handle_inbound_message(
     # ── Normal AI reply ────────────────────────────────────────────────────────
     from services.ai_service import get_last_ai_usage
     _usage = get_last_ai_usage() or {}
-    _reply_meta = {**(ai_failure_context or {}), **_usage} or None
+    _reply_meta = {**(ai_failure_context or {}), **_usage}
 
     clean_reply = ai_reply.strip()
     if "CONFIRMED_ADDRESS" in clean_reply:
         clean_reply = "✅ Address confirmed! Your order is being processed."
+
+    # The AI tags its order-summary confirmation message with this marker (per its
+    # system prompt) — strip it before the customer sees it, and record the flow
+    # so the customer's next "yes/sahi hai" reply is recognised deterministically.
+    if _ORDER_SUMMARY_MARKER in clean_reply:
+        clean_reply = clean_reply.replace(_ORDER_SUMMARY_MARKER, "").strip()
+        _reply_meta["flow"] = "order_summary_confirm"
 
     await _send_text_and_save_ai(
         db,
         session_id,
         phone,
         clean_reply,
-        meta=_reply_meta,
+        meta=_reply_meta or None,
         log_label="WA reply",
     )
 
