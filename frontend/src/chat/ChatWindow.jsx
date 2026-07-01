@@ -764,7 +764,7 @@ function SavedRepliesPanel({
   return (
     <Box
       sx={{
-        background: "#fff",
+        background: WA.bgSidebar,
         borderTop: `1px solid ${WA.border}`,
         boxShadow: "0 -8px 24px rgba(17,27,33,0.08)",
         zIndex: 3,
@@ -901,7 +901,7 @@ function SavedRepliesPanel({
                     disabled={mediaUrl ? isSending : !reply.message}
                     sx={{
                       border: `1px solid ${WA.borderMid}`,
-                      background: "#fff",
+                      background: WA.bgSidebar,
                       color: WA.textPrimary,
                       borderRadius: "16px",
                       height: 30,
@@ -1151,7 +1151,7 @@ function SlashSavedReplyPanel({ query, replies, sendingReplyId, onSend }) {
     <Box
       sx={{
         margin: "0 12px 8px",
-        background: "#fff",
+        background: WA.bgSidebar,
         border: `1px solid ${WA.border}`,
         borderRadius: "10px",
         boxShadow: "0 12px 32px rgba(17,27,33,0.12)",
@@ -1201,7 +1201,7 @@ function SlashSavedReplyPanel({ query, replies, sendingReplyId, onSend }) {
                 width: "100%",
                 border: "none",
                 borderBottom: `1px solid ${WA.border}`,
-                background: "#fff",
+                background: WA.bgSidebar,
                 padding: "9px 10px",
                 display: "grid",
                 gridTemplateColumns: mediaUrl ? "36px 1fr auto" : "1fr auto",
@@ -1290,7 +1290,7 @@ function AttachMenu({ onProduct, onPayment, onFile, onClose }) {
     <Box
       sx={{
         margin: "0 12px 8px",
-        background: "#fff",
+        background: WA.bgSidebar,
         border: `1px solid ${WA.border}`,
         borderRadius: "12px",
         boxShadow: "0 12px 32px rgba(17,27,33,0.14)",
@@ -1365,7 +1365,7 @@ function PaymentRequestPanel({
     <Box
       sx={{
         margin: "0 12px 8px",
-        background: "#fff",
+        background: WA.bgSidebar,
         border: `1px solid ${WA.border}`,
         borderRadius: "12px",
         boxShadow: "0 12px 32px rgba(17,27,33,0.14)",
@@ -1422,7 +1422,7 @@ function PaymentRequestPanel({
             border: `1px solid ${WA.borderMid}`,
             borderRadius: "10px",
             padding: "0 10px",
-            background: "#fff",
+            background: WA.bgSidebar,
             minHeight: 42,
           }}
         >
@@ -1483,7 +1483,7 @@ function ProductPickerPanel({
     <Box
       sx={{
         margin: "0 12px 8px",
-        background: "#fff",
+        background: WA.bgSidebar,
         border: `1px solid ${WA.border}`,
         borderRadius: "12px",
         boxShadow: "0 12px 32px rgba(17,27,33,0.14)",
@@ -1571,7 +1571,7 @@ function ProductPickerPanel({
                   width: "100%",
                   border: "none",
                   borderBottom: `1px solid ${WA.border}`,
-                  background: "#fff",
+                  background: WA.bgSidebar,
                   padding: "9px 10px",
                   display: "grid",
                   gridTemplateColumns: imageUrl ? "42px 1fr auto" : "1fr auto",

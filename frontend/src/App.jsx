@@ -191,9 +191,9 @@ function AppInner() {
 
   const [activePage, setActivePage] = useState("dashboard");
   const { dark } = useThemeController();
-  // Dashboard, Orders and Chat are dark-aware; the shell goes dark on those pages
-  // (Knowledge keeps its original light surround for now).
-  const shellDark = dark && ["dashboard", "orders", "chat"].includes(activePage);
+  // Dashboard, Orders, Chat and Knowledge are dark-aware; the shell goes dark on
+  // those pages.
+  const shellDark = dark && ["dashboard", "orders", "chat", "knowledge"].includes(activePage);
   const shellBg = shellDark ? "#070b16" : "#f7f6f3";
 
   // Drive the global theme attribute that the Orders + Chat stylesheets key off

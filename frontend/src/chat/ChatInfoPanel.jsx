@@ -203,8 +203,8 @@ function LastOrderCard({ order, loading, error }) {
     <Box
       sx={{
         ...chatStyles.orderCard,
-        background: "linear-gradient(180deg, #ffffff 0%, #F8FBFA 100%)",
-        border: "1px solid #DCE7E3",
+        background: WA.bgField,
+        border: `1px solid ${WA.border}`,
         boxShadow: "0 1px 4px rgba(16, 24, 40, 0.06)",
         padding: "12px",
         display: "flex",
@@ -294,7 +294,7 @@ function LastOrderCard({ order, loading, error }) {
             border: `1px solid ${WA.border}`,
             borderRadius: "8px",
             overflow: "hidden",
-            background: "#fff",
+            background: WA.bgField,
           }}
         >
           {items.slice(0, 3).map((item, index) => (
@@ -410,7 +410,7 @@ function OrderConfirmModal({ chat, onClose, onSent }) {
       <Box
         onClick={(e) => e.stopPropagation()}
         sx={{
-          background: "#fff",
+          background: WA.bgSidebar,
           borderRadius: "12px",
           padding: "20px",
           width: "100%",
@@ -748,7 +748,7 @@ export default function ChatInfoPanel({
     padding: "9px 12px",
     borderRadius: "8px",
     border: `1px solid ${WA.borderMid}`,
-    background: "#fff",
+    background: WA.bgField,
     color: WA.textPrimary,
     outline: "none",
     fontFamily: "inherit",
@@ -877,7 +877,7 @@ export default function ChatInfoPanel({
             <Typography
               sx={{
                 fontSize: 12,
-                color: contactStatus.type === "success" ? "#2E7D32" : "#E53935",
+                color: contactStatus.type === "success" ? WA.okText : "#E53935",
               }}
             >
               {contactStatus.message}
@@ -988,7 +988,7 @@ export default function ChatInfoPanel({
           )}
         </button>
         {dispatchSent && (
-          <Typography sx={{ fontSize: 12, color: "#2E7D32", mt: "2px" }}>
+          <Typography sx={{ fontSize: 12, color: WA.okText, mt: "2px" }}>
             Tracking link and PDF added to chat.
           </Typography>
         )}

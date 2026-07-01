@@ -2,6 +2,7 @@
 import { useState, useCallback, useEffect } from "react";
 import { Box, Typography, CircularProgress } from "@mui/material";
 import { toggleHumanMode } from "./chatApi";
+import { WA } from "./styles";
 
 function isHumanMode(value) {
   if (typeof value === "string") {
@@ -89,10 +90,8 @@ export default function HumanTogglePanel({ chat, onModeChange }) {
         gap: "10px",
         padding: "12px",
         borderRadius: "10px",
-        border: "0.5px solid var(--color-border-secondary)",
-        background: isHuman
-          ? "rgba(255,243,205,0.3)"
-          : "var(--color-background-primary)",
+        border: `0.5px solid ${WA.borderMid}`,
+        background: isHuman ? "rgba(255,243,205,0.3)" : WA.bgHeader,
         transition: "background 0.3s ease",
       }}
     >
@@ -108,7 +107,7 @@ export default function HumanTogglePanel({ chat, onModeChange }) {
           sx={{
             fontSize: 11,
             fontWeight: 600,
-            color: "var(--color-text-secondary)",
+            color: WA.textSub,
             letterSpacing: "0.5px",
           }}
         >
@@ -121,7 +120,7 @@ export default function HumanTogglePanel({ chat, onModeChange }) {
       <Typography
         sx={{
           fontSize: 11,
-          color: "var(--color-text-tertiary)",
+          color: WA.textSub,
           lineHeight: 1.5,
         }}
       >
@@ -141,9 +140,9 @@ export default function HumanTogglePanel({ chat, onModeChange }) {
           gap: "8px",
           padding: "9px 14px",
           borderRadius: "8px",
-          border: `1.5px solid ${isHuman ? "#FFEAA7" : "var(--color-border-secondary)"}`,
-          background: isHuman ? "#FFF3CD" : "var(--color-background-secondary)",
-          color: isHuman ? "#856404" : "var(--color-text-primary)",
+          border: `1.5px solid ${isHuman ? "#FFEAA7" : WA.borderMid}`,
+          background: isHuman ? "#FFF3CD" : WA.bgField,
+          color: isHuman ? "#856404" : WA.textPrimary,
           fontSize: 12,
           fontWeight: 600,
           cursor: loading ? "not-allowed" : "pointer",
@@ -198,7 +197,7 @@ export default function HumanTogglePanel({ chat, onModeChange }) {
 
       {/* Last toggled */}
       {lastToggled && (
-        <Typography sx={{ fontSize: 10, color: "var(--color-text-tertiary)" }}>
+        <Typography sx={{ fontSize: 10, color: WA.textSub }}>
           Mode changed at{" "}
           {lastToggled.toLocaleTimeString([], {
             hour: "2-digit",

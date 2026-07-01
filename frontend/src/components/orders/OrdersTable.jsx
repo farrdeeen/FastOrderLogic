@@ -137,10 +137,29 @@ const BOOT_STYLES = `
   .bt-dot:nth-child(3) { animation-delay: 0.4s; }
   .bt-count { font-size: 13px; color: #475467; font-family: 'DM Mono', monospace; animation: bt-count-up 0.3s ease; }
   .bt-count strong { color: #101828; font-weight: 700; }
+
+  /* ── Dark mode (driven by <html data-fol-theme="dark">) ── */
+  :root[data-fol-theme="dark"] .bt-overlay { background: #070b16; }
+  :root[data-fol-theme="dark"] .bt-card {
+    background: #121a2c; border-color: rgba(148,163,184,0.18);
+    box-shadow: 0 20px 40px -10px rgba(0,0,0,.7), 0 0 60px -28px rgba(124,58,237,.5);
+  }
+  :root[data-fol-theme="dark"] .bt-icon-ring { border-color: rgba(148,163,184,0.20); border-top-color: #818cf8; }
+  :root[data-fol-theme="dark"] .bt-title { color: #e9eef8; }
+  :root[data-fol-theme="dark"] .bt-subtitle { color: #8a97b4; }
+  :root[data-fol-theme="dark"] .bt-bar-track { background: rgba(148,163,184,0.18); }
+  :root[data-fol-theme="dark"] .bt-bar-fill { background: linear-gradient(90deg, #6366f1 0%, #8b5cf6 100%); }
+  :root[data-fol-theme="dark"] .bt-dot { background: #818cf8; }
+  :root[data-fol-theme="dark"] .bt-count { color: #aab6cf; }
+  :root[data-fol-theme="dark"] .bt-count strong { color: #e9eef8; }
 `;
 
 function injectBootStyles() {
-  if (document.getElementById("bt-styles")) return;
+  const existing = document.getElementById("bt-styles");
+  if (existing) {
+    if (existing.textContent !== BOOT_STYLES) existing.textContent = BOOT_STYLES;
+    return;
+  }
   const s = document.createElement("style");
   s.id = "bt-styles";
   s.textContent = BOOT_STYLES;
