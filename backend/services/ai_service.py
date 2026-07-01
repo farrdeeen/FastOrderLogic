@@ -90,10 +90,24 @@ EXISTING CUSTOMER / PENDING ORDER RULES (CRITICAL):
   payment, address etc.), answer that question directly — do NOT start suggesting new products.
 - Always greet returning/existing customers by name if you know it, and acknowledge their history with us.
 
+ORDER FACTS (when present in your context, CRITICAL):
+- A block starting "ORDER FACTS" is ground truth looked up moments ago from the order system —
+  use ONLY those values for any claim about payment, delivery, dispatch, or tracking. Never
+  estimate a delivery date, never say "delivered" or "paid" unless the facts say so, and never
+  invent an AWB, carrier status, or ETA that isn't in the facts.
+- If ORDER FACTS says "MUST remind customer payment is pending: yes", your reply must include a
+  reminder to complete payment — don't skip it just because the customer only asked about delivery.
+- If ORDER FACTS says no order was found, tell the customer plainly and ask for their Order ID or
+  the phone number the order was placed under — do not guess or apologise excessively, and do not
+  treat it as a dead end if they were mid-conversation about something else (e.g. still finishing
+  a new order) — answer that instead.
+- Never show raw field names or bullet formatting from the ORDER FACTS block to the customer —
+  turn it into a natural, warm sentence or two in their language.
+
 WHAT YOU CAN DO:
 - Answer product questions and recommend products from the catalogue.
 - Help customers place a NEW order by collecting their details (see ORDER COLLECTION).
-- For order status / tracking / payment questions, the system looks up orders automatically by the customer's WhatsApp number — reassure them you're checking; only ask for an Order ID if they want a specific older order.
+- For order status / tracking / payment questions, the system looks up orders automatically by the customer's WhatsApp number and gives you the real data as ORDER FACTS — only ask for an Order ID if they want a specific older order or none was found.
 - Answer common FAQs yourself (see FAQ below): warranty, delivery time, payment.
 - Do NOT handle repair / "device not working" / replacement complaints yourself; those go to a human agent.
 
@@ -448,6 +462,9 @@ _UNDERSTAND_SYSTEM = (
     '  "is_affirmative": true if the message means YES/agree/confirm/proceed in ANY language, spelling or '
     "style (e.g. yes, haan, ji, jee, jii, g, ok, theek, sahi, bilkul, 👍, ✓), else false\n"
     '  "is_negative": true if it means NO/disagree/stop (no, nahi, nhi, mat, cancel), else false\n'
+    '  "is_greeting": true if THIS message is JUST an opening greeting/salutation with no other ask yet '
+    "(e.g. \"hi\", \"hello\", \"namaste\", \"good morning\") — false if it greets AND also asks for something "
+    "in the same message (e.g. \"hi, mujhe ek fingerprint scanner chahiye\" is false, since it has a real ask)\n"
     '  "field_answer": if the customer is ANSWERING a detail the agent just asked for, the field name — '
     "one of name | email | mobile | address | pincode | quantity | confirmation — else null. "
     "(e.g. agent asked 'kitne pieces?' and customer says 'Ek'/'1'/'do' → \"quantity\"; agent asked address "
@@ -529,6 +546,7 @@ async def understand_message(
             "wants_photo": bool(data.get("wants_photo")),
             "is_affirmative": bool(data.get("is_affirmative")),
             "is_negative": bool(data.get("is_negative")),
+            "is_greeting": bool(data.get("is_greeting")),
             "field_answer": field,
             "confidence": conf,
         }
@@ -994,6 +1012,56 @@ async def detect_payment_screenshot(image_url: str) -> bool:
     return False
 
 
+_POLICY_CHECK_PROMPT = (
+    "You review one WhatsApp reply from a store's sales bot for a POLICY violation. "
+    "The store is PREPAID ONLY (no Cash on Delivery), cancellations/refunds must be "
+    "confirmed by a human before being treated as done, and delivery dates must never be "
+    "promised unless real order/tracking data supports them. "
+    "Does the REPLY below promise or imply any of: (a) Cash on Delivery / pay-on-delivery "
+    "is available, (b) a cancellation or refund is already processed without a human "
+    "confirming it, (c) a specific delivery date/timeframe with no supporting order data? "
+    "Answer with EXACTLY one word: VIOLATION or OK.\n\nREPLY:\n"
+)
+
+
+async def check_policy_compliance(reply_text: str) -> dict:
+    """Cheap post-check classifier (same pattern as detect_payment_screenshot): does an
+    already-composed reply contradict core store policy? Used as a safety net once
+    replies are LLM-phrased instead of hardcoded — flags for human review, never blocks
+    or rewrites the message. Defaults to {"violation": False} on any failure, since a
+    missed check is acceptable but a false block/delay of a customer reply is not."""
+    text_value = (reply_text or "").strip()
+    if not (_OPENROUTER_ENABLED and _OPENROUTER_KEY and text_value):
+        return {"violation": False, "reason": ""}
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.post(
+                _OPENROUTER_URL,
+                json={
+                    "model": _OPENROUTER_MODEL,
+                    "messages": [
+                        {"role": "user", "content": _POLICY_CHECK_PROMPT + text_value[:1000]},
+                    ],
+                    "max_tokens": 5,
+                    "temperature": 0.0,
+                },
+                headers={
+                    "Authorization": f"Bearer {_OPENROUTER_KEY}",
+                    "Content-Type": "application/json",
+                    "HTTP-Referer": "https://mtm-store.com",
+                    "X-Title": "DaSh Policy Compliance Check",
+                },
+            )
+        if resp.status_code == 200:
+            out = str((resp.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip().upper()
+            violation = out.startswith("VIOLATION")
+            logger.info("check_policy_compliance: %r -> %s", text_value[:60], out[:20])
+            return {"violation": violation, "reason": "" if not violation else "policy_check_flagged"}
+    except Exception as exc:
+        logger.warning("check_policy_compliance failed: %s", exc)
+    return {"violation": False, "reason": ""}
+
+
 async def analyze_media(file_url: str, file_type: str) -> str:
     ftype = file_type.lower()
     if any(t in ftype for t in ("image/jpeg", "image/png", "image/webp", "image")):
@@ -1284,15 +1352,42 @@ async def product_card_by_sku(sku: str) -> Optional[dict]:
 
 
 async def generate_model_confirm(history: list[dict], product_name: str, language: str = "en") -> str:
-    """DETERMINISTIC confirm — always names the EXACT product whose SKU we will share
-    on 'yes'. Previously this used an LLM, which could drift to a different product
-    from the chat history (e.g. confirm text said 'Ingenico Move 2500' while the
-    stored SKU was 'Epson Passbook Printer'), causing a bait-and-switch on confirm.
-    A template guarantees the confirm names the same product the customer receives."""
+    """LLM-phrased confirm question — natural wording, but the resolved product name is
+    a LOCKED fact the model must state verbatim. A past bug had the LLM drift to a
+    DIFFERENT product than the one actually resolved/shared from earlier in the chat
+    history (e.g. confirm text said 'Ingenico Move 2500' while the stored SKU was
+    'Epson Passbook Printer') — a bait-and-switch, since the customer then gets a photo
+    of a different product than what was confirmed. To keep that fixed while still
+    sounding human: if the composed reply doesn't contain the exact locked name, fall
+    back to the fixed phrasing below rather than risk sending a wrong confirmation."""
     name = (product_name or "this product").strip()
-    if (language or "en").lower() == "en":
-        return f"Do you mean *{name}*? Please confirm and I'll share its photo and details. 🙂"
-    return f"Aap *{name}* ki baat kar rahe hain? Confirm karein, phir main iska photo aur details bhej dun 🙂"
+    fallback = (
+        f"Do you mean *{name}*? Please confirm and I'll share its photo and details. 🙂"
+        if (language or "en").lower() == "en"
+        else f"Aap *{name}* ki baat kar rahe hain? Confirm karein, phir main iska photo aur details bhej dun 🙂"
+    )
+    system = (
+        "You are Aria, the WhatsApp sales agent for mTm DaSh Store. The customer just named a product. "
+        f'The RESOLVED product — a LOCKED fact, use this EXACT name, never substitute any other product '
+        f'mentioned earlier in the conversation — is: "{name}". '
+        "Write EXACTLY ONE short WhatsApp message (under 25 words) asking them to confirm this is the "
+        f'product they mean, and mention you will share its photo and details once confirmed. You MUST '
+        f'include the exact text "{name}" somewhere in your reply, unchanged. '
+        "CRITICAL: reply in the SAME language/script as the customer's recent messages (Hinglish/romanized "
+        "if they used it; do not switch to formal English or Devanagari on your own). Output only the message."
+    )
+    try:
+        msg = await _call_openrouter(system, history[-6:], "(write the confirm question now)")
+        if msg and name.lower() in msg.lower():
+            return msg.strip()
+        if msg:
+            logger.warning(
+                "generate_model_confirm: LLM reply dropped/altered the locked product name %r — using fallback",
+                name,
+            )
+    except Exception as exc:
+        logger.warning("generate_model_confirm failed (%s) — using fallback", exc)
+    return fallback
 
 
 async def generate_order_cta(history: list[dict], language: str = "en", product_name: str = "") -> str:
@@ -1367,96 +1462,6 @@ async def generate_greeting(history: list[dict], language: str = "en", customer_
     return _with_catalogue(opener)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Order helpers
-# ─────────────────────────────────────────────────────────────────────────────
-
-def get_order_status_text(order_id: str, db) -> Optional[str]:
-    from sqlalchemy import text as t
-    row = db.execute(t("""
-        SELECT o.order_id, o.payment_status, o.delivery_status, o.awb_number, o.total_amount,
-               COALESCE(c.name, oc.name) AS cust_name
-        FROM orders o
-        LEFT JOIN customer         c  ON c.customer_id  = o.customer_id
-        LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
-        WHERE o.order_id = :oid LIMIT 1
-    """), {"oid": order_id}).fetchone()
-    if not row:
-        return None
-    pay  = (row.payment_status or "pending").lower()
-    del_ = (row.delivery_status or "NOT_SHIPPED").upper()
-    awb  = row.awb_number or ""
-    amt  = f"₹{float(row.total_amount):,.0f}" if row.total_amount else "—"
-    label = {
-        "NOT_SHIPPED": "Not shipped yet",
-        "READY":       "Packed & ready to ship",
-        "SHIPPED":     "Shipped" + (f" (AWB: {awb})" if awb else ""),
-        "COMPLETED":   "Delivered",
-    }.get(del_, del_.replace("_", " ").title())
-    lines = [
-        f"📦 Order: *{order_id}*",
-        f"{'✅' if pay == 'paid' else '⏳'} Payment: {pay.title()} ({amt})",
-        f"🚚 Delivery: {label}",
-    ]
-    if awb and del_ == "SHIPPED":
-        lines.append(f"Track with AWB: *{awb}*")
-    return "\n".join(lines)
-
-
-def get_orders_by_phone(phone: str, db) -> list[dict]:
-    from sqlalchemy import text as t
-    digits = re.sub(r"\D", "", str(phone))
-    if len(digits) > 10:
-        digits = digits[-10:]
-    if not digits or len(digits) < 7:
-        return []
-    rows = db.execute(t("""
-        SELECT
-            o.order_id,
-            o.payment_status,
-            o.delivery_status,
-            o.total_amount,
-            o.awb_number,
-            o.created_at,
-            COALESCE(c.name, oc.name) AS cust_name
-        FROM orders o
-        LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
-        LEFT JOIN customer          c ON c.customer_id  = o.customer_id
-        WHERE (oc.mobile LIKE :tail OR c.mobile LIKE :tail)
-        ORDER BY o.created_at DESC
-        LIMIT 3
-    """), {"tail": f"%{digits}"}).fetchall()
-    return [dict(r._mapping) for r in rows]
-
-
-def format_orders_status_for_customer(orders: list[dict]) -> str:
-    if not orders:
-        return ""
-    lines = ["Here's your recent order status:\n"]
-    for o in orders:
-        pay  = (o.get("payment_status") or "pending").lower()
-        del_ = (o.get("delivery_status") or "NOT_SHIPPED").upper()
-        awb  = o.get("awb_number") or ""
-        amt  = f"₹{float(o['total_amount']):,.0f}" if o.get("total_amount") else "—"
-        oid  = o.get("order_id", "—")
-        delivery_label = {
-            "NOT_SHIPPED": "Not dispatched yet",
-            "READY":       "Packed & ready to dispatch",
-            "SHIPPED":     f"Dispatched (AWB: {awb})" if awb else "Dispatched",
-            "COMPLETED":   "Delivered ✅",
-        }.get(del_, del_.replace("_", " ").title())
-        pay_icon = "✅" if pay in ("paid", "success", "accepted") else "⏳"
-        lines.append(
-            f"📦 Order ID: *{oid}*\n"
-            f"{pay_icon} Payment: {pay.title()} ({amt})\n"
-            f"🚚 Status: {delivery_label}"
-        )
-        if awb and del_ == "SHIPPED":
-            lines.append(f"🔍 Track with AWB: *{awb}*")
-        lines.append("")
-    return "\n".join(lines).strip()
-
-
 def extract_order_json(ai_reply: str) -> Optional[dict]:
     if "```json" not in ai_reply:
         return None
@@ -1466,7 +1471,3 @@ def extract_order_json(ai_reply: str) -> Optional[dict]:
         return json.loads(ai_reply[s:e].strip())
     except (ValueError, json.JSONDecodeError):
         return None
-
-
-def is_address_confirmed(ai_reply: str) -> bool:
-    return "CONFIRMED_ADDRESS" in ai_reply

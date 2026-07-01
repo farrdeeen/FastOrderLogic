@@ -132,103 +132,66 @@ def _money(value) -> str:
         return "—"
 
 
-def _local_delivery_label(order: dict, language: str) -> str:
-    delivery = (order.get("delivery_status") or "NOT_SHIPPED").upper()
-    awb = order.get("awb_number") or ""
-    dispatched = delivery in ("SHIPPED", "READY", "COMPLETED") or bool(awb)
-    if language == "hi":
-        if dispatched:
-            return f"Dispatch ho chuka hai. AWB: {awb}" if awb else "Dispatch ho chuka hai."
-        return "Abhi dispatch nahi hua hai. Order usually 4-5 din me deliver ho jata hai."
-    if dispatched:
-        return f"Dispatched. AWB: {awb}" if awb else "Dispatched."
-    return "Not dispatched yet. Estimated delivery is 4-5 days."
-
-
 _PAID_STATUSES = {"paid", "success", "accepted"}
 
 
-def _payment_nudge(pay_status: str, amount: str, language: str) -> str:
-    """One-line payment reminder appended to status when payment is genuinely pending.
-    Empty string for paid/verified orders."""
-    if pay_status in _PAID_STATUSES:
-        return ""
-    if language == "hi":
-        return (
-            f"⚠️ Payment {amount} abhi pending hai. Sirf prepaid orders dispatch hote hain — "
-            "please secure pay link se payment complete kar dein taaki hum aaj hi dispatch kar sakein."
-        )
-    return (
-        f"⚠️ Payment of {amount} is pending. We only dispatch prepaid orders — "
-        "please complete payment via the secure pay link so we can dispatch today."
-    )
-
-
-def _format_order_status(order: dict, tracking: Optional[dict], language: str = "en") -> str:
+def _order_facts_block(order: dict, tracking: Optional[dict], index: int, total: int) -> str:
+    """One order's ground-truth facts for generate_reply()'s extra_context — NOT a
+    customer-facing string. The AI composes the actual reply from this; it never
+    sees a pre-written sentence, so it can't fall back to a hardcoded dead-end."""
     oid = order.get("order_id") or "—"
     pay_status = (order.get("payment_status") or "pending").lower().strip()
-    pay_label = pay_status.title()
     amount = _money(order.get("total_amount"))
     awb = order.get("awb_number") or ""
+    delivery_status = (order.get("delivery_status") or "NOT_SHIPPED").upper()
+    dispatched = delivery_status in ("SHIPPED", "READY", "COMPLETED") or bool(awb)
+    must_nudge = pay_status not in _PAID_STATUSES
 
-    if language == "hi":
-        lines = [
-            f"Order: {oid}",
-            f"Payment: {pay_label} ({amount})",
-        ]
-        if tracking and tracking.get("status"):
-            lines.append(f"Delhivery status: {tracking['status']}")
-            if tracking.get("expected_date"):
-                lines.append(f"Expected delivery: {tracking['expected_date']}")
-            if tracking.get("latest_location"):
-                lines.append(f"Last update: {tracking.get('latest_scan') or 'Update'} - {tracking['latest_location']}")
-            if awb:
-                lines.append(f"AWB: {awb}")
-        else:
-            lines.append(f"Delivery: {_local_delivery_label(order, language)}")
-        nudge = _payment_nudge(pay_status, amount, language)
-        if nudge:
-            lines.append(nudge)
-        return "\n".join(lines)
-
-    lines = [
-        f"Order: {oid}",
-        f"Payment: {pay_label} ({amount})",
-    ]
+    lines = [f"ORDER FACTS (order {index} of {total} — ground truth, do not alter, invent, or omit any value below):"]
+    lines.append(f"- Order ID: {oid}")
+    lines.append(f"- Payment status: {pay_status} ({amount})")
+    lines.append(f"- Delivery status: {delivery_status}" + (f", AWB {awb}" if awb else " (not dispatched yet)"))
     if tracking and tracking.get("status"):
-        lines.append(f"Delhivery status: {tracking['status']}")
+        lines.append(f"- Carrier tracking status: {tracking['status']}")
         if tracking.get("expected_date"):
-            lines.append(f"Expected delivery: {tracking['expected_date']}")
+            lines.append(f"- Carrier expected delivery date: {tracking['expected_date']}")
         if tracking.get("latest_location"):
-            lines.append(f"Last update: {tracking.get('latest_scan') or 'Update'} - {tracking['latest_location']}")
-        if awb:
-            lines.append(f"AWB: {awb}")
+            lines.append(f"- Last scan: {tracking.get('latest_scan') or 'update'} at {tracking['latest_location']}")
+    elif dispatched:
+        lines.append("- Carrier tracking: unavailable right now — do NOT invent a status or ETA")
     else:
-        lines.append(f"Delivery: {_local_delivery_label(order, language)}")
-    nudge = _payment_nudge(pay_status, amount, language)
-    if nudge:
-        lines.append(nudge)
+        lines.append("- Carrier tracking: not applicable, order not dispatched yet — do NOT invent an ETA")
+    lines.append(f"- MUST remind customer payment is pending: {'yes' if must_nudge else 'no'}")
     return "\n".join(lines)
 
 
-async def build_status_reply_for_phone(db, phone: str, language: str = "en") -> str:
+async def build_order_facts_for_phone(db, phone: str) -> str:
+    """Ground-truth ORDER FACTS for this customer's phone number, for injection into
+    generate_reply()'s extra_context. Always returns an explicit fact — including
+    the no-match case — so the AI never has to guess whether data was omitted."""
     orders = find_orders_by_phone(db, phone)
     if not orders:
-        if language == "hi":
-            return "Mujhe is number se koi order nahi mila. Please apna Order ID bhej dein, jaise WIX#14923 ya AI-00001."
-        return "I couldn't find an order linked to this number. Please share your Order ID, for example WIX#14923 or AI-00001."
-
+        tail = _phone_tail(phone)
+        return (
+            f"ORDER FACTS: No order found for phone number ending {tail or 'unknown'}. "
+            "Ask the customer to double-check, or share their Order ID (e.g. WIX#14923 or AI-00001) "
+            "or the mobile number the order was placed under."
+        )
     parts = []
-    for order in orders:
+    for i, order in enumerate(orders, start=1):
         tracking = await fetch_delhivery_status(order.get("awb_number") or "")
-        parts.append(_format_order_status(order, tracking, language))
-    intro = "Aapke recent order status:" if language == "hi" else "Your recent order status:"
-    return intro + "\n\n" + "\n\n".join(parts)
+        parts.append(_order_facts_block(order, tracking, index=i, total=len(orders)))
+    return "\n\n".join(parts)
 
 
-async def build_status_reply_for_order_id(db, order_id: str, language: str = "en") -> Optional[str]:
+async def build_order_facts_for_id(db, order_id: str) -> str:
+    """Ground-truth ORDER FACTS for a specific Order ID. Always returns an explicit
+    fact, including the no-match case."""
     order = find_order_by_id(db, order_id)
     if not order:
-        return None
+        return (
+            f"ORDER FACTS: No order found matching Order ID '{order_id}'. "
+            "Ask the customer to double-check the Order ID, or share the phone number the order was placed under."
+        )
     tracking = await fetch_delhivery_status(order.get("awb_number") or "")
-    return _format_order_status(order, tracking, language)
+    return _order_facts_block(order, tracking, index=1, total=1)

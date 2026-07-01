@@ -26,7 +26,6 @@ from services.ai_service import (
     get_last_ai_failure_context,
     generate_product_reply,
     extract_order_json,
-    is_address_confirmed,
     analyze_media,
 )
 from services.whatsapp_service import (
@@ -50,9 +49,8 @@ from services.ai_order_service import (
     build_order_confirmation_message,
 )
 from services.order_status_service import (
-    build_status_reply_for_order_id,
-    build_status_reply_for_phone,
-    find_orders_by_phone,
+    build_order_facts_for_id,
+    build_order_facts_for_phone,
 )
 
 logger = logging.getLogger(__name__)
@@ -241,39 +239,6 @@ def ensure_chat_session_columns(db: Session) -> None:
     _CHAT_SESSION_COLUMNS_READY = True
 
 
-# Supported languages for the WhatsApp agent (code -> display name).
-SUPPORTED_LANGUAGES = {
-    "en": "English", "hi": "Hindi", "bn": "Bangla", "or": "Odia",
-    "ta": "Tamil", "pa": "Punjabi", "as": "Assamese",
-}
-
-# Numbered menu shown to the customer on first contact.
-_LANGUAGE_MENU = [
-    ("en", "English"),
-    ("hi", "हिंदी (Hindi)"),
-    ("bn", "বাংলা (Bangla)"),
-    ("or", "ଓଡ଼ିଆ (Odia)"),
-    ("ta", "தமிழ் (Tamil)"),
-    ("pa", "ਪੰਜਾਬੀ (Punjabi)"),
-    ("as", "অসমীয়া (Assamese)"),
-]
-
-# Number / word -> language code.
-_LANGUAGE_CHOICE_WORDS = {
-    "1": "en", "english": "en", "eng": "en", "en": "en",
-    "2": "hi", "hindi": "hi", "hin": "hi", "हिंदी": "hi", "हिन्दी": "hi",
-    "3": "bn", "bangla": "bn", "bengali": "bn", "বাংলা": "bn",
-    "4": "or", "odia": "or", "oriya": "or", "ଓଡ଼ିଆ": "or",
-    "5": "ta", "tamil": "ta", "தமிழ்": "ta",
-    "6": "pa", "punjabi": "pa", "panjabi": "pa", "ਪੰਜਾਬੀ": "pa",
-    "7": "as", "assamese": "as", "অসমীয়া": "as",
-}
-
-
-def _detect_language_choice(message: str) -> Optional[str]:
-    compact = re.sub(r"\s+", " ", (message or "").strip().lower())
-    return _LANGUAGE_CHOICE_WORDS.get(compact)
-
 def _looks_like_greeting(message: str) -> bool:
     compact = re.sub(r"[\s!.?,]+", " ", (message or "").strip().lower()).strip()
     greetings = {
@@ -340,15 +305,6 @@ def _is_affirmative(message: str) -> bool:
     toks = t.split()
     return any(w in toks for w in ("haan", "yes", "confirm", "bilkul", "sahi", "ok", "okay",
                                    "theek", "bhejo", "bhej", "jee", "jii", "ji"))
-
-
-def _looks_confirmation(message: str) -> bool:
-    """Broader than _is_affirmative — also catches 'address confirmed', 'yes correct',
-    'confirmed', 'done' etc. used when replying to a template/confirm prompt."""
-    t = (message or "").lower()
-    if _is_affirmative(message):
-        return True
-    return any(w in t for w in ("confirm", "correct", "address", "right", "done", "sahi", "thik", "theek"))
 
 
 def _session_has_placed_order(db: Session, session_id: int) -> bool:
@@ -466,39 +422,6 @@ def _is_cancel_request(message: str) -> bool:
     """True when the customer is asking to cancel an order. Routed to a human —
     the AI has no cancellation flow and otherwise just loops order status."""
     return any(h in (message or "").lower() for h in _CANCEL_HINTS)
-
-
-# COD / cash-on-delivery — we are PREPAID only. Detect it explicitly so the bot
-# explains the policy (and pitches direct UPI) instead of dumping an order status.
-_COD_HINTS = (
-    "cod", "c.o.d", "cash on delivery", "cash on delivary", "cash on dilivery",
-    "cash on delievery", "cashondelivery", "delivery par payment", "delivery pe payment",
-    "ghar par payment", "saman milne par", "maal milne par", "cash payment",
-)
-
-
-def _is_cod_query(message: str) -> bool:
-    t = (message or "").lower()
-    return any(h in t for h in _COD_HINTS)
-
-
-def _cod_reply(language: str) -> str:
-    upi = os.getenv("STORE_UPI_ID", "mtm-store@axl")
-    if (language or "en").lower() != "en":
-        return (
-            "Filhaal Cash on Delivery (COD) available nahi hai 🙏 Hum sirf prepaid orders lete hain "
-            "taaki delivery fast aur secure rahe. Aap aaraam se pay kar sakte hain:\n"
-            "• Razorpay link se — UPI, Credit/Debit Card, EMI ya Wallet\n"
-            f"• Ya seedha UPI se: {upi} (Razorpay convenience charge bachega)\n\n"
-            "Payment hote hi hum aaj hi order dispatch kar dete hain. 🚚"
-        )
-    return (
-        "We currently don't offer Cash on Delivery (COD) 🙏 We accept prepaid orders only, for faster and "
-        "secure delivery. You can pay easily:\n"
-        "• Via the Razorpay link — UPI, Credit/Debit Card, EMI or Wallet\n"
-        f"• Or directly via UPI: {upi} (saves the Razorpay convenience charge)\n\n"
-        "We dispatch the same day once payment is received. 🚚"
-    )
 
 
 def _media_type_request(language: str, media_kind: str = "file") -> str:
@@ -644,41 +567,6 @@ def _infer_language(message: str, fallback: str = "en") -> str:
     return fallback or "en"
 
 
-def _language_prompt() -> str:
-    lines = ["Hello! Please choose your language / \u0905\u092a\u0928\u0940 \u092d\u093e\u0937\u093e \u091a\u0941\u0928\u0947\u0902:", ""]
-    for idx, (_code, label) in enumerate(_LANGUAGE_MENU, start=1):
-        lines.append(f"{idx}. {label}")
-    return "\n".join(lines)
-
-
-_LANGUAGE_SELECTED_REPLY = {
-    "en": "Great! How can I help you today? You can ask about a product or your order.",
-    "hi": "Bahut accha! Main aapki kaise madad karun? Aap product ya apne order ke baare me pooch sakte hain.",
-    "bn": "\u09a7\u09a8\u09cd\u09af\u09ac\u09be\u09a6! \u0986\u09ae\u09bf \u0995\u09c0\u09ad\u09be\u09ac\u09c7 \u09b8\u09be\u09b9\u09be\u09af\u09cd\u09af \u0995\u09b0\u09a4\u09c7 \u09aa\u09be\u09b0\u09bf? \u09aa\u09a3\u09cd\u09af \u09ac\u09be \u0985\u09b0\u09cd\u09a1\u09be\u09b0 \u09b8\u09ae\u09cd\u09aa\u09b0\u09cd\u0995\u09c7 \u099c\u09bf\u099c\u09cd\u099e\u09be\u09b8\u09be \u0995\u09b0\u09c1\u09a8\u0964",
-    "or": "\u0927\u0928\u09cd\u09af\u0986\u0926! \u09ae\u09c1\u0901 \u0995\u09c7\u09ae\u09bf\u09a4\u09bf \u09b8\u09be\u09b9\u09be\u09af\u09cd\u09af \u0995\u09b0\u09bf\u09aa\u09be\u09b0\u09bf\u09ac\u09bf? \u0986\u09aa\u09a3 \u09aa\u09cd\u09b0\u09a1\u0995\u09cd\u099f \u0995\u09bf\u0982\u09ac\u09be \u0985\u09b0\u09cd\u09a1\u09b0 \u09ac\u09bf\u09b7\u09af\u09b0\u09c7 \u09aa\u099a\u09be\u09b0\u09bf\u09aa\u09be\u09b0\u09bf\u09b2\u09c7\u0964",
-    "ta": "\u0BA8\u0BA9\u0BCD\u0BB1\u0BBF! \u0BA8\u0BBE\u0BA9\u0BCD \u0B8E\u0BAA\u0BCD\u0BAA\u0B9F\u0BBF \u0B89\u0BA4\u0BB5\u0BB2\u0BBE\u0BAE\u0BCD? \u0BAE\u0BB1\u0BCD\u0BB1\u0BC1\u0BAE\u0BCD \u0B89\u0B99\u0BCD\u0B95\u0BB3\u0BCD \u0B86\u0BB0\u0BCD\u0B9F\u0BB0\u0BCD \u0BAA\u0BB1\u0BCD\u0BB1\u0BBF \u0B95\u0BC7\u0B9F\u0BCD\u0B95\u0BB2\u0BBE\u0BAE\u0BCD.",
-    "pa": "\u0a35\u0a27\u0a40\u0a06! \u0a2e\u0a48\u0a02 \u0a24\u0a41\u0a39\u0a3e\u0a21\u0a40 \u0a15\u0a3f\u0a35\u0a47\u0a02 \u0a2e\u0a26\u0a26 \u0a15\u0a30 \u0a38\u0a15\u0a26\u0a3e/\u0a38\u0a15\u0a26\u0a40 \u0a39\u0a3e\u0a02? \u0a24\u0a41\u0a38\u0a40\u0a02 \u0a09\u0a24\u0a2a\u0a3e\u0a26 \u0a1c\u0a3e\u0a02 \u0a06\u0a30\u0a21\u0a30 \u0a2c\u0a3e\u0a30\u0a47 \u0a2a\u0a41\u0a1b \u0a38\u0a15\u0a26\u0a47 \u0a39\u0a4b\u0964",
-    "as": "\u09a7\u09a8\u09cd\u09af\u09ac\u09be\u09a6! \u09ae\u0987 \u0995\u09c7\u09a8\u09c7\u0995\u09c8 \u09b8\u09be\u09b9\u09be\u09af\u09cd\u09af \u0995\u09b0\u09bf\u09ac \u09aa\u09be\u09b0\u09cb\u0981? \u0986\u09aa\u09c1\u09a8\u09bf \u09aa\u09a3\u09cd\u09af \u09ac\u09be \u0985\u09b0\u09cd\u09a1\u09be\u09b0\u09b0 \u09ac\u09bf\u09b7\u09af\u09c7 \u09b8\u09cb\u09a7\u09bf\u09ac \u09aa\u09be\u09b0\u09c7\u0964",
-}
-
-
-def _language_selected_reply(language: str) -> str:
-    return _LANGUAGE_SELECTED_REPLY.get(language, _LANGUAGE_SELECTED_REPLY["en"])
-
-def _service_escalation_reply(language: str) -> str:
-    if language == "hi":
-        return "Maine aapki chat urgent mark kar di hai. Hamari team jald hi yahin reply karegi."
-    return "I've marked this chat as urgent. Our team will reply here shortly."
-
-
-def _cancel_escalation_reply(language: str) -> str:
-    if language == "hi":
-        return ("Aapki cancellation request mil gayi hai. Maine ise hamari team ko bhej diya hai — "
-                "wo jald hi yahin aapse confirm karke aage process karenge. 🙏")
-    return ("I've received your cancellation request and passed it to our team — "
-            "they'll confirm and process it with you here shortly. 🙏")
-
-
 def _log_ai_failure(db: Session, session_id: int, reason: str, extra: Optional[dict] = None) -> None:
     """Record a non-fatal AI issue (e.g. a photo that couldn't be shared) as an
     internal system note so it surfaces in the dashboard 'AI Failures' tab for
@@ -703,6 +591,64 @@ def _mark_session_urgent_for_human(db: Session, session_id: int) -> None:
         {"sid": session_id, "now": datetime.now()},
     )
     db.commit()
+
+
+def _flag_session_for_review(db: Session, session_id: int, reply_text: str, reason: str) -> None:
+    """Flag a session for a human to look at, WITHOUT silencing the bot — unlike
+    _mark_session_urgent_for_human, this never sets is_human, so the AI keeps
+    replying normally. Used by the policy-compliance safety net: a reply that
+    looks like it may contradict policy gets flagged for review, but the
+    customer still gets a live, un-blocked reply."""
+    ensure_chat_session_columns(db)
+    try:
+        db.execute(
+            text("""
+                UPDATE chat_sessions
+                SET flag = 'flagged', updated_at = :now
+                WHERE id = :sid AND (flag IS NULL OR flag = '')
+            """),
+            {"sid": session_id, "now": datetime.now()},
+        )
+        db.commit()
+    except Exception as exc:
+        logger.debug("could not flag session %s for review: %s", session_id, exc)
+        db.rollback()
+    _log_ai_failure(
+        db, session_id,
+        f"Policy compliance check flagged a reply for review ({reason})",
+        extra={"policy_check": True, "flagged_reply": reply_text[:500]},
+    )
+
+
+def _run_policy_check_bg(session_id: int, reply_text: str, reason: str) -> None:
+    """Fire-and-forget: re-check an already-sent reply for a policy violation on a
+    fresh DB session (the request session may already be closed by the time this
+    runs). Never raises — a failed check is silently skipped, never surfaced to
+    the customer and never delays/blocks the reply that already went out."""
+    from database import SessionLocal
+    from services.ai_service import check_policy_compliance
+
+    async def _go():
+        db = SessionLocal()
+        try:
+            result = await check_policy_compliance(reply_text)
+            if result.get("violation"):
+                _flag_session_for_review(db, session_id, reply_text, reason)
+        except Exception as exc:
+            logger.debug("policy check background task failed for session %s: %s", session_id, exc)
+        finally:
+            db.close()
+
+    try:
+        asyncio.create_task(_go())
+    except Exception as exc:
+        logger.debug("could not schedule policy check for session %s: %s", session_id, exc)
+
+
+# Intents where a wrong reply has real money/trust consequences (COD promise,
+# unconfirmed cancellation, payment claims) — the only cases the policy-check
+# safety net runs on, to keep cost/latency off the other ~95% of turns.
+_POLICY_SENSITIVE_INTENTS = {"cod_inquiry", "cancel_request", "order_payment", "order_dispatch"}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1006,6 +952,20 @@ def _resolve_quoted_message(
     return None
 
 
+def _assemble_rag_context(cust_ctx: str, text_body: str, extra: str = "") -> str:
+    """Layer customer context (Layer 4) + product/FAQ knowledge (Layer 2) +
+    sales-learning examples (Layer 3) — the full RAG stack from customer_rag.py —
+    into one extra_context block for generate_reply(). `extra` (e.g. an ORDER FACTS
+    block or an escalation directive) is appended last. Shared by every AI-composed
+    reply path (order lookups, escalations, nudges, the general fallback) so none
+    of them silently lose the RAG layers the rest of the bot relies on."""
+    from services.customer_rag import retrieve_knowledge, retrieve_sales_examples
+    knowledge = retrieve_knowledge(text_body)
+    sales_ex = retrieve_sales_examples(text_body)
+    parts = [p for p in [cust_ctx, knowledge, sales_ex, extra] if p]
+    return "\n\n".join(parts)
+
+
 async def handle_inbound_message(
     db: Session,
     phone: str,
@@ -1072,32 +1032,99 @@ async def handle_inbound_message(
     preferred_language = session.get("preferred_language") or ""
     language = preferred_language or _infer_language(text_body)
 
-    # ── Explicit order ID shortcut (structural regex is fine here) ─────────────
+    # ── Customer context — fetched ONCE, up front, so every AI-composed reply
+    #    below (order lookups, escalations, nudges, general chat) can be
+    #    personalised and none of them silently lose this layer. (DB-only lookup,
+    #    no LLM cost.) ──────────────────────────────────────────────────────────
+    _early_cust_ctx = ""
+    _has_pending_order = False
+    try:
+        from services.customer_rag import get_customer_context as _gcc
+        _early_cust_ctx = _gcc(db, phone)
+        _has_pending_order = "HAS A PENDING ORDER" in _early_cust_ctx
+    except Exception as _exc:
+        logger.debug("Early customer context lookup failed: %s", _exc)
+
+    # ── Explicit order ID shortcut (structural regex is fine here — it's format
+    #    detection like "WIX#12345", not a semantic judgment call). The AI composes
+    #    the actual reply from real ORDER FACTS, found or not — never a canned string,
+    #    so it can't dead-end even when it already has the right data.
     order_id = _extract_order_id_candidate(text_body, history_for_context)
     if order_id:
-        status_text = await build_status_reply_for_order_id(db, order_id, language=language)
-        if status_text:
-            await _send_text_and_save_ai(
-                db, session_id, phone, status_text, log_label="Order status reply"
-            )
-            return status_text
-        not_found = (
-            "Mujhe ye Order ID nahi mila. Please Order ID dobara check karke bhej dein."
-            if language == "hi"
-            else "I couldn't find that Order ID. Please check it once and send it again."
-        )
+        facts = await build_order_facts_for_id(db, order_id)
+        facts_ctx = _assemble_rag_context(_early_cust_ctx, text_body, extra=facts)
+        status_reply = await generate_reply(history_for_context, text_body, language=language, extra_context=facts_ctx)
+        if get_last_ai_failure_context():
+            _mark_session_urgent_for_human(db, session_id)
         await _send_text_and_save_ai(
-            db, session_id, phone, not_found, log_label="Order ID not-found reply"
+            db, session_id, phone, status_reply, log_label="Order ID lookup reply"
         )
-        return not_found
+        return status_reply
+
+    # ── LLM understanding (intent + product the customer means + context ref) ──
+    # The model extracts meaning from the conversation; the keyword classifier is
+    # only a fallback so behaviour never regresses if the LLM call fails.
+    current_product = _get_current_product(db, session_id)
+    understanding = None
+    try:
+        from services.ai_service import understand_message
+        understanding = await understand_message(
+            text_body, history_for_context[-6:],
+            current_product_name=(current_product or {}).get("name", ""),
+        )
+    except Exception as exc:
+        logger.debug("understand_message call failed: %s", exc)
+
+    # PRIMARY decision signals come from the LLM understanding. The keyword helpers
+    # (_is_affirmative, _awaiting_personal_field, _is_cancel_request, _looks_like_greeting)
+    # survive ONLY as a fallback for when the LLM call fails — so a customer's
+    # spelling/typing style never has to be added to any list.
+    cancel_request = False
+    is_greeting = False
+    if understanding:
+        u_intent = understanding["intent"]
+        llm_product_query = understanding.get("product_query") or ""
+        refers_current = understanding.get("refers_to_current_product", False)
+        wants_photo = understanding.get("wants_photo", False)
+        is_affirmative = understanding.get("is_affirmative", False)
+        is_greeting = understanding.get("is_greeting", False)
+        field_answer = understanding.get("field_answer") or ""
+        confidence = understanding.get("confidence", "medium")
+        # Map the new intent labels onto the existing routing vocabulary.
+        cancel_request = (u_intent == "cancel_request")
+        intent = {"cod_inquiry": "general", "cancel_request": "general"}.get(u_intent, u_intent)
+        # The customer is answering a field the agent asked for → treat as awaiting_field.
+        awaiting_field = bool(field_answer)
+        # Kept un-remapped (unlike `intent` above) so the policy-check safety net
+        # can gate on the LLM's original label even after cod_inquiry/cancel_request
+        # get folded into "general" for routing purposes.
+        raw_intent = u_intent
+    else:
+        # ── Fallback: LLM unavailable → keyword heuristics (degraded mode) ──
+        intent = await classify_intent(text_body, history_for_context[-5:])
+        llm_product_query = ""
+        refers_current = False
+        wants_photo = False
+        is_affirmative = _is_affirmative(text_body)
+        is_greeting = _looks_like_greeting(text_body)
+        field_answer = ""
+        confidence = "medium"
+        cancel_request = _is_cancel_request(text_body)
+        awaiting_field = _awaiting_personal_field(history_for_context)
+        raw_intent = intent
 
     # ── Greeting → personalised, language-aware welcome (recognises returning
-    #    customers from the orders DB; mirrors Hinglish/Hindi/English style) ──────
-    if _looks_like_greeting(text_body):
+    #    customers from the orders DB; mirrors Hinglish/Hindi/English style). The
+    #    LLM itself decides "is_greeting" — no keyword list; a message that greets
+    #    AND asks for something (e.g. "hi, mujhe fingerprint scanner chahiye")
+    #    correctly falls through to normal routing instead. ─────────────────────
+    if is_greeting:
         try:
-            from services.customer_rag import get_customer_context, retrieve_sales_examples
-            cust_ctx = get_customer_context(db, phone)
-            # Sales examples (e.g. operator-taught catalogue-link wording) enhance greetings too.
+            from services.customer_rag import retrieve_sales_examples
+            # Reuse the customer context already fetched above (avoids a duplicate
+            # DB lookup). Sales examples (e.g. operator-taught catalogue-link
+            # wording) enhance greetings too.
+            cust_ctx = _early_cust_ctx
             sales_ex = retrieve_sales_examples(text_body, k=2)
             if sales_ex:
                 cust_ctx = (cust_ctx + "\n\n" + sales_ex).strip() if cust_ctx else sales_ex
@@ -1117,53 +1144,6 @@ async def handle_inbound_message(
         )
         return greeting
 
-    # ── LLM understanding (intent + product the customer means + context ref) ──
-    # The model extracts meaning from the conversation; the keyword classifier is
-    # only a fallback so behaviour never regresses if the LLM call fails.
-    current_product = _get_current_product(db, session_id)
-    understanding = None
-    try:
-        from services.ai_service import understand_message
-        understanding = await understand_message(
-            text_body, history_for_context[-6:],
-            current_product_name=(current_product or {}).get("name", ""),
-        )
-    except Exception as exc:
-        logger.debug("understand_message call failed: %s", exc)
-
-    # PRIMARY decision signals come from the LLM understanding. The keyword helpers
-    # (_is_affirmative, _awaiting_personal_field, _is_cod_query, _is_cancel_request)
-    # survive ONLY as a fallback for when the LLM call fails — so a customer's
-    # spelling/typing style never has to be added to any list.
-    cod_query = False
-    cancel_request = False
-    if understanding:
-        u_intent = understanding["intent"]
-        llm_product_query = understanding.get("product_query") or ""
-        refers_current = understanding.get("refers_to_current_product", False)
-        wants_photo = understanding.get("wants_photo", False)
-        is_affirmative = understanding.get("is_affirmative", False)
-        field_answer = understanding.get("field_answer") or ""
-        confidence = understanding.get("confidence", "medium")
-        # Map the new intent labels onto the existing routing vocabulary.
-        cod_query = (u_intent == "cod_inquiry")
-        cancel_request = (u_intent == "cancel_request")
-        intent = {"cod_inquiry": "general", "cancel_request": "general"}.get(u_intent, u_intent)
-        # The customer is answering a field the agent asked for → treat as awaiting_field.
-        awaiting_field = bool(field_answer)
-    else:
-        # ── Fallback: LLM unavailable → keyword heuristics (degraded mode) ──
-        intent = await classify_intent(text_body, history_for_context[-5:])
-        llm_product_query = ""
-        refers_current = False
-        wants_photo = False
-        is_affirmative = _is_affirmative(text_body)
-        field_answer = ""
-        confidence = "medium"
-        cod_query = _is_cod_query(text_body)
-        cancel_request = _is_cancel_request(text_body)
-        awaiting_field = _awaiting_personal_field(history_for_context)
-
     logger.info(
         "handle_inbound: session=%s intent=%s awaiting_field=%s(%s) affirm=%s conf=%s refers=%s q=%r msg=%r",
         session_id, intent, awaiting_field, field_answer, is_affirmative, confidence,
@@ -1173,9 +1153,20 @@ async def handle_inbound_message(
     support_query = _is_support_query(text_body)
 
     # ── Route: order cancellation — hand over to a human urgently ──────────────
+    # The escalation ACTION (silence the bot, flag urgent) stays deterministic —
+    # only the acknowledgment TEXT is now AI-composed instead of a fixed string.
     if cancel_request:
         _mark_session_urgent_for_human(db, session_id)
-        reply = _cancel_escalation_reply(language)
+        reply = await generate_reply(
+            history_for_context, text_body, language=language,
+            extra_context=_assemble_rag_context(_early_cust_ctx, text_body, extra=(
+                "The customer wants to cancel/stop their order or purchase. You are handing this off to a "
+                "human teammate who will confirm and process it — acknowledge warmly, in the customer's own "
+                "language and style, and reassure them the team will follow up here shortly. Do NOT ask "
+                "further questions, do NOT continue selling, and do NOT claim the cancellation is already done."
+            )),
+        )
+        _run_policy_check_bg(session_id, reply, reason="cancel_request")
         await _send_text_and_save_ai(
             db,
             session_id,
@@ -1187,26 +1178,29 @@ async def handle_inbound_message(
         return reply
 
     # ── Route: COD / cash-on-delivery question — explain prepaid-only policy ───
-    if cod_query:
-        reply = _cod_reply(language)
-        await _send_text_and_save_ai(
-            db,
-            session_id,
-            phone,
-            reply,
-            meta={"flow": "cod_policy"},
-            log_label="COD policy reply",
-        )
-        return reply
+    # No special-cased reply here anymore: the system prompt already states the
+    # prepaid-only policy, so a plain COD question just falls through to the
+    # general AI reply below like any other FAQ — the policy-check safety net
+    # (Stage B) watches these replies for drift.
 
     # ── Route: service / complaint — hand over to human urgently ───────────────
     # Guard: do NOT escalate when the customer is simply providing order details —
     # an address block or an answer to a field we just asked for ("Aapka address
     # kya hai?") can be mis-classified as service_request and wrongly escalated.
+    # The escalation ACTION stays deterministic; only the acknowledgment TEXT is
+    # now AI-composed instead of a fixed string.
     if (is_service_intent(intent) and not support_query
             and not awaiting_field and not _looks_like_address_block(text_body)):
         _mark_session_urgent_for_human(db, session_id)
-        reply = _service_escalation_reply(language)
+        reply = await generate_reply(
+            history_for_context, text_body, language=language,
+            extra_context=_assemble_rag_context(_early_cust_ctx, text_body, extra=(
+                "The customer has a service issue, complaint, or repair/replacement request that needs a "
+                "human agent. You are handing this off to a human teammate who will follow up here shortly — "
+                "acknowledge warmly, in the customer's own language and style, and reassure them someone will "
+                "help soon. Do NOT try to diagnose or solve the technical issue yourself, and do NOT continue selling."
+            )),
+        )
         await _send_text_and_save_ai(
             db,
             session_id,
@@ -1283,17 +1277,22 @@ async def handle_inbound_message(
 
     # ── Route: reply to a sent template (order_confirmation / payment_pending) ──
     # The customer is responding inside an existing order's context — do NOT start
-    # or re-place an order. Confirm + reassure, or nudge payment.
-    if not awaiting_field and _looks_confirmation(text_body):
+    # or re-place an order. Confirm + reassure, or nudge payment. The flow-tag check
+    # (_template_reply_context) is legitimate state — it reads OUR OWN saved meta,
+    # not the customer's wording — so it stays; only the reply TEXT is now AI-composed,
+    # and the gate uses the LLM's own is_affirmative instead of a separate keyword
+    # yes/no detector.
+    if not awaiting_field and is_affirmative:
         tctx = _template_reply_context(db, session_id)
         if tctx == "confirmed_dispatch":
-            reply = ("Dhanyavaad! Aapka order aur address confirm ho gaya hai ✅ "
-                     "Kripya thodi der pratiksha karein — hamari dispatch team jald hi "
-                     "aapko dispatch aur tracking details yahin bhej degi. 🙏"
-                     if (language or "en").lower() != "en"
-                     else "Thank you! Your order and address are confirmed ✅ "
-                          "Please wait a little while — our dispatch team will share your "
-                          "dispatch and tracking details here shortly. 🙏")
+            reply = await generate_reply(
+                history_for_context, text_body, language=language,
+                extra_context=_assemble_rag_context(_early_cust_ctx, text_body, extra=(
+                    "The customer just confirmed their order/address, which is already placed and on file. "
+                    "Reassure them warmly, in their own language and style, that dispatch and tracking details "
+                    "will follow here shortly. Do NOT ask any further questions or suggest new products."
+                )),
+            )
             await _send_text_and_save_ai(
                 db,
                 session_id,
@@ -1304,11 +1303,15 @@ async def handle_inbound_message(
             )
             return reply
         if tctx == "payment_pending":
-            reply = ("Aapka order place ho chuka hai 🙏 Kripya payment complete kar dein "
-                     "taaki hum aaj hi aapka hardware dispatch kar sakein."
-                     if (language or "en").lower() != "en"
-                     else "Your order is placed 🙏 Please complete the payment so we can "
-                          "dispatch your hardware the same day.")
+            reply = await generate_reply(
+                history_for_context, text_body, language=language,
+                extra_context=_assemble_rag_context(_early_cust_ctx, text_body, extra=(
+                    "The customer's order is already placed but payment is still pending. Gently remind them, "
+                    "warmly and in their own language and style, to complete the payment via the secure pay "
+                    "link so the order can be dispatched. Do NOT ask any further questions or suggest new products."
+                )),
+            )
+            _run_policy_check_bg(session_id, reply, reason="payment_pending_nudge")
             await _send_text_and_save_ai(
                 db,
                 session_id,
@@ -1320,65 +1323,22 @@ async def handle_inbound_message(
             return reply
 
     # ── Route: order management ────────────────────────────────────────────────
-    # Only dump the structured order status for the FIRST request per message burst.
-    # If the customer has ALREADY received a status in the last 3 turns and is now
-    # asking a follow-up ("will it be delivered?", "why is payment pending?"), route
-    # to the general AI (with status in context) so it can actually answer the question
-    # instead of looping the same status block.
-    # Don't run order-status routing when the customer is confirming the order
-    # summary we just showed — that must go straight back to the AI to emit the
-    # order JSON, not into an order-status/dispatch lookup (see _pending_order_summary_confirm).
+    # Ground the AI in the customer's REAL order data instead of guessing or
+    # hitting a hardcoded dead-end — it composes the actual status/payment/dispatch
+    # reply itself, found or not found, in its own words. No early return: this
+    # only gathers facts and lets them flow into the general AI reply below, so a
+    # follow-up question in the same turn still gets answered naturally.
+    # Don't attach order facts when the customer is confirming the order summary
+    # we just showed — that must go straight back to the AI to emit the order
+    # JSON, not into an order-status/dispatch detour (see _pending_order_summary_confirm).
+    _order_facts_context = ""
     _confirming_order_summary = is_affirmative and _pending_order_summary_confirm(db, session_id)
     if not awaiting_field and not _confirming_order_summary and is_order_management_intent(intent):
-        # Don't run status lookup if the customer is replying to an ai_followup nudge
-        # (e.g. nudge: "want to place order?", customer: "Ha") — no order may exist yet.
-        recent_followup = db.execute(
-            text("SELECT 1 FROM chat_messages WHERE session_id=:s AND sender IN ('ai','system') "
-                 "AND JSON_UNQUOTE(JSON_EXTRACT(meta,'$.flow'))='ai_followup' "
-                 "ORDER BY timestamp DESC LIMIT 1"),
-            {"s": session_id},
-        ).first()
-        last_msg_after_followup = db.execute(
-            text("SELECT COUNT(*) FROM chat_messages WHERE session_id=:s AND sender='user' "
-                 "AND timestamp>(SELECT MAX(timestamp) FROM chat_messages "
-                 "WHERE session_id=:s AND sender IN ('ai','system') "
-                 "AND JSON_UNQUOTE(JSON_EXTRACT(meta,'$.flow'))='ai_followup')"),
-            {"s": session_id},
-        ).scalar() if recent_followup else 2
+        _order_facts_context = await build_order_facts_for_phone(db, phone)
 
-        # Also skip if we already sent status in last 3 turns (prevents loop)
-        recent_status_count = sum(
-            1 for t in history_for_context[-6:]
-            if t.get("role") == "assistant"
-            and ("Order:" in (t.get("content") or "") and "Payment:" in (t.get("content") or ""))
-        )
-        if recent_status_count == 0 and (last_msg_after_followup or 2) > 1:
-            # Only show a status block if an order actually exists for this phone —
-            # otherwise this dead-ends with "couldn't find an order" for a customer
-            # who simply hasn't ordered yet. Fall through to the general AI reply
-            # (FAQ/RAG-aware) instead, so e.g. a delivery-timing question gets a
-            # real answer rather than a hard miss.
-            if find_orders_by_phone(db, phone):
-                status_reply = await build_status_reply_for_phone(db, phone, language=language)
-                await _send_text_and_save_ai(
-                    db, session_id, phone, status_reply, log_label="Order status reply",
-                )
-                return status_reply
-        # Customer already has the status, is replying to a followup nudge, or has
-        # no order yet — fall through to full AI reply so context is preserved.
-
-    # ── Pre-check: existing customer with pending order → never show product card ─
-    # Build customer context early so we can gate the product-browse path.
-    # If the customer already has an unpaid order, route to AI (which has the
-    # pending-order context injected via RAG) instead of showing a new product card.
-    _early_cust_ctx = ""
-    _has_pending_order = False
-    try:
-        from services.customer_rag import get_customer_context as _gcc
-        _early_cust_ctx = _gcc(db, phone)
-        _has_pending_order = "HAS A PENDING ORDER" in _early_cust_ctx
-    except Exception as _exc:
-        logger.debug("Early customer context lookup failed: %s", _exc)
+    # Pending-order gate below reuses _early_cust_ctx (fetched up top) to decide
+    # whether to show a new product card — see "If the customer already has an
+    # unpaid order" below.
 
     # ── Route: product recognised → share photo + link + order CTA ─────────────
     # Fires for both "product_browse" and "place_order" intents: as soon as the
@@ -1577,14 +1537,11 @@ async def handle_inbound_message(
 
     # ── Route: everything else → full AI reply (with customer + knowledge RAG) ──
     try:
-        from services.customer_rag import build_rag_context, retrieve_knowledge, retrieve_sales_examples
-        # Reuse the customer context already fetched above; only retrieve the knowledge/sales layers.
         if _early_cust_ctx:
-            knowledge = retrieve_knowledge(text_body)
-            sales_ex  = retrieve_sales_examples(text_body)
-            rag_parts  = [p for p in [_early_cust_ctx, knowledge, sales_ex] if p]
-            rag_context = "\n\n".join(rag_parts)
+            # Reuse the customer context already fetched above; only retrieve the knowledge/sales layers.
+            rag_context = _assemble_rag_context(_early_cust_ctx, text_body)
         else:
+            from services.customer_rag import build_rag_context
             rag_context = build_rag_context(db, phone, text_body)
     except Exception as exc:
         logger.warning("RAG context build failed: %s", exc)
@@ -1597,6 +1554,8 @@ async def handle_inbound_message(
             "Answer their new message in the context of that quoted message."
         )
         rag_context = (rag_context + "\n\n" + quote_note).strip() if rag_context else quote_note
+    if _order_facts_context:
+        rag_context = (rag_context + "\n\n" + _order_facts_context).strip() if rag_context else _order_facts_context
     ai_reply = await generate_reply(history_for_context, text_body, language=language, extra_context=rag_context)
     ai_failure_context = get_last_ai_failure_context()
     if ai_failure_context:
@@ -1757,8 +1716,6 @@ async def handle_inbound_message(
     _reply_meta = {**(ai_failure_context or {}), **_usage}
 
     clean_reply = ai_reply.strip()
-    if "CONFIRMED_ADDRESS" in clean_reply:
-        clean_reply = "✅ Address confirmed! Your order is being processed."
 
     # The AI tags its order-summary confirmation message with this marker (per its
     # system prompt) — strip it before the customer sees it, and record the flow
@@ -1766,6 +1723,9 @@ async def handle_inbound_message(
     if _ORDER_SUMMARY_MARKER in clean_reply:
         clean_reply = clean_reply.replace(_ORDER_SUMMARY_MARKER, "").strip()
         _reply_meta["flow"] = "order_summary_confirm"
+
+    if raw_intent in _POLICY_SENSITIVE_INTENTS:
+        _run_policy_check_bg(session_id, clean_reply, reason=raw_intent)
 
     await _send_text_and_save_ai(
         db,
