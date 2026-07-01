@@ -1372,10 +1372,23 @@ async def handle_inbound_message(
             _reshare_sku = _resolved["sku"]
             _set_current_product(db, session_id, _resolved["sku"], _resolved.get("product", ""))
 
-    if (not awaiting_field and not non_product_query
-            and refers_current and not llm_product_query
-            and _reshare_sku
-            and (wants_photo or intent in ("product_browse", "place_order"))):
+    # A photo request for the already-known product is unambiguous — but "not
+    # llm_product_query" alone is NOT a reliable guard for it: understand_message
+    # sometimes echoes the CURRENT product's own name into product_query even when
+    # refers_current=True and the customer named nothing new (observed live for
+    # "Kya mujhe or photo mil sakti he" — refers_current=True but product_query
+    # got filled with the current product's name anyway). Trust refers_current
+    # first; only fall back to requiring an empty product_query when it's False.
+    # Previously requiring refers_current=True unconditionally let a bare "another
+    # photo" request fall through to a plain generate_reply() call, which has no
+    # photo to attach and would hallucinate a fake "sending your photo" text with
+    # a made-up link instead of actually resending the image (reproduced live).
+    _wants_current_photo = wants_photo and _reshare_sku and (refers_current or not llm_product_query)
+    _wants_current_details = (
+        refers_current and not llm_product_query and _reshare_sku
+        and intent in ("product_browse", "place_order")
+    )
+    if not awaiting_field and not non_product_query and (_wants_current_photo or _wants_current_details):
         from services.ai_service import product_card_by_sku, generate_order_cta
         share = await product_card_by_sku(_reshare_sku)
         if share and not (share.get("images") or []) and wants_photo:
@@ -1556,6 +1569,23 @@ async def handle_inbound_message(
         rag_context = (rag_context + "\n\n" + quote_note).strip() if rag_context else quote_note
     if _order_facts_context:
         rag_context = (rag_context + "\n\n" + _order_facts_context).strip() if rag_context else _order_facts_context
+    # Lock the product identity as an explicit fact rather than leaving the model to
+    # re-infer it from free-text history alone. Root cause of a real production bug:
+    # after several tangential turns (warranty, photo, WhatsApp number, video call,
+    # bulk pricing) with no structured product-card resend in between, the model
+    # lost track of which product was in play and emitted the order JSON with
+    # sku="" and product_name="5 pieces" (the quantity, not the product) — the order
+    # then failed validation. current_product is already tracked deterministically
+    # in chat_sessions; surface it every turn so the model can't drift on it.
+    if current_product and current_product.get("sku"):
+        product_lock = (
+            f"CURRENT PRODUCT IN THIS CONVERSATION (locked fact — do not alter or drop): "
+            f"{current_product.get('name')} (SKU: {current_product.get('sku')}). This is the product "
+            "being discussed/ordered unless the customer's latest message explicitly names a "
+            "different product. If you emit the order JSON, use this exact sku and product_name — "
+            "never leave sku blank, and never put a quantity or other phrase in product_name."
+        )
+        rag_context = (rag_context + "\n\n" + product_lock).strip() if rag_context else product_lock
     ai_reply = await generate_reply(history_for_context, text_body, language=language, extra_context=rag_context)
     ai_failure_context = get_last_ai_failure_context()
     if ai_failure_context:
