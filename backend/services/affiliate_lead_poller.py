@@ -143,6 +143,42 @@ def _looks_like_not_on_whatsapp(exc: Exception) -> bool:
     return error.get("code") in _NOT_ON_WHATSAPP_CODES
 
 
+def _extract_error_detail(exc: Exception) -> str:
+    """Pull Meta's actual error message/code out of the API response when
+    possible, instead of just the generic httpx exception string — this is
+    what ends up in affiliate_leads.notes, since there's no server-log access
+    from outside the VM."""
+    response = getattr(exc, "response", None)
+    if response is not None:
+        try:
+            error = (response.json() or {}).get("error") or {}
+            code = error.get("code")
+            message = error.get("message") or error.get("error_user_msg") or ""
+            details = (error.get("error_data") or {}).get("details") or ""
+            parts = [p for p in (f"code={code}" if code else "", message, details) if p]
+            if parts:
+                return " | ".join(str(p) for p in parts)
+        except Exception:
+            pass
+    return str(exc)[:500]
+
+
+def _append_lead_note(db: Session, lead_id: int, note: str) -> None:
+    try:
+        db.execute(
+            text("""
+                UPDATE affiliate_leads
+                SET notes = CONCAT(COALESCE(notes, ''), CASE WHEN notes IS NULL OR notes = '' THEN '' ELSE '\n' END, :note)
+                WHERE id = :lid
+            """),
+            {"lid": lead_id, "note": note},
+        )
+        db.commit()
+    except Exception:
+        logger.debug("Could not append note to affiliate_leads %s", lead_id, exc_info=True)
+        db.rollback()
+
+
 async def notify_lead_created_and_mark(lead_id: int, source: str = "poller") -> dict:
     """Claim a lead, send the shop_now template, tag the chat, mark the result."""
     db = SessionLocal()
@@ -163,6 +199,7 @@ async def notify_lead_created_and_mark(lead_id: int, source: str = "poller") -> 
         if not phone:
             logger.warning("Affiliate lead %s: invalid lead_phone %r", lead_id, ctx.get("lead_phone"))
             _mark_lead(db, lead_id, "failed")
+            _append_lead_note(db, lead_id, f"[whatsapp_error {datetime.now():%Y-%m-%d %H:%M}] Invalid phone number: {ctx.get('lead_phone')!r}")
             return {"lead_id": lead_id, "skipped": "invalid_phone"}
 
         product = await _match_catalogue_product(
@@ -179,6 +216,11 @@ async def notify_lead_created_and_mark(lead_id: int, source: str = "poller") -> 
                 lead_id, bool(image_url), bool(offer_price), bool(slug),
             )
             _mark_lead(db, lead_id, "failed")
+            _append_lead_note(
+                db, lead_id,
+                f"[whatsapp_error {datetime.now():%Y-%m-%d %H:%M}] Could not resolve product data "
+                f"(image={bool(image_url)} price={bool(offer_price)} slug={bool(slug)})",
+            )
             return {"lead_id": lead_id, "skipped": "missing_product_data"}
 
         lt = ctx["lead_token"]
@@ -198,9 +240,21 @@ async def notify_lead_created_and_mark(lead_id: int, source: str = "poller") -> 
             )
         except Exception as exc:
             status = "not_on_whatsapp" if _looks_like_not_on_whatsapp(exc) else "failed"
-            logger.warning("shop_now template send failed for lead %s (%s): %s", lead_id, status, exc)
+            detail = _extract_error_detail(exc)
+            logger.warning("shop_now template send failed for lead %s (%s): %s", lead_id, status, detail)
             _mark_lead(db, lead_id, status)
-            return {"lead_id": lead_id, "whatsapp_status": status, "errors": [str(exc)]}
+            _append_lead_note(db, lead_id, f"[whatsapp_error {datetime.now():%Y-%m-%d %H:%M}] {detail}")
+            return {"lead_id": lead_id, "whatsapp_status": status, "errors": [detail]}
+
+        # send_template_message() doesn't raise when WA credentials are missing —
+        # it returns {"status": "skipped", ...} instead. Treat that as a failure
+        # too, otherwise a config gap would silently get marked 'sent'.
+        if (wa_resp or {}).get("status") == "skipped":
+            detail = f"WhatsApp send skipped: {(wa_resp or {}).get('reason', 'unknown')}"
+            logger.warning("shop_now template send skipped for lead %s: %s", lead_id, detail)
+            _mark_lead(db, lead_id, "failed")
+            _append_lead_note(db, lead_id, f"[whatsapp_error {datetime.now():%Y-%m-%d %H:%M}] {detail}")
+            return {"lead_id": lead_id, "whatsapp_status": "failed", "errors": [detail]}
 
         wa_id = (wa_resp or {}).get("messages", [{}])[0].get("id")
 

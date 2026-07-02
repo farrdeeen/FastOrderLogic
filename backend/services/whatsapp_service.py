@@ -184,11 +184,14 @@ async def send_shop_now_template(
     index 1 = "View Details". If the buttons are ever reordered in Manager,
     swap the index values below to match, otherwise the two links get sent
     to the wrong buttons.
+
+    Language is "en" (not "en_US" like the other templates) — shop_now is
+    approved under plain English on WhatsApp Manager.
     """
     return await send_template_message(
         to=to,
         template_name="shop_now",
-        language="en_US",
+        language="en",
         components=[
             {
                 "type": "header",
