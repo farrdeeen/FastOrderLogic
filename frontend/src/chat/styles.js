@@ -77,6 +77,7 @@ export const FLAG_COLORS = {
   resolved: { bg: "#E8F5E9", border: "#43A047", text: "#1B5E20" },
   new: { bg: "#E3F2FD", border: "#1E88E5", text: "#0D47A1" },
   order: { bg: "#E8F5E9", border: "#43A047", text: "#1B5E20" },
+  affiliate: { bg: "#F3E5F5", border: "#8E24AA", text: "#4A148C" },
   default: { bg: "#F5F5F5", border: "#BDBDBD", text: "#424242" },
 };
 
@@ -293,6 +294,7 @@ export const chatStyles = {
       borderColor: WA.greenAccent,
       color: WA.greenDark,
     },
+    affiliate: { background: "#F3E5F5", borderColor: "#8E24AA", color: "#4A148C" },
   },
 
   convList: {
@@ -999,6 +1001,7 @@ export const CHAT_FILTERS = [
   { id: "urgent", label: "Urgent", activeVariant: "urgent" },
   { id: "orders", label: "Has Order", activeVariant: "orders" },
   { id: "resolved", label: "Resolved", activeVariant: "resolved" },
+  { id: "affiliate", label: "Affiliate Leads", activeVariant: "affiliate" },
 ];
 
 // ── Flag action config ────────────────────────────────────────────────────────

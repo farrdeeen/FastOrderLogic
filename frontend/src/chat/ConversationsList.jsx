@@ -54,6 +54,7 @@ function getBadges(conv) {
   if (conv.flag === "urgent") badges.push("urgent");
   if (conv.linked_order_id) badges.push("order");
   if (conv.status === "resolved") badges.push("resolved");
+  if (conv.lead_source === "affiliate") badges.push("affiliate");
   return badges;
 }
 
@@ -72,6 +73,7 @@ function matchesFilter(conv, filterId) {
   if (filterId === "active") return conv.status === "active";
   if (filterId === "orders") return !!conv.linked_order_id;
   if (filterId === "resolved") return conv.status === "resolved";
+  if (filterId === "affiliate") return conv.lead_source === "affiliate";
   return true;
 }
 
@@ -87,6 +89,8 @@ function toChat(conv) {
     unread: conv.unread_count,
     linked_order_id: conv.linked_order_id,
     is_human: isHumanMode(conv.is_human),
+    lead_source: conv.lead_source,
+    affiliate_name: conv.affiliate_name,
   };
 }
 
@@ -417,6 +421,8 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
                       <span key={b} style={chatStyles.badge(b)}>
                         {b === "order" && conv.linked_order_id
                           ? `#${conv.linked_order_id}`
+                          : b === "affiliate"
+                          ? `Lead by Affiliate${conv.affiliate_name ? ` (${conv.affiliate_name})` : ""}`
                           : b}
                       </span>
                     ))}

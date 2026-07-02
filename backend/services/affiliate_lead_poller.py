@@ -1,0 +1,304 @@
+"""
+services/affiliate_lead_poller.py
+──────────────────────────────────
+Sends the approved 'shop_now' WhatsApp template as soon as an affiliate logs a
+new lead in the shared `affiliate_leads` table (same DB as mtm-store.com,
+n_mtm_store_db), then tags the resulting chat session so the dashboard can
+identify + filter affiliate-sourced conversations.
+
+Primary trigger is the push webhook (routes/affiliate_webhook.py — mtm-store
+POSTs the lead_id right after INSERT). The poll loop in this file is only a
+slow BACKSTOP for leads the webhook missed (network blip, FastOrderLogic
+mid-deploy, etc.) — default interval is minutes, not seconds, since it's not
+the primary path. notify_lead_created_and_mark() is the shared entry point
+both the webhook and the poller call.
+
+Claim/mark pattern mirrors order_notification_poller.py. Status contract (see
+mtm-store's affiliate-program-plan): affiliate_leads.whatsapp_status starts
+'pending' (set by mtm-store on insert) and this writes back 'sent' /
+'not_on_whatsapp' / 'failed' (+ whatsapp_sent_at). A 'failed' or
+'not_on_whatsapp' result is the flag that tells the affiliate to go correct
+the lead's phone number — no separate notification needed here.
+"""
+
+import asyncio
+import logging
+import os
+from datetime import datetime
+from typing import Optional
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from database import SessionLocal
+
+logger = logging.getLogger(__name__)
+
+_POLLER_TASK: Optional[asyncio.Task] = None
+
+# Meta error code for "recipient phone number is not a WhatsApp user" —
+# https://developers.facebook.com/docs/whatsapp/cloud-api/support/error-codes
+_NOT_ON_WHATSAPP_CODES = {131026}
+
+
+def _env_bool(name: str, default: bool = True) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, value)
+
+
+def _claim_lead(db: Session, lead_id: int) -> bool:
+    result = db.execute(
+        text("""
+            UPDATE affiliate_leads
+            SET whatsapp_status = 'sending'
+            WHERE id = :lid AND whatsapp_status = 'pending'
+        """),
+        {"lid": lead_id},
+    )
+    db.commit()
+    return result.rowcount == 1
+
+
+def _mark_lead(db: Session, lead_id: int, status: str) -> None:
+    db.execute(
+        text("""
+            UPDATE affiliate_leads
+            SET whatsapp_status = :status, whatsapp_sent_at = :now
+            WHERE id = :lid
+        """),
+        {"lid": lead_id, "status": status, "now": datetime.now()},
+    )
+    db.commit()
+
+
+def _release_lead_claim(db: Session, lead_id: int) -> None:
+    db.execute(
+        text("""
+            UPDATE affiliate_leads
+            SET whatsapp_status = 'pending'
+            WHERE id = :lid AND whatsapp_status = 'sending'
+        """),
+        {"lid": lead_id},
+    )
+    db.commit()
+
+
+def _load_lead_context(db: Session, lead_id: int) -> Optional[dict]:
+    row = db.execute(
+        text("""
+            SELECT
+                al.id, al.affiliate_id, al.product_id, al.lead_phone,
+                al.lead_name, al.lead_token,
+                p.name AS product_name, p.slug AS product_slug, p.sku_id AS product_sku,
+                a.full_name AS affiliate_full_name
+            FROM affiliate_leads al
+            JOIN products p ON p.product_id = al.product_id
+            LEFT JOIN affiliates a ON a.id = al.affiliate_id
+            WHERE al.id = :lid
+            LIMIT 1
+        """),
+        {"lid": lead_id},
+    ).mappings().first()
+    return dict(row) if row else None
+
+
+async def _match_catalogue_product(product_id: int, sku_hint: str, name_hint: str) -> Optional[dict]:
+    """Reuse the same live mtm-store catalogue already used by the AI product-share
+    flow (services/product_catalogue.py) — its `id` field is products.product_id,
+    so this is a direct, reliable match for effective price + header image."""
+    from services.product_catalogue import get_catalogue, search_products
+
+    catalogue = await get_catalogue()
+    match = next((p for p in catalogue if str(p.get("id")) == str(product_id)), None)
+    if not match and sku_hint:
+        match = next(
+            (p for p in catalogue if (p.get("sku") or "").strip().lower() == sku_hint.strip().lower()),
+            None,
+        )
+    if not match and name_hint:
+        results = await search_products(name_hint, limit=3)
+        match = results[0] if results else None
+    return match
+
+
+def _looks_like_not_on_whatsapp(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    if response is None:
+        return False
+    try:
+        body = response.json()
+    except Exception:
+        return False
+    error = (body or {}).get("error") or {}
+    return error.get("code") in _NOT_ON_WHATSAPP_CODES
+
+
+async def notify_lead_created_and_mark(lead_id: int, source: str = "poller") -> dict:
+    """Claim a lead, send the shop_now template, tag the chat, mark the result."""
+    db = SessionLocal()
+    try:
+        if not _claim_lead(db, lead_id):
+            logger.info("Affiliate lead notify skipped for %s from %s — already claimed/notified", lead_id, source)
+            return {"lead_id": lead_id, "skipped": "already_claimed_or_notified"}
+
+        ctx = _load_lead_context(db, lead_id)
+        if not ctx:
+            logger.warning("Affiliate lead %s: missing lead/product context", lead_id)
+            _release_lead_claim(db, lead_id)
+            return {"lead_id": lead_id, "skipped": "missing_context"}
+
+        from services.chat_service import normalize_phone
+
+        phone = normalize_phone(ctx["lead_phone"] or "")
+        if not phone:
+            logger.warning("Affiliate lead %s: invalid lead_phone %r", lead_id, ctx.get("lead_phone"))
+            _mark_lead(db, lead_id, "failed")
+            return {"lead_id": lead_id, "skipped": "invalid_phone"}
+
+        product = await _match_catalogue_product(
+            ctx["product_id"], ctx.get("product_sku") or "", ctx.get("product_name") or "",
+        )
+        image_url = (product or {}).get("image_url") or ""
+        offer_price = (product or {}).get("effective_price") or ""
+        product_name = (product or {}).get("name") or ctx.get("product_name") or "this product"
+        slug = (product or {}).get("slug") or ctx.get("product_slug") or ""
+
+        if not image_url or not offer_price or not slug:
+            logger.warning(
+                "Affiliate lead %s: could not resolve product data (image=%s price=%s slug=%s)",
+                lead_id, bool(image_url), bool(offer_price), bool(slug),
+            )
+            _mark_lead(db, lead_id, "failed")
+            return {"lead_id": lead_id, "skipped": "missing_product_data"}
+
+        lt = ctx["lead_token"]
+        view_details_suffix = f"{slug}?lt={lt}"
+        order_now_suffix = f"{slug}?lt={lt}&buy=1"
+
+        from services.whatsapp_service import send_shop_now_template
+
+        try:
+            wa_resp = await send_shop_now_template(
+                to=phone,
+                image_url=image_url,
+                product_name=product_name,
+                offer_price=offer_price,
+                order_now_suffix=order_now_suffix,
+                view_details_suffix=view_details_suffix,
+            )
+        except Exception as exc:
+            status = "not_on_whatsapp" if _looks_like_not_on_whatsapp(exc) else "failed"
+            logger.warning("shop_now template send failed for lead %s (%s): %s", lead_id, status, exc)
+            _mark_lead(db, lead_id, status)
+            return {"lead_id": lead_id, "whatsapp_status": status, "errors": [str(exc)]}
+
+        wa_id = (wa_resp or {}).get("messages", [{}])[0].get("id")
+
+        from services.chat_service import ensure_chat_session_columns, get_or_create_session, save_message
+
+        ensure_chat_session_columns(db)
+        session = get_or_create_session(db, phone, ctx.get("lead_name") or "")
+        affiliate_label = ctx.get("affiliate_full_name") or f"Affiliate #{ctx['affiliate_id']}"
+        db.execute(
+            text("""
+                UPDATE chat_sessions
+                SET lead_source = 'affiliate', affiliate_name = :aname,
+                    affiliate_lead_id = :lid, updated_at = :now
+                WHERE id = :sid
+            """),
+            {"aname": affiliate_label, "lid": lead_id, "now": datetime.now(), "sid": session["id"]},
+        )
+        db.commit()
+
+        save_message(
+            db, session["id"], "system",
+            f"[template:shop_now] {product_name} / {offer_price} (via {affiliate_label})",
+            wa_message_id=wa_id,
+            meta={
+                "flow": "affiliate_shop_now",
+                "affiliate_lead_id": lead_id,
+                "affiliate_id": ctx["affiliate_id"],
+            },
+        )
+
+        _mark_lead(db, lead_id, "sent")
+        logger.info("shop_now template sent for lead %s to %s (affiliate=%s)", lead_id, phone, affiliate_label)
+        return {"lead_id": lead_id, "whatsapp_status": "sent", "wa_message_id": wa_id}
+    except Exception as exc:
+        logger.exception("Affiliate lead notify exception for %s from %s: %s", lead_id, source, exc)
+        try:
+            _release_lead_claim(db, lead_id)
+        except Exception:
+            logger.debug("Could not release affiliate lead claim for %s", lead_id, exc_info=True)
+        return {"lead_id": lead_id, "errors": [str(exc)]}
+    finally:
+        db.close()
+
+
+def _candidate_lead_ids(db: Session, batch_size: int) -> list[int]:
+    rows = db.execute(
+        text("""
+            SELECT id FROM affiliate_leads
+            WHERE whatsapp_status = 'pending'
+            ORDER BY created_at ASC
+            LIMIT :lim
+        """),
+        {"lim": batch_size},
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+async def run_affiliate_lead_poll_once() -> int:
+    batch_size = _env_int("AFFILIATE_LEAD_NOTIFY_BATCH", 20)
+    db = SessionLocal()
+    try:
+        lead_ids = _candidate_lead_ids(db, batch_size)
+    finally:
+        db.close()
+
+    if lead_ids:
+        logger.info("Affiliate lead WhatsApp notify poll candidates=%d", len(lead_ids))
+    for lead_id in lead_ids:
+        await notify_lead_created_and_mark(lead_id, source="poller")
+    return len(lead_ids)
+
+
+async def _affiliate_lead_notify_loop() -> None:
+    # Backstop only — the webhook (routes/affiliate_webhook.py) is the primary,
+    # instant trigger. This just mops up anything the webhook call missed, so a
+    # long interval is fine and keeps this loop's DB/CPU footprint negligible.
+    interval = _env_int("AFFILIATE_LEAD_POLL_SECONDS", 300)
+    while True:
+        try:
+            await run_affiliate_lead_poll_once()
+        except Exception:
+            logger.exception("Affiliate lead WhatsApp notify poll cycle failed")
+        await asyncio.sleep(interval)
+
+
+def start_affiliate_lead_poller() -> Optional[asyncio.Task]:
+    global _POLLER_TASK
+    if not _env_bool("AFFILIATE_LEAD_POLLER_ENABLED", True):
+        logger.info("Affiliate lead WhatsApp notify poller disabled by AFFILIATE_LEAD_POLLER_ENABLED")
+        return None
+
+    if _POLLER_TASK and not _POLLER_TASK.done():
+        return _POLLER_TASK
+
+    _POLLER_TASK = asyncio.create_task(_affiliate_lead_notify_loop())
+    logger.info(
+        "Affiliate lead WhatsApp backstop poller started interval=%ss batch=%s (primary trigger is the webhook)",
+        _env_int("AFFILIATE_LEAD_POLL_SECONDS", 300),
+        _env_int("AFFILIATE_LEAD_NOTIFY_BATCH", 20),
+    )
+    return _POLLER_TASK

@@ -269,6 +269,8 @@ def list_conversations(
             cs.flag,
             cs.is_human,
             cs.preferred_language,
+            cs.lead_source,
+            cs.affiliate_name,
             cs.created_at,
             cs.updated_at,
             (
@@ -306,6 +308,8 @@ def get_conversation(
             cs.flag,
             cs.is_human,
             cs.preferred_language,
+            cs.lead_source,
+            cs.affiliate_name,
             cs.created_at,
             cs.updated_at,
             (

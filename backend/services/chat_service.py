@@ -226,6 +226,11 @@ def ensure_chat_session_columns(db: Session) -> None:
         # contextless follow-ups ("photo bhejo", "iska price") stay on-topic.
         "current_product_sku": "VARCHAR(120) NULL",
         "current_product_name": "VARCHAR(255) NULL",
+        # Affiliate lead attribution — set when this session was opened by the
+        # 'shop_now' affiliate WhatsApp trigger, so the dashboard can tag/filter it.
+        "lead_source": "VARCHAR(20) NULL",
+        "affiliate_name": "VARCHAR(150) NULL",
+        "affiliate_lead_id": "INT NULL",
     }
     for name, definition in columns.items():
         if name in existing:

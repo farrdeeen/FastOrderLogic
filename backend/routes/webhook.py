@@ -221,6 +221,30 @@ async def _process_status_updates(statuses: list[dict]):
                             "errors": errors,
                         },
                     )
+
+                    # If this failed message was the affiliate 'shop_now' template,
+                    # Meta usually reports "recipient not on WhatsApp" asynchronously
+                    # (not in the initial send response) — downgrade the lead here so
+                    # the affiliate dashboard flags it for a phone-number correction.
+                    if status_name == "failed":
+                        try:
+                            import json as _json
+                            msg_meta = _json.loads(row.meta) if row.meta else {}
+                        except Exception:
+                            msg_meta = {}
+                        lead_id = msg_meta.get("affiliate_lead_id") if msg_meta.get("flow") == "affiliate_shop_now" else None
+                        if lead_id:
+                            error_code = first_error.get("code")
+                            new_status = "not_on_whatsapp" if error_code in (131026,) else "failed"
+                            db.execute(
+                                text("UPDATE affiliate_leads SET whatsapp_status = :s WHERE id = :lid"),
+                                {"s": new_status, "lid": lead_id},
+                            )
+                            db.commit()
+                            logger.info(
+                                "Affiliate lead %s downgraded to %s after async WA delivery failure",
+                                lead_id, new_status,
+                            )
     except Exception:
         logger.exception("Error processing WA status updates")
     finally:

@@ -27,6 +27,8 @@ from routes.auth import router as auth_router
 from routes.notifications import router as notifications_router
 from services.order_notification_poller import start_order_notify_poller
 from services.chat_followup_poller import start_chat_followup_poller
+from services.affiliate_lead_poller import start_affiliate_lead_poller
+from routes.affiliate_webhook import router as affiliate_webhook_router
 
 
 
@@ -62,6 +64,7 @@ app.include_router(chat_control_router)
 app.include_router(razorpay_router)
 app.include_router(serial_search_router)
 app.include_router(payment_webhook_router)
+app.include_router(affiliate_webhook_router)
 
 @app.get("/")
 def home():
@@ -73,6 +76,7 @@ async def on_startup():
     start_wix_auto_sync()
     start_order_notify_poller()
     start_chat_followup_poller()
+    start_affiliate_lead_poller()
 
     # Pre-warm the product catalogue so first WhatsApp message is fast
     try:

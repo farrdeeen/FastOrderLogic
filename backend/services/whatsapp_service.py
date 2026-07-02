@@ -168,6 +168,55 @@ async def send_order_confirmation(
     )
 
 
+async def send_shop_now_template(
+    to: str,
+    image_url: str,
+    product_name: str,
+    offer_price: str,
+    order_now_suffix: str,
+    view_details_suffix: str,
+) -> dict:
+    """
+    Convenience wrapper for the 'shop_now' template (affiliate lead trigger).
+
+    Button index MUST match the order the buttons are configured in on
+    WhatsApp Manager — as of the current template that's index 0 = "Order Now",
+    index 1 = "View Details". If the buttons are ever reordered in Manager,
+    swap the index values below to match, otherwise the two links get sent
+    to the wrong buttons.
+    """
+    return await send_template_message(
+        to=to,
+        template_name="shop_now",
+        language="en_US",
+        components=[
+            {
+                "type": "header",
+                "parameters": [{"type": "image", "image": {"link": image_url}}],
+            },
+            {
+                "type": "body",
+                "parameters": [
+                    {"type": "text", "text": product_name},
+                    {"type": "text", "text": offer_price},
+                ],
+            },
+            {
+                "type": "button",
+                "sub_type": "url",
+                "index": "0",
+                "parameters": [{"type": "text", "text": order_now_suffix}],
+            },
+            {
+                "type": "button",
+                "sub_type": "url",
+                "index": "1",
+                "parameters": [{"type": "text", "text": view_details_suffix}],
+            },
+        ],
+    )
+
+
 async def mark_message_read(wa_message_id: str) -> None:
     """Mark an incoming WA message as read (shows double-blue ticks)."""
     if not _check_credentials():
