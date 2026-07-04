@@ -350,6 +350,15 @@ async def _fetch_catalogue() -> None:
         logger.debug("RAG product reseed scheduling skipped: %s", exc)
 
 
+def format_price(amount: Optional[float], currency: str = "INR") -> Optional[str]:
+    """Format a numeric amount as a customer-facing price string. Shared with
+    callers (e.g. affiliate_lead_poller) that need to add a delivery charge to
+    a catalogue price and re-format the total consistently."""
+    if amount is None:
+        return None
+    return f"₹{amount:,.0f}" if currency == "INR" else f"{currency} {amount:,.2f}"
+
+
 def _normalise_product(raw: dict) -> dict:
     """
     Convert a raw mtm-store product dict into a clean flat dict for the catalogue.
@@ -391,13 +400,8 @@ def _normalise_product(raw: dict) -> dict:
     regular_amount = mrp if on_sale else selling
     sale_amount    = selling if on_sale else None
 
-    def _fmt(amount: Optional[float]) -> Optional[str]:
-        if amount is None:
-            return None
-        return f"₹{amount:,.0f}" if currency == "INR" else f"{currency} {amount:,.2f}"
-
-    regular_display   = _fmt(regular_amount)
-    sale_display      = _fmt(sale_amount) if on_sale else None
+    regular_display   = format_price(regular_amount, currency)
+    sale_display      = format_price(sale_amount, currency) if on_sale else None
     effective_display = sale_display if on_sale else regular_display
 
     # ── Stock ─────────────────────────────────────────────────────────────────

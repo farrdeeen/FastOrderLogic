@@ -100,6 +100,7 @@ def _load_lead_context(db: Session, lead_id: int) -> Optional[dict]:
                 al.id, al.affiliate_id, al.product_id, al.lead_phone,
                 al.lead_name, al.lead_token,
                 p.name AS product_name, p.slug AS product_slug, p.sku_id AS product_sku,
+                COALESCE(p.delivery_cost, 0) AS delivery_cost,
                 a.full_name AS affiliate_full_name
             FROM affiliate_leads al
             JOIN products p ON p.product_id = al.product_id
@@ -202,13 +203,28 @@ async def notify_lead_created_and_mark(lead_id: int, source: str = "poller") -> 
             _append_lead_note(db, lead_id, f"[whatsapp_error {datetime.now():%Y-%m-%d %H:%M}] Invalid phone number: {ctx.get('lead_phone')!r}")
             return {"lead_id": lead_id, "skipped": "invalid_phone"}
 
+        from services.product_catalogue import format_price
+
         product = await _match_catalogue_product(
             ctx["product_id"], ctx.get("product_sku") or "", ctx.get("product_name") or "",
         )
         image_url = (product or {}).get("image_url") or ""
-        offer_price = (product or {}).get("effective_price") or ""
         product_name = (product or {}).get("name") or ctx.get("product_name") or "this product"
         slug = (product or {}).get("slug") or ctx.get("product_slug") or ""
+
+        # offer_price = catalogue selling price + products.delivery_cost, so the
+        # amount shown in the shop_now template matches what the customer is
+        # actually charged (mirrors ai_order_service.py's subtotal + delivery_charge).
+        price_amount = (
+            (product or {}).get("sale_price_amount")
+            if (product or {}).get("on_sale")
+            else (product or {}).get("price_amount")
+        )
+        if price_amount is not None:
+            total_amount = float(price_amount) + float(ctx.get("delivery_cost") or 0)
+            offer_price = format_price(total_amount, (product or {}).get("currency") or "INR") or ""
+        else:
+            offer_price = ""
 
         if not image_url or not offer_price or not slug:
             logger.warning(
