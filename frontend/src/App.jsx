@@ -884,7 +884,7 @@ function AppInner() {
                     </Button>
                   )}
                 </Box>
-                <SearchBar filters={filters} setFilters={setFilters} />
+                <SearchBar filters={filters} setFilters={setFilters} orders={orders} />
 
                 <OrdersTable
                   orders={orders}

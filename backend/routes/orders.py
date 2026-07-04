@@ -251,6 +251,7 @@ _ORDER_SELECT_SQL = """
         COALESCE(c.name,  oc.name)    AS cust_name,
         COALESCE(c.mobile, oc.mobile) AS cust_mobile,
         COALESCE(c.email,  oc.email)  AS cust_email,
+        aff.affiliate_name AS affiliate_name,
         -- serial_status derived from pre-aggregated JOIN (replaces correlated subquery)
         CASE
             WHEN sa.total_serials IS NULL OR sa.total_serials = 0 THEN 'none'
@@ -273,6 +274,18 @@ _ORDER_SELECT_SQL = """
         FROM   order_items
         GROUP  BY order_id
     ) oi_agg ON oi_agg.order_id = o.order_id
+    -- Affiliate attribution: chat_sessions is tagged with affiliate_name when a
+    -- lead comes in via services/affiliate_lead_poller.py. Matched by the last
+    -- 10 digits of the mobile number (same normalisation pattern as
+    -- routes/dashboard.py's _NM) since phone formats vary between tables.
+    LEFT JOIN (
+        SELECT
+            RIGHT(REGEXP_REPLACE(phone_number COLLATE utf8mb4_0900_ai_ci, '[^0-9]', ''), 10) AS mob,
+            MAX(affiliate_name) AS affiliate_name
+        FROM chat_sessions
+        WHERE lead_source = 'affiliate' AND affiliate_name IS NOT NULL AND affiliate_name <> ''
+        GROUP BY mob
+    ) aff ON aff.mob <> '' AND aff.mob = RIGHT(REGEXP_REPLACE(COALESCE(c.mobile, oc.mobile, '') COLLATE utf8mb4_0900_ai_ci, '[^0-9]', ''), 10)
 """
 
 def _row_to_dict(row):
@@ -1069,6 +1082,20 @@ def get_order_details(order_id: str, db: Session = Depends(get_db)):
     if row:
         customer = dict(row._mapping)
 
+    # Affiliate attribution — same lead_source/affiliate_name tagging that
+    # services/affiliate_lead_poller.py writes onto chat_sessions, matched by
+    # the customer's normalized phone number.
+    affiliate_name = None
+    if customer and customer.get("mobile"):
+        phone = normalize_phone(customer["mobile"])
+        if phone:
+            cs_row = db.execute(
+                text("SELECT affiliate_name FROM chat_sessions WHERE phone_number = :ph LIMIT 1"),
+                {"ph": phone},
+            ).first()
+            if cs_row:
+                affiliate_name = cs_row.affiliate_name
+
     address = db.execute(text("""
         SELECT a.address_id, a.name, a.mobile, a.pincode, a.address_line,
                a.city, a.state_id, s.name AS state_name, a.landmark
@@ -1143,6 +1170,7 @@ def get_order_details(order_id: str, db: Session = Depends(get_db)):
         "fulfillment_status": order.fulfillment_status,
         "order_status": order.order_status,
         "send_whatsapp": bool(order_allows_whatsapp(db, order.order_id)),
+        "affiliate_name": affiliate_name,
     }
 
 

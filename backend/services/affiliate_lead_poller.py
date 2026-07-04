@@ -57,11 +57,16 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
 
 
 def _claim_lead(db: Session, lead_id: int) -> bool:
+    # Re-read whatsapp_status fresh from the DB on every call (webhook resend or
+    # poller pass) instead of trusting any earlier in-process result — a lead is
+    # claimable whenever it isn't already 'sent' or mid-flight ('sending'). This
+    # is what makes affiliate resends (mtm-store resets the row to 'pending' and
+    # re-fires the webhook for the same lead_id) actually go back out.
     result = db.execute(
         text("""
             UPDATE affiliate_leads
             SET whatsapp_status = 'sending'
-            WHERE id = :lid AND whatsapp_status = 'pending'
+            WHERE id = :lid AND whatsapp_status NOT IN ('sent', 'sending')
         """),
         {"lid": lead_id},
     )
@@ -100,7 +105,6 @@ def _load_lead_context(db: Session, lead_id: int) -> Optional[dict]:
                 al.id, al.affiliate_id, al.product_id, al.lead_phone,
                 al.lead_name, al.lead_token,
                 p.name AS product_name, p.slug AS product_slug, p.sku_id AS product_sku,
-                COALESCE(p.delivery_cost, 0) AS delivery_cost,
                 a.full_name AS affiliate_full_name
             FROM affiliate_leads al
             JOIN products p ON p.product_id = al.product_id
@@ -111,6 +115,45 @@ def _load_lead_context(db: Session, lead_id: int) -> Optional[dict]:
         {"lid": lead_id},
     ).mappings().first()
     return dict(row) if row else None
+
+
+def _load_lead_products(db: Session, lead_id: int, primary_product_id: int) -> list[dict]:
+    """Full product set for a lead: the primary (affiliate_leads.product_id) plus
+    any extras added via the newer affiliate_lead_products table (multi-product
+    leads). Primary is always first in the returned list. Header image / button
+    URLs still only use the primary product — this is purely for the body-text
+    product name and the summed price."""
+    extra_rows = db.execute(
+        text("""
+            SELECT DISTINCT product_id
+            FROM affiliate_lead_products
+            WHERE lead_id = :lid AND product_id != :primary_id
+        """),
+        {"lid": lead_id, "primary_id": primary_product_id},
+    ).fetchall()
+    product_ids = [primary_product_id] + [row[0] for row in extra_rows]
+
+    placeholders = ", ".join(f":pid_{i}" for i in range(len(product_ids)))
+    params = {f"pid_{i}": pid for i, pid in enumerate(product_ids)}
+    rows = db.execute(
+        text(f"""
+            SELECT
+                p.product_id,
+                p.name,
+                COALESCE(p.delivery_cost, 0) AS delivery_cost,
+                (
+                    SELECT pc.price FROM product_colors pc
+                    WHERE pc.product_id = p.product_id
+                    ORDER BY pc.color_id ASC LIMIT 1
+                ) AS price
+            FROM products p
+            WHERE p.product_id IN ({placeholders})
+        """),
+        params,
+    ).mappings().all()
+
+    by_id = {row["product_id"]: dict(row) for row in rows}
+    return [by_id[pid] for pid in product_ids if pid in by_id]
 
 
 async def _match_catalogue_product(product_id: int, sku_hint: str, name_hint: str) -> Optional[dict]:
@@ -205,24 +248,37 @@ async def notify_lead_created_and_mark(lead_id: int, source: str = "poller") -> 
 
         from services.product_catalogue import format_price
 
+        # Header image + "View Details"/"Order Now" button URLs always use the
+        # PRIMARY product only — mtm-store's checkout resolves the full product
+        # set from the lead_token regardless of which single product's slug is
+        # in the URL, so no change needed there for multi-product leads.
         product = await _match_catalogue_product(
             ctx["product_id"], ctx.get("product_sku") or "", ctx.get("product_name") or "",
         )
         image_url = (product or {}).get("image_url") or ""
-        product_name = (product or {}).get("name") or ctx.get("product_name") or "this product"
         slug = (product or {}).get("slug") or ctx.get("product_slug") or ""
 
-        # offer_price = catalogue selling price + products.delivery_cost, so the
-        # amount shown in the shop_now template matches what the customer is
-        # actually charged (mirrors ai_order_service.py's subtotal + delivery_charge).
-        price_amount = (
-            (product or {}).get("sale_price_amount")
-            if (product or {}).get("on_sale")
-            else (product or {}).get("price_amount")
+        # Body text (name + price) reflects the FULL product set — a lead can now
+        # have more than one product via affiliate_lead_products.
+        lead_products = _load_lead_products(db, lead_id, ctx["product_id"])
+
+        primary_name = (
+            (product or {}).get("name")
+            or (lead_products[0]["name"] if lead_products else None)
+            or ctx.get("product_name")
+            or "this product"
         )
-        if price_amount is not None:
-            total_amount = float(price_amount) + float(ctx.get("delivery_cost") or 0)
-            offer_price = format_price(total_amount, (product or {}).get("currency") or "INR") or ""
+        extra_count = max(0, len(lead_products) - 1)
+        product_name = (
+            f"{primary_name} + {extra_count} more item(s)" if extra_count else primary_name
+        )
+
+        if lead_products:
+            total_amount = sum(
+                float(p.get("price") or 0) + float(p.get("delivery_cost") or 0)
+                for p in lead_products
+            )
+            offer_price = format_price(total_amount, "INR") or ""
         else:
             offer_price = ""
 

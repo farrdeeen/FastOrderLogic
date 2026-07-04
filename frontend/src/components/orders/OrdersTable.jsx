@@ -279,6 +279,7 @@ function applyFilters(orders, filters) {
     delivery_status = "",
     pending_invoice = false,
     order_status = "",
+    affiliate_name = "",
   } = filters;
 
   const isRejected = (o) =>
@@ -361,6 +362,9 @@ function applyFilters(orders, filters) {
       const inv = (o.invoice_number || "").trim();
       if (inv && inv !== "") return false;
     }
+
+    // ── Affiliate ──
+    if (affiliate_name && o.affiliate_name !== affiliate_name) return false;
 
     // ── Channel ──
     if (channel) {

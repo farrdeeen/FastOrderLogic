@@ -997,6 +997,14 @@ export default function OrderLightbox({
                     <div className="lb-info-label">Channel</div>
                     <div className="lb-info-value">{order.channel || "—"}</div>
                   </div>
+                  {details?.affiliate_name && (
+                    <div className="lb-info-card">
+                      <div className="lb-info-label">Affiliate</div>
+                      <div className="lb-info-value">
+                        {details.affiliate_name}
+                      </div>
+                    </div>
+                  )}
                   <div className="lb-info-card">
                     <div className="lb-info-label">Created</div>
                     <div className="lb-info-value">

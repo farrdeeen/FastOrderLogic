@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 
 const STYLES = `
   @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600&family=DM+Mono:wght@400;500&display=swap');
@@ -183,13 +183,21 @@ function injectSearchBarStyles() {
   document.head.appendChild(s);
 }
 
-export default function SearchBar({ filters, setFilters }) {
+export default function SearchBar({ filters, setFilters, orders = [] }) {
   injectSearchBarStyles();
 
   const [localSearch, setLocalSearch] = useState(filters.search || "");
   const [showDates, setShowDates] = useState(
     Boolean(filters.date_from || filters.date_to),
   );
+
+  const affiliateNames = useMemo(() => {
+    const names = new Set();
+    for (const o of orders) {
+      if (o.affiliate_name) names.add(o.affiliate_name);
+    }
+    return [...names].sort((a, b) => a.localeCompare(b));
+  }, [orders]);
 
   // Debounce search input → push to filters
   useEffect(() => {
@@ -282,6 +290,7 @@ export default function SearchBar({ filters, setFilters }) {
       last_days: "",
       order_status: "",
       pending_invoice: false,
+      affiliate_name: "",
     });
   }, [setFilters]);
 
@@ -294,7 +303,8 @@ export default function SearchBar({ filters, setFilters }) {
     filters.date_to ||
     filters.last_days ||
     filters.order_status ||
-    filters.pending_invoice;
+    filters.pending_invoice ||
+    filters.affiliate_name;
 
   return (
     <div className="sb-toolbar">
@@ -376,6 +386,23 @@ export default function SearchBar({ filters, setFilters }) {
         <option value="wix">Wix</option>
         <option value="mtm-store">mTm Store</option>
       </select>
+
+      {/* Affiliate Dropdown — only shown once at least one affiliate-sourced order exists */}
+      {affiliateNames.length > 0 && (
+        <select
+          name="affiliate_name"
+          value={filters.affiliate_name || ""}
+          onChange={handleFilterChange}
+          className="sb-filter-btn"
+        >
+          <option value="">All Affiliates</option>
+          {affiliateNames.map((name) => (
+            <option key={name} value={name}>
+              {name}
+            </option>
+          ))}
+        </select>
+      )}
 
       {/* Last N days */}
       <select
