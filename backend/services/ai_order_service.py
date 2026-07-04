@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import re
+import json
 import logging
 from datetime import datetime
 from decimal import Decimal
@@ -47,10 +48,18 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
     order_data keys (from AI JSON block):
         name, mobile, address, city, state, pincode,
         product_name, sku, quantity (defaults to 1)
+    Optional add-on keys (validated server-side against this product's own
+    catalogue data — never trusted at face value from the LLM):
+        variant_group, variant_option — a structured sub-option (e.g.
+            "RD Service" / "2 Year") whose price delta comes from
+            products.variants, added to the main item's unit price.
+        add_ons — [{"sku": "..."}] combo items, priced from this product's
+            own products.combo_offers combo_price, added as separate order_items.
 
     Returns dict:
         success, order_id, message, total,
-        product_name, unit_price, quantity  (on success)
+        product_name, unit_price, quantity,   (main item, kept for callers of the old shape)
+        line_items                            (all items actually placed, incl. add-ons)
     """
     try:
         v = _validate_order_data(order_data)
@@ -66,8 +75,9 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
     pincode  = v["pincode"]
     sku      = v["sku"]
     quantity = v["quantity"]
-    # Variant/combo confirmed by the customer (e.g. "without antenna", "with RD service").
-    # Stored in order remarks so the warehouse picks the right item.
+    # Legacy free-text variant/combo note (e.g. "without antenna"), kept for
+    # backward compatibility. Superseded by variant_group/variant_option below
+    # when present, which also carry a validated price delta.
     variant  = (order_data.get("variant") or "").strip()
 
     # ── 1. Product lookup (mirrors wix_sync: sku_id first, then name) ─────────
@@ -103,9 +113,9 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
 
     product_id   = product["product_id"]
     product_name = product["name"]
-    unit_price   = Decimal(str(product["sale_price"] or product["price"] or 0))
+    base_unit_price = Decimal(str(product["sale_price"] or product["price"] or 0))
 
-    if unit_price <= 0:
+    if base_unit_price <= 0:
         logger.error("AI order: product '%s' has zero/invalid price.", sku)
         return {
             "success":  False,
@@ -114,11 +124,90 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
             "total":    None,
         }
 
-    subtotal = unit_price * quantity
+    # ── 1b. Variant sub-option + combo add-ons — resolved against THIS product's
+    # own catalogue data only, never from LLM-supplied numbers. Products with no
+    # variants/combo_offers (the common case) leave everything below a no-op.
+    addons = get_product_addons(sku, db)
+
+    variant_group  = str(order_data.get("variant_group") or "").strip()
+    variant_option = str(order_data.get("variant_option") or "").strip()
+    variant_delta  = Decimal("0")
+    variant_note   = ""
+    if variant_group and variant_option:
+        group_match = next(
+            (g for g in addons["variants"] if str(g.get("name") or "").strip().lower() == variant_group.lower()),
+            None,
+        )
+        if group_match:
+            options = [str(o) for o in (group_match.get("options") or [])]
+            option_match = next((o for o in options if o.lower() == variant_option.lower()), None)
+            if option_match:
+                prices = group_match.get("prices") or {}
+                delta_val = prices.get(option_match)
+                if delta_val is None:
+                    delta_val = next((val for k, val in prices.items() if k.lower() == option_match.lower()), 0)
+                variant_delta = Decimal(str(delta_val or 0))
+                variant_note = f"{group_match.get('name')}: {option_match}"
+            else:
+                logger.warning(
+                    "AI order: variant_option '%s' not valid for group '%s' sku=%s — ignoring",
+                    variant_option, variant_group, sku,
+                )
+        else:
+            logger.warning("AI order: variant_group '%s' not found for sku=%s — ignoring", variant_group, sku)
+
+    unit_price = base_unit_price + variant_delta
+    main_total = unit_price * quantity
+    line_items = [{
+        "product_id":  product_id,
+        "name":        product_name,
+        "quantity":    quantity,
+        "unit_price":  unit_price,
+        "total_price": main_total,
+    }]
+
+    valid_combos = {c["sku"]: c for c in addons["combos"]}
+    seen_addon_skus: set[str] = set()
+    for entry in (order_data.get("add_ons") or []):
+        addon_sku = str((entry or {}).get("sku") or "").strip()
+        if not addon_sku or addon_sku in seen_addon_skus:
+            continue
+        combo = valid_combos.get(addon_sku)
+        if not combo:
+            logger.warning("AI order: add_on sku '%s' is not a valid combo for main sku=%s — dropping", addon_sku, sku)
+            continue
+        addon_product = _fetch_product_by_sku(addon_sku, db)
+        if not addon_product:
+            logger.warning("AI order: combo add_on sku '%s' not found in products — dropping", addon_sku)
+            continue
+        seen_addon_skus.add(addon_sku)
+        combo_price = Decimal(str(combo.get("combo_price") or 0))
+        line_items.append({
+            "product_id":  addon_product["product_id"],
+            "name":        combo.get("name") or addon_product["name"],
+            "quantity":    1,
+            "unit_price":  combo_price,
+            "total_price": combo_price,
+        })
+
+    subtotal = sum((li["total_price"] for li in line_items), Decimal("0"))
+    total_items_count = sum(li["quantity"] for li in line_items)
+    # Single shipment for the whole order — delivery is charged once, from the
+    # main product only (combo add-ons ship together with it).
     delivery_charge = Decimal(str(product.get("delivery_cost") or 0))
     total_amount = subtotal + delivery_charge
     # GST shown the same way as the offline create-order flow: 18% of subtotal.
     gst_amount = (subtotal * Decimal("0.18")).quantize(Decimal("0.01"))
+
+    remark_parts = []
+    if variant_note:
+        remark_parts.append(f"Variant: {variant_note}")
+    elif variant:
+        remark_parts.append(f"Variant: {variant}")
+    if len(line_items) > 1:
+        addon_names = ", ".join(li["name"] for li in line_items[1:])
+        remark_parts.append(f"Add-ons: {addon_names}")
+    remarks = " | ".join(remark_parts) or None
 
     # ── 2. Offline customer (name + mobile + email) ────────────────────────────
     offline_customer_id = _get_or_create_offline_customer(name=name, mobile=mobile, email=email, db=db)
@@ -230,13 +319,13 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
                 "offline_customer_id": offline_customer_id,
                 "address_id":          address_id,
                 "channel":             AI_CHANNEL,
-                "total_items":         quantity,
+                "total_items":         total_items_count,
                 "subtotal":            float(subtotal),
                 "delivery_charge":     float(delivery_charge),
                 "total_amount":        float(total_amount),
                 "gst":                 float(gst_amount),
                 "order_index":         order_index,
-                "remarks":             f"Variant: {variant}" if variant else None,
+                "remarks":             remarks,
                 "now":                 now,
             },
         )
@@ -252,46 +341,53 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
             "total":    None,
         }
 
-    # ── 7. Insert order_items row (only schema columns) ────────────────────────
+    # ── 7. Insert one order_items row per line item (main product + any combo
+    # add-ons). For a single-item order (no add-ons) the main item's total_price
+    # is kept EXACTLY as before — the full order total_amount incl. delivery —
+    # for backward compatibility. When add-ons are present there is no prior
+    # convention to preserve, so each item's total_price is its own line total
+    # (unit_price × quantity); delivery stays a one-time charge on the order.
     try:
-        result = db.execute(
-            text("""
-                INSERT INTO order_items (
-                    order_id,
-                    product_id,
-                    model_id,
-                    color_id,
-                    quantity,
-                    unit_price,
-                    total_price
-                ) VALUES (
-                    :order_id,
-                    :product_id,
-                    NULL,
-                    NULL,
-                    :quantity,
-                    :unit_price,
-                    :total_price
-                )
-            """),
-            {
-                "order_id":    order_id,
-                "product_id":  product_id,
-                "quantity":    quantity,
-                "unit_price":  float(unit_price),
-                "total_price": float(total_amount),
-            },
-        )
-        item_id = result.lastrowid
+        for li in line_items:
+            item_total_price = total_amount if len(line_items) == 1 else li["total_price"]
+            result = db.execute(
+                text("""
+                    INSERT INTO order_items (
+                        order_id,
+                        product_id,
+                        model_id,
+                        color_id,
+                        quantity,
+                        unit_price,
+                        total_price
+                    ) VALUES (
+                        :order_id,
+                        :product_id,
+                        NULL,
+                        NULL,
+                        :quantity,
+                        :unit_price,
+                        :total_price
+                    )
+                """),
+                {
+                    "order_id":    order_id,
+                    "product_id":  li["product_id"],
+                    "quantity":    li["quantity"],
+                    "unit_price":  float(li["unit_price"]),
+                    "total_price": float(item_total_price),
+                },
+            )
+            item_id = result.lastrowid
 
-        # ── 8. order_details (legacy required — mirrors wix_sync) ──────────────
-        db.execute(
-            text("""
-                INSERT INTO order_details (item_id, order_id, product_id, sr_no)
-                VALUES (:item_id, :order_id, :product_id, NULL)
-            """),
-            {"item_id": item_id, "order_id": order_id, "product_id": product_id},
-        )
+            # ── 8. order_details (legacy required — mirrors wix_sync) ──────────
+            db.execute(
+                text("""
+                    INSERT INTO order_details (item_id, order_id, product_id, sr_no)
+                    VALUES (:item_id, :order_id, :product_id, NULL)
+                """),
+                {"item_id": item_id, "order_id": order_id, "product_id": li["product_id"]},
+            )
         db.commit()
     except Exception as exc:
         db.rollback()
@@ -304,8 +400,8 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
         }
 
     logger.info(
-        "AI order placed: order_id=%s | customer=%s | SKU=%s | qty=%d | total=₹%.0f",
-        order_id, name, sku, quantity, total_amount,
+        "AI order placed: order_id=%s | customer=%s | SKU=%s | qty=%d | items=%d | total=₹%.0f",
+        order_id, name, sku, quantity, len(line_items), total_amount,
     )
 
     return {
@@ -315,6 +411,15 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
         "unit_price":   float(unit_price),
         "quantity":     quantity,
         "total":        float(total_amount),
+        "line_items": [
+            {
+                "name":        li["name"],
+                "quantity":    li["quantity"],
+                "unit_price":  float(li["unit_price"]),
+                "total_price": float(total_amount) if len(line_items) == 1 else float(li["total_price"]),
+            }
+            for li in line_items
+        ],
         "message": (
             f"Order {order_id} placed successfully! "
             f"{product_name} x{quantity} = ₹{total_amount:,.0f}. "
@@ -333,15 +438,26 @@ def build_order_confirmation_message(result: dict, customer_name: str) -> str:
             f"Powered by mTm AI Assistant[DāSh Store]"
         )
 
-    order_id     = result["order_id"]
-    product_name = result.get("product_name", "your item")
-    quantity     = result.get("quantity", 1)
-    total        = result.get("total", 0)
+    order_id    = result["order_id"]
+    total       = result.get("total", 0)
+    line_items  = result.get("line_items") or []
+
+    if len(line_items) > 1:
+        items_block = "\n".join(
+            f"🛒 {li.get('name', 'item')} × {li.get('quantity', 1)} — ₹{li.get('total_price', 0):,.0f}"
+            for li in line_items
+        )
+    else:
+        # Kept as a single literal line (not derived from line_items) so a
+        # plain single-product order reads exactly as it always has.
+        product_name = result.get("product_name", "your item")
+        quantity     = result.get("quantity", 1)
+        items_block  = f"🛒 {product_name} × {quantity}"
 
     return (
         f"✅ Order confirmed, {customer_name}!\n\n"
         f"📦 Order ID: *{order_id}*\n"
-        f"🛒 {product_name} × {quantity}\n"
+        f"{items_block}\n"
         f"💰 Total: ₹{total:,.0f}\n"
         f"💳 Payment: Pending\n\n"
         f"Neeche diye gaye pay now button prr click krke payment complete karein\n"
@@ -350,6 +466,74 @@ def build_order_confirmation_message(result: dict, customer_name: str) -> str:
         f"Once paid, we'll ship within 1 business days 🚀\n\n"
         f"Powered by mTm AI Assistant[DāSh Store]"
     )
+
+
+# ─── Product add-ons (variants + combo offers) ────────────────────────────────
+
+def _parse_json_column(value) -> list:
+    """products.variants / products.combo_offers come back from PyMySQL as a
+    JSON string — but confirmed live against production data, the stored value
+    is itself a JSON string literal wrapping the real array (double-encoded),
+    so a single json.loads yields another string, not a list. Unwrap until a
+    list appears (bounded, so a malformed value can't loop forever)."""
+    for _ in range(3):
+        if isinstance(value, str):
+            try:
+                value = json.loads(value) if value else []
+            except (TypeError, ValueError):
+                return []
+        else:
+            break
+    return value if isinstance(value, list) else []
+
+
+def get_product_addons(sku: str, db: Session) -> Dict:
+    """
+    Return this product's structured variant sub-options and combo add-on
+    offers, read straight from products.variants / products.combo_offers
+    (JSON columns already maintained by the mtm-store website — see product
+    table docs). Combo entries store the target product's internal product_id;
+    this resolves each to an orderable sku_id + display name.
+
+    Returns {"variants": [...], "combos": [{"sku","name","combo_price"}, ...]}.
+    Empty lists (the common case — most products have neither) are a no-op
+    for every caller. Never raises — any lookup/parse failure yields empty.
+    """
+    empty: Dict = {"variants": [], "combos": []}
+    if not sku:
+        return empty
+    try:
+        row = db.execute(
+            text("SELECT product_id, variants, combo_offers FROM products WHERE sku_id = :sku LIMIT 1"),
+            {"sku": sku},
+        ).fetchone()
+        if not row:
+            return empty
+
+        variants = _parse_json_column(row.variants)
+        combo_offers = _parse_json_column(row.combo_offers)
+
+        combos = []
+        for entry in combo_offers:
+            target_pid = (entry or {}).get("product_id")
+            if not target_pid:
+                continue
+            target = db.execute(
+                text("SELECT sku_id, name FROM products WHERE product_id = :pid LIMIT 1"),
+                {"pid": target_pid},
+            ).fetchone()
+            if not target or not target.sku_id:
+                continue
+            combos.append({
+                "sku":         target.sku_id,
+                "name":        entry.get("label") or target.name,
+                "combo_price": float(entry.get("combo_price") or 0),
+            })
+
+        return {"variants": variants, "combos": combos}
+    except Exception:
+        logger.warning("get_product_addons failed for sku=%s", sku, exc_info=True)
+        return empty
 
 
 # ─── Internal helpers ─────────────────────────────────────────────────────────

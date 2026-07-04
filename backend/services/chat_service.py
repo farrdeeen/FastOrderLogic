@@ -412,6 +412,32 @@ def _product_already_shared(db: Session, session_id: int, sku: str) -> bool:
     return False
 
 
+def _addon_suggestion_already_sent(db: Session, session_id: int, sku: str) -> bool:
+    """True if the AI has already been told (this session) to mention this SKU's
+    variant/combo add-ons — mirrors _product_already_shared so the prompt rule
+    ("mention ONCE") isn't left to the LLM's memory alone, which live chats have
+    shown to be unreliable (a real session re-asked the same confirm question
+    four times in one conversation)."""
+    import json as _json
+    if not sku:
+        return False
+    rows = db.execute(
+        text("SELECT meta FROM chat_messages WHERE session_id=:s AND sender IN ('ai','system') "
+             "ORDER BY timestamp DESC LIMIT 30"),
+        {"s": session_id},
+    ).fetchall()
+    for row in rows:
+        if not row[0]:
+            continue
+        try:
+            meta = _json.loads(row[0]) if isinstance(row[0], str) else row[0]
+        except Exception:
+            continue
+        if isinstance(meta, dict) and meta.get("flow") == "addon_suggested" and meta.get("sku") == sku:
+            return True
+    return False
+
+
 # Order-cancellation requests — the AI must NOT try to handle these itself (it has
 # no cancel flow and just loops order-status). Escalate to a human immediately.
 _CANCEL_HINTS = (
@@ -1591,6 +1617,49 @@ async def handle_inbound_message(
             "never leave sku blank, and never put a quantity or other phrase in product_name."
         )
         rag_context = (rag_context + "\n\n" + product_lock).strip() if rag_context else product_lock
+
+    # Surface this product's real variant sub-options / combo add-ons (if any —
+    # most products have neither, so this is a no-op most of the time). Only
+    # instruct the AI to actually MENTION them on the turn it hasn't already
+    # done so in this session; live chats have shown the model can't reliably
+    # track "did I already ask this?" from history alone across many turns.
+    _addon_suggest_sku = None
+    if current_product and current_product.get("sku"):
+        from services.ai_order_service import get_product_addons
+        _addons = get_product_addons(current_product["sku"], db)
+        if _addons["variants"] or _addons["combos"]:
+            addon_lines = [
+                f'AVAILABLE ADD-ONS for "{current_product.get("name")}" (never mention these for a different product):'
+            ]
+            for v in _addons["variants"]:
+                prices = v.get("prices") or {}
+                opts = ", ".join(
+                    f"{o} (+₹{prices[o]:,.0f})" if prices.get(o) else f"{o} (included)"
+                    for o in (v.get("options") or [])
+                )
+                addon_lines.append(f'- Variant "{v.get("name")}": {opts}')
+            for c in _addons["combos"]:
+                addon_lines.append(
+                    f'- Combo add-on: "{c["name"]}" (sku {c["sku"]}) — bundle price ₹{c["combo_price"]:,.0f} '
+                    "if added to this order"
+                )
+            if _addon_suggestion_already_sent(db, session_id, current_product["sku"]):
+                addon_lines.append(
+                    "You already asked about these earlier in this conversation — do NOT ask again, "
+                    "just act on the customer's existing answer if they gave one. If they never answered, "
+                    "do NOT chase it — proceed with the base product, no add-ons."
+                )
+            else:
+                addon_lines.append(
+                    "Mention these ONCE now, right after quoting the price, and ask if they want one. This is "
+                    "a suggestion, not a requirement — if they don't respond, decline, or move on to giving "
+                    "their details, drop it and continue with the base product. Never repeat the ask or hold "
+                    "up the order over it."
+                )
+                _addon_suggest_sku = current_product["sku"]
+            addon_block = "\n".join(addon_lines)
+            rag_context = (rag_context + "\n\n" + addon_block).strip() if rag_context else addon_block
+
     ai_reply = await generate_reply(history_for_context, text_body, language=language, extra_context=rag_context)
     ai_failure_context = get_last_ai_failure_context()
     if ai_failure_context:
@@ -1749,6 +1818,8 @@ async def handle_inbound_message(
     from services.ai_service import get_last_ai_usage
     _usage = get_last_ai_usage() or {}
     _reply_meta = {**(ai_failure_context or {}), **_usage}
+    if _addon_suggest_sku:
+        _reply_meta["addon_suggested_sku"] = _addon_suggest_sku
 
     clean_reply = ai_reply.strip()
 

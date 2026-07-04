@@ -391,8 +391,16 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
         serial_map.setdefault(r.sku_id, []).append(r.device_srno)
 
     # DELIVERY
+    # Wix (routes/wix_sync.py) already bakes delivery_per_unit into each
+    # order_item's unit_price at ingestion time, so delivery_charge must be
+    # zeroed here or it gets double-counted on the invoice. mtm-store.com's own
+    # checkout does the same (its item prices are already delivery-inclusive —
+    # same reason the affiliate shop_now price is product price + delivery_cost),
+    # so it needs the same treatment; 'online'/'website' are the other raw
+    # channel values mtm-store orders can carry (see routes/dashboard.py's
+    # ch_case mapping to the "mTm Store" bucket).
     delivery_charge = float(order_row.delivery_charge or 0)
-    if (order_row.channel or "").lower() == "wix":
+    if (order_row.channel or "").lower() in ("wix", "mtm-store", "online", "website"):
         delivery_charge = 0
     total_qty = sum(int(i["quantity"]) for i in items)
     delivery_per_unit = (
@@ -410,7 +418,16 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
 
     mobile_raw = cust.get("mobile", "")
     mobile_10 = normalize_mobile(mobile_raw) if mobile_raw else ""
+    # Zoho used to accept the +91 prefix embedded in "phone"/"mobile", but its
+    # contact form now splits the dialing code into its own field (visible as a
+    # separate country-code dropdown next to each number) and flags a warning
+    # when it can't auto-parse an embedded "+91" — so send the bare 10-digit
+    # number everywhere and only supply the dialing code where Zoho actually
+    # has a dedicated field for it (contact_persons.mobile_country_code).
+    # mobile_with_code is kept only for the existing-contact phone lookup below,
+    # which still needs to match older contacts saved with the +91 prefix.
     mobile_with_code = f"+91{mobile_10}" if mobile_10 else ""
+    mobile_country_code = "+91" if mobile_10 else ""
 
     cust_first_name, cust_last_name = split_name(cust["name"])
 
@@ -419,9 +436,8 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
         "first_name": cust_first_name,
         "last_name": cust_last_name,
         "email": cust.get("email", ""),
-        # phone and mobile both carry the +91 prefixed number
-        "phone": mobile_with_code,
-        "mobile": mobile_with_code,
+        "phone": mobile_10,
+        "mobile": mobile_10,
         "gst_treatment": gst_treatment,
         **({"gst_no": gst_no} if gst_no else {}),
         "billing_address": {
@@ -431,7 +447,7 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
             "state": addr["state_name"],
             "zip": addr["pincode"],
             "country": "India",
-            "phone": mobile_with_code,
+            "phone": mobile_10,
         },
         "shipping_address": {
             "address": addr_line1,
@@ -440,15 +456,16 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
             "state": addr["state_name"],
             "zip": addr["pincode"],
             "country": "India",
-            "phone": mobile_with_code,
+            "phone": mobile_10,
         },
         "contact_persons": [
             {
                 "first_name": cust_first_name,
                 "last_name": cust_last_name,
                 "email": cust.get("email", ""),
-                "phone": mobile_with_code,
-                "mobile": mobile_with_code,
+                "phone": mobile_10,
+                "mobile": mobile_10,
+                "mobile_country_code": mobile_country_code,
                 "is_primary_contact": True,
             }
         ],
