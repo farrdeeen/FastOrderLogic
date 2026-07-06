@@ -122,35 +122,59 @@ def _load_lead_products(db: Session, lead_id: int, primary_product_id: int) -> l
     any extras added via the newer affiliate_lead_products table (multi-product
     leads). Primary is always first in the returned list. Header image / button
     URLs still only use the primary product — this is purely for the body-text
-    product name and the summed price."""
-    extra_rows = db.execute(
-        text("""
-            SELECT DISTINCT product_id
-            FROM affiliate_lead_products
-            WHERE lead_id = :lid AND product_id != :primary_id
-        """),
-        {"lid": lead_id, "primary_id": primary_product_id},
-    ).fetchall()
-    product_ids = [primary_product_id] + [row[0] for row in extra_rows]
+    product name and the summed price.
+
+    Defensive on the affiliate_lead_products lookup specifically: this table is
+    a recent addition on mtm-store's side, so if it's missing/renamed/out of
+    sync in any environment, every single-product lead would otherwise fail
+    outright (whole function raises, lead gets silently released back to
+    'pending', nothing ever sent) instead of just falling back to the primary
+    product like before multi-product support existed.
+    """
+    product_ids = [primary_product_id]
+    try:
+        extra_rows = db.execute(
+            text("""
+                SELECT DISTINCT product_id
+                FROM affiliate_lead_products
+                WHERE lead_id = :lid AND product_id != :primary_id
+            """),
+            {"lid": lead_id, "primary_id": primary_product_id},
+        ).fetchall()
+        product_ids += [row[0] for row in extra_rows]
+    except Exception:
+        logger.warning(
+            "Affiliate lead %s: could not read affiliate_lead_products (missing table/schema mismatch?) "
+            "— falling back to primary product only", lead_id, exc_info=True,
+        )
+        db.rollback()
 
     placeholders = ", ".join(f":pid_{i}" for i in range(len(product_ids)))
     params = {f"pid_{i}": pid for i, pid in enumerate(product_ids)}
-    rows = db.execute(
-        text(f"""
-            SELECT
-                p.product_id,
-                p.name,
-                COALESCE(p.delivery_cost, 0) AS delivery_cost,
-                (
-                    SELECT pc.price FROM product_colors pc
-                    WHERE pc.product_id = p.product_id
-                    ORDER BY pc.color_id ASC LIMIT 1
-                ) AS price
-            FROM products p
-            WHERE p.product_id IN ({placeholders})
-        """),
-        params,
-    ).mappings().all()
+    try:
+        rows = db.execute(
+            text(f"""
+                SELECT
+                    p.product_id,
+                    p.name,
+                    COALESCE(p.delivery_cost, 0) AS delivery_cost,
+                    (
+                        SELECT pc.price FROM product_colors pc
+                        WHERE pc.product_id = p.product_id
+                        ORDER BY pc.color_id ASC LIMIT 1
+                    ) AS price
+                FROM products p
+                WHERE p.product_id IN ({placeholders})
+            """),
+            params,
+        ).mappings().all()
+    except Exception:
+        logger.warning(
+            "Affiliate lead %s: could not load product price/delivery for ids=%s",
+            lead_id, product_ids, exc_info=True,
+        )
+        db.rollback()
+        return []
 
     by_id = {row["product_id"]: dict(row) for row in rows}
     return [by_id[pid] for pid in product_ids if pid in by_id]

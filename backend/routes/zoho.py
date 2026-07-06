@@ -421,18 +421,13 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
 
     mobile_raw = cust.get("mobile", "")
     mobile_10 = normalize_mobile(mobile_raw) if mobile_raw else ""
-    # Zoho used to accept the +91 prefix embedded in "phone"/"mobile", but its
-    # contact form now splits the dialing code into its own field (visible as a
-    # separate country-code dropdown next to each number) and flags a cosmetic
-    # warning when it can't auto-parse an embedded "+91" — so send the bare
-    # 10-digit number everywhere. NOTE: contact_persons.mobile_country_code
-    # exists in Zoho's response schema but sending "+91" for it gets rejected
-    # outright with "Invalid value passed for mobile_country_code" (code=2) —
-    # Zoho hasn't documented the accepted format for this new field yet, so we
-    # deliberately don't send it. A rejected create is worse than the cosmetic
-    # warning the un-split +91 caused before.
-    # mobile_with_code is kept only for the existing-contact phone lookup below,
-    # which still needs to match older contacts saved with the +91 prefix.
+    # Bare 10-digit number — no +91 embedded. Zoho's contact form now expects
+    # the dialing code separately (org default country is being set to India in
+    # Zoho Books directly, so it can auto-assign +91 without us specifying it),
+    # and embedding "+91" in the string just trips its country-code parser.
+    # mobile_with_code (kept for the existing-contact phone lookup below only)
+    # still tries the +91-prefixed variant, since older contacts may have been
+    # saved with it before this change.
     mobile_with_code = f"+91{mobile_10}" if mobile_10 else ""
 
     cust_first_name, cust_last_name = split_name(cust["name"])
