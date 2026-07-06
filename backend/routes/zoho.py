@@ -7,6 +7,7 @@ import requests
 import os
 import time
 import json
+import logging
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from dotenv import load_dotenv
@@ -15,6 +16,8 @@ from database import get_db
 from models import Order
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/zoho", tags=["Zoho Books"])
 
@@ -111,14 +114,14 @@ import time
 import requests
 
 def ensure_access_token():
-    print("[DEBUG] Checking existing access token...")
+    logger.debug("Checking existing access token...")
 
     if tokens.get("access_token") and time.time() < tokens["expires_at"]:
         remaining = int(tokens["expires_at"] - time.time())
-        print(f"[DEBUG] Using cached access token (expires in {remaining}s)")
+        logger.debug(f"Using cached access token (expires in {remaining}s)")
         return tokens["access_token"]
 
-    print("[DEBUG] Access token missing or expired. Refreshing...")
+    logger.debug("Access token missing or expired. Refreshing...")
 
     start_time = time.time()
 
@@ -132,35 +135,35 @@ def ensure_access_token():
         },
     )
 
-    print(f"[DEBUG] Token API status: {response.status_code}")
+    logger.debug(f"Token API status: {response.status_code}")
 
     try:
         r = response.json()
     except Exception as e:
-        print(f"[ERROR] Failed to parse token response JSON: {e}")
-        print(f"[RAW RESPONSE] {response.text}")
+        logger.error(f"Failed to parse token response JSON: {e}")
+        logger.debug(f"Raw response: {response.text}")
         raise HTTPException(500, "Invalid token response")
 
-    print(f"[DEBUG] Token API response keys: {list(r.keys())}")
+    logger.debug(f"Token API response keys: {list(r.keys())}")
 
     if "access_token" not in r:
-        print(f"[ERROR] No access_token in response: {r}")
+        logger.error(f"No access_token in response: {r}")
         raise HTTPException(401, r)
 
     access_token = r["access_token"]
     expires_in = r.get("expires_in", 3600)
 
-    print(f"[DEBUG] New access token received: {access_token[:10]}...")
-    print(f"[DEBUG] Token expires in: {expires_in}s")
+    logger.debug(f"New access token received: {access_token[:10]}...")
+    logger.debug(f"Token expires in: {expires_in}s")
 
     tokens["access_token"] = access_token
     tokens["expires_at"] = time.time() + expires_in
 
-    print("[DEBUG] Saving tokens...")
+    logger.debug("Saving tokens...")
     _save_tokens(tokens)
 
     total_time = time.time() - start_time
-    print(f"[DEBUG] Token refresh completed in {total_time:.2f}s")
+    logger.debug(f"Token refresh completed in {total_time:.2f}s")
 
     return access_token
 
@@ -485,7 +488,7 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
         ).json()
         if r.get("contacts"):
             contact_id = r["contacts"][0]["contact_id"]
-            print(f"[DEBUG] Contact found by email: {contact_id}")
+            logger.debug(f"Contact found by email: {contact_id}")
 
     # 1b) Search by phone — try both 10-digit and +91 variant
     if not contact_id and mobile_10:
@@ -497,22 +500,28 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
             ).json()
             if r.get("contacts"):
                 contact_id = r["contacts"][0]["contact_id"]
-                print(f"[DEBUG] Contact found by phone ({phone_variant}): {contact_id}")
+                logger.debug(f"Contact found by phone ({phone_variant}): {contact_id}")
                 break
 
     # 1c) Create if still not found
     if not contact_id:
-        print("[DEBUG] No existing contact found. Creating new contact...")
+        logger.debug("No existing contact found. Creating new contact...")
         created = requests.post(
             f"{ZOHO_API_BASE}/contacts",
             headers=zoho_headers(),
             json=contact_payload,
         ).json()
-        print(f"[DEBUG] Contact create response: {created}")
+        logger.debug(f"Contact create response: {created}")
         contact_id = created.get("contact", {}).get("contact_id")
 
     if not contact_id:
-        raise HTTPException(400, "Zoho contact creation failed")
+        zoho_message = created.get("message") or "no message"
+        zoho_code = created.get("code")
+        logger.error(f"Zoho contact creation failed (code={zoho_code}): {zoho_message} | payload={contact_payload}")
+        raise HTTPException(
+            400,
+            f"Zoho contact creation failed: {zoho_message} (code={zoho_code})",
+        )
 
     # --------------------------------------------------
     # INVOICE
@@ -604,7 +613,7 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
 # --------------------------------------------------
 @router.get("/orders/{order_id:path}/invoice/print")
 def print_invoice(order_id: str, db: Session = Depends(get_db)):
-    print(f"[DEBUG] Incoming request for order_id: {order_id}")
+    logger.debug(f"Incoming request for order_id: {order_id}")
 
     order = (
         db.query(Order)
@@ -612,23 +621,23 @@ def print_invoice(order_id: str, db: Session = Depends(get_db)):
         .first()
     )
 
-    print(f"[DEBUG] DB Query Result: {order}")
+    logger.debug(f"DB Query Result: {order}")
 
     if not order:
-        print("[ERROR] Order not found in DB")
+        logger.error("Order not found in DB")
         raise HTTPException(404, "Order not found")
 
     if not order.invoice_id:
-        print("[ERROR] Invoice ID missing in order")
+        logger.error("Invoice ID missing in order")
         raise HTTPException(404, "Invoice not found")
 
-    print(f"[DEBUG] Found invoice_id: {order.invoice_id}")
+    logger.debug(f"Found invoice_id: {order.invoice_id}")
 
     token = ensure_access_token()
-    print(f"[DEBUG] Access token fetched: {token[:10]}...")
+    logger.debug(f"Access token fetched: {token[:10]}...")
 
     url = f"{ZOHO_API_BASE}/invoices/{order.invoice_id}?accept=pdf"
-    print(f"[DEBUG] Calling Zoho API: {url}")
+    logger.debug(f"Calling Zoho API: {url}")
 
     res = requests.get(
         url,
@@ -638,14 +647,14 @@ def print_invoice(order_id: str, db: Session = Depends(get_db)):
         },
     )
 
-    print(f"[DEBUG] Zoho response status: {res.status_code}")
-    print(f"[DEBUG] Zoho response headers: {res.headers}")
+    logger.debug(f"Zoho response status: {res.status_code}")
+    logger.debug(f"Zoho response headers: {res.headers}")
 
     if res.status_code != 200:
-        print(f"[ERROR] Failed to fetch invoice. Response: {res.text}")
+        logger.error(f"Failed to fetch invoice. Response: {res.text}")
         raise HTTPException(400, "Failed to fetch invoice PDF")
 
-    print(f"[DEBUG] PDF size: {len(res.content)} bytes")
+    logger.debug(f"PDF size: {len(res.content)} bytes")
 
     return StreamingResponse(
         BytesIO(res.content),
