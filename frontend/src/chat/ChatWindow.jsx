@@ -1392,7 +1392,7 @@ function PaymentRequestPanel({
         <Typography
           sx={{ flex: 1, fontSize: 14, fontWeight: 700, color: WA.textPrimary }}
         >
-          Razorpay payment
+          UPI payment
         </Typography>
         <Box
           component="button"
@@ -2410,7 +2410,7 @@ export default function ChatWindow({
         setError(detail);
         showToast(detail, "error");
       } else {
-        showToast("Payment link and QR sent.");
+        showToast("UPI payment request and QR sent.");
       }
     } catch (err) {
       const detail =

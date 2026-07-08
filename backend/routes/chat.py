@@ -966,12 +966,7 @@ async def send_payment_request(
     _=Depends(require_user),
     db: Session = Depends(get_db),
 ):
-    from services.payment_service import (
-        PaymentLinkError,
-        build_payment_qr_url,
-        create_payment_link_details,
-        create_payment_qr_details,
-    )
+    from services.payment_service import build_payment_qr_url
 
     if payload.amount <= 0:
         raise HTTPException(status_code=400, detail="Amount must be greater than 0")
@@ -984,52 +979,34 @@ async def send_payment_request(
         raise HTTPException(status_code=404, detail="Session not found")
 
     phone = session["phone_number"]
-    customer_name = session.get("wa_contact_name") or "Customer"
     reference_id = f"CHAT-{payload.session_id}-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
     amount_label = f"₹{payload.amount:,.2f}".rstrip("0").rstrip(".")
 
-    try:
-        payment_link = await create_payment_link_details(
-            order_id=reference_id,
-            amount=payload.amount,
-            name=customer_name,
-            phone=phone,
-        )
-    except PaymentLinkError as exc:
-        raise HTTPException(status_code=400, detail=f"Razorpay payment link failed: {exc}") from exc
-
-    pay_url = payment_link.get("short_url") or ""
-    if not pay_url:
-        raise HTTPException(status_code=400, detail="Razorpay did not return a payment link")
-
-    qr_url = ""
-    razorpay_qr_id = None
-    try:
-        razorpay_qr = await create_payment_qr_details(
-            order_id=reference_id,
-            amount=payload.amount,
-            name=customer_name,
-        )
-        qr_url = razorpay_qr.get("image_url") or ""
-        razorpay_qr_id = razorpay_qr.get("id")
-    except Exception as exc:
-        logger.warning("Razorpay QR create failed for %s, using link QR fallback: %s", reference_id, exc)
-        qr_url = build_payment_qr_url(pay_url)
+    upi_id = os.getenv("STORE_UPI_ID", "mtm-store@axl")
+    upi_url = (
+        f"upi://pay?pa={upi_id}"
+        f"&am={payload.amount:.2f}"
+        f"&pn=mTm+DaSh+Store"
+        f"&tn=Order+{reference_id}"
+        f"&cu=INR"
+    )
+    qr_url = build_payment_qr_url(upi_url)
 
     text_msg = (
         f"Payment request for {amount_label}\n"
-        f"Please complete the payment here:\n{pay_url}"
+        f"Please pay via UPI:\n"
+        f"UPI ID: {upi_id}"
     )
     result = {
         "success": True,
-        "payment_url": pay_url,
+        "upi_id": upi_id,
         "qr_url": qr_url,
         "reference_id": reference_id,
         "errors": [],
     }
 
     try:
-        wa_resp = await send_text_message(phone, text_msg, preview_url=True)
+        wa_resp = await send_text_message(phone, text_msg, preview_url=False)
         save_message(
             db,
             payload.session_id,
@@ -1040,13 +1017,11 @@ async def send_payment_request(
                 "flow": "operator_payment_link",
                 "reference_id": reference_id,
                 "amount": payload.amount,
-                "payment_url": pay_url,
-                "razorpay_payment_link_id": payment_link.get("id"),
-                "link_preview": True,
+                "upi_id": upi_id,
             },
         )
     except Exception as exc:
-        logger.exception("Payment link send failed for session %s", payload.session_id)
+        logger.exception("Payment request text send failed for session %s", payload.session_id)
         result["success"] = False
         result["errors"].append(f"payment_link_send:{exc}")
         save_message(
@@ -1058,14 +1033,14 @@ async def send_payment_request(
                 "flow": "operator_payment_link_failed",
                 "reference_id": reference_id,
                 "amount": payload.amount,
-                "payment_url": pay_url,
+                "upi_id": upi_id,
                 "error": str(exc),
             },
         )
 
     if qr_url:
         try:
-            caption = f"Scan this QR to pay {amount_label}"
+            caption = f"Scan this QR to pay {amount_label} via UPI"
             wa_resp = await send_image_message(phone, qr_url, caption=caption)
             save_message(
                 db,
@@ -1077,10 +1052,8 @@ async def send_payment_request(
                     "flow": "payment_qr",
                     "reference_id": reference_id,
                     "amount": payload.amount,
-                    "payment_url": pay_url,
                     "qr_url": qr_url,
-                    "razorpay_payment_link_id": payment_link.get("id"),
-                    "razorpay_qr_id": razorpay_qr_id,
+                    "upi_id": upi_id,
                     "media_type": "image",
                     "mime_type": "image/png",
                     "media_url": qr_url,
