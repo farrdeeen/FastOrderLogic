@@ -22,9 +22,10 @@ the lead's phone number — no separate notification needed here.
 """
 
 import asyncio
+import json
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from sqlalchemy import text
@@ -56,19 +57,41 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
     return max(minimum, value)
 
 
+# mtm-store fires the affiliate-lead-created webhook on EVERY create_lead call,
+# including the "augment an existing open lead" path — and that path resets
+# whatsapp_status back to 'pending' unconditionally, even if a shop_now was
+# already sent moments earlier (e.g. affiliate adds a 2nd product to the same
+# lead within seconds/minutes of the 1st). Without this cooldown, that reset
+# makes the lead immediately re-claimable and triggers a 2nd marketing-template
+# send to the same recipient in a burst — exactly what trips Meta's 131049
+# "healthy ecosystem engagement" pacing cap. Since one lead_token always
+# resolves the lead's CURRENT full cart (mtm-store's checkout.guest_lead_prefill
+# reads it live at click time), there's no need to re-send just because the
+# cart changed — the customer's existing link already covers it. So: skip
+# reclaiming if a message went out (or was attempted) too recently; the
+# backstop poller's normal ~5min cycle naturally becomes the delayed resend
+# once the cooldown has passed.
+_RESEND_COOLDOWN_SECONDS = _env_int("AFFILIATE_SHOP_NOW_RESEND_COOLDOWN_SECONDS", 180, minimum=0)
+
+
 def _claim_lead(db: Session, lead_id: int) -> bool:
     # Re-read whatsapp_status fresh from the DB on every call (webhook resend or
     # poller pass) instead of trusting any earlier in-process result — a lead is
-    # claimable whenever it isn't already 'sent' or mid-flight ('sending'). This
-    # is what makes affiliate resends (mtm-store resets the row to 'pending' and
-    # re-fires the webhook for the same lead_id) actually go back out.
+    # claimable whenever it isn't already 'sent' or mid-flight ('sending'), AND
+    # whatsapp_sent_at is either unset or outside the resend cooldown (see
+    # _RESEND_COOLDOWN_SECONDS above). This is what makes affiliate resends
+    # (mtm-store resets the row to 'pending' and re-fires the webhook for the
+    # same lead_id) actually go back out — just not in an immediate burst.
+    cutoff = datetime.now() - timedelta(seconds=_RESEND_COOLDOWN_SECONDS)
     result = db.execute(
         text("""
             UPDATE affiliate_leads
             SET whatsapp_status = 'sending'
-            WHERE id = :lid AND whatsapp_status NOT IN ('sent', 'sending')
+            WHERE id = :lid
+              AND whatsapp_status NOT IN ('sent', 'sending')
+              AND (whatsapp_sent_at IS NULL OR whatsapp_sent_at < :cutoff)
         """),
-        {"lid": lead_id},
+        {"lid": lead_id, "cutoff": cutoff},
     )
     db.commit()
     return result.rowcount == 1
@@ -117,11 +140,60 @@ def _load_lead_context(db: Session, lead_id: int) -> Optional[dict]:
     return dict(row) if row else None
 
 
-def _load_lead_products(db: Session, lead_id: int, primary_product_id: int) -> list[dict]:
-    """Full product set for a lead: the primary (affiliate_leads.product_id) plus
-    any extras added via the newer affiliate_lead_products table (multi-product
-    leads). Primary is always first in the returned list. Header image / button
-    URLs still only use the primary product — this is purely for the body-text
+def _parse_combo_product_ids(raw) -> list[int]:
+    """affiliate_leads.combo_product_ids is a JSON text column (e.g. '[12,45]'),
+    pending on the live DB as of writing — see _load_combo_product_ids."""
+    if not raw:
+        return []
+    try:
+        values = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(values, list):
+        return []
+    ids = []
+    for value in values:
+        try:
+            ids.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    return ids
+
+
+def _load_combo_product_ids(db: Session, lead_id: int) -> list[int]:
+    """Read affiliate_leads.combo_product_ids for one lead, fetched separately
+    from _load_lead_context (not joined into its core query) so that if this
+    column is missing on whichever DB we're pointed at — it wasn't live yet as
+    of the last schema check — only combo items are skipped, not every
+    affiliate lead notification (single-product ones included). Auto-activates
+    with zero further changes once the column lands. Mirrors the same
+    defensive pattern already used for affiliate_lead_products below."""
+    try:
+        row = db.execute(
+            text("SELECT combo_product_ids FROM affiliate_leads WHERE id = :lid"),
+            {"lid": lead_id},
+        ).first()
+    except Exception:
+        logger.debug(
+            "Affiliate lead %s: combo_product_ids column not available yet — treating as no combo items",
+            lead_id,
+        )
+        db.rollback()
+        return []
+    return _parse_combo_product_ids(row[0] if row else None)
+
+
+def _load_lead_products(
+    db: Session,
+    lead_id: int,
+    primary_product_id: int,
+    combo_product_ids: Optional[list[int]] = None,
+) -> list[dict]:
+    """Full product set for a lead: the primary (affiliate_leads.product_id),
+    any extras added via the affiliate_lead_products table, and any combo
+    items from affiliate_leads.combo_product_ids (multi-product leads).
+    Primary is always first in the returned list. Header image / button URLs
+    still only use the primary product — this is purely for the body-text
     product name and the summed price.
 
     Defensive on the affiliate_lead_products lookup specifically: this table is
@@ -148,6 +220,10 @@ def _load_lead_products(db: Session, lead_id: int, primary_product_id: int) -> l
             "— falling back to primary product only", lead_id, exc_info=True,
         )
         db.rollback()
+
+    for combo_id in (combo_product_ids or []):
+        if combo_id not in product_ids:
+            product_ids.append(combo_id)
 
     placeholders = ", ".join(f":pid_{i}" for i in range(len(product_ids)))
     params = {f"pid_{i}": pid for i, pid in enumerate(product_ids)}
@@ -252,8 +328,15 @@ async def notify_lead_created_and_mark(lead_id: int, source: str = "poller") -> 
     db = SessionLocal()
     try:
         if not _claim_lead(db, lead_id):
-            logger.info("Affiliate lead notify skipped for %s from %s — already claimed/notified", lead_id, source)
-            return {"lead_id": lead_id, "skipped": "already_claimed_or_notified"}
+            # Either already sent/in-flight, or a message went out within the
+            # resend cooldown (e.g. a rapid-fire augment) — the backstop poller
+            # will pick this lead back up once whatsapp_sent_at clears the
+            # cooldown, so no action needed here beyond logging.
+            logger.info(
+                "Affiliate lead notify skipped for %s from %s — already claimed/notified or within resend cooldown",
+                lead_id, source,
+            )
+            return {"lead_id": lead_id, "skipped": "already_claimed_or_notified_or_cooldown"}
 
         ctx = _load_lead_context(db, lead_id)
         if not ctx:
@@ -283,8 +366,14 @@ async def notify_lead_created_and_mark(lead_id: int, source: str = "poller") -> 
         slug = (product or {}).get("slug") or ctx.get("product_slug") or ""
 
         # Body text (name + price) reflects the FULL product set — a lead can now
-        # have more than one product via affiliate_lead_products.
-        lead_products = _load_lead_products(db, lead_id, ctx["product_id"])
+        # have more than one product via affiliate_lead_products and/or
+        # combo_product_ids. Kept to ONE shop_now send per lead regardless of
+        # cart size (see notify_lead_created_and_mark docstring and
+        # _RESEND_COOLDOWN_SECONDS above) — Meta's 131049 "healthy ecosystem
+        # engagement" pacing cap is per-recipient/per-marketing-template, so
+        # multiple sends for the same lead would only make it worse.
+        combo_product_ids = _load_combo_product_ids(db, lead_id)
+        lead_products = _load_lead_products(db, lead_id, ctx["product_id"], combo_product_ids)
 
         primary_name = (
             (product or {}).get("name")
@@ -292,9 +381,13 @@ async def notify_lead_created_and_mark(lead_id: int, source: str = "poller") -> 
             or ctx.get("product_name")
             or "this product"
         )
-        extra_count = max(0, len(lead_products) - 1)
+        item_count = len(lead_products) if lead_products else 1
+        # Single line, no newlines/tabs/4+ consecutive spaces — Meta rejects
+        # template params that don't meet this. Both branches already satisfy
+        # it: primary_name is a plain product name, and the multi-item phrase
+        # below is a fixed, always-compliant format.
         product_name = (
-            f"{primary_name} + {extra_count} more item(s)" if extra_count else primary_name
+            f"Multiple products ({item_count} items)" if item_count > 1 else primary_name
         )
 
         if lead_products:

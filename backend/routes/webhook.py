@@ -28,6 +28,11 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/webhook", tags=["Webhook"])
 
+# Meta error code for the per-recipient marketing-template pacing/quality cap
+# ("This message was not delivered to maintain healthy ecosystem engagement") —
+# https://developers.facebook.com/docs/whatsapp/cloud-api/support/error-codes
+_MARKETING_PACING_ERROR_CODE = 131049
+
 _VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
 
 
@@ -241,10 +246,22 @@ async def _process_status_updates(statuses: list[dict]):
                                 {"s": new_status, "lid": lead_id},
                             )
                             db.commit()
-                            logger.info(
-                                "Affiliate lead %s downgraded to %s after async WA delivery failure",
-                                lead_id, new_status,
-                            )
+                            if error_code == _MARKETING_PACING_ERROR_CODE:
+                                # Meta's per-recipient marketing-template pacing cap
+                                # ("healthy ecosystem engagement"). Not a phone-number
+                                # or content problem — retrying immediately just fails
+                                # again and worsens the cap, so this lead is marked
+                                # 'failed' and left alone (no auto-retry/dedupe here).
+                                logger.warning(
+                                    "Affiliate lead %s hit Meta marketing-template pacing cap "
+                                    "(error %s) — marked failed, not retrying",
+                                    lead_id, error_code,
+                                )
+                            else:
+                                logger.info(
+                                    "Affiliate lead %s downgraded to %s after async WA delivery failure",
+                                    lead_id, new_status,
+                                )
     except Exception:
         logger.exception("Error processing WA status updates")
     finally:
