@@ -328,6 +328,31 @@ async def fetch_product_details(product_ids: list, concurrency: int = 8) -> dict
     return out
 
 
+# Per-product detail cache for the CHAT path (specs/FAQ injected into the prompt
+# whenever a current_product is set). Successful lookups cache for 1h (matches the
+# catalogue refresh); failures for 5min so a store-API hiccup doesn't blank a
+# product's specs for a whole hour.
+_detail_cache: dict = {}
+_DETAIL_TTL_OK = 3600
+_DETAIL_TTL_EMPTY = 300
+
+
+async def get_product_detail_cached(product_id) -> dict:
+    """Specs/FAQ/full-description for ONE product id, with in-memory TTL caching.
+    Returns {} on failure — callers degrade to list-only knowledge."""
+    import time
+    pid = str(product_id or "").strip()
+    if not pid:
+        return {}
+    hit = _detail_cache.get(pid)
+    if hit and time.time() - hit[0] < (_DETAIL_TTL_OK if hit[1] else _DETAIL_TTL_EMPTY):
+        return hit[1]
+    details = await fetch_product_details([pid])
+    d = details.get(pid) or {}
+    _detail_cache[pid] = (time.time(), d)
+    return d
+
+
 async def download_product_image_to_media(
     image_url: str,
     product_sku: str = "",

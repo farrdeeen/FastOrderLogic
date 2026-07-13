@@ -267,6 +267,14 @@ def _product_document(p: dict, detail: Optional[dict] = None) -> str:
     return " ".join(part for part in parts if part).strip()[:_MAX_PRODUCT_DOC]
 
 
+def build_product_document(p: dict, detail: Optional[dict] = None) -> str:
+    """Public wrapper over _product_document — used by the chat path to inject the
+    current product's full knowledge (specs/FAQ/description) directly into the
+    prompt, bypassing similarity search (which can't match 'iski RAM kitni hai?'
+    to a product doc when the message names no product)."""
+    return _product_document(p, detail=detail)
+
+
 def _product_id(p: dict) -> str:
     key = (p.get("sku") or p.get("slug") or p.get("name") or "").strip()
     return f"prod::{key}"

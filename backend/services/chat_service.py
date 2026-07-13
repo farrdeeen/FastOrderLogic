@@ -1009,15 +1009,22 @@ def _resolve_quoted_message(
     return None
 
 
-def _assemble_rag_context(cust_ctx: str, text_body: str, extra: str = "") -> str:
+def _assemble_rag_context(cust_ctx: str, text_body: str, extra: str = "", product_hint: str = "") -> str:
     """Layer customer context (Layer 4) + product/FAQ knowledge (Layer 2) +
     sales-learning examples (Layer 3) — the full RAG stack from customer_rag.py —
     into one extra_context block for generate_reply(). `extra` (e.g. an ORDER FACTS
     block or an escalation directive) is appended last. Shared by every AI-composed
     reply path (order lookups, escalations, nudges, the general fallback) so none
-    of them silently lose the RAG layers the rest of the bot relies on."""
+    of them silently lose the RAG layers the rest of the bot relies on.
+
+    `product_hint` (the current product's name, when known) is prefixed onto the
+    KNOWLEDGE retrieval query only — context-dependent questions like "iski RAM
+    kitni hai?" name no product, so without the hint the vector search can't reach
+    the right product/FAQ chunks. Sales-example retrieval stays on the raw message
+    (operator answers are matched by question phrasing, not product)."""
     from services.customer_rag import retrieve_knowledge, retrieve_sales_examples
-    knowledge = retrieve_knowledge(text_body)
+    knowledge_query = f"{product_hint} {text_body}".strip() if product_hint else text_body
+    knowledge = retrieve_knowledge(knowledge_query)
     sales_ex = retrieve_sales_examples(text_body)
     parts = [p for p in [cust_ctx, knowledge, sales_ex, extra] if p]
     return "\n\n".join(parts)
@@ -1615,10 +1622,11 @@ async def handle_inbound_message(
         )
 
     # ── Route: everything else → full AI reply (with customer + knowledge RAG) ──
+    _product_hint = (current_product or {}).get("name") or ""
     try:
         if _early_cust_ctx:
             # Reuse the customer context already fetched above; only retrieve the knowledge/sales layers.
-            rag_context = _assemble_rag_context(_early_cust_ctx, text_body)
+            rag_context = _assemble_rag_context(_early_cust_ctx, text_body, product_hint=_product_hint)
         else:
             from services.customer_rag import build_rag_context
             rag_context = build_rag_context(db, phone, text_body)
@@ -1652,6 +1660,36 @@ async def handle_inbound_message(
             "never leave sku blank, and never put a quantity or other phrase in product_name."
         )
         rag_context = (rag_context + "\n\n" + product_lock).strip() if rag_context else product_lock
+
+        # Inject the current product's FULL knowledge (specs, FAQ, delivery charge,
+        # warranty, description) DETERMINISTICALLY — not via similarity search.
+        # Spec questions arrive as "iski RAM kitni hai?" / "iska display size?" with
+        # no product name in the message, so vector retrieval over the message text
+        # can never surface the right product doc (live-verified failure). We know
+        # exactly which product is in play; give the model its ground truth directly.
+        try:
+            from services.product_catalogue import get_catalogue, get_product_detail_cached
+            from services.knowledge_ingest import build_product_document
+            _cat = await get_catalogue()
+            _cp = next(
+                (x for x in _cat if (x.get("sku") or "").strip() == current_product["sku"]), None
+            )
+            if _cp:
+                _detail = await get_product_detail_cached(_cp.get("id"))
+                _doc = build_product_document(_cp, detail=_detail)
+                if _doc:
+                    details_block = (
+                        "CURRENT PRODUCT FULL DETAILS (ground truth from the live store, looked up "
+                        "moments ago — answer specification/technical/FAQ/delivery-charge/warranty "
+                        "questions about this product from HERE, quoting exact values. These values "
+                        "OVERRIDE anything stated earlier in the chat history, including any older "
+                        "delivery charge. If a specific detail the customer asks for is genuinely "
+                        "not below, say you'll confirm it with the team — never invent it):\n"
+                        + _doc
+                    )
+                    rag_context = (rag_context + "\n\n" + details_block).strip()
+        except Exception as _exc:
+            logger.warning("current-product details injection failed: %s", _exc)
 
     # Surface this product's real variant sub-options / combo add-ons (if any —
     # most products have neither, so this is a no-op most of the time). Only
