@@ -230,6 +230,18 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
             f"FROM orders WHERE created_at >= {since} GROUP BY ch ORDER BY orders DESC"
         )).mappings().all()
 
+        # Items ordered in the window — product name + total qty + #orders it appears
+        # in. Feeds the "Items Ordered" KPI (top 5 on the card, full list in its
+        # lightbox). Capped at 500 rows so the payload stays lean on 12-month views.
+        items_ordered = db.execute(text(
+            f"SELECT COALESCE(p.name,'Item') name, "
+            f"SUM(oi.quantity) qty, COUNT(DISTINCT oi.order_id) orders "
+            f"FROM order_items oi JOIN orders o ON o.order_id=oi.order_id "
+            f"LEFT JOIN products p ON p.product_id=oi.product_id "
+            f"WHERE o.created_at >= {since} "
+            f"GROUP BY p.name ORDER BY qty DESC, orders DESC LIMIT 500"
+        )).mappings().all()
+
         # Per-bucket per-channel series for the grouped bar chart (day or month).
         ch_bucket = "DATE(created_at)" if bucket == "day" else "DATE_FORMAT(created_at,'%Y-%m')"
         crows = db.execute(text(
@@ -288,6 +300,7 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
                       "new": g(leads, "new_sess"), "repeat": g(leads, "repeat_sess"), "escalated": g(leads, "escalated")},
             "channels": [{"channel": r["ch"], "orders": int(r["orders"] or 0), "revenue": float(r["revenue"] or 0)} for r in chan],
             "channels_kpi": [{"channel": r["ch"], "orders": int(r["orders"] or 0)} for r in chan_kpi],
+            "items_ordered": [{"name": r["name"], "qty": int(r["qty"] or 0), "orders": int(r["orders"] or 0)} for r in items_ordered],
             "channel_series": channel_series,
             "timeseries": [{"bucket": str(r["bucket"]), "total": int(r["total"] or 0), "approved": int(r["approved"] or 0),
                             "new_orders": int(r["new_orders"] or 0), "repeat_orders": int(r["repeat_orders"] or 0)} for r in ts],
@@ -295,7 +308,7 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
     except Exception as exc:
         logger.warning("sales_overview failed: %s", exc)
         return {"period": period, "error": str(exc), "orders": {}, "new_customers": {}, "repeat_customers": {},
-                "leads": {}, "channels": [], "timeseries": [], "ai": {}}
+                "leads": {}, "channels": [], "items_ordered": [], "timeseries": [], "ai": {}}
     finally:
         db.close()
 

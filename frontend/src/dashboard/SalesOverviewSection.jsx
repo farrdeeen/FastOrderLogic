@@ -124,6 +124,102 @@ function KpiCard({ title, value, accent = "#6366f1", rows = [], children, big = 
   );
 }
 
+/* Items Ordered — compact top-5 leaderboard on the card; "View all" opens the
+   lightbox with the full list. Deliberately mirrors the KpiCard footprint (same
+   surface, padding, label + row styling) so it slots into the KPI grid without
+   growing taller or wider than its siblings. */
+function ItemsOrderedCard({ items = [], periodLabel = "", big = false }) {
+  const ct = chartTheme(useDashDark());
+  const [open, setOpen] = useState(false);
+  const list = items || [];
+  const top = list.slice(0, 5);
+  const units = list.reduce((s, r) => s + (Number(r.qty) || 0), 0);
+
+  const Row = (r, i) => (
+    <div key={`${r.name}-${i}`} style={{ display: "flex", justifyContent: "space-between", gap: 10, fontSize: big ? 15 : 12.5, minWidth: 0 }}>
+      <span style={{ color: ct.kpiRow, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>{r.name}</span>
+      <span style={{ fontWeight: 800, color: ct.hover, whiteSpace: "nowrap", flexShrink: 0 }}>{num(r.qty)}</span>
+    </div>
+  );
+
+  return (
+    <div style={{ ...themedCard(ct), padding: big ? 22 : 16, display: "flex", flexDirection: "column", gap: big ? 11 : 8, minWidth: 0 }}>
+      <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
+        <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>Items Ordered</span>
+        {units > 0 && (
+          <span style={{ fontSize: big ? 12 : 10.5, fontWeight: 700, color: ct.labMuted, whiteSpace: "nowrap" }}>{num(units)} units</span>
+        )}
+      </div>
+      {top.length === 0 ? (
+        <span style={{ fontSize: big ? 14 : 12.5, color: ct.labMuted }}>No items ordered.</span>
+      ) : (
+        top.map(Row)
+      )}
+      {list.length > 5 && (
+        <button type="button" onClick={() => setOpen(true)} style={{
+          marginTop: "auto", alignSelf: "flex-start", background: "none", border: "none", padding: "2px 0",
+          color: ct.hover, fontWeight: 800, fontSize: big ? 13 : 11.5, cursor: "pointer", fontFamily: "inherit",
+        }}>View all {list.length} items →</button>
+      )}
+      {open && <ItemsLightbox items={list} periodLabel={periodLabel} units={units} onClose={() => setOpen(false)} ct={ct} big={big} />}
+    </div>
+  );
+}
+
+/* Full items list — lightbox/modal. Theme-aware, scrollable, closes on backdrop
+   click or Esc. Caps at min(560px,90vw) / 80vh so it stays usable on mobile. */
+function ItemsLightbox({ items = [], periodLabel = "", units = 0, onClose, ct, big = false }) {
+  useEffect(() => {
+    const onKey = (e) => e.key === "Escape" && onClose();
+    document.addEventListener("keydown", onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => { document.removeEventListener("keydown", onKey); document.body.style.overflow = prevOverflow; };
+  }, [onClose]);
+
+  return (
+    <div onClick={onClose} style={{
+      position: "fixed", inset: 0, zIndex: 1000, background: "rgba(15,23,42,0.55)",
+      display: "flex", alignItems: "center", justifyContent: "center", padding: 16,
+    }}>
+      <div onClick={(e) => e.stopPropagation()} style={{
+        ...themedCard(ct), width: "min(560px, 100%)", maxHeight: "80vh", display: "flex", flexDirection: "column",
+        padding: 0, overflow: "hidden", boxShadow: "0 24px 60px rgba(0,0,0,0.4)",
+      }}>
+        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, padding: big ? "18px 20px" : "14px 16px", borderBottom: ct.cardBorder }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: big ? 17 : 15, fontWeight: 800, color: ct.heading }}>Items Ordered</div>
+            <div style={{ fontSize: big ? 12.5 : 11.5, color: ct.labMuted, marginTop: 2 }}>
+              {periodLabel ? `${periodLabel} · ` : ""}{num(items.length)} products · {num(units)} units
+            </div>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Close" style={{
+            flexShrink: 0, width: 30, height: 30, borderRadius: 8, border: ct.cardBorder, background: "transparent",
+            color: ct.kpiRow, fontSize: 18, lineHeight: 1, cursor: "pointer", fontFamily: "inherit",
+          }}>×</button>
+        </div>
+        <div style={{ overflowY: "auto", padding: big ? "6px 20px 16px" : "4px 16px 14px" }}>
+          {items.length === 0 ? (
+            <div style={{ padding: 24, textAlign: "center", color: ct.labMuted, fontSize: 13 }}>No items ordered in this period.</div>
+          ) : (
+            items.map((r, i) => (
+              <div key={`${r.name}-${i}`} style={{
+                display: "flex", alignItems: "center", gap: 12, padding: big ? "10px 0" : "8px 0",
+                borderBottom: i < items.length - 1 ? ct.cardBorder : "none",
+              }}>
+                <span style={{ flexShrink: 0, width: 24, fontSize: big ? 13 : 11.5, fontWeight: 700, color: ct.labMuted, textAlign: "right" }}>{i + 1}</span>
+                <span style={{ flex: 1, minWidth: 0, fontSize: big ? 15 : 13, color: ct.kpiValue, overflowWrap: "anywhere" }}>{r.name}</span>
+                <span style={{ flexShrink: 0, fontSize: big ? 12 : 11, color: ct.labMuted, whiteSpace: "nowrap" }}>{num(r.orders)} {Number(r.orders) === 1 ? "order" : "orders"}</span>
+                <span style={{ flexShrink: 0, minWidth: 46, textAlign: "right", fontSize: big ? 15 : 13, fontWeight: 800, color: ct.hover, whiteSpace: "nowrap" }}>{num(r.qty)}</span>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /* Sales by channel — grouped bars per day/month (4 colored bars), hover/touch tooltip */
 function GroupedChannelChart({ series, bucket, totals }) {
   const big = useBig();
@@ -464,8 +560,7 @@ export default function SalesOverviewSection() {
           rows={[{ k: "placed / approved", v: "2+ orders ever", c: "#94a3b8" }]} />
         <KpiCard big={big} title="Leads (Chats)" value={num(ld.total)}
           rows={[{ k: "No response", v: num(ld.no_response), c: "#ef4444" }, { k: "New", v: num(ld.new), c: "#6366f1" }, { k: "Repeat", v: num(ld.repeat), c: "#8b5cf6" }]} />
-        <KpiCard big={big} title="Chats vs Escalation" value={`${num(ld.total)} → ${num(ld.escalated)}`} accent="#f59e0b"
-          rows={[{ k: "escalated to human", v: ld.total ? `${Math.round((ld.escalated / ld.total) * 100)}%` : "0%", c: "#f59e0b" }]} />
+        <ItemsOrderedCard big={big} items={d?.items_ordered || []} periodLabel={PERIODS.find((p) => p.id === period)?.label || ""} />
       </div>
 
       {/* ── Bar charts (hidden for the single-day "Today" view) ── */}
