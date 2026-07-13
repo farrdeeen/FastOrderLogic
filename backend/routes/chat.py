@@ -284,19 +284,19 @@ def list_conversations(
             cs.updated_at,
             COALESCE(
                 (SELECT NULLIF(c1.name,'') FROM customer c1
-                 WHERE c1.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10))
+                 WHERE c1.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10)) COLLATE utf8mb4_general_ci
                  ORDER BY c1.customer_id DESC LIMIT 1),
                 (SELECT NULLIF(o1.name,'') FROM offline_customer o1
-                 WHERE o1.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10))
+                 WHERE o1.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10)) COLLATE utf8mb4_general_ci
                  ORDER BY o1.customer_id DESC LIMIT 1)
             ) AS customer_name,
             COALESCE(
                 (SELECT c2.category FROM customer c2
-                 WHERE c2.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10))
+                 WHERE c2.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10)) COLLATE utf8mb4_general_ci
                    AND c2.category IS NOT NULL
                  ORDER BY c2.category ASC LIMIT 1),
                 (SELECT o2.category FROM offline_customer o2
-                 WHERE o2.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10))
+                 WHERE o2.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10)) COLLATE utf8mb4_general_ci
                    AND o2.category IS NOT NULL
                  ORDER BY o2.category ASC LIMIT 1)
             ) AS customer_category,
