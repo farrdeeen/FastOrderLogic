@@ -164,6 +164,8 @@ class RefineMessagePayload(BaseModel):
 class SaveContactPayload(BaseModel):
     name: str
     phone: Optional[str] = None
+    # Customer category: 1 = Wholesaler, 2 = Retailer, 3 = Consumer.
+    category: Optional[int] = None
 
 
 def _wa_message_id(response: Optional[dict]) -> Optional[str]:
@@ -239,8 +241,15 @@ def list_conversations(
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ):
-    """Return paginated list of chat sessions with last-message preview."""
+    """Return paginated list of chat sessions with last-message preview.
+
+    Each row also carries the SAVED customer identity (customer_name,
+    customer_category) resolved from the customer/offline_customer tables by the
+    last-10-digit mobile tail — so a number saved with or without the 91 prefix
+    shows the DB name, and the list can filter by Wholesaler/Retailer/Consumer."""
     ensure_chat_session_columns(db)
+    from services.customer_category import ensure_category_columns
+    ensure_category_columns(db)
     conditions = ["1=1"]
     params: dict = {"lim": limit, "off": offset}
 
@@ -273,6 +282,24 @@ def list_conversations(
             cs.affiliate_name,
             cs.created_at,
             cs.updated_at,
+            COALESCE(
+                (SELECT NULLIF(c1.name,'') FROM customer c1
+                 WHERE c1.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10))
+                 ORDER BY c1.customer_id DESC LIMIT 1),
+                (SELECT NULLIF(o1.name,'') FROM offline_customer o1
+                 WHERE o1.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10))
+                 ORDER BY o1.customer_id DESC LIMIT 1)
+            ) AS customer_name,
+            COALESCE(
+                (SELECT c2.category FROM customer c2
+                 WHERE c2.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10))
+                   AND c2.category IS NOT NULL
+                 ORDER BY c2.category ASC LIMIT 1),
+                (SELECT o2.category FROM offline_customer o2
+                 WHERE o2.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10))
+                   AND o2.category IS NOT NULL
+                 ORDER BY o2.category ASC LIMIT 1)
+            ) AS customer_category,
             (
                 SELECT COUNT(*) FROM chat_messages cm
                 WHERE cm.session_id = cs.id AND cm.sender = 'user'
@@ -326,7 +353,18 @@ def get_conversation(
     """), {"sid": session_id}).first()
     if not row:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    return dict(row._mapping)
+    out = dict(row._mapping)
+    # Attach the saved customer identity (DB name + category) — same enrichment
+    # as the list endpoint, resolved by mobile tail with/without the 91 prefix.
+    try:
+        from services.customer_category import get_customer_record
+        rec = get_customer_record(db, out.get("phone_number") or "")
+        out["customer_name"] = (rec or {}).get("name") or None
+        out["customer_category"] = (rec or {}).get("category")
+    except Exception:
+        out["customer_name"] = None
+        out["customer_category"] = None
+    return out
 
 
 @router.post("/sessions/{session_id}/save-contact")
@@ -345,11 +383,14 @@ def save_session_contact(
 
     name = (payload.name or session.get("wa_contact_name") or "").strip()
     phone = normalize_local_phone(payload.phone or session.get("phone_number") or "")
+    category = payload.category if payload.category in (1, 2, 3) else None
     if not name:
         raise HTTPException(status_code=400, detail="Contact name is required")
     if len(phone) != 10:
         raise HTTPException(status_code=400, detail="A valid 10-digit mobile number is required")
 
+    from services.customer_category import ensure_category_columns, update_customer_category
+    ensure_category_columns(db)
     try:
         result = db.execute(
             text("""
@@ -379,12 +420,18 @@ def save_session_contact(
         logger.exception("Failed to save chat contact for session %s", session_id)
         raise HTTPException(status_code=500, detail="Failed to save contact") from exc
 
+    # Admin-chosen category is an explicit override (no upgrade-only guard) —
+    # written to BOTH customer tables for this mobile.
+    if category:
+        update_customer_category(db, phone, category, upgrade_only=False)
+
     notify_chat_change(session_id, "session")
     return {
         "success": True,
         "customer_id": customer_id,
         "name": name,
         "mobile": phone,
+        "category": category,
         "session_id": session_id,
     }
 
@@ -1161,17 +1208,13 @@ async def send_message(
                 qtext = "(media message)"
             reply_to_meta = {"wa_id": reply_to_wa_id, "text": qtext[:400], "sender": qrow[0]}
 
-    # Tag as an OPERATOR (human) message so it's distinguishable from the bot,
-    # and learn the (customer query → operator reply) rule for future queries.
+    # Tag as an OPERATOR (human) message so it's distinguishable from the bot.
+    # (The old auto-learn-from-operator into sales_learning was retired — knowledge
+    # is now curated explicitly via the Knowledge page's gap-resolution flow.)
     op_meta = {"flow": "operator", "operator": True}
     if reply_to_meta:
         op_meta["reply_to"] = reply_to_meta
     message_id = save_message(db, payload.session_id, "ai", msg, meta=op_meta)
-    try:
-        from services.customer_rag import learn_from_operator
-        learn_from_operator(db, payload.session_id, msg)
-    except Exception:
-        logger.warning("learn_from_operator failed for session %s", payload.session_id, exc_info=True)
 
     # Dispatch WhatsApp in background so the dashboard doesn't block
     background.add_task(_dispatch_wa, phone, msg, reply_to_wa_id, message_id)

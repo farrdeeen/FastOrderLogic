@@ -508,6 +508,9 @@ _UNDERSTAND_SYSTEM = (
     "and customer pastes an address → \"address\")\n"
     '  "confidence": "high" | "medium" | "low" — how sure you are of intent + field_answer. Use "low" when '
     "the message is ambiguous (a bare number, a one-word reply that could mean several things).\n"
+    '  "fluent_typing": true if THIS message shows comfortable typing — a coherent multi-word sentence or '
+    "phrase (any language/script, typos okay) — false for a bare number/emoji, a single word, or heavily "
+    "garbled fragments. Used to adapt the conversation style; when unsure use false.\n"
     "Rules: Understand Hinglish, Hindi, regional spellings, typos, emojis and very short replies. Use the "
     "AGENT's last question to decide field_answer. Only put a real product name in product_query when the "
     "customer actually names one. Output strictly valid JSON and nothing else."
@@ -586,6 +589,7 @@ async def understand_message(
             "is_greeting": bool(data.get("is_greeting")),
             "field_answer": field,
             "confidence": conf,
+            "fluent_typing": bool(data.get("fluent_typing")),
         }
         logger.info("understand_message: %s | msg=%r", out, message[:60])
         return out
@@ -1340,7 +1344,14 @@ async def generate_product_reply(user_query: str, explicit_query: Optional[str] 
     if best is None:
         # No catalogue match — defer to the AI, which can suggest the closest
         # catalogue items conversationally (and keep an order in progress going).
+        # Also log a knowledge GAP so the admin sees which products customers ask
+        # for that we can't match — the Knowledge page surfaces these to resolve.
         logger.info("generate_product_reply: no products found for term=%r — deferring to AI", term)
+        try:
+            from services.knowledge_gaps import log_gap, KIND_PRODUCT_MISSING
+            log_gap(user_query or term, kind=KIND_PRODUCT_MISSING, product_hint=term)
+        except Exception:
+            pass
         return None
     intro = "Ji, ye product available hai:" if hinglish else f"Here's the best match for *{term}*:"
     # No static CTA here — a separate, style-matched CTA is sent after the card.

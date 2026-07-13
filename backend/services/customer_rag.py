@@ -12,11 +12,12 @@ Assembles the RAG context injected into the sales agent's system prompt:
             policy chunks for this message (multilingual vector search; degrades
             to keyword search over the training doc if Chroma is unavailable).
 
-  Layer 3 — SALES LEARNING (ChromaDB): the closest operator-taught answers that
-            worked before, so the agent reuses proven wording.
+  Layer 3 — ADMIN KNOWLEDGE (ChromaDB): admin-curated Q→A answers, added by
+            resolving "knowledge gaps" on the dashboard. Never wiped by reseed;
+            takes effect on the very next customer message.
 
-`learn_from_operator` writes each operator reply into the sales_learning vector
-collection (auto-learn + dedup) — it NO LONGER appends to training_doc.txt.
+(The old sales_learning auto-learn-from-operators layer was retired — replaced by
+the explicit knowledge-gap → admin-answer flow in services/knowledge_gaps.py.)
 """
 
 import hashlib
@@ -35,6 +36,10 @@ logger = logging.getLogger(__name__)
 
 _PAID = ("paid", "success", "accepted")
 _PAID_SQL = "('paid','success','accepted')"
+# REJECTED orders are invisible to the AI's customer context: they don't count
+# toward history/LTV/repeat status, never surface as pending-payment orders, and
+# never trigger payment reminders. (orders.order_status = 'Rejected')
+_NOT_REJECTED = "LOWER(COALESCE(o.order_status,'')) <> 'rejected'"
 
 # Customer-tag thresholds (tunable via env).
 _HIGH_VALUE_LTV = float(os.getenv("RAG_HIGH_VALUE_LTV", "15000"))
@@ -75,17 +80,19 @@ def get_customer_context(db: Session, phone: str) -> str:
                 FROM orders o
                 LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
                 LEFT JOIN customer c          ON c.customer_id  = o.customer_id
-                WHERE oc.mobile LIKE :t OR c.mobile LIKE :t
+                WHERE (oc.mobile LIKE :t OR c.mobile LIKE :t)
+                  AND {_NOT_REJECTED}
             """),
             {"t": tail},
         ).mappings().first()
         pend = db.execute(
-            text("""
+            text(f"""
                 SELECT o.order_id, o.total_amount, o.payment_status
                 FROM orders o
                 LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
                 LEFT JOIN customer c          ON c.customer_id  = o.customer_id
                 WHERE (oc.mobile LIKE :t OR c.mobile LIKE :t)
+                  AND {_NOT_REJECTED}
                   AND LOWER(o.payment_status) NOT IN ('paid','success','accepted')
                 ORDER BY o.created_at DESC LIMIT 1
             """),
@@ -93,13 +100,15 @@ def get_customer_context(db: Session, phone: str) -> str:
         ).mappings().first()
         # Latest order overall (paid or not) + its UTR — so the AI knows the real
         # payment state and never re-asks for payment on an already-paid order.
+        # Rejected orders are skipped: their pending payment must never be nudged.
         latest = db.execute(
-            text("""
+            text(f"""
                 SELECT o.order_id, o.total_amount, o.payment_status, o.utr_number
                 FROM orders o
                 LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
                 LEFT JOIN customer c          ON c.customer_id  = o.customer_id
                 WHERE (oc.mobile LIKE :t OR c.mobile LIKE :t)
+                  AND {_NOT_REJECTED}
                 ORDER BY o.created_at DESC LIMIT 1
             """),
             {"t": tail},
@@ -128,6 +137,23 @@ def get_customer_context(db: Session, phone: str) -> str:
         f"- With us since {since}; {orders_n} order(s), {paid_n} paid"
         + (f", lifetime value ~₹{ltv:,.0f}." if ltv else "."),
     ]
+    # Saved business category (1=Wholesaler 2=Retailer 3=Consumer) — set by the
+    # AI on order placement or by the admin. Shapes the pitch: wholesalers get
+    # bulk-pricing framing, consumers get simple single-unit guidance.
+    try:
+        from services.customer_category import get_customer_record
+        _rec = get_customer_record(db, digits)
+        if _rec and _rec.get("category_label"):
+            lines.append(
+                f"- Customer category: {_rec['category_label']}. "
+                + ("Talk bulk quantities, wholesale pricing and repeat-supply terms."
+                   if _rec["category_label"] == "Wholesaler"
+                   else "They resell — mention multi-unit pricing where natural."
+                   if _rec["category_label"] == "Retailer"
+                   else "End consumer — keep it simple, single-unit focused.")
+            )
+    except Exception:
+        pass
     if products:
         lines.append(f"- Previously bought: {', '.join(products[:5])}.")
     # Saved name/email/address from the customer's most recent order. The AI can
@@ -192,7 +218,7 @@ def _purchased_products_and_qty(db: Session, tail: str) -> tuple[list[str], int]
     single-line quantity (for wholesale detection). Degrades to ([],0) on error."""
     try:
         rows = db.execute(
-            text("""
+            text(f"""
                 SELECT p.name AS pname, oi.quantity AS qty, o.created_at AS created_at
                 FROM orders o
                 JOIN order_items oi ON oi.order_id = o.order_id
@@ -200,6 +226,7 @@ def _purchased_products_and_qty(db: Session, tail: str) -> tuple[list[str], int]
                 LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
                 LEFT JOIN customer c          ON c.customer_id  = o.customer_id
                 WHERE (oc.mobile LIKE :t OR c.mobile LIKE :t)
+                  AND {_NOT_REJECTED}
                 ORDER BY o.created_at DESC
                 LIMIT 25
             """),
@@ -256,7 +283,7 @@ def _all_order_items_context(db: Session, tail: str) -> str:
     Returns '' on error or empty."""
     try:
         rows = db.execute(
-            text("""
+            text(f"""
                 SELECT o.order_id, o.channel, COALESCE(p.name,'Item') AS pname,
                        oi.quantity, o.payment_status
                 FROM orders o
@@ -265,6 +292,7 @@ def _all_order_items_context(db: Session, tail: str) -> str:
                 LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
                 LEFT JOIN customer c ON c.customer_id = o.customer_id
                 WHERE (oc.mobile LIKE :t OR c.mobile LIKE :t)
+                  AND {_NOT_REJECTED}
                 ORDER BY o.created_at DESC
                 LIMIT 30
             """),
@@ -294,7 +322,7 @@ def _last_order_address(db: Session, tail: str) -> dict:
     Degrades to {} on any error or if no saved address exists."""
     try:
         row = db.execute(
-            text("""
+            text(f"""
                 SELECT a.name AS name, a.email AS email, a.mobile AS mobile,
                        a.address_line, a.locality, a.landmark, a.city, a.pincode,
                        oc.email AS oc_email
@@ -303,6 +331,7 @@ def _last_order_address(db: Session, tail: str) -> dict:
                 LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
                 LEFT JOIN customer c          ON c.customer_id  = o.customer_id
                 WHERE (oc.mobile LIKE :t OR c.mobile LIKE :t)
+                  AND {_NOT_REJECTED}
                 ORDER BY o.created_at DESC
                 LIMIT 1
             """),
@@ -380,12 +409,14 @@ def retrieve_knowledge(query: str, k: int = 4) -> str:
     return _keyword_knowledge(query, k)
 
 
-def retrieve_sales_examples(query: str, k: int = 3) -> str:
-    """Closest operator-taught answers that worked before (Layer 3)."""
+def retrieve_admin_answers(query: str, k: int = 3) -> str:
+    """Closest admin-curated Q→A answers (Layer 3). These are written by the team
+    when resolving knowledge gaps on the dashboard — the most trusted source after
+    the live catalogue, live from the moment the admin saves them."""
     query = (query or "").strip()
     if not query or not vs.is_available():
         return ""
-    hits = vs.query(vs.SALES_LEARNING, query, k=k)
+    hits = vs.query(vs.ADMIN_KNOWLEDGE, query, k=k)
     lines = []
     for h in hits:
         meta = h.get("metadata") or {}
@@ -399,8 +430,9 @@ def retrieve_sales_examples(query: str, k: int = 3) -> str:
             lines.append(f'Q: "{q[:160]}" → A: "{a[:400]}"')
     if not lines:
         return ""
-    return ("PROVEN SALES ANSWERS (a human agent answered similar questions like "
-            "this before — reuse the wording/approach that worked):\n- " + "\n- ".join(lines))
+    return ("TEAM-CURATED ANSWERS (written by our own team for questions like this — "
+            "trust these over your own guesses; keep the facts exactly as stated):\n- "
+            + "\n- ".join(lines))
 
 
 # ── Keyword fallback (only when Chroma is unavailable) ────────────────────────
@@ -464,55 +496,6 @@ def _pdf_text(path: Path) -> str:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Layer 3 — Learn from human operators (auto-learn into sales_learning)
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _norm_question(q: str) -> str:
-    return re.sub(r"[^0-9a-z]+", " ", (q or "").lower()).strip()
-
-
-def learn_from_operator(db: Session, session_id: int, operator_reply: str) -> bool:
-    """Store (last customer question → operator reply) in the sales_learning vector
-    collection so similar future questions reuse this proven answer. Deduped by the
-    normalised question (re-teaching the same question UPDATES the answer)."""
-    reply = (operator_reply or "").strip()
-    if len(reply) < 3 or len(reply) > 1200 or reply.startswith("[media") or reply.startswith("[image"):
-        return False
-
-    row = db.execute(
-        text("SELECT message FROM chat_messages WHERE session_id=:sid AND sender='user' "
-             "ORDER BY timestamp DESC LIMIT 1"),
-        {"sid": session_id},
-    ).first()
-    question = (row[0] if row and row[0] else "").strip()
-    if not question or question.startswith("[media") or len(question) < 3:
-        return False
-
-    if not vs.is_available():
-        logger.info("learn_from_operator: vector store unavailable — skipping learn for session %s", session_id)
-        return False
-
-    norm = _norm_question(question)
-    if not norm:
-        return False
-    doc_id = f"sale::{hashlib.sha1(norm.encode('utf-8', 'ignore')).hexdigest()[:12]}"
-    n = vs.upsert(
-        vs.SALES_LEARNING,
-        ids=[doc_id],
-        documents=[question[:400]],   # embed the QUESTION → match future questions
-        metadatas=[{
-            "question": question[:300],
-            "answer": reply[:800],
-            "session_id": int(session_id),
-        }],
-    )
-    if n:
-        logger.info("learn_from_operator: learned sales answer for session %s (q=%r)", session_id, question[:60])
-        return True
-    return False
-
-
-# ─────────────────────────────────────────────────────────────────────────────
 # Assembled RAG context (injected via generate_reply(extra_context=...))
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -520,6 +503,6 @@ def build_rag_context(db: Session, phone: str, query: str) -> str:
     parts = [
         get_customer_context(db, phone),
         retrieve_knowledge(query),
-        retrieve_sales_examples(query),
+        retrieve_admin_answers(query),
     ]
     return "\n\n".join(p for p in parts if p)

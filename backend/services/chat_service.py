@@ -231,6 +231,12 @@ def ensure_chat_session_columns(db: Session) -> None:
         "lead_source": "VARCHAR(20) NULL",
         "affiliate_name": "VARCHAR(150) NULL",
         "affiliate_lead_id": "INT NULL",
+        # Adaptive literacy layer — does this customer prefer numbered options or
+        # free typing? Learned from behavior (menu picks / short garbled replies vs
+        # fluent multi-word queries). NULL = unknown → treated as 'options' (rural
+        # market default). style_score: negative → options, positive → text.
+        "interaction_style": "VARCHAR(12) NULL",
+        "style_score": "INT NOT NULL DEFAULT 0",
     }
     for name, definition in columns.items():
         if name in existing:
@@ -352,6 +358,77 @@ def _order_is_paid(db: Session, order_id: str) -> bool:
     except Exception as exc:
         logger.debug("_order_is_paid lookup failed for %s: %s", order_id, exc)
         return False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Adaptive interaction style (literacy layer)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _get_interaction_style(db: Session, session_id: int) -> str:
+    """'options' | 'text'. Unknown/new customers default to 'options' — the rural
+    market norm is selecting, not typing. Flips to 'text' only after consistent
+    fluent-typing signals (style_score >= +2)."""
+    try:
+        row = db.execute(
+            text("SELECT interaction_style, style_score FROM chat_sessions WHERE id = :sid"),
+            {"sid": session_id},
+        ).first()
+    except Exception:
+        return "options"
+    if row and row[0] in ("options", "text"):
+        return row[0]
+    return "options"
+
+
+def _bump_style(db: Session, session_id: int, delta: int) -> None:
+    """Move the style score: negative deltas → prefers options, positive → prefers
+    typing. Style locks in at |score| >= 2 but keeps adapting (a 'text' user who
+    starts sending bare numbers drifts back to menus, and vice versa)."""
+    try:
+        db.execute(
+            text("UPDATE chat_sessions SET style_score = GREATEST(-5, LEAST(5, COALESCE(style_score,0) + :d)), "
+                 "interaction_style = CASE "
+                 "  WHEN COALESCE(style_score,0) + :d >= 2 THEN 'text' "
+                 "  WHEN COALESCE(style_score,0) + :d <= -2 THEN 'options' "
+                 "  ELSE interaction_style END "
+                 "WHERE id = :sid"),
+            {"d": int(delta), "sid": session_id},
+        )
+        db.commit()
+    except Exception as exc:
+        logger.debug("style bump failed for %s: %s", session_id, exc)
+        db.rollback()
+
+
+def _fluent_typing(message: str) -> bool:
+    """Deterministic fallback signal: ≥4 words with at least two real alphabetic
+    words of ≥4 chars reads as comfortable typing ('mujhe mantra mfs110 chahiye');
+    a bare number / one-two words does not."""
+    words = re.sub(r"[^0-9a-zA-Zऀ-ॿ]+", " ", (message or "")).split()
+    alpha = [w for w in words if len(w) >= 4 and not w.isdigit()]
+    return len(words) >= 4 and len(alpha) >= 2
+
+
+def _pending_menu(db: Session, session_id: int) -> Optional[dict]:
+    """The menu meta of the LAST ai/system message, if it was a menu. Menu replies
+    are only decoded against the immediately-preceding menu — a '2' typed after a
+    quantity question is a quantity, never a menu pick."""
+    import json as _json
+    row = db.execute(
+        text("SELECT meta FROM chat_messages WHERE session_id = :sid AND sender IN ('ai','system') "
+             "ORDER BY timestamp DESC LIMIT 1"),
+        {"sid": session_id},
+    ).first()
+    if not row or not row[0]:
+        return None
+    try:
+        meta = _json.loads(row[0]) if isinstance(row[0], str) else row[0]
+    except Exception:
+        return None
+    from services.menu_service import MENU_FLOW
+    if isinstance(meta, dict) and meta.get("flow") == MENU_FLOW and meta.get("menu_options"):
+        return meta
+    return None
 
 
 def _template_reply_context(db: Session, session_id: int) -> Optional[str]:
@@ -1020,14 +1097,167 @@ def _assemble_rag_context(cust_ctx: str, text_body: str, extra: str = "", produc
     `product_hint` (the current product's name, when known) is prefixed onto the
     KNOWLEDGE retrieval query only — context-dependent questions like "iski RAM
     kitni hai?" name no product, so without the hint the vector search can't reach
-    the right product/FAQ chunks. Sales-example retrieval stays on the raw message
-    (operator answers are matched by question phrasing, not product)."""
-    from services.customer_rag import retrieve_knowledge, retrieve_sales_examples
+    the right product/FAQ chunks. Admin-answer retrieval stays on the raw message
+    (curated answers are matched by question phrasing, not product)."""
+    from services.customer_rag import retrieve_knowledge, retrieve_admin_answers
     knowledge_query = f"{product_hint} {text_body}".strip() if product_hint else text_body
     knowledge = retrieve_knowledge(knowledge_query)
-    sales_ex = retrieve_sales_examples(text_body)
-    parts = [p for p in [cust_ctx, knowledge, sales_ex, extra] if p]
+    admin_ans = retrieve_admin_answers(text_body)
+    parts = [p for p in [cust_ctx, knowledge, admin_ans, extra] if p]
     return "\n\n".join(parts)
+
+
+async def _share_product_with_next_menu(
+    db: Session, session_id: int, phone: str, sku: str, language: str,
+) -> Optional[str]:
+    """Menu-flow product share: photo + price/delivery caption, then the labeled
+    next-steps menu (1 Order / 2 Details / 3 Main menu). Returns the caption or
+    None if the SKU can't be resolved."""
+    from services.ai_service import product_card_by_sku
+    from services.menu_service import build_product_next_menu
+    share = await product_card_by_sku(sku)
+    if not share:
+        return None
+    name = share.get("product", "")
+    _set_current_product(db, session_id, sku, name)
+
+    caption_lines = [f"📦 *{name}*", ""]
+    if share.get("price"):
+        caption_lines.append(f"💰 Price: {share['price']}")
+    _dc = share.get("delivery_cost")
+    if _dc is not None:
+        caption_lines.append("🚚 Delivery: Free" if _dc == 0 else f"🚚 Delivery: ₹{_dc:,.0f}")
+    caption = "\n".join(caption_lines)
+
+    primary = next(iter(share.get("images") or []), None)
+    if primary:
+        try:
+            wa_resp = await asyncio.wait_for(send_image_message(phone, primary, caption=caption), timeout=12.0)
+            save_message(db, session_id, "ai", caption, wa_message_id=_wa_message_id(wa_resp),
+                         meta={"flow": "product_confirm_share", "sku": sku, "media_type": "image",
+                               "mime_type": "image/jpeg", "media_url": primary, "download_url": primary})
+        except Exception as exc:
+            logger.error("menu product image send failed %s: %s", phone, exc)
+            await _send_text_and_save_ai(db, session_id, phone, caption,
+                                         meta={"flow": "product_confirm_share", "sku": sku},
+                                         log_label="menu product caption")
+    else:
+        await _send_text_and_save_ai(db, session_id, phone, caption,
+                                     meta={"flow": "product_confirm_share", "sku": sku},
+                                     log_label="menu product caption")
+
+    menu_text, menu_meta = build_product_next_menu(name, sku, language)
+    await _send_text_and_save_ai(db, session_id, phone, menu_text, meta=menu_meta,
+                                 log_label="product next menu")
+    return caption
+
+
+async def _handle_menu_choice(
+    db: Session, session_id: int, phone: str, language: str,
+    history: list[dict], choice: dict, cust_ctx: str,
+):
+    """Deterministic routing for a decoded menu selection.
+
+    Returns: str (reply sent, stop) | {"rewrite": str} (replace the message text
+    and continue the normal pipeline) | None (not handled → continue as free text).
+    """
+    from services import menu_service as ms
+    action = choice.get("action") or ""
+    kind = choice.get("kind") or ""
+    _bump_style(db, session_id, -1)   # picking a menu option = prefers options
+
+    # ── Main menu ──────────────────────────────────────────────────────────────
+    if action == ms.ACTION_PRODUCT_ENQUIRY:
+        text_msg, meta = await ms.build_category_menu(language)
+        await _send_text_and_save_ai(db, session_id, phone, text_msg, meta=meta, log_label="category menu")
+        return text_msg
+
+    if action == ms.ACTION_ORDER_STATUS:
+        facts = await build_order_facts_for_phone(db, phone)
+        reply = await generate_reply(
+            history, "Mera order ka status kya hai?" if (language or "en") != "en" else "What is my order status?",
+            language=language,
+            extra_context=_assemble_rag_context(cust_ctx, "order status", extra=facts),
+        )
+        await _send_text_and_save_ai(db, session_id, phone, reply,
+                                     meta={"flow": "order_status_menu"}, log_label="order status (menu)")
+        return reply
+
+    if action == ms.ACTION_SUPPORT:
+        _mark_session_urgent_for_human(db, session_id)
+        reply = await generate_reply(
+            history, "Mujhe support chahiye" if (language or "en") != "en" else "I need support",
+            language=language,
+            extra_context=_assemble_rag_context(cust_ctx, "support request", extra=(
+                "The customer selected 'Support / Help' from the menu. You are handing this off to a human "
+                "teammate who will follow up here on working days — acknowledge warmly in the customer's "
+                "language, mention our office hours are 10:00 AM to 7:00 PM, and ask them to briefly describe "
+                "their issue here in the meantime (any words/photos are fine). Do NOT try to solve it yourself."
+            )),
+        )
+        await _send_text_and_save_ai(db, session_id, phone, reply,
+                                     meta={"flow": "service_escalation", "flag": "urgent"},
+                                     log_label="support (menu)")
+        return reply
+
+    if action == ms.ACTION_MAIN_MENU:
+        text_msg, meta = ms.build_main_menu(language)
+        await _send_text_and_save_ai(db, session_id, phone, text_msg, meta=meta, log_label="main menu")
+        return text_msg
+
+    # ── Category / model picks ─────────────────────────────────────────────────
+    if kind == "category":
+        text_msg, meta = await ms.build_model_menu(choice.get("value") or "", language)
+        if not text_msg:
+            # Category emptied since the menu was shown — show categories again.
+            text_msg, meta = await ms.build_category_menu(language)
+        await _send_text_and_save_ai(db, session_id, phone, text_msg, meta=meta, log_label="model menu")
+        return text_msg
+
+    if kind == "product" and choice.get("sku"):
+        caption = await _share_product_with_next_menu(db, session_id, phone, choice["sku"], language)
+        if caption:
+            return caption
+        return None   # sku vanished — fall through to free text
+
+    # ── Product next-steps ─────────────────────────────────────────────────────
+    if action == ms.ACTION_ORDER_PRODUCT:
+        reply = await generate_reply(
+            history, "Order place karna hai" if (language or "en") != "en" else "I want to place the order",
+            language=language,
+            extra_context=_assemble_rag_context(cust_ctx, "place order", extra=(
+                "The customer selected 'Place order' for the CURRENT PRODUCT from a menu. Begin ORDER "
+                "COLLECTION now: check the CUSTOMER CONTEXT for saved details first (returning-customer "
+                "shortcut), then ask for exactly ONE missing field in the simplest words."
+            )),
+        )
+        await _send_text_and_save_ai(db, session_id, phone, reply,
+                                     meta={"flow": "order_collection_start"}, log_label="order start (menu)")
+        return reply
+
+    if action == ms.ACTION_PRODUCT_DETAILS:
+        # Rewrite as a details question and continue the pipeline — the general
+        # path injects CURRENT PRODUCT FULL DETAILS, so the answer is grounded.
+        return {"rewrite": ("Iski poori details aur specifications batayein"
+                            if (language or "en") != "en"
+                            else "Please share this product's full details and specifications")}
+
+    # ── Generic confirm (1 Haan / 2 Nahi) — carries sku when confirming a model ─
+    menu_meta = choice.get("_menu_meta") or {}
+    if action == ms.ACTION_YES and menu_meta.get("sku"):
+        caption = await _share_product_with_next_menu(db, session_id, phone, menu_meta["sku"], language)
+        if caption:
+            return caption
+        return None
+    if action == ms.ACTION_NO and choice.get("_menu_id") == ms.CONFIRM:
+        text_msg, meta = await ms.build_category_menu(language)
+        header = ("Koi baat nahi! Kaunsa product chahiye, category chunein:" if (language or "en") != "en"
+                  else "No problem! Which product do you need — pick a category:")
+        text_msg = header + "\n" + text_msg.split("\n", 1)[1] if "\n" in text_msg else text_msg
+        await _send_text_and_save_ai(db, session_id, phone, text_msg, meta=meta, log_label="category menu (retry)")
+        return text_msg
+
+    return None
 
 
 async def handle_inbound_message(
@@ -1109,6 +1339,27 @@ async def handle_inbound_message(
     except Exception as _exc:
         logger.debug("Early customer context lookup failed: %s", _exc)
 
+    # ── Menu selection — decode a numbered reply against the LAST menu shown ──
+    # Deterministic and cheap (no LLM): fires only when the immediately-previous
+    # bot message was a menu (flow="menu"), so a "2" after a quantity question is
+    # never hijacked. A reply that doesn't parse falls through to free text —
+    # menus assist, never gate.
+    interaction_style = _get_interaction_style(db, session_id)
+    _last_menu = _pending_menu(db, session_id)
+    if _last_menu:
+        from services.menu_service import parse_menu_choice
+        _choice = parse_menu_choice(text_body, _last_menu)
+        if _choice:
+            logger.info("handle_inbound: menu choice %s/%s for session=%s",
+                        _choice.get("_menu_id"), _choice.get("_key"), session_id)
+            _routed = await _handle_menu_choice(
+                db, session_id, phone, language, history_for_context, _choice, _early_cust_ctx,
+            )
+            if isinstance(_routed, str):
+                return _routed
+            if isinstance(_routed, dict) and _routed.get("rewrite"):
+                text_body = _routed["rewrite"]
+
     # ── Explicit order ID shortcut (structural regex is fine here — it's format
     #    detection like "WIX#12345", not a semantic judgment call). The AI composes
     #    the actual reply from real ORDER FACTS, found or not — never a canned string,
@@ -1183,15 +1434,32 @@ async def handle_inbound_message(
     #    AND asks for something (e.g. "hi, mujhe fingerprint scanner chahiye")
     #    correctly falls through to normal routing instead. ─────────────────────
     if is_greeting:
+        # LOW-TYPING (options) customers — the default for unknown/new sessions —
+        # get a warm opener + the numbered MAIN MENU instead of an open question.
+        # Rural-market reality: selecting beats typing.
+        if interaction_style != "text":
+            from services.menu_service import build_main_menu
+            _name_m = re.search(r"-\s([^\n—]+?)\s—", _early_cust_ctx or "")
+            _known_name = (_name_m.group(1).strip() if _name_m else "").split()[0] if _name_m else ""
+            hi = (language or "en").lower() != "en"
+            if _known_name and "New customer" not in (_early_cust_ctx or ""):
+                opener = (f"Namaste {_known_name} ji! 🙏 Wapas aane ke liye dhanyavaad."
+                          if hi else f"Welcome back, {_known_name}! 🙏")
+            else:
+                opener = ("Namaste! 🙏 mTm DaSh Store me swagat hai."
+                          if hi else "Hello! 🙏 Welcome to mTm DaSh Store.")
+            menu_text, menu_meta = build_main_menu(language, opener=opener)
+            await _send_text_and_save_ai(db, session_id, phone, menu_text,
+                                         meta=menu_meta, log_label="greeting main menu")
+            return menu_text
         try:
-            from services.customer_rag import retrieve_sales_examples
+            from services.customer_rag import retrieve_admin_answers
             # Reuse the customer context already fetched above (avoids a duplicate
-            # DB lookup). Sales examples (e.g. operator-taught catalogue-link
-            # wording) enhance greetings too.
+            # DB lookup). Admin-curated answers can enhance greetings too.
             cust_ctx = _early_cust_ctx
-            sales_ex = retrieve_sales_examples(text_body, k=2)
-            if sales_ex:
-                cust_ctx = (cust_ctx + "\n\n" + sales_ex).strip() if cust_ctx else sales_ex
+            admin_ans = retrieve_admin_answers(text_body, k=2)
+            if admin_ans:
+                cust_ctx = (cust_ctx + "\n\n" + admin_ans).strip() if cust_ctx else admin_ans
         except Exception:
             cust_ctx = ""
         from services.ai_service import generate_greeting
@@ -1213,6 +1481,19 @@ async def handle_inbound_message(
         session_id, intent, awaiting_field, field_answer, is_affirmative, confidence,
         refers_current, llm_product_query, text_body[:60],
     )
+
+    # ── Literacy signal (adaptive interaction style) ───────────────────────────
+    # Fluent multi-word typing drifts the session toward 'text' (conversational);
+    # bare numbers / very short non-answers drift toward 'options' (menus). Field
+    # answers (a name, a pincode) carry no signal — everyone types those short.
+    if not awaiting_field:
+        _fluent = (understanding.get("fluent_typing") if understanding else None)
+        if _fluent is None:
+            _fluent = _fluent_typing(text_body)
+        if _fluent:
+            _bump_style(db, session_id, +1)
+        elif len(text_body.split()) <= 2:
+            _bump_style(db, session_id, -1)
 
     support_query = _is_support_query(text_body)
 
@@ -1524,10 +1805,23 @@ async def handle_inbound_message(
                 product_result = await generate_product_reply(text_body, explicit_query=llm_product_query)
             if product_result and product_result.get("sku"):
                 # Specific model named → CONFIRM the model before sharing photo+card.
-                from services.ai_service import generate_model_confirm
                 _set_current_product(db, session_id, product_result["sku"], product_result.get("product", ""))
-                confirm = await generate_model_confirm(
-                    history_for_context, product_result.get("product", ""), language=language)
+                _pname = product_result.get("product", "")
+                if interaction_style != "text":
+                    # Labeled 1/2 confirm for low-typing customers — reply "1" = yes.
+                    from services.menu_service import build_confirm_menu
+                    _q = (f"Kya aap *{_pname}* ki baat kar rahe hain?"
+                          if (language or "en").lower() != "en"
+                          else f"Do you mean *{_pname}*?")
+                    confirm, _cmeta = build_confirm_menu(
+                        _q, language,
+                        extra_meta={"sku": product_result["sku"], "product": _pname},
+                    )
+                    await _send_text_and_save_ai(db, session_id, phone, confirm,
+                                                 meta=_cmeta, log_label="Model confirm menu")
+                    return confirm
+                from services.ai_service import generate_model_confirm
+                confirm = await generate_model_confirm(history_for_context, _pname, language=language)
                 await _send_text_and_save_ai(
                     db,
                     session_id,
@@ -1536,7 +1830,7 @@ async def handle_inbound_message(
                     meta={
                         "flow": "product_confirm",
                         "sku": product_result["sku"],
-                        "product": product_result.get("product", ""),
+                        "product": _pname,
                     },
                     log_label="Model confirm",
                 )
@@ -1733,10 +2027,38 @@ async def handle_inbound_message(
             addon_block = "\n".join(addon_lines)
             rag_context = (rag_context + "\n\n" + addon_block).strip() if rag_context else addon_block
 
+    # Adaptive style directive — the "smart options" layer. For low-typing
+    # customers every finite-answer question the AI asks becomes a short numbered
+    # list they can answer with one digit.
+    if interaction_style != "text":
+        style_directive = (
+            "INTERACTION STYLE — LOW-TYPING CUSTOMER: this customer prefers SELECTING numbered options "
+            "over typing (rural market; typing is hard for them). Whenever you ask ANY question with a "
+            "limited set of answers — yes/no confirmation, product/variant/add-on choice, 'same address?', "
+            "quantity suggestions — format the choices as a short numbered list, ONE per line, each under "
+            "6 words, like:\n1️⃣ Haan ✅\n2️⃣ Nahi ❌\nNever more than 4 options. If the customer replies "
+            "with just a number, treat it as selecting that option from YOUR last message. For fields that "
+            "can't be options (name, address, email), ask in the simplest possible words, one at a time. "
+            "Keep every message extremely short and simple."
+        )
+        rag_context = (rag_context + "\n\n" + style_directive).strip() if rag_context else style_directive
+
     ai_reply = await generate_reply(history_for_context, text_body, language=language, extra_context=rag_context)
     ai_failure_context = get_last_ai_failure_context()
     if ai_failure_context:
         _mark_session_urgent_for_human(db, session_id)
+
+    # ── Knowledge-gap capture: the AI deflected to "confirm with the team" ⇒ the
+    # requested info is missing from our knowledge. Log it (deduped) so the admin
+    # sees it on the Knowledge page and can add the answer — live immediately.
+    try:
+        if re.search(r"(team|टीम)\s*(se|से)?\s*(check|confirm|पूछ|puch)|confirm.{0,25}(with|from)\s+(the\s+)?team",
+                     ai_reply, re.IGNORECASE):
+            from services.knowledge_gaps import log_gap, KIND_INFO_MISSING
+            log_gap(text_body, kind=KIND_INFO_MISSING, session_id=session_id,
+                    product_hint=(current_product or {}).get("name", ""))
+    except Exception:
+        pass
 
     # ── Check if AI produced a complete order JSON ─────────────────────────────
     order_data = extract_order_json(ai_reply)

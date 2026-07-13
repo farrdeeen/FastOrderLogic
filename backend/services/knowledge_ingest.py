@@ -7,8 +7,9 @@ Seeds the ChromaDB collections used by the sales agent's RAG:
   • faq_policy        — chunked FAQ / shipping / returns / warranty / policy text
                         from training_doc.txt + data/kb/* (Layer 2)
 
-Sales-learning (Layer 3) is written incrementally by
-`customer_rag.learn_from_operator`, not seeded here.
+admin_knowledge (Layer 3 — team-curated Q→A) and knowledge_gaps are written
+incrementally via the Knowledge page (services/knowledge_gaps.py); reseeds
+never touch them.
 
 All functions are defensive: if the vector store is unavailable they log and
 return 0 — seeding must never crash startup or a catalogue refresh.
@@ -509,8 +510,8 @@ def seed_faq_policy() -> int:
 # ─────────────────────────────────────────────────────────────────────────────
 
 async def reseed_all() -> dict:
-    """Rebuild product_knowledge + faq_policy. (sales_learning is left untouched —
-    it is grown incrementally from operator chats.)"""
+    """Rebuild product_knowledge + faq_policy. (admin_knowledge + knowledge_gaps
+    are left untouched — they are curated incrementally on the Knowledge page.)"""
     if not vs.is_available():
         return {"available": False, "products": 0, "faq": 0}
     products = await seed_products()
@@ -525,6 +526,12 @@ def warm_seed_blocking() -> None:
     if not vs.is_available():
         logger.info("warm_seed: vector store unavailable — RAG will use keyword fallback")
         return
+    # One-time purge of retired collections (sales_learning → replaced by the
+    # admin-curated knowledge-gap flow; decision: delete outright, no archive).
+    try:
+        vs.purge_retired_collections()
+    except Exception as exc:
+        logger.debug("warm_seed: retired-collection purge skipped: %s", exc)
     try:
         seed_faq_policy()
     except Exception as exc:

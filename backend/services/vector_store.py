@@ -4,10 +4,13 @@ services/vector_store.py
 Thin, defensive wrapper around an EMBEDDED ChromaDB (no separate server) used by
 the WhatsApp sales agent's hybrid RAG.
 
-Three collections:
+Four collections:
   • product_knowledge — one doc per catalogue product (name, specs, price, link)
   • faq_policy        — chunked FAQ / shipping / returns / warranty / policy text
-  • sales_learning    — operator-taught (customer question → best reply) pairs
+  • admin_knowledge   — admin-curated Q→A answers (NEVER wiped by reseed; takes
+                        effect immediately on the next customer message)
+  • knowledge_gaps    — customer questions the bot could NOT answer (missing
+                        product / missing spec), surfaced to the admin to resolve
 
 Design rules
   • MULTILINGUAL embeddings (Hindi / Hinglish / typos) — default
@@ -48,8 +51,13 @@ _EMBED_CACHE = os.getenv("RAG_EMBED_CACHE") or str(_CHROMA_DIR / ".fastembed_cac
 # The only collection names the rest of the app (and the admin API) may touch.
 PRODUCT_KNOWLEDGE = "product_knowledge"
 FAQ_POLICY = "faq_policy"
-SALES_LEARNING = "sales_learning"
-COLLECTIONS = (PRODUCT_KNOWLEDGE, FAQ_POLICY, SALES_LEARNING)
+ADMIN_KNOWLEDGE = "admin_knowledge"
+KNOWLEDGE_GAPS = "knowledge_gaps"
+COLLECTIONS = (PRODUCT_KNOWLEDGE, FAQ_POLICY, ADMIN_KNOWLEDGE, KNOWLEDGE_GAPS)
+
+# Retired collections purged once at startup (sales_learning replaced by the
+# admin-curated gap-resolution flow — decision: delete outright, no archive).
+RETIRED_COLLECTIONS = ("sales_learning",)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -301,6 +309,21 @@ class _VectorStore:
             logger.warning("vector_store.replace_all(%s) failed: %s", collection, exc)
             return 0
 
+    def drop_collection(self, name: str) -> bool:
+        """Permanently delete a collection by RAW name — used only to purge retired
+        collections (e.g. sales_learning). Returns True if it was deleted, False if
+        it didn't exist or the store is unavailable."""
+        if not self.available or not name:
+            return False
+        try:
+            with self._lock:
+                self._client.delete_collection(name)
+                self._collections.pop(name, None)
+            logger.info("vector_store: dropped retired collection %r", name)
+            return True
+        except Exception:
+            return False   # didn't exist — nothing to purge
+
     def stats(self) -> dict:
         return {
             "available": self.available,
@@ -363,6 +386,16 @@ def recreate_collection(collection: str) -> bool:
 def replace_all(collection: str, ids: list[str], documents: list[str],
                 metadatas: Optional[list[dict]] = None) -> int:
     return get_store().replace_all(collection, ids, documents, metadatas)
+
+
+def drop_collection(name: str) -> bool:
+    return get_store().drop_collection(name)
+
+
+def purge_retired_collections() -> None:
+    """One-time cleanup of retired collections — called from the startup warm seed."""
+    for name in RETIRED_COLLECTIONS:
+        drop_collection(name)
 
 
 def stats() -> dict:

@@ -48,6 +48,19 @@ function byRecency(a, b) {
   return tb - ta;
 }
 
+// Customer category (from the customer tables): 1=Wholesaler 2=Retailer 3=Consumer
+const CATEGORY_LABELS = { 1: "Wholesaler", 2: "Retailer", 3: "Consumer" };
+
+function categoryOf(conv) {
+  const n = Number(conv.customer_category);
+  return CATEGORY_LABELS[n] ? n : null;
+}
+
+// The saved customer-table name wins over the WhatsApp profile name.
+function displayName(conv) {
+  return conv.customer_name || conv.wa_contact_name || conv.phone_number;
+}
+
 function getBadges(conv) {
   const badges = [];
   if (conv.flag === "flagged") badges.push("flagged");
@@ -74,13 +87,16 @@ function matchesFilter(conv, filterId) {
   if (filterId === "orders") return !!conv.linked_order_id;
   if (filterId === "resolved") return conv.status === "resolved";
   if (filterId === "affiliate") return conv.lead_source === "affiliate";
+  if (filterId === "wholesaler") return categoryOf(conv) === 1;
+  if (filterId === "retailer") return categoryOf(conv) === 2;
+  if (filterId === "consumer") return categoryOf(conv) === 3;
   return true;
 }
 
 function toChat(conv) {
   return {
     id: conv.id,
-    name: conv.wa_contact_name || conv.phone_number,
+    name: displayName(conv),
     phone: conv.phone_number,
     lastMsg: conv.last_message,
     lastTime: conv.last_message_at,
@@ -88,6 +104,7 @@ function toChat(conv) {
     flag: conv.flag,
     unread: conv.unread_count,
     linked_order_id: conv.linked_order_id,
+    customer_category: categoryOf(conv),
     is_human: isHumanMode(conv.is_human),
     lead_source: conv.lead_source,
     affiliate_name: conv.affiliate_name,
@@ -350,16 +367,16 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
 
         {visible.map((conv) => {
           const isActive = activeId === conv.id;
-          const { bg, text } = avatarColor(
-            conv.wa_contact_name || conv.phone_number,
-          );
-          const initials = (conv.wa_contact_name || conv.phone_number || "?")
+          const name = displayName(conv);
+          const { bg, text } = avatarColor(name);
+          const initials = (name || "?")
             .split(" ")
             .map((w) => w[0])
             .slice(0, 2)
             .join("")
             .toUpperCase();
           const badges = getBadges(conv);
+          const category = categoryOf(conv);
           const unread = Number(conv.unread_count || 0);
           const hasUnread = unread > 0;
           const isHuman = isHumanMode(conv.is_human);
@@ -383,7 +400,7 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
                       fontWeight: hasUnread ? 600 : 500,
                     }}
                   >
-                    {conv.wa_contact_name || conv.phone_number}
+                    {name}
                   </Typography>
                   <Typography
                     sx={{
@@ -415,8 +432,14 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
                 </Box>
 
                 {/* Badges row */}
-                {(badges.length > 0 || isHuman) && (
+                {(badges.length > 0 || isHuman || category) && (
                   <Box sx={chatStyles.convBadges}>
+                    {category && (
+                      <span style={chatStyles.badge(category === 1 ? "urgent" : category === 2 ? "order" : "default")}>
+                        {category === 1 ? "🏭 " : category === 2 ? "🏪 " : "👤 "}
+                        {CATEGORY_LABELS[category]}
+                      </span>
+                    )}
                     {badges.map((b) => (
                       <span key={b} style={chatStyles.badge(b)}>
                         {b === "order" && conv.linked_order_id

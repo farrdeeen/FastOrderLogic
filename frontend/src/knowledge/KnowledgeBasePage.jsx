@@ -12,17 +12,19 @@ import {
   Search as SearchIcon, Delete as DeleteIcon, Edit as EditIcon, Save as SaveIcon,
   Close as CloseIcon, Refresh as RefreshIcon, Psychology as BrainIcon,
   Inventory2 as ProductIcon, MenuBook as FaqIcon, School as LearnIcon,
-  UploadFile as UploadIcon, Article as DocIcon,
+  UploadFile as UploadIcon, Article as DocIcon, ReportProblem as GapIcon,
+  CheckCircle as ResolveIcon,
 } from "@mui/icons-material";
 import {
   fetchKnowledgeStats, fetchKnowledgeEntries, updateKnowledgeEntry, deleteKnowledgeEntry,
   reseedKnowledge, getTrainingDoc, saveTrainingDoc, listDocuments, uploadDocument, deleteDocument,
-  teachAnswer,
+  teachAnswer, fetchKnowledgeGaps, resolveKnowledgeGap, dismissKnowledgeGap,
 } from "./knowledgeApi";
 import { useThemeController } from "../dashboard/theme";
 
 const COLLECTIONS = [
-  { id: "sales_learning", label: "Sales Learning", hint: "Answers taught by operators", icon: <LearnIcon />, color: "#7c3aed", bg: "#f3e8ff" },
+  { id: "knowledge_gaps", label: "Gaps", hint: "Questions the bot could NOT answer — add the answer and it's live instantly", icon: <GapIcon />, color: "#dc2626", bg: "#fee2e2" },
+  { id: "admin_knowledge", label: "Team Answers", hint: "Curated Q&A — the bot's most trusted source, live immediately", icon: <LearnIcon />, color: "#7c3aed", bg: "#f3e8ff" },
   { id: "product_knowledge", label: "Products", hint: "From the live catalogue", icon: <ProductIcon />, color: "#2563eb", bg: "#dbeafe" },
   { id: "faq_policy", label: "FAQ & Policies", hint: "Training doc + uploaded docs", icon: <FaqIcon />, color: "#0d9488", bg: "#ccfbf1" },
 ];
@@ -108,10 +110,53 @@ function Banner({ msg }) {
   );
 }
 
+// Card for one knowledge GAP — an unanswered customer question. The admin types
+// the answer inline; Resolve pushes it into Team Answers (live immediately).
+function GapCard({ entry, onResolve, onDismiss }) {
+  const t = useT();
+  const [answer, setAnswer] = useState("");
+  const [busy, setBusy] = useState(false);
+  const kindLabel = entry.kind === "product_missing" ? "Product not found" : "Info missing";
+  const asked = Number(entry.count || 1);
+
+  const resolve = async () => {
+    if (answer.trim().length < 2) return;
+    setBusy(true);
+    try { await onResolve(entry.id, answer.trim()); } finally { setBusy(false); }
+  };
+
+  return (
+    <Paper sx={{ ...kbCard(t), p: 1.75, borderLeft: "4px solid #dc2626" }}>
+      <Stack spacing={1}>
+        <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+          <Chip size="small" label={kindLabel} sx={{ height: 20, fontSize: 11, bgcolor: "#fee2e2", color: "#b91c1c", fontWeight: 700 }} />
+          {asked > 1 && <Chip size="small" label={`asked ${asked}×`} sx={{ height: 20, fontSize: 11, bgcolor: "#fef3c7", color: "#b45309", fontWeight: 700 }} />}
+          {entry.product_hint && <Chip size="small" variant="outlined" label={entry.product_hint} sx={{ height: 20, fontSize: 11 }} />}
+        </Stack>
+        <Typography sx={{ fontSize: 13.5, fontWeight: 800, color: t.text }}>
+          {entry.question || entry.document}
+        </Typography>
+        <TextField size="small" fullWidth multiline minRows={2}
+          label="Answer (goes live for the bot immediately)"
+          placeholder="Write the reply the bot should give — Hinglish is fine."
+          value={answer} onChange={(e) => setAnswer(e.target.value)} />
+        <Stack direction="row" spacing={1} justifyContent="flex-end">
+          <Button size="small" onClick={() => onDismiss(entry.id)} disabled={busy}>Dismiss</Button>
+          <Button size="small" variant="contained" startIcon={<ResolveIcon />} onClick={resolve}
+            disabled={busy || answer.trim().length < 2}
+            sx={{ bgcolor: "#16a34a", "&:hover": { bgcolor: "#15803d" } }}>
+            {busy ? "Saving…" : "Resolve & teach"}
+          </Button>
+        </Stack>
+      </Stack>
+    </Paper>
+  );
+}
+
 function EntryCard({ collection, entry, onDelete, onSave }) {
   const t = useT();
   const meta = entry.metadata || {};
-  const isSale = collection === "sales_learning";
+  const isSale = collection === "admin_knowledge";
   const [editing, setEditing] = useState(false);
   const [question, setQuestion] = useState(meta.question || entry.document || "");
   const [answer, setAnswer] = useState(meta.answer || "");
@@ -337,7 +382,7 @@ export default function KnowledgeBasePage() {
   const muiTheme = useMemo(() => makeMuiTheme(dark), [dark]);
 
   const [stats, setStats] = useState(null);
-  const [collection, setCollection] = useState("sales_learning");
+  const [collection, setCollection] = useState("knowledge_gaps");
   const [query, setQuery] = useState("");
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -350,10 +395,41 @@ export default function KnowledgeBasePage() {
   }, []);
   const loadItems = useCallback(async (col, q) => {
     setLoading(true);
-    try { const data = await fetchKnowledgeEntries(col, { q, limit: 100 }); setItems(data.items || []); }
+    try {
+      if (col === "knowledge_gaps") {
+        // Open gaps, most-asked first; client-side text filter.
+        const data = await fetchKnowledgeGaps("open");
+        let rows = data.items || [];
+        if (q) {
+          const needle = q.toLowerCase();
+          rows = rows.filter((g) => (g.question || g.document || "").toLowerCase().includes(needle));
+        }
+        setItems(rows);
+      } else {
+        const data = await fetchKnowledgeEntries(col, { q, limit: 100 });
+        setItems(data.items || []);
+      }
+    }
     catch (err) { flash(err?.response?.data?.detail || "Failed to load entries.", "error"); setItems([]); }
     finally { setLoading(false); }
   }, []);
+
+  const handleResolveGap = async (gapId, answer) => {
+    try {
+      await resolveKnowledgeGap(gapId, answer);
+      setItems((p) => p.filter((x) => x.id !== gapId));
+      loadStats();
+      flash("Answered! The bot uses this from the very next customer message.");
+    } catch (err) { flash(err?.response?.data?.detail || "Could not resolve the gap.", "error"); }
+  };
+  const handleDismissGap = async (gapId) => {
+    try {
+      await dismissKnowledgeGap(gapId);
+      setItems((p) => p.filter((x) => x.id !== gapId));
+      loadStats();
+      flash("Gap dismissed.");
+    } catch { flash("Dismiss failed.", "error"); }
+  };
 
   useEffect(() => { loadStats(); }, [loadStats]);
   useEffect(() => { loadItems(collection, ""); setQuery(""); }, [collection, loadItems]);
@@ -382,10 +458,14 @@ export default function KnowledgeBasePage() {
 
   return (
     <ThemeProvider theme={muiTheme}>
-    <Box sx={{ maxWidth: 960, width: "100%", mx: "auto" }}>
+    <Box sx={{
+      maxWidth: 960, width: "100%", mx: "auto", boxSizing: "border-box",
+      // Breathing room on phones — the dashboard shell may not pad small screens.
+      px: { xs: 1, sm: 0 }, pb: { xs: 3, sm: 0 },
+    }}>
       {/* ── Hero header — the "brain centre" ── */}
       <Paper sx={{
-        ...kbCard(t), p: 2.5, mb: 2.5, color: "#fff", border: "none",
+        ...kbCard(t), p: { xs: 1.75, sm: 2.5 }, mb: 2.5, color: "#fff", border: "none",
         background: t.heroGradient, boxShadow: t.heroGlow,
       }}>
         <Stack direction="row" alignItems="center" spacing={1.5} flexWrap="wrap" useFlexGap>
@@ -405,16 +485,22 @@ export default function KnowledgeBasePage() {
           </Box>
           <Button onClick={handleReseed} disabled={reseeding || unavailable}
             startIcon={reseeding ? <CircularProgress size={15} sx={{ color: "#fff" }} /> : <RefreshIcon />}
-            sx={{ color: "#fff", borderColor: "rgba(255,255,255,0.5)", textTransform: "none", fontWeight: 700, "&:hover": { borderColor: "#fff", background: "rgba(255,255,255,0.12)" } }}
+            sx={{
+              color: "#fff", borderColor: "rgba(255,255,255,0.5)", textTransform: "none", fontWeight: 700,
+              "&:hover": { borderColor: "#fff", background: "rgba(255,255,255,0.12)" },
+              // Full-width tap target on phones instead of an awkward wrap.
+              width: { xs: "100%", sm: "auto" },
+            }}
             variant="outlined">
             {reseeding ? "Reseeding…" : "Reseed products + FAQ"}
           </Button>
         </Stack>
-        {/* stat tiles */}
+        {/* stat tiles — 2-up grid on phones, one row on desktop */}
         <Stack direction="row" spacing={1.5} mt={2} flexWrap="wrap" useFlexGap>
           {COLLECTIONS.map((c) => (
             <Box key={c.id} onClick={() => setCollection(c.id)} sx={{
-              cursor: "pointer", flex: "1 1 160px", borderRadius: 2.5, p: 1.5,
+              cursor: "pointer", borderRadius: 2.5, p: 1.5,
+              flex: { xs: "1 1 42%", sm: "1 1 160px" }, minWidth: 0,
               background: "rgba(255,255,255,0.14)", border: "1px solid rgba(255,255,255,0.18)",
               transition: "background .15s", "&:hover": { background: "rgba(255,255,255,0.24)" },
               outline: collection === c.id ? "2px solid #fff" : "none",
@@ -437,7 +523,7 @@ export default function KnowledgeBasePage() {
       )}
 
       {!unavailable && (
-        <TeachPanel onTaught={() => { loadStats(); setCollection("sales_learning"); loadItems("sales_learning", ""); }} />
+        <TeachPanel onTaught={() => { loadStats(); setCollection("admin_knowledge"); loadItems("admin_knowledge", ""); }} />
       )}
 
       {!unavailable && <DocsAndTrainingPanel onChanged={() => { loadStats(); loadItems(collection, query); }} />}
@@ -462,15 +548,18 @@ export default function KnowledgeBasePage() {
 
       {active && <Typography sx={{ fontSize: 12.5, color: t.text4, mb: 1 }}>{active.hint}</Typography>}
 
-      {/* ── Search ── */}
-      <Stack direction="row" spacing={1} mb={2}>
+      {/* ── Search — buttons drop below the field on phones ── */}
+      <Stack direction={{ xs: "column", sm: "row" }} spacing={1} mb={2}>
         <TextField size="small" fullWidth placeholder={`Search ${active?.label} (Hinglish ok)…`}
           value={query} onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && loadItems(collection, query)} disabled={unavailable}
           InputProps={{ startAdornment: <InputAdornment position="start"><SearchIcon sx={{ fontSize: 18, color: t.text4 }} /></InputAdornment>,
             sx: { borderRadius: 2.5 } }} />
-        <Button variant="contained" onClick={() => loadItems(collection, query)} disabled={unavailable} sx={{ borderRadius: 2.5, px: 3 }}>Search</Button>
-        {query && <Button onClick={() => { setQuery(""); loadItems(collection, ""); }}>Clear</Button>}
+        <Stack direction="row" spacing={1} sx={{ flexShrink: 0 }}>
+          <Button variant="contained" onClick={() => loadItems(collection, query)} disabled={unavailable}
+            sx={{ borderRadius: 2.5, px: 3, flex: { xs: 1, sm: "0 0 auto" } }}>Search</Button>
+          {query && <Button onClick={() => { setQuery(""); loadItems(collection, ""); }}>Clear</Button>}
+        </Stack>
       </Stack>
 
       {/* ── List ── */}
@@ -478,12 +567,19 @@ export default function KnowledgeBasePage() {
         <Box sx={{ textAlign: "center", py: 5 }}><CircularProgress size={26} /></Box>
       ) : items.length === 0 ? (
         <Paper sx={{ ...kbCard(t), py: 5, textAlign: "center" }}>
-          <Typography sx={{ color: t.text4, fontSize: 14 }}>{unavailable ? "—" : "No entries yet."}</Typography>
+          <Typography sx={{ color: t.text4, fontSize: 14 }}>
+            {unavailable ? "—"
+              : collection === "knowledge_gaps"
+                ? "No open gaps — the bot could answer everything customers asked 🎉"
+                : "No entries yet."}
+          </Typography>
         </Paper>
       ) : (
         <Stack spacing={1.25}>
           {items.map((entry) => (
-            <EntryCard key={entry.id} collection={collection} entry={entry} onDelete={handleDelete} onSave={handleSave} />
+            collection === "knowledge_gaps"
+              ? <GapCard key={entry.id} entry={entry} onResolve={handleResolveGap} onDismiss={handleDismissGap} />
+              : <EntryCard key={entry.id} collection={collection} entry={entry} onDelete={handleDelete} onSave={handleSave} />
           ))}
         </Stack>
       )}

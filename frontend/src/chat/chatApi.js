@@ -164,10 +164,12 @@ export async function sendDispatchSlip({ sessionId, orderId }) {
 }
 
 // POST /chat/sessions/{id}/save-contact  (save WA contact into customer table)
-export async function saveChatContact(sessionId, { name, phone }) {
+export async function saveChatContact(sessionId, { name, phone, category }) {
   const res = await api.post(`/chat/sessions/${sessionId}/save-contact`, {
     name,
     phone,
+    // 1 = Wholesaler, 2 = Retailer, 3 = Consumer (optional)
+    category: category ?? null,
   });
   return res.data;
 }

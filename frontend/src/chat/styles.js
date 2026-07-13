@@ -1002,6 +1002,10 @@ export const CHAT_FILTERS = [
   { id: "orders", label: "Has Order", activeVariant: "orders" },
   { id: "resolved", label: "Resolved", activeVariant: "resolved" },
   { id: "affiliate", label: "Affiliate Leads", activeVariant: "affiliate" },
+  // Customer category (from the customer tables; set by the AI on order size or by the admin)
+  { id: "wholesaler", label: "🏭 Wholesalers", activeVariant: "urgent" },
+  { id: "retailer", label: "🏪 Retailers", activeVariant: "orders" },
+  { id: "consumer", label: "👤 Consumers", activeVariant: "all" },
 ];
 
 // ── Flag action config ────────────────────────────────────────────────────────

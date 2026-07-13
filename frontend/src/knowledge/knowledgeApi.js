@@ -35,9 +35,28 @@ export async function reseedKnowledge() {
   return res.data;
 }
 
-// Teach the AI a clean Q&A pair (stored in sales_learning, embedded on the question).
+// Teach the AI a clean Q&A pair (stored in admin_knowledge, embedded on the
+// question; live from the next customer message).
 export async function teachAnswer(question, answer) {
   const res = await api.post("/knowledge/teach", { question, answer });
+  return res.data;
+}
+
+// ── Knowledge gaps — questions the bot could not answer ──────────────────────
+
+export async function fetchKnowledgeGaps(status = "open") {
+  const res = await api.get("/knowledge/gaps/list", { params: { status } });
+  return res.data || { items: [] };
+}
+
+// Answer a gap: goes live immediately (admin_knowledge) and marks it resolved.
+export async function resolveKnowledgeGap(gapId, answer) {
+  const res = await api.post(`/knowledge/gaps/${encodeURIComponent(gapId)}/resolve`, { answer });
+  return res.data;
+}
+
+export async function dismissKnowledgeGap(gapId) {
+  const res = await api.post(`/knowledge/gaps/${encodeURIComponent(gapId)}/dismiss`);
   return res.data;
 }
 

@@ -109,6 +109,7 @@ def _order_context(db: Session, phone: str) -> Optional[dict]:
             JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
             WHERE oc.mobile LIKE :tail
               AND o.channel = 'AI_ASSISTANT'
+              AND LOWER(COALESCE(o.order_status,'')) <> 'rejected'
               AND o.created_at >= NOW() - INTERVAL 7 DAY
             ORDER BY o.created_at DESC
             LIMIT 1

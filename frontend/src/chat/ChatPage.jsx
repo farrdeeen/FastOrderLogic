@@ -11,7 +11,11 @@ function toChat(conversation) {
   if (!conversation) return null;
   return {
     id: conversation.id,
-    name: conversation.wa_contact_name || conversation.phone_number,
+    // The name SAVED in the customer tables wins over the WhatsApp profile name.
+    name:
+      conversation.customer_name ||
+      conversation.wa_contact_name ||
+      conversation.phone_number,
     phone: conversation.phone_number,
     lastMsg: conversation.last_message,
     lastTime: conversation.last_message_at,
@@ -19,6 +23,7 @@ function toChat(conversation) {
     flag: conversation.flag,
     unread: conversation.unread_count,
     linked_order_id: conversation.linked_order_id,
+    customer_category: conversation.customer_category ?? null,
     is_human:
       conversation.is_human === true ||
       conversation.is_human === 1 ||
@@ -100,6 +105,8 @@ export default function ChatPage({ onOpenNav }) {
               ...p,
               name: contact?.name || p.name,
               phone: contact?.phone || p.phone,
+              customer_category:
+                contact?.category ?? p.customer_category ?? null,
             }
           : null,
       );

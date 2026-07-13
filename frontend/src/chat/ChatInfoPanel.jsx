@@ -525,6 +525,8 @@ export default function ChatInfoPanel({
   const [dispatchError, setDispatchError] = useState(null);
   const [contactName, setContactName] = useState(chat?.name || "");
   const [contactPhone, setContactPhone] = useState(chat?.phone || "");
+  // 1 = Wholesaler, 2 = Retailer, 3 = Consumer (null = not classified yet)
+  const [contactCategory, setContactCategory] = useState(chat?.customer_category ?? null);
   const [savingContact, setSavingContact] = useState(false);
   const [contactStatus, setContactStatus] = useState(null);
   const [lastOrder, setLastOrder] = useState(null);
@@ -542,10 +544,11 @@ export default function ChatInfoPanel({
     setDispatchError(null);
     setContactName(chat?.name || "");
     setContactPhone(chat?.phone || "");
+    setContactCategory(chat?.customer_category ?? null);
     setContactStatus(null);
     setLastOrder(null);
     setLastOrderError(null);
-  }, [chat?.id, chat?.flag, chat?.linked_order_id]);
+  }, [chat?.id, chat?.flag, chat?.linked_order_id, chat?.customer_category]);
 
   useEffect(() => {
     if (!chat?.id) {
@@ -701,13 +704,18 @@ export default function ChatInfoPanel({
     setSavingContact(true);
     setContactStatus(null);
     try {
-      const result = await saveChatContact(chat.id, { name, phone });
+      const result = await saveChatContact(chat.id, {
+        name,
+        phone,
+        category: contactCategory,
+      });
       setContactStatus({ type: "success", message: "Saved to customer table." });
       if (onContactSaved) {
         onContactSaved(chat.id, {
           name: result?.name || name,
           phone: chat.phone,
           customer_id: result?.customer_id,
+          category: result?.category ?? contactCategory ?? null,
         });
       }
       window.dispatchEvent(
@@ -832,7 +840,24 @@ export default function ChatInfoPanel({
         <Typography sx={{ fontSize: 13, color: WA.textSub }}>
           {chat.phone}
         </Typography>
-        <span style={statusPillStyle}>{chat.status || "active"}</span>
+        <Box sx={{ display: "flex", gap: "6px", alignItems: "center" }}>
+          <span style={statusPillStyle}>{chat.status || "active"}</span>
+          {chat.customer_category && (
+            <span
+              style={{
+                ...statusPillStyle,
+                background: WA.greenTint,
+                color: WA.greenDark,
+              }}
+            >
+              {chat.customer_category === 1
+                ? "🏭 Wholesaler"
+                : chat.customer_category === 2
+                  ? "🏪 Retailer"
+                  : "👤 Consumer"}
+            </span>
+          )}
+        </Box>
       </Box>
 
       {/* ── Details ── */}
@@ -860,6 +885,58 @@ export default function ChatInfoPanel({
             inputMode="tel"
             style={contactInputStyle}
           />
+          {/* Customer category — 1 Wholesaler / 2 Retailer / 3 Consumer. The AI
+              also sets this automatically from order size; saving here overrides. */}
+          <Box>
+            <Typography
+              sx={{
+                fontSize: 10.5,
+                fontWeight: 800,
+                color: WA.textSub,
+                textTransform: "uppercase",
+                letterSpacing: ".4px",
+                mb: "5px",
+              }}
+            >
+              Customer category
+            </Typography>
+            <Box sx={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+              {[
+                { value: 3, label: "👤 Consumer" },
+                { value: 2, label: "🏪 Retailer" },
+                { value: 1, label: "🏭 Wholesaler" },
+              ].map((option) => {
+                const selected = contactCategory === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    onClick={() => {
+                      setContactCategory(selected ? null : option.value);
+                      setContactStatus(null);
+                    }}
+                    style={{
+                      flex: "1 1 auto",
+                      minWidth: 0,
+                      fontSize: 12,
+                      fontWeight: 700,
+                      padding: "8px 6px",
+                      borderRadius: "8px",
+                      border: `1.5px solid ${selected ? WA.greenMid : WA.borderMid}`,
+                      background: selected ? WA.greenTint : WA.bgField,
+                      color: selected ? WA.greenDark : WA.textSub,
+                      cursor: "pointer",
+                      fontFamily: "inherit",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {option.label}
+                    {selected ? " ✓" : ""}
+                  </button>
+                );
+              })}
+            </Box>
+          </Box>
           <button
             onClick={handleSaveContact}
             disabled={savingContact}

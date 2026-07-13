@@ -404,6 +404,16 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
         order_id, name, sku, quantity, len(line_items), total_amount,
     )
 
+    # Auto-classify the customer from this order's TOTAL pieces (1 pc = Consumer,
+    # >1 = Retailer, >25 = Wholesaler). Upgrade-only: a Wholesaler buying 1 pc
+    # later keeps the Wholesaler tag. Best-effort — never blocks the order.
+    try:
+        from services.customer_category import category_from_quantity, update_customer_category
+        total_pieces = sum(int(li.get("quantity") or 0) for li in line_items) or quantity
+        update_customer_category(db, mobile, category_from_quantity(total_pieces))
+    except Exception as exc:
+        logger.debug("customer category update skipped for order %s: %s", order_id, exc)
+
     return {
         "success":      True,
         "order_id":     order_id,

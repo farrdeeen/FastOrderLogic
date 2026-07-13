@@ -32,7 +32,8 @@ router = APIRouter(prefix="/knowledge", tags=["Knowledge"])
 _COLLECTION_LABELS = {
     vs.PRODUCT_KNOWLEDGE: "Product Knowledge",
     vs.FAQ_POLICY: "FAQ & Policies",
-    vs.SALES_LEARNING: "Sales Learning (from operators)",
+    vs.ADMIN_KNOWLEDGE: "Team Answers (curated)",
+    vs.KNOWLEDGE_GAPS: "Knowledge Gaps (unanswered)",
 }
 
 
@@ -133,16 +134,17 @@ def delete_entry(collection: str, entry_id: str, _=Depends(require_user)):
     return {"success": bool(n), "id": entry_id}
 
 
-# ── Teach the AI a Q&A (structured sales-learning) ────────────────────────────
+# ── Teach the AI a Q&A (admin-curated, live immediately) ──────────────────────
 
 @router.post("/teach")
 def teach_qa(body: TeachQA, _=Depends(require_user)):
-    """Operator/admin teaches the AI a clean question → answer pair. Stored in the
-    sales_learning collection (embedded on the QUESTION) so similar future customer
-    questions reuse this exact answer. Deduped by the normalised question — teaching
-    the same question again UPDATES the answer."""
+    """Admin teaches the AI a clean question → answer pair. Stored in the
+    admin_knowledge collection (embedded on the QUESTION, never wiped by reseed)
+    so similar future customer questions reuse this exact answer — live from the
+    next message. Deduped by the normalised question — re-teaching UPDATES it."""
     import hashlib
     import re
+    import time
 
     _require_available()
     question = (body.question or "").strip()
@@ -154,24 +156,70 @@ def teach_qa(body: TeachQA, _=Depends(require_user)):
     if len(question) > 400 or len(answer) > 1200:
         raise HTTPException(status_code=400, detail="Question/answer too long.")
 
-    norm = re.sub(r"[^0-9a-z]+", " ", question.lower()).strip()
+    norm = re.sub(r"[^0-9a-zऀ-ॿ]+", " ", question.lower()).strip()
     if not norm:
         raise HTTPException(status_code=400, detail="Question has no searchable text.")
-    doc_id = f"sale::{hashlib.sha1(norm.encode('utf-8', 'ignore')).hexdigest()[:12]}"
+    doc_id = f"admin::{hashlib.sha1(norm.encode('utf-8', 'ignore')).hexdigest()[:12]}"
 
     n = vs.upsert(
-        vs.SALES_LEARNING,
+        vs.ADMIN_KNOWLEDGE,
         ids=[doc_id],
         documents=[question[:400]],          # embed the QUESTION → match future questions
         metadatas=[{
             "question": question[:300],
-            "answer": answer[:800],
+            "answer": answer[:1200],
             "source": "manual_teach",
+            "created_at": int(time.time()),
         }],
     )
     if not n:
         raise HTTPException(status_code=500, detail="Failed to save the taught answer.")
-    return {"success": True, "id": doc_id, "count": vs.count(vs.SALES_LEARNING)}
+    return {"success": True, "id": doc_id, "count": vs.count(vs.ADMIN_KNOWLEDGE)}
+
+
+# ── Knowledge gaps — questions the bot couldn't answer ────────────────────────
+
+class GapResolve(BaseModel):
+    answer: str
+
+
+@router.get("/gaps/list")
+def list_knowledge_gaps(
+    status: str = Query("open", pattern="^(open|resolved|dismissed|all)$"),
+    limit: int = Query(200, ge=1, le=500),
+    _=Depends(require_user),
+):
+    """Unanswered customer questions, most-asked first. The admin resolves each
+    with an answer (goes live immediately) or dismisses it."""
+    _require_available()
+    from services import knowledge_gaps as kg
+    items = kg.list_gaps(status=status, limit=limit)
+    return {"status": status, "count": len(items), "items": items,
+            "open_count": kg.open_gap_count()}
+
+
+@router.post("/gaps/{gap_id}/resolve")
+def resolve_knowledge_gap(gap_id: str, body: GapResolve, _=Depends(require_user)):
+    """Answer a gap: the Q→A goes into admin_knowledge (retrieved from the very
+    next customer message — no reseed) and the gap is marked resolved."""
+    _require_available()
+    from services import knowledge_gaps as kg
+    entry = kg.resolve_gap(gap_id, body.answer)
+    if not entry:
+        raise HTTPException(status_code=404, detail="Gap not found or answer empty")
+    return {"success": True, "gap_id": gap_id, "admin_entry": entry}
+
+
+@router.post("/gaps/{gap_id}/dismiss")
+def dismiss_knowledge_gap(gap_id: str, _=Depends(require_user)):
+    """Dismiss a gap without adding knowledge (spam / not worth answering).
+    POST (not DELETE /gaps/{id}) so it can't be shadowed by the generic
+    DELETE /{collection}/{entry_id} route registered above."""
+    _require_available()
+    from services import knowledge_gaps as kg
+    if not kg.dismiss_gap(gap_id):
+        raise HTTPException(status_code=404, detail="Gap not found")
+    return {"success": True, "gap_id": gap_id}
 
 
 # ── Training document editor ──────────────────────────────────────────────────
@@ -222,7 +270,7 @@ async def delete_document(name: str, _=Depends(require_user)):
 @router.post("/reseed")
 async def reseed(_=Depends(require_user)):
     """Rebuild product_knowledge + faq_policy from the live catalogue + docs.
-    sales_learning (operator-taught answers) is preserved."""
+    admin_knowledge (team-curated answers) and knowledge_gaps are preserved."""
     _require_available()
     # Run the blocking embed work off the event loop.
     result = await asyncio.to_thread(ki.reseed_all_blocking)
