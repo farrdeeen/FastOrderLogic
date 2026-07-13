@@ -96,21 +96,3 @@ export async function completeStockRecon(runId, counts) {
   return res.data;
 }
 
-export async function fetchTrainingDocInfo() {
-  const res = await api.get("/dashboard/training-doc");
-  return res.data;
-}
-
-export async function uploadTrainingDoc(file) {
-  const form = new FormData();
-  form.append("file", file);
-  const res = await api.post("/dashboard/training-doc", form, {
-    headers: { "Content-Type": "multipart/form-data" },
-  });
-  return res.data;
-}
-
-export async function deleteTrainingDoc() {
-  const res = await api.delete("/dashboard/training-doc");
-  return res.data;
-}

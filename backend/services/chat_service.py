@@ -127,10 +127,28 @@ def _collect_unanswered_user_text(db: Session, session_id: int) -> str:
 # Flat delivery charge shown to the customer — mirrors products.delivery_cost,
 # which the order flow actually charges (currently a uniform ₹90 across products).
 _DELIVERY_CHARGE = os.getenv("AI_DELIVERY_CHARGE", "90")
-# Official WhatsApp support line — ALWAYS appended (deterministically, not left
-# to the LLM) when the customer picks Support from the menu or a service issue
-# is escalated, so they can reach the team directly.
+# Official support contacts — ALWAYS appended (deterministically, not left to
+# the LLM) on every human-handover message: Support menu pick, service
+# escalation, and cancel escalation.
 _SUPPORT_WA_LINK = os.getenv("SUPPORT_WA_LINK", "https://wa.me/message/YWM7XQZDBAECD1")
+_SUPPORT_PHONE = os.getenv("SUPPORT_PHONE", "9355754722")
+
+
+def _support_footer(language: str) -> str:
+    """The fixed contact block every handover message must carry: call number,
+    office hours (Mon–Sat, 11:00 AM – 8:00 PM), and the WhatsApp support line."""
+    hi = (language or "en").lower() != "en"
+    lines = [
+        f"📞 Call {_SUPPORT_PHONE} to talk to our customer support.",
+        ("🕚 Office hours: Monday se Saturday, 11:00 AM – 8:00 PM" if hi
+         else "🕚 Office hours: Monday to Saturday, 11:00 AM – 8:00 PM"),
+    ]
+    if _SUPPORT_WA_LINK:
+        lines.append(
+            ("WhatsApp par message karein: " if hi else "Message our support team: ")
+            + _SUPPORT_WA_LINK
+        )
+    return "\n".join(lines)
 _CHAT_SESSION_COLUMNS_READY = False
 
 
@@ -1194,17 +1212,15 @@ async def _handle_menu_choice(
             language=language,
             extra_context=_assemble_rag_context(cust_ctx, "support request", extra=(
                 "The customer selected 'Support / Help' from the menu. You are handing this off to a human "
-                "teammate who will follow up here on working days — acknowledge warmly in the customer's "
-                "language, mention our office hours are 10:00 AM to 7:00 PM, and ask them to briefly describe "
-                "their issue here in the meantime (any words/photos are fine). Do NOT try to solve it yourself, "
-                "and do NOT include any link — the official support link is appended automatically."
+                "teammate — acknowledge warmly in the customer's language and ask them to briefly describe "
+                "their issue here in the meantime (any words/photos are fine). Do NOT try to solve it "
+                "yourself, and do NOT mention office hours, phone numbers, or links — the official contact "
+                "block is appended automatically."
             )),
         )
-        # The official support line is appended in CODE, not left to the LLM —
-        # option 3 must ALWAYS carry it.
-        if _SUPPORT_WA_LINK:
-            reply = (f"{reply}\n\n📞 {'Support team se direct baat karein' if (language or 'en') != 'en' else 'Talk to our support team directly'}:"
-                     f"\n{_SUPPORT_WA_LINK}")
+        # Contact block appended in CODE, not left to the LLM — option 3 must
+        # ALWAYS carry the call number, Mon–Sat 11–8 hours, and the wa.me line.
+        reply = f"{reply}\n\n{_support_footer(language)}"
         await _send_text_and_save_ai(db, session_id, phone, reply,
                                      meta={"flow": "service_escalation", "flag": "urgent"},
                                      log_label="support (menu)")
@@ -1517,11 +1533,13 @@ async def handle_inbound_message(
             extra_context=_assemble_rag_context(_early_cust_ctx, text_body, extra=(
                 "The customer wants to cancel/stop their order or purchase. You are handing this off to a "
                 "human teammate who will confirm and process it — acknowledge warmly, in the customer's own "
-                "language and style, and reassure them the team will follow up here on working days. Mention "
-                "our office hours are 10:00 AM to 7:00 PM. Do NOT ask further questions, do NOT continue "
-                "selling, and do NOT claim the cancellation is already done."
+                "language and style, and reassure them the team will follow up here. Do NOT ask further "
+                "questions, do NOT continue selling, do NOT claim the cancellation is already done, and do "
+                "NOT mention office hours, phone numbers, or links — the contact block is appended automatically."
             )),
         )
+        # Cancellations are a human handover too — same deterministic contact block.
+        reply = f"{reply}\n\n{_support_footer(language)}"
         _run_policy_check_bg(session_id, reply, reason="cancel_request")
         await _send_text_and_save_ai(
             db,
@@ -1552,17 +1570,14 @@ async def handle_inbound_message(
             history_for_context, text_body, language=language,
             extra_context=_assemble_rag_context(_early_cust_ctx, text_body, extra=(
                 "The customer has a service issue, complaint, or repair/replacement request that needs a "
-                "human agent. You are handing this off to a human teammate who will follow up here on working "
-                "days — acknowledge warmly, in the customer's own language and style, and reassure them someone "
-                "will help. Mention our office hours are 10:00 AM to 7:00 PM. Do NOT try to diagnose or solve "
-                "the technical issue yourself, do NOT continue selling, and do NOT include any link — the "
-                "official support link is appended automatically."
+                "human agent. You are handing this off to a human teammate — acknowledge warmly, in the "
+                "customer's own language and style, and reassure them someone will help. Do NOT try to "
+                "diagnose or solve the technical issue yourself, do NOT continue selling, and do NOT mention "
+                "office hours, phone numbers, or links — the official contact block is appended automatically."
             )),
         )
-        # Deterministic: every service escalation carries the official support line.
-        if _SUPPORT_WA_LINK:
-            reply = (f"{reply}\n\n📞 {'Support team se direct baat karein' if (language or 'en') != 'en' else 'Talk to our support team directly'}:"
-                     f"\n{_SUPPORT_WA_LINK}")
+        # Deterministic: every service escalation carries the official contact block.
+        reply = f"{reply}\n\n{_support_footer(language)}"
         await _send_text_and_save_ai(
             db,
             session_id,

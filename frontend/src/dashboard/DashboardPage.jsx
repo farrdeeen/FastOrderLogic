@@ -20,9 +20,6 @@ import {
   startStockRecon,
   stopStockRecon,
   completeStockRecon,
-  fetchTrainingDocInfo,
-  uploadTrainingDoc,
-  deleteTrainingDoc,
   getOrdersWsUrl,
 } from "./dashboardApi";
 
@@ -629,15 +626,11 @@ export default function DashboardPage({ onOpenNav }) {
   const [stockReconLoading, setStockReconLoading] = useState(false);
   const [stockReconSubmitting, setStockReconSubmitting] = useState(false);
   const [stockReconMsg, setStockReconMsg] = useState(null);
-  const [docInfo, setDocInfo] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [docUploading, setDocUploading] = useState(false);
-  const [docMsg, setDocMsg] = useState(null);
   const [activeTab, setActiveTab] = useState("overview");
   const [invoiceUpdateValues, setInvoiceUpdateValues] = useState({});
   const [invoiceUpdateSaving, setInvoiceUpdateSaving] = useState({});
   const [invoiceUpdateMessages, setInvoiceUpdateMessages] = useState({});
-  const fileRef = useRef(null);
 
   const loadStockRecon = useCallback(async (silent = false) => {
     if (!silent) setStockReconLoading(true);
@@ -670,18 +663,16 @@ export default function DashboardPage({ onOpenNav }) {
 
   const load = useCallback(async () => {
     try {
-      const [s, f, r, i, d] = await Promise.all([
+      const [s, f, r, i] = await Promise.all([
         fetchDashboardStats(),
         fetchAiFailures(30),
         fetchRecentConversations(8),
         fetchInvoicePending(50),
-        fetchTrainingDocInfo(),
       ]);
       setStats(s);
       setFailures(f);
       setRecent(r);
       setInvoicePending(i);
-      setDocInfo(d);
     } catch (err) {
       console.error("Dashboard load error:", err);
     } finally {
@@ -844,38 +835,6 @@ export default function DashboardPage({ onOpenNav }) {
     }
   };
 
-  const handleFileUpload = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setDocUploading(true);
-    setDocMsg(null);
-    try {
-      const res = await uploadTrainingDoc(file);
-      setDocMsg({ type: "success", text: res.message });
-      const d = await fetchTrainingDocInfo();
-      setDocInfo(d);
-    } catch (err) {
-      setDocMsg({
-        type: "error",
-        text: err?.response?.data?.detail || "Upload failed.",
-      });
-    } finally {
-      setDocUploading(false);
-      if (fileRef.current) fileRef.current.value = "";
-    }
-  };
-
-  const handleDeleteDoc = async () => {
-    if (!window.confirm("Remove the current training document?")) return;
-    try {
-      await deleteTrainingDoc();
-      setDocInfo({ exists: false });
-      setDocMsg({ type: "success", text: "Training document removed." });
-    } catch {
-      setDocMsg({ type: "error", text: "Failed to remove document." });
-    }
-  };
-
   const handleInvoiceNumberChange = (customerKey, value) => {
     setInvoiceUpdateValues((prev) => ({ ...prev, [customerKey]: value }));
     setInvoiceUpdateMessages((prev) => {
@@ -973,7 +932,6 @@ export default function DashboardPage({ onOpenNav }) {
     { id: "failures", label: `AI Failures${failures.length ? ` (${failures.length})` : ""}` },
     { id: "invoice_pending", label: `Invoice Pending${invoicePending.length ? ` (${invoicePending.length})` : ""}` },
     { id: "stock_recon", label: `Stock Recon${stockReconStatus?.in_progress ? " (Live)" : ""}` },
-    { id: "training", label: "Training Docs" },
   ].map((tab) => (
     <button
       key={tab.id}
@@ -1330,156 +1288,6 @@ export default function DashboardPage({ onOpenNav }) {
         />
       )}
 
-      {/* ══════════ TRAINING TAB ══════════ */}
-      {activeTab === "training" && (
-        <div>
-          <div style={cardStyle}>
-            <SectionHeader title="Training Document" />
-
-            <div style={styles.trainingInfo}>
-              <div style={styles.trainingStatus}>
-                {docInfo?.exists ? (
-                  <>
-                    <div style={styles.docIcon}>📄</div>
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 14 }}>
-                        {docInfo.filename}
-                      </div>
-                      <div
-                        style={{ fontSize: 12, color: "var(--dt-text4)", marginTop: 2 }}
-                      >
-                        {docInfo.size_bytes
-                          ? `${(docInfo.size_bytes / 1024).toFixed(1)} KB`
-                          : ""}
-                        {docInfo.updated_at && (
-                          <>
-                            {" "}
-                            · Updated{" "}
-                            {new Date(docInfo.updated_at).toLocaleString([], {
-                              day: "numeric",
-                              month: "short",
-                              hour: "2-digit",
-                              minute: "2-digit",
-                            })}
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div
-                      style={{
-                        ...styles.docIcon,
-                        background: "var(--dt-surface2)",
-                        color: "var(--dt-text5)",
-                      }}
-                    >
-                      📭
-                    </div>
-                    <div>
-                      <div
-                        style={{
-                          fontWeight: 500,
-                          fontSize: 14,
-                          color: "var(--dt-text4)",
-                        }}
-                      >
-                        No training document uploaded
-                      </div>
-                      <div
-                        style={{ fontSize: 12, color: "var(--dt-text5)", marginTop: 2 }}
-                      >
-                        Aria will use only the base system prompt.
-                      </div>
-                    </div>
-                  </>
-                )}
-              </div>
-
-              <div style={styles.trainingActions}>
-                <input
-                  ref={fileRef}
-                  type="file"
-                  accept=".txt,.docx,.doc"
-                  style={{ display: "none" }}
-                  onChange={handleFileUpload}
-                />
-                <button
-                  style={styles.uploadBtn}
-                  onClick={() => fileRef.current?.click()}
-                  disabled={docUploading}
-                >
-                  {docUploading ? "Uploading…" : "⬆ Upload Document"}
-                </button>
-                {docInfo?.exists && (
-                  <button style={styles.deleteBtn} onClick={handleDeleteDoc}>
-                    🗑 Remove
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {docMsg && (
-              <div
-                style={{
-                  ...styles.docMsg,
-                  background: docMsg.type === "success" ? "var(--dt-okBg)" : "var(--dt-errBg)",
-                  color: docMsg.type === "success" ? "var(--dt-successFg)" : "var(--dt-dangerFg)",
-                  border: `1px solid ${docMsg.type === "success" ? "var(--dt-successBorder)" : "var(--dt-dangerBorder)"}`,
-                }}
-              >
-                {docMsg.type === "success" ? "✅ " : "❌ "}
-                {docMsg.text}
-              </div>
-            )}
-          </div>
-
-          {/* How it works */}
-          <div style={cardStyle}>
-            <SectionHeader title="How Training Works" />
-            <div style={styles.trainingHow}>
-              {[
-                {
-                  step: "1",
-                  title: "Upload a document",
-                  body: "Upload a .txt or .docx file containing product catalogue, pricing, FAQs, or return policies.",
-                },
-                {
-                  step: "2",
-                  title: "Auto-injected into every AI call",
-                  body: "The document content is appended to Aria's system prompt for every new conversation and reply — no restart needed.",
-                },
-                {
-                  step: "3",
-                  title: "Replace anytime",
-                  body: "Upload a new document to replace the existing one instantly. The AI picks it up on the next message.",
-                },
-              ].map((item) => (
-                <div key={item.step} style={styles.howStep}>
-                  <div style={styles.howStepNum}>{item.step}</div>
-                  <div>
-                    <div
-                      style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}
-                    >
-                      {item.title}
-                    </div>
-                    <div
-                      style={{
-                        fontSize: 12,
-                        color: "var(--dt-text4)",
-                        lineHeight: 1.6,
-                      }}
-                    >
-                      {item.body}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
         </div>
       </div>
     </DashThemeContext.Provider>

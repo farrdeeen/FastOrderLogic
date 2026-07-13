@@ -298,12 +298,6 @@ function DocsAndTrainingPanel({ onChanged }) {
     listDocuments().then(setDocs).catch(() => {});
   }, []);
 
-  const handleSaveDoc = async () => {
-    setSavingDoc(true);
-    try { await saveTrainingDoc(doc); flash("Training document saved & re-indexed."); onChanged?.(); }
-    catch (e) { flash(e?.response?.data?.detail || "Save failed.", "error"); }
-    finally { setSavingDoc(false); }
-  };
   const handleUpload = async () => {
     if (!file) return flash("Choose a file first.", "error");
     setUploading(true);
@@ -331,17 +325,47 @@ function DocsAndTrainingPanel({ onChanged }) {
       {open && (
         <Box sx={{ mt: 2 }}>
           {msg && <Box mb={1.5}><Banner msg={msg} /></Box>}
-          <Typography sx={{ fontSize: 12.5, fontWeight: 800, mb: 1, color: t.text2, textTransform: "uppercase", letterSpacing: 0.4 }}>
-            Core training document
+          <Typography sx={{ fontSize: 12.5, fontWeight: 800, mb: 0.5, color: t.text2, textTransform: "uppercase", letterSpacing: 0.4 }}>
+            Top-level policy document (training doc)
           </Typography>
-          <TextField value={doc} onChange={(e) => setDoc(e.target.value)} placeholder={docLoaded ? "Training document…" : "Loading…"}
-            fullWidth multiline minRows={6} maxRows={16}
-            InputProps={{ sx: { fontFamily: "ui-monospace, monospace", fontSize: 12.5, background: t.docInputBg } }} />
-          <Box sx={{ textAlign: "right", mt: 1 }}>
-            <Button variant="contained" size="small" startIcon={<SaveIcon />} onClick={handleSaveDoc} disabled={savingDoc || !docLoaded}>
-              {savingDoc ? "Saving…" : "Save training document"}
+          <Typography sx={{ fontSize: 12, color: t.text3, mb: 1.25 }}>
+            The store's core policy facts (payment, warranty, delivery, contacts). Download it,
+            edit in any text editor, then re-upload — the bot re-indexes it instantly.
+            {docLoaded ? ` Current size: ${(doc || "").length.toLocaleString()} characters.` : " Loading…"}
+          </Typography>
+          <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
+            <Button variant="outlined" size="small" startIcon={<DocIcon />} disabled={!docLoaded || !doc}
+              onClick={() => {
+                const blob = new Blob([doc || ""], { type: "text/plain;charset=utf-8" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = "training_doc.txt";
+                a.click();
+                URL.revokeObjectURL(url);
+              }}>
+              Download for editing
             </Button>
-          </Box>
+            <Button variant="contained" size="small" component="label" startIcon={<UploadIcon />} disabled={savingDoc}>
+              {savingDoc ? "Uploading…" : "Re-upload edited file"}
+              <input hidden type="file" accept=".txt,.md" onChange={async (e) => {
+                const f = e.target.files?.[0];
+                e.target.value = "";
+                if (!f) return;
+                try {
+                  const content = await f.text();
+                  if (!content.trim()) return flash("The file is empty.", "error");
+                  setDoc(content);
+                  setSavingDoc(true);
+                  await saveTrainingDoc(content);
+                  flash("Policy document replaced & re-indexed — live now.");
+                  onChanged?.();
+                } catch (err) {
+                  flash(err?.response?.data?.detail || "Upload failed.", "error");
+                } finally { setSavingDoc(false); }
+              }} />
+            </Button>
+          </Stack>
 
           <Typography sx={{ fontSize: 12.5, fontWeight: 800, mt: 3, mb: 0.5, color: t.text2, textTransform: "uppercase", letterSpacing: 0.4 }}>
             Labeled documents
