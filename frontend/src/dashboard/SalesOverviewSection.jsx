@@ -9,23 +9,47 @@ import { useDashDark, chartTheme } from "./theme";
 
 // Channel order/colours now come from chartTheme().CH (theme-aware — the near-
 // black "AI Assistant" swatch becomes legible in dark mode). See ./theme.js.
-const PERIODS =[{ id: "today", label: "Today" }, { id: "15d", label: "15 Days" }, { id: "3m", label: "3 Months" }, { id: "6m", label: "6 Months" }, { id: "12m", label: "12 Months" }];
-const inr = (n) => "₹" + Number(n || 0).toLocaleString("en-IN", { maximumFractionDigits: 0 });
+const PERIODS = [
+  { id: "today", label: "Today" },
+  { id: "15d", label: "15 Days" },
+  { id: "3m", label: "3 Months" },
+  { id: "6m", label: "6 Months" },
+  { id: "12m", label: "12 Months" },
+];
+const inr = (n) =>
+  "₹" + Number(n || 0).toLocaleString("en-IN", { maximumFractionDigits: 0 });
 const num = (n) => Number(n || 0).toLocaleString("en-IN");
 
 /* ── CHART TWEAKS (2026-06) — see CHART_CHANGES_NOTES.md to revert ──
    Helpers added for: MMM-DD x-axis labels + numeric "Orders" Y-axis. */
-const MON = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+const MON = [
+  "JAN",
+  "FEB",
+  "MAR",
+  "APR",
+  "MAY",
+  "JUN",
+  "JUL",
+  "AUG",
+  "SEP",
+  "OCT",
+  "NOV",
+  "DEC",
+];
 // "2026-06-19" → "JUN-19" (day) ; "2026-06" → "JUN-26" (month)
 const fmtBucketLabel = (b, bucket) => {
   const [Y, M, D] = String(b).split("-");
   const mi = (parseInt(M, 10) || 1) - 1;
-  return bucket === "day" ? `${MON[mi]}-${D}` : `${MON[mi]}-${(Y || "").slice(2)}`;
+  return bucket === "day"
+    ? `${MON[mi]}-${D}`
+    : `${MON[mi]}-${(Y || "").slice(2)}`;
 };
 // Compact axis tick: 1240 → "1.2k", keeps Y labels narrow.
 const axisTick = (v) => {
   const r = Math.round(v);
-  return r >= 1000 ? (r / 1000).toFixed(r >= 10000 ? 0 : 1).replace(/\.0$/, "") + "k" : String(r);
+  return r >= 1000
+    ? (r / 1000).toFixed(r >= 10000 ? 0 : 1).replace(/\.0$/, "") + "k"
+    : String(r);
 };
 // "Nice" rounded axis max (multiple of a 1/2/5/10 step ×4) — gives clean ticks
 // AND a little headroom above the tallest bar so the growth % label never clips.
@@ -54,7 +78,13 @@ function YAxis({ PL, max, y, fs, fill }) {
   return (
     <g>
       {[0, 0.25, 0.5, 0.75, 1].map((f) => (
-        <text key={f} x={PL - 6} y={y(max * f) + fs * 0.34} textAnchor="end" style={{ fontSize: fs, fill }}>
+        <text
+          key={f}
+          x={PL - 6}
+          y={y(max * f) + fs * 0.34}
+          textAnchor="end"
+          style={{ fontSize: fs, fill }}
+        >
           {axisTick(max * f)}
         </text>
       ))}
@@ -62,10 +92,28 @@ function YAxis({ PL, max, y, fs, fill }) {
   );
 }
 
-const card = { background: "#fff", border: "1px solid #e8eaf0", borderRadius: 16, padding: 16, minWidth: 0, boxShadow: "0 1px 3px rgba(16,24,40,0.04)" };
-const lab = { fontSize: 11, fontWeight: 800, letterSpacing: 0.4, textTransform: "uppercase", color: "#94a3b8" };
+const card = {
+  background: "#fff",
+  border: "1px solid #e8eaf0",
+  borderRadius: 16,
+  padding: 16,
+  minWidth: 0,
+  boxShadow: "0 1px 3px rgba(16,24,40,0.04)",
+};
+const lab = {
+  fontSize: 11,
+  fontWeight: 800,
+  letterSpacing: 0.4,
+  textTransform: "uppercase",
+  color: "#94a3b8",
+};
 // Theme overlays for the card/label so dark mode gets glassy surfaces.
-const themedCard = (ct) => ({ ...card, background: ct.cardBg, border: ct.cardBorder, boxShadow: ct.cardShadow });
+const themedCard = (ct) => ({
+  ...card,
+  background: ct.cardBg,
+  border: ct.cardBorder,
+  boxShadow: ct.cardShadow,
+});
 const themedLab = (ct) => ({ ...lab, color: ct.labMuted });
 
 // Measure a container's px width so charts fill it crisply at a fixed height
@@ -75,7 +123,10 @@ function useMeasure() {
   const [w, setW] = useState(760);
   useEffect(() => {
     if (!ref.current || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver((es) => { const cw = es[0]?.contentRect?.width; if (cw) setW(cw); });
+    const ro = new ResizeObserver((es) => {
+      const cw = es[0]?.contentRect?.width;
+      if (cw) setW(cw);
+    });
     ro.observe(ref.current);
     return () => ro.disconnect();
   }, []);
@@ -84,7 +135,9 @@ function useMeasure() {
 
 // True on large monitors (≈24"+/1800px) — bump fonts/heights for readability.
 function useBig() {
-  const [b, setB] = useState(() => typeof window !== "undefined" && window.innerWidth >= 1800);
+  const [b, setB] = useState(
+    () => typeof window !== "undefined" && window.innerWidth >= 1800,
+  );
   useEffect(() => {
     const q = window.matchMedia("(min-width:1800px)");
     const f = (e) => setB(e.matches);
@@ -97,7 +150,11 @@ function useBig() {
 // Phone-sized viewport — desktop always paints the on-bar % (no tooltip needed),
 // phones fall back to the tap tooltip when columns are too tight.
 function useIsMobile() {
-  const [m, setM] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width:768px)").matches);
+  const [m, setM] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      window.matchMedia("(max-width:768px)").matches,
+  );
   useEffect(() => {
     const q = window.matchMedia("(max-width:768px)");
     const f = (e) => setM(e.matches);
@@ -107,14 +164,47 @@ function useIsMobile() {
   return m;
 }
 
-function KpiCard({ title, value, accent = "#6366f1", rows = [], children, big = false }) {
+function KpiCard({
+  title,
+  value,
+  accent = "#6366f1",
+  rows = [],
+  children,
+  big = false,
+}) {
   const ct = chartTheme(useDashDark());
   return (
-    <div style={{ ...themedCard(ct), padding: big ? 22 : 16, display: "flex", flexDirection: "column", gap: big ? 11 : 8 }}>
+    <div
+      style={{
+        ...themedCard(ct),
+        padding: big ? 22 : 16,
+        display: "flex",
+        flexDirection: "column",
+        gap: big ? 11 : 8,
+      }}
+    >
       <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>{title}</span>
-      {value != null && <span style={{ fontSize: big ? 32 : 24, fontWeight: 800, color: ct.kpiValue, lineHeight: 1 }}>{value}</span>}
+      {value != null && (
+        <span
+          style={{
+            fontSize: big ? 32 : 24,
+            fontWeight: 800,
+            color: ct.kpiValue,
+            lineHeight: 1,
+          }}
+        >
+          {value}
+        </span>
+      )}
       {rows.map((r, i) => (
-        <div key={i} style={{ display: "flex", justifyContent: "space-between", fontSize: big ? 15 : 12.5 }}>
+        <div
+          key={i}
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            fontSize: big ? 15 : 12.5,
+          }}
+        >
           <span style={{ color: ct.kpiRow }}>{r.k}</span>
           <span style={{ fontWeight: 800, color: r.c || accent }}>{r.v}</span>
         </div>
@@ -136,81 +226,291 @@ function ItemsOrderedCard({ items = [], periodLabel = "", big = false }) {
   const units = list.reduce((s, r) => s + (Number(r.qty) || 0), 0);
 
   const Row = (r, i) => (
-    <div key={`${r.name}-${i}`} style={{ display: "flex", justifyContent: "space-between", gap: 10, fontSize: big ? 15 : 12.5, minWidth: 0 }}>
-      <span style={{ color: ct.kpiRow, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>{r.name}</span>
-      <span style={{ fontWeight: 800, color: ct.hover, whiteSpace: "nowrap", flexShrink: 0 }}>{num(r.qty)}</span>
+    <div
+      key={`${r.name}-${i}`}
+      style={{
+        display: "flex",
+        justifyContent: "space-between",
+        gap: 10,
+        fontSize: big ? 15 : 12.5,
+        minWidth: 0,
+      }}
+    >
+      <span
+        style={{
+          color: ct.kpiRow,
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+          minWidth: 0,
+        }}
+      >
+        {r.name}
+      </span>
+      <span
+        style={{
+          fontWeight: 800,
+          color: ct.hover,
+          whiteSpace: "nowrap",
+          flexShrink: 0,
+        }}
+      >
+        {num(r.qty)}
+      </span>
     </div>
   );
 
   return (
-    <div style={{ ...themedCard(ct), padding: big ? 22 : 16, display: "flex", flexDirection: "column", gap: big ? 11 : 8, minWidth: 0 }}>
-      <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
-        <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>Items Ordered</span>
+    <div
+      style={{
+        ...themedCard(ct),
+        padding: big ? 22 : 16,
+        display: "flex",
+        flexDirection: "column",
+        gap: big ? 11 : 8,
+        minWidth: 0,
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "baseline",
+          justifyContent: "space-between",
+          gap: 8,
+        }}
+      >
+        <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>
+          Items Ordered Online
+        </span>
         {units > 0 && (
-          <span style={{ fontSize: big ? 12 : 10.5, fontWeight: 700, color: ct.labMuted, whiteSpace: "nowrap" }}>{num(units)} units</span>
+          <span
+            style={{
+              fontSize: big ? 12 : 10.5,
+              fontWeight: 700,
+              color: ct.labMuted,
+              whiteSpace: "nowrap",
+            }}
+          >
+            {num(units)} units
+          </span>
         )}
       </div>
       {top.length === 0 ? (
-        <span style={{ fontSize: big ? 14 : 12.5, color: ct.labMuted }}>No items ordered.</span>
+        <span style={{ fontSize: big ? 14 : 12.5, color: ct.labMuted }}>
+          No items ordered.
+        </span>
       ) : (
         top.map(Row)
       )}
       {list.length > 5 && (
-        <button type="button" onClick={() => setOpen(true)} style={{
-          marginTop: "auto", alignSelf: "flex-start", background: "none", border: "none", padding: "2px 0",
-          color: ct.hover, fontWeight: 800, fontSize: big ? 13 : 11.5, cursor: "pointer", fontFamily: "inherit",
-        }}>View all {list.length} items →</button>
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          style={{
+            marginTop: "auto",
+            alignSelf: "flex-start",
+            background: "none",
+            border: "none",
+            padding: "2px 0",
+            color: ct.hover,
+            fontWeight: 800,
+            fontSize: big ? 13 : 11.5,
+            cursor: "pointer",
+            fontFamily: "inherit",
+          }}
+        >
+          View all {list.length} items →
+        </button>
       )}
-      {open && <ItemsLightbox items={list} periodLabel={periodLabel} units={units} onClose={() => setOpen(false)} ct={ct} big={big} />}
+      {open && (
+        <ItemsLightbox
+          items={list}
+          periodLabel={periodLabel}
+          units={units}
+          onClose={() => setOpen(false)}
+          ct={ct}
+          big={big}
+        />
+      )}
     </div>
   );
 }
 
 /* Full items list — lightbox/modal. Theme-aware, scrollable, closes on backdrop
    click or Esc. Caps at min(560px,90vw) / 80vh so it stays usable on mobile. */
-function ItemsLightbox({ items = [], periodLabel = "", units = 0, onClose, ct, big = false }) {
+function ItemsLightbox({
+  items = [],
+  periodLabel = "",
+  units = 0,
+  onClose,
+  ct,
+  big = false,
+}) {
   useEffect(() => {
     const onKey = (e) => e.key === "Escape" && onClose();
     document.addEventListener("keydown", onKey);
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-    return () => { document.removeEventListener("keydown", onKey); document.body.style.overflow = prevOverflow; };
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prevOverflow;
+    };
   }, [onClose]);
 
   return (
-    <div onClick={onClose} style={{
-      position: "fixed", inset: 0, zIndex: 1000, background: "rgba(15,23,42,0.55)",
-      display: "flex", alignItems: "center", justifyContent: "center", padding: 16,
-    }}>
-      <div onClick={(e) => e.stopPropagation()} style={{
-        ...themedCard(ct), width: "min(560px, 100%)", maxHeight: "80vh", display: "flex", flexDirection: "column",
-        padding: 0, overflow: "hidden", boxShadow: "0 24px 60px rgba(0,0,0,0.4)",
-      }}>
-        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, padding: big ? "18px 20px" : "14px 16px", borderBottom: ct.cardBorder }}>
+    <div
+      onClick={onClose}
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 1000,
+        background: "rgba(15,23,42,0.55)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: 16,
+      }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          ...themedCard(ct),
+          width: "min(560px, 100%)",
+          maxHeight: "80vh",
+          display: "flex",
+          flexDirection: "column",
+          padding: 0,
+          overflow: "hidden",
+          boxShadow: "0 24px 60px rgba(0,0,0,0.4)",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "flex-start",
+            justifyContent: "space-between",
+            gap: 12,
+            padding: big ? "18px 20px" : "14px 16px",
+            borderBottom: ct.cardBorder,
+          }}
+        >
           <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: big ? 17 : 15, fontWeight: 800, color: ct.heading }}>Items Ordered</div>
-            <div style={{ fontSize: big ? 12.5 : 11.5, color: ct.labMuted, marginTop: 2 }}>
-              {periodLabel ? `${periodLabel} · ` : ""}{num(items.length)} products · {num(units)} units
+            <div
+              style={{
+                fontSize: big ? 17 : 15,
+                fontWeight: 800,
+                color: ct.heading,
+              }}
+            >
+              Items Ordered Online
+            </div>
+            <div
+              style={{
+                fontSize: big ? 12.5 : 11.5,
+                color: ct.labMuted,
+                marginTop: 2,
+              }}
+            >
+              {periodLabel ? `${periodLabel} · ` : ""}
+              {num(items.length)} products · {num(units)} units
             </div>
           </div>
-          <button type="button" onClick={onClose} aria-label="Close" style={{
-            flexShrink: 0, width: 30, height: 30, borderRadius: 8, border: ct.cardBorder, background: "transparent",
-            color: ct.kpiRow, fontSize: 18, lineHeight: 1, cursor: "pointer", fontFamily: "inherit",
-          }}>×</button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            style={{
+              flexShrink: 0,
+              width: 30,
+              height: 30,
+              borderRadius: 8,
+              border: ct.cardBorder,
+              background: "transparent",
+              color: ct.kpiRow,
+              fontSize: 18,
+              lineHeight: 1,
+              cursor: "pointer",
+              fontFamily: "inherit",
+            }}
+          >
+            ×
+          </button>
         </div>
-        <div style={{ overflowY: "auto", padding: big ? "6px 20px 16px" : "4px 16px 14px" }}>
+        <div
+          style={{
+            overflowY: "auto",
+            padding: big ? "6px 20px 16px" : "4px 16px 14px",
+          }}
+        >
           {items.length === 0 ? (
-            <div style={{ padding: 24, textAlign: "center", color: ct.labMuted, fontSize: 13 }}>No items ordered in this period.</div>
+            <div
+              style={{
+                padding: 24,
+                textAlign: "center",
+                color: ct.labMuted,
+                fontSize: 13,
+              }}
+            >
+              No items ordered in this period.
+            </div>
           ) : (
             items.map((r, i) => (
-              <div key={`${r.name}-${i}`} style={{
-                display: "flex", alignItems: "center", gap: 12, padding: big ? "10px 0" : "8px 0",
-                borderBottom: i < items.length - 1 ? ct.cardBorder : "none",
-              }}>
-                <span style={{ flexShrink: 0, width: 24, fontSize: big ? 13 : 11.5, fontWeight: 700, color: ct.labMuted, textAlign: "right" }}>{i + 1}</span>
-                <span style={{ flex: 1, minWidth: 0, fontSize: big ? 15 : 13, color: ct.kpiValue, overflowWrap: "anywhere" }}>{r.name}</span>
-                <span style={{ flexShrink: 0, fontSize: big ? 12 : 11, color: ct.labMuted, whiteSpace: "nowrap" }}>{num(r.orders)} {Number(r.orders) === 1 ? "order" : "orders"}</span>
-                <span style={{ flexShrink: 0, minWidth: 46, textAlign: "right", fontSize: big ? 15 : 13, fontWeight: 800, color: ct.hover, whiteSpace: "nowrap" }}>{num(r.qty)}</span>
+              <div
+                key={`${r.name}-${i}`}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 12,
+                  padding: big ? "10px 0" : "8px 0",
+                  borderBottom: i < items.length - 1 ? ct.cardBorder : "none",
+                }}
+              >
+                <span
+                  style={{
+                    flexShrink: 0,
+                    width: 24,
+                    fontSize: big ? 13 : 11.5,
+                    fontWeight: 700,
+                    color: ct.labMuted,
+                    textAlign: "right",
+                  }}
+                >
+                  {i + 1}
+                </span>
+                <span
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    fontSize: big ? 15 : 13,
+                    color: ct.kpiValue,
+                    overflowWrap: "anywhere",
+                  }}
+                >
+                  {r.name}
+                </span>
+                <span
+                  style={{
+                    flexShrink: 0,
+                    fontSize: big ? 12 : 11,
+                    color: ct.labMuted,
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {num(r.orders)} {Number(r.orders) === 1 ? "order" : "orders"}
+                </span>
+                <span
+                  style={{
+                    flexShrink: 0,
+                    minWidth: 46,
+                    textAlign: "right",
+                    fontSize: big ? 15 : 13,
+                    fontWeight: 800,
+                    color: ct.hover,
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {num(r.qty)}
+                </span>
               </div>
             ))
           )}
@@ -228,14 +528,28 @@ function GroupedChannelChart({ series, bucket, totals }) {
   const [hover, setHover] = useState(null);
   const hideTimer = useRef(null);
   const [wrapRef, W] = useMeasure();
-  if (!series.length) return <div ref={wrapRef}><Empty /></div>;
+  if (!series.length)
+    return (
+      <div ref={wrapRef}>
+        <Empty />
+      </div>
+    );
   // PL widened (was 8) to fit the numeric Y-axis — see CHART_CHANGES_NOTES.md
-  const H = big ? 300 : 230, PL = big ? 38 : 26, PR = 8, PT = 10, PB = big ? 30 : 24;
-  const axisFs = big ? 13 : 9, legFs = big ? 14 : 11.5;
+  const H = big ? 300 : 230,
+    PL = big ? 38 : 26,
+    PR = 8,
+    PT = 10,
+    PB = big ? 30 : 24;
+  const axisFs = big ? 13 : 9,
+    legFs = big ? 14 : 11.5;
   const n = series.length;
-  const max = Math.max(1, ...series.flatMap((s) => CHt.map((ch) => s.ch?.[ch.k]?.orders || 0)));
-  const axisMax = niceMax(max);            // clean ticks + headroom (matches OrdersChart)
-  const innerW = W - PL - PR, innerH = H - PT - PB;
+  const max = Math.max(
+    1,
+    ...series.flatMap((s) => CHt.map((ch) => s.ch?.[ch.k]?.orders || 0)),
+  );
+  const axisMax = niceMax(max); // clean ticks + headroom (matches OrdersChart)
+  const innerW = W - PL - PR,
+    innerH = H - PT - PB;
   const colW = innerW / n;
   const groupW = Math.min(colW * 0.82, big ? 80 : 48);
   const bw = Math.max(2, groupW / CHt.length - 1);
@@ -246,66 +560,190 @@ function GroupedChannelChart({ series, bucket, totals }) {
   const tmap = Object.fromEntries((totals || []).map((t) => [t.channel, t]));
 
   const onMove = (e) => {
-    if (hideTimer.current) { clearTimeout(hideTimer.current); hideTimer.current = null; }
+    if (hideTimer.current) {
+      clearTimeout(hideTimer.current);
+      hideTimer.current = null;
+    }
     const rect = wrapRef.current?.getBoundingClientRect();
     if (!rect) return;
-    const cx = e.clientX ?? e.touches?.[0]?.clientX, cy = e.clientY ?? e.touches?.[0]?.clientY;
+    const cx = e.clientX ?? e.touches?.[0]?.clientX,
+      cy = e.clientY ?? e.touches?.[0]?.clientY;
     if (cx == null) return;
     const px = cx - rect.left;
-    const i = Math.max(0, Math.min(n - 1, Math.floor(((px / rect.width) * W - PL) / colW)));
-    setHover({ i, x: px, y: (cy - rect.top) });
+    const i = Math.max(
+      0,
+      Math.min(n - 1, Math.floor(((px / rect.width) * W - PL) / colW)),
+    );
+    setHover({ i, x: px, y: cy - rect.top });
   };
   // Desktop (mouse): hide immediately. Touch: keep the 2s lingering tooltip.
   const onLeave = (e) => {
-    if (hideTimer.current) { clearTimeout(hideTimer.current); hideTimer.current = null; }
-    if (e?.pointerType === "mouse") { setHover(null); return; }
+    if (hideTimer.current) {
+      clearTimeout(hideTimer.current);
+      hideTimer.current = null;
+    }
+    if (e?.pointerType === "mouse") {
+      setHover(null);
+      return;
+    }
     hideTimer.current = setTimeout(() => setHover(null), 2000);
   };
 
   const hb = hover != null ? series[hover.i] : null;
   return (
-    <div ref={wrapRef} style={{ position: "relative" }}
-      onPointerMove={onMove} onPointerDown={onMove} onPointerLeave={onLeave}>
-      <div style={{ display: "flex", gap: big ? 20 : 14, marginBottom: 8, fontSize: legFs, fontWeight: 700, flexWrap: "wrap" }}>
+    <div
+      ref={wrapRef}
+      style={{ position: "relative" }}
+      onPointerMove={onMove}
+      onPointerDown={onMove}
+      onPointerLeave={onLeave}
+    >
+      <div
+        style={{
+          display: "flex",
+          gap: big ? 20 : 14,
+          marginBottom: 8,
+          fontSize: legFs,
+          fontWeight: 700,
+          flexWrap: "wrap",
+        }}
+      >
         {CHt.map((ch) => (
-          <span key={ch.k} style={{ display: "inline-flex", alignItems: "center", gap: 5, color: ct.legend }}>
-            <span style={{ width: big ? 13 : 11, height: big ? 13 : 11, borderRadius: 3, background: ch.c }} />
-            {ch.k}<span style={{ color: ct.labMuted }}>({num(tmap[ch.k]?.orders || 0)})</span>
+          <span
+            key={ch.k}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 5,
+              color: ct.legend,
+            }}
+          >
+            <span
+              style={{
+                width: big ? 13 : 11,
+                height: big ? 13 : 11,
+                borderRadius: 3,
+                background: ch.c,
+              }}
+            />
+            {ch.k}
+            <span style={{ color: ct.labMuted }}>
+              ({num(tmap[ch.k]?.orders || 0)})
+            </span>
           </span>
         ))}
       </div>
-      <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{ display: "block", touchAction: "pan-y" }}>
+      <svg
+        width="100%"
+        viewBox={`0 0 ${W} ${H}`}
+        style={{ display: "block", touchAction: "pan-y" }}
+      >
         {[0.25, 0.5, 0.75, 1].map((f) => (
-          <line key={f} x1={PL} x2={W - PR} y1={y(axisMax * f)} y2={y(axisMax * f)} stroke={ct.grid} strokeWidth="1" />
+          <line
+            key={f}
+            x1={PL}
+            x2={W - PR}
+            y1={y(axisMax * f)}
+            y2={y(axisMax * f)}
+            stroke={ct.grid}
+            strokeWidth="1"
+          />
         ))}
-        <line x1={PL} x2={W - PR} y1={y(0)} y2={y(0)} stroke={ct.baseline} strokeWidth="1" />
+        <line
+          x1={PL}
+          x2={W - PR}
+          y1={y(0)}
+          y2={y(0)}
+          stroke={ct.baseline}
+          strokeWidth="1"
+        />
         <YAxis PL={PL} max={axisMax} y={y} fs={axisFs} fill={ct.axis} />
-        {hover != null && <rect x={PL + colW * hover.i} y={PT} width={colW} height={innerH} fill={ct.hover} opacity="0.06" />}
+        {hover != null && (
+          <rect
+            x={PL + colW * hover.i}
+            y={PT}
+            width={colW}
+            height={innerH}
+            fill={ct.hover}
+            opacity="0.06"
+          />
+        )}
         {series.map((s, i) => (
           <g key={i}>
             {CHt.map((ch, j) => {
               const v = s.ch?.[ch.k]?.orders || 0;
               const h = (v / axisMax) * innerH;
-              return <rect key={ch.k} x={x0(i) + j * (bw + 1)} y={PT + innerH - h} width={bw} height={h} rx="1.5" fill={ch.c} />;
+              return (
+                <rect
+                  key={ch.k}
+                  x={x0(i) + j * (bw + 1)}
+                  y={PT + innerH - h}
+                  width={bw}
+                  height={h}
+                  rx="1.5"
+                  fill={ch.c}
+                />
+              );
             })}
-            {i % showEvery === 0 && <text x={PL + colW * (i + 0.5)} y={H - 7} textAnchor="middle" style={{ fontSize: axisFs, fill: ct.axis }}>{fmt(s.bucket)}</text>}
+            {i % showEvery === 0 && (
+              <text
+                x={PL + colW * (i + 0.5)}
+                y={H - 7}
+                textAnchor="middle"
+                style={{ fontSize: axisFs, fill: ct.axis }}
+              >
+                {fmt(s.bucket)}
+              </text>
+            )}
           </g>
         ))}
       </svg>
       {hb && (
-        <div style={{
-          position: "absolute", left: Math.min(Math.max(hover.x - 70, 0), W - (big ? 200 : 160)),
-          top: Math.max(hover.y - (big ? 116 : 96), 0), width: big ? 190 : 150, pointerEvents: "none", zIndex: 5,
-          background: ct.tipBg, color: "#fff", borderRadius: 10, padding: big ? "10px 12px" : "8px 10px", fontSize: big ? 13.5 : 11.5,
-          boxShadow: "0 8px 24px rgba(0,0,0,0.45)", border: "1px solid rgba(148,163,184,0.18)",
-        }}>
+        <div
+          style={{
+            position: "absolute",
+            left: Math.min(Math.max(hover.x - 70, 0), W - (big ? 200 : 160)),
+            top: Math.max(hover.y - (big ? 116 : 96), 0),
+            width: big ? 190 : 150,
+            pointerEvents: "none",
+            zIndex: 5,
+            background: ct.tipBg,
+            color: "#fff",
+            borderRadius: 10,
+            padding: big ? "10px 12px" : "8px 10px",
+            fontSize: big ? 13.5 : 11.5,
+            boxShadow: "0 8px 24px rgba(0,0,0,0.45)",
+            border: "1px solid rgba(148,163,184,0.18)",
+          }}
+        >
           <div style={{ fontWeight: 800, marginBottom: 5 }}>{hb.bucket}</div>
           {CHt.map((ch) => (
-            <div key={ch.k} style={{ display: "flex", justifyContent: "space-between", gap: 8, opacity: (hb.ch?.[ch.k]?.orders || 0) ? 1 : 0.5 }}>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                <span style={{ width: 8, height: 8, borderRadius: 2, background: ch.c }} />{ch.k}
+            <div
+              key={ch.k}
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                gap: 8,
+                opacity: hb.ch?.[ch.k]?.orders || 0 ? 1 : 0.5,
+              }}
+            >
+              <span
+                style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+              >
+                <span
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: 2,
+                    background: ch.c,
+                  }}
+                />
+                {ch.k}
               </span>
-              <span style={{ fontWeight: 700 }}>{num(hb.ch?.[ch.k]?.orders || 0)} · {inr(hb.ch?.[ch.k]?.revenue || 0)}</span>
+              <span style={{ fontWeight: 700 }}>
+                {num(hb.ch?.[ch.k]?.orders || 0)} ·{" "}
+                {inr(hb.ch?.[ch.k]?.revenue || 0)}
+              </span>
             </div>
           ))}
         </div>
@@ -322,22 +760,41 @@ function OrdersChart({ series, bucket }) {
   const [hover, setHover] = useState(null);
   const hideTimer = useRef(null);
   const [wrapRef, W] = useMeasure();
-  if (!series.length) return <div ref={wrapRef}><Empty /></div>;
+  if (!series.length)
+    return (
+      <div ref={wrapRef}>
+        <Empty />
+      </div>
+    );
   // PL widened (was 6) to fit the numeric Y-axis — see CHART_CHANGES_NOTES.md
-  const H = big ? 280 : 210, PL = big ? 38 : 26, PR = 6, PT = 10, PB = big ? 30 : 26;
-  const axisFs = big ? 13 : 9, legFs = big ? 14 : 11.5;
+  const H = big ? 280 : 210,
+    PL = big ? 38 : 26,
+    PR = 6,
+    PT = 10,
+    PB = big ? 30 : 26;
+  const axisFs = big ? 13 : 9,
+    legFs = big ? 14 : 11.5;
   const n = series.length;
   const maxBar = Math.max(1, ...series.map((d) => d.total));
-  const maxLine = Math.max(1, ...series.flatMap((d) => [d.new_orders, d.repeat_orders]));
+  const maxLine = Math.max(
+    1,
+    ...series.flatMap((d) => [d.new_orders, d.repeat_orders]),
+  );
   const max = Math.max(maxBar, maxLine);
-  const axisMax = niceMax(max);            // headroom for the on-bar growth % labels
-  const innerW = W - PL - PR, innerH = H - PT - PB;
+  const axisMax = niceMax(max); // headroom for the on-bar growth % labels
+  const innerW = W - PL - PR,
+    innerH = H - PT - PB;
   const colW = innerW / n;
   const bw = Math.min(big ? 64 : 40, Math.max(4, colW * 0.62));
   const cx = (i) => PL + colW * (i + 0.5);
   const y = (v) => PT + innerH - (v / axisMax) * innerH;
   const fmtLabel = (b) => fmtBucketLabel(b, bucket);
-  const line = (key) => series.map((d, i) => `${i ? "L" : "M"}${cx(i).toFixed(1)},${y(d[key]).toFixed(1)}`).join(" ");
+  const line = (key) =>
+    series
+      .map(
+        (d, i) => `${i ? "L" : "M"}${cx(i).toFixed(1)},${y(d[key]).toFixed(1)}`,
+      )
+      .join(" ");
   const showEvery = Math.ceil(n / (big ? 12 : 6));
   // Desktop ALWAYS shows the on-bar conversion % (per request — no tooltip needed
   // there). Phones only paint it when columns are wide enough, else the tap
@@ -346,37 +803,94 @@ function OrdersChart({ series, bucket }) {
   const pctFs = big ? 12 : 8.5;
 
   const onMove = (e) => {
-    if (hideTimer.current) { clearTimeout(hideTimer.current); hideTimer.current = null; }
+    if (hideTimer.current) {
+      clearTimeout(hideTimer.current);
+      hideTimer.current = null;
+    }
     const rect = wrapRef.current?.getBoundingClientRect();
     if (!rect) return;
-    const cxp = e.clientX ?? e.touches?.[0]?.clientX, cyp = e.clientY ?? e.touches?.[0]?.clientY;
+    const cxp = e.clientX ?? e.touches?.[0]?.clientX,
+      cyp = e.clientY ?? e.touches?.[0]?.clientY;
     if (cxp == null) return;
     const px = cxp - rect.left;
-    const i = Math.max(0, Math.min(n - 1, Math.floor(((px / rect.width) * W - PL) / colW)));
+    const i = Math.max(
+      0,
+      Math.min(n - 1, Math.floor(((px / rect.width) * W - PL) / colW)),
+    );
     setHover({ i, x: px, y: cyp - rect.top });
   };
   // Desktop (mouse): hide immediately. Touch: keep the 2s lingering tooltip.
   const onLeave = (e) => {
-    if (hideTimer.current) { clearTimeout(hideTimer.current); hideTimer.current = null; }
-    if (e?.pointerType === "mouse") { setHover(null); return; }
+    if (hideTimer.current) {
+      clearTimeout(hideTimer.current);
+      hideTimer.current = null;
+    }
+    if (e?.pointerType === "mouse") {
+      setHover(null);
+      return;
+    }
     hideTimer.current = setTimeout(() => setHover(null), 2000);
   };
   const hd = hover != null ? series[hover.i] : null;
 
   return (
-    <div ref={wrapRef} style={{ position: "relative" }}
-      onPointerMove={onMove} onPointerDown={onMove} onPointerLeave={onLeave}>
-      <div style={{ display: "flex", gap: big ? 20 : 14, marginBottom: 8, fontSize: legFs, fontWeight: 700, flexWrap: "wrap" }}>
-        <Lg c={ct.apprBar} s text="Approved" /><Lg c={ct.pendBar} s text="Pending / rejected" />
-        <Lg c={ct.newLine} text="New customers" /><Lg c={ct.repeatLine} text="Repeat customers" />
+    <div
+      ref={wrapRef}
+      style={{ position: "relative" }}
+      onPointerMove={onMove}
+      onPointerDown={onMove}
+      onPointerLeave={onLeave}
+    >
+      <div
+        style={{
+          display: "flex",
+          gap: big ? 20 : 14,
+          marginBottom: 8,
+          fontSize: legFs,
+          fontWeight: 700,
+          flexWrap: "wrap",
+        }}
+      >
+        <Lg c={ct.apprBar} s text="Approved" />
+        <Lg c={ct.pendBar} s text="Pending / rejected" />
+        <Lg c={ct.newLine} text="New customers" />
+        <Lg c={ct.repeatLine} text="Repeat customers" />
       </div>
-      <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{ display: "block", touchAction: "pan-y" }}>
+      <svg
+        width="100%"
+        viewBox={`0 0 ${W} ${H}`}
+        style={{ display: "block", touchAction: "pan-y" }}
+      >
         {[0.25, 0.5, 0.75, 1].map((f) => (
-          <line key={f} x1={PL} x2={W - PR} y1={y(axisMax * f)} y2={y(axisMax * f)} stroke={ct.grid} strokeWidth="1" />
+          <line
+            key={f}
+            x1={PL}
+            x2={W - PR}
+            y1={y(axisMax * f)}
+            y2={y(axisMax * f)}
+            stroke={ct.grid}
+            strokeWidth="1"
+          />
         ))}
-        <line x1={PL} x2={W - PR} y1={y(0)} y2={y(0)} stroke={ct.baseline} strokeWidth="1" />
+        <line
+          x1={PL}
+          x2={W - PR}
+          y1={y(0)}
+          y2={y(0)}
+          stroke={ct.baseline}
+          strokeWidth="1"
+        />
         <YAxis PL={PL} max={axisMax} y={y} fs={axisFs} fill={ct.axis} />
-        {hover != null && <rect x={PL + colW * hover.i} y={PT} width={colW} height={innerH} fill={ct.hover} opacity="0.06" />}
+        {hover != null && (
+          <rect
+            x={PL + colW * hover.i}
+            y={PT}
+            width={colW}
+            height={innerH}
+            fill={ct.hover}
+            opacity="0.06"
+          />
+        )}
         {series.map((d, i) => {
           const x = cx(i) - bw / 2;
           const hTotal = (d.total / axisMax) * innerH;
@@ -384,39 +898,108 @@ function OrdersChart({ series, bucket }) {
           const conv = showPct ? conversionPct(d.approved, d.total) : null;
           return (
             <g key={i}>
-              <rect x={x} y={y(d.total)} width={bw} height={hTotal} rx="2" fill={ct.pendBar} />
-              <rect x={x} y={PT + innerH - hAppr} width={bw} height={hAppr} rx="2" fill={ct.apprBar} />
+              <rect
+                x={x}
+                y={y(d.total)}
+                width={bw}
+                height={hTotal}
+                rx="2"
+                fill={ct.pendBar}
+              />
+              <rect
+                x={x}
+                y={PT + innerH - hAppr}
+                width={bw}
+                height={hAppr}
+                rx="2"
+                fill={ct.apprBar}
+              />
               {conv != null && (
-                <text x={cx(i)} y={Math.max(y(d.total) - 5, PT + pctFs)} textAnchor="middle"
-                  style={{ fontSize: pctFs, fontWeight: 700, fill: convColor(ct, conv) }}>{conv}%</text>
+                <text
+                  x={cx(i)}
+                  y={Math.max(y(d.total) - 5, PT + pctFs)}
+                  textAnchor="middle"
+                  style={{
+                    fontSize: pctFs,
+                    fontWeight: 700,
+                    fill: convColor(ct, conv),
+                  }}
+                >
+                  {conv}%
+                </text>
               )}
               {i % showEvery === 0 && (
-                <text x={cx(i)} y={H - 8} textAnchor="middle" style={{ fontSize: axisFs, fill: ct.axis }}>{fmtLabel(d.bucket)}</text>
+                <text
+                  x={cx(i)}
+                  y={H - 8}
+                  textAnchor="middle"
+                  style={{ fontSize: axisFs, fill: ct.axis }}
+                >
+                  {fmtLabel(d.bucket)}
+                </text>
               )}
             </g>
           );
         })}
-        <path d={line("new_orders")} fill="none" stroke={ct.newLine} strokeWidth="2" />
-        <path d={line("repeat_orders")} fill="none" stroke={ct.repeatLine} strokeWidth="2" />
-        {series.map((d, i) => (<g key={"p" + i}>
-          <circle cx={cx(i)} cy={y(d.new_orders)} r="2.4" fill={ct.newLine} />
-          <circle cx={cx(i)} cy={y(d.repeat_orders)} r="2.4" fill={ct.repeatLine} />
-        </g>))}
+        <path
+          d={line("new_orders")}
+          fill="none"
+          stroke={ct.newLine}
+          strokeWidth="2"
+        />
+        <path
+          d={line("repeat_orders")}
+          fill="none"
+          stroke={ct.repeatLine}
+          strokeWidth="2"
+        />
+        {series.map((d, i) => (
+          <g key={"p" + i}>
+            <circle cx={cx(i)} cy={y(d.new_orders)} r="2.4" fill={ct.newLine} />
+            <circle
+              cx={cx(i)}
+              cy={y(d.repeat_orders)}
+              r="2.4"
+              fill={ct.repeatLine}
+            />
+          </g>
+        ))}
       </svg>
       {hd && (
-        <div style={{
-          position: "absolute", left: Math.min(Math.max(hover.x - 75, 0), W - (big ? 210 : 170)),
-          top: Math.max(hover.y - (big ? 132 : 112), 0), width: big ? 200 : 162, pointerEvents: "none", zIndex: 5,
-          background: ct.tipBg, color: "#fff", borderRadius: 10, padding: big ? "10px 12px" : "8px 10px", fontSize: big ? 13.5 : 11.5,
-          boxShadow: "0 8px 24px rgba(0,0,0,0.45)", border: "1px solid rgba(148,163,184,0.18)",
-        }}>
+        <div
+          style={{
+            position: "absolute",
+            left: Math.min(Math.max(hover.x - 75, 0), W - (big ? 210 : 170)),
+            top: Math.max(hover.y - (big ? 132 : 112), 0),
+            width: big ? 200 : 162,
+            pointerEvents: "none",
+            zIndex: 5,
+            background: ct.tipBg,
+            color: "#fff",
+            borderRadius: 10,
+            padding: big ? "10px 12px" : "8px 10px",
+            fontSize: big ? 13.5 : 11.5,
+            boxShadow: "0 8px 24px rgba(0,0,0,0.45)",
+            border: "1px solid rgba(148,163,184,0.18)",
+          }}
+        >
           <div style={{ fontWeight: 800, marginBottom: 5 }}>{hd.bucket}</div>
           {(() => {
             const conv = conversionPct(hd.approved, hd.total);
             if (conv == null) return null;
-            const cc = conv >= 60 ? "#6ee7b7" : conv >= 30 ? "#fcd34d" : "#fca5a5";
+            const cc =
+              conv >= 60 ? "#6ee7b7" : conv >= 30 ? "#fcd34d" : "#fca5a5";
             return (
-              <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginBottom: 5, paddingBottom: 5, borderBottom: "1px solid rgba(148,163,184,0.22)" }}>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  marginBottom: 5,
+                  paddingBottom: 5,
+                  borderBottom: "1px solid rgba(148,163,184,0.22)",
+                }}
+              >
                 <span style={{ color: "#cbd5e1" }}>Conversion rate</span>
                 <span style={{ fontWeight: 800, color: cc }}>{conv}%</span>
               </div>
@@ -425,12 +1008,24 @@ function OrdersChart({ series, bucket }) {
           {[
             { k: "Total received", v: hd.total, c: "#fff" },
             { k: "Approved", v: hd.approved, c: "#a5b4fc" },
-            { k: "Pending / rejected", v: hd.total - hd.approved, c: "#c7d2fe" },
+            {
+              k: "Pending / rejected",
+              v: hd.total - hd.approved,
+              c: "#c7d2fe",
+            },
             { k: "New customers", v: hd.new_orders, c: "#6ee7b7" },
             { k: "Repeat customers", v: hd.repeat_orders, c: "#fcd34d" },
           ].map((r) => (
-            <div key={r.k} style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-              <span style={{ color: "#cbd5e1" }}>{r.k}</span><span style={{ fontWeight: 700, color: r.c }}>{num(r.v)}</span>
+            <div
+              key={r.k}
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <span style={{ color: "#cbd5e1" }}>{r.k}</span>
+              <span style={{ fontWeight: 700, color: r.c }}>{num(r.v)}</span>
             </div>
           ))}
         </div>
@@ -442,14 +1037,40 @@ function OrdersChart({ series, bucket }) {
 const Lg = ({ c, text, s }) => {
   const ct = chartTheme(useDashDark());
   return (
-    <span style={{ display: "inline-flex", alignItems: "center", gap: 5, color: ct.legend }}>
-      <span style={{ width: s ? 11 : 14, height: s ? 11 : 3, borderRadius: s ? 3 : 2, background: c }} /> {text}
+    <span
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 5,
+        color: ct.legend,
+      }}
+    >
+      <span
+        style={{
+          width: s ? 11 : 14,
+          height: s ? 11 : 3,
+          borderRadius: s ? 3 : 2,
+          background: c,
+        }}
+      />{" "}
+      {text}
     </span>
   );
 };
 const Empty = () => {
   const ct = chartTheme(useDashDark());
-  return <div style={{ color: ct.labMuted, fontSize: 13, padding: 24, textAlign: "center" }}>No data in this period.</div>;
+  return (
+    <div
+      style={{
+        color: ct.labMuted,
+        fontSize: 13,
+        padding: 24,
+        textAlign: "center",
+      }}
+    >
+      No data in this period.
+    </div>
+  );
 };
 const slash = (a, b) => `${num(a)} / ${num(b)}`;
 const pctOf = (a, b) => {
@@ -470,20 +1091,69 @@ function ChannelDistribution({ channels = [], big = false }) {
   if (sum <= 0) return null;
   return (
     <div style={{ marginTop: 6 }}>
-      <div style={{ fontSize: big ? 12 : 10.5, fontWeight: 700, letterSpacing: 0.3, textTransform: "uppercase", color: ct.labMuted, marginBottom: 6 }}>
+      <div
+        style={{
+          fontSize: big ? 12 : 10.5,
+          fontWeight: 700,
+          letterSpacing: 0.3,
+          textTransform: "uppercase",
+          color: ct.labMuted,
+          marginBottom: 6,
+        }}
+      >
         By channel
       </div>
-      <div style={{ display: "flex", height: big ? 10 : 8, borderRadius: 99, overflow: "hidden", background: ct.track }}>
+      <div
+        style={{
+          display: "flex",
+          height: big ? 10 : 8,
+          borderRadius: 99,
+          overflow: "hidden",
+          background: ct.track,
+        }}
+      >
         {rows.map((r) => (
-          <div key={r.name} title={`${r.name}: ${Math.round((r.orders / sum) * 100)}%`}
-            style={{ width: `${(r.orders / sum) * 100}%`, background: colorOf(r.name) }} />
+          <div
+            key={r.name}
+            title={`${r.name}: ${Math.round((r.orders / sum) * 100)}%`}
+            style={{
+              width: `${(r.orders / sum) * 100}%`,
+              background: colorOf(r.name),
+            }}
+          />
         ))}
       </div>
-      <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 12px", marginTop: 7, fontSize: big ? 12 : 11 }}>
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          gap: "4px 12px",
+          marginTop: 7,
+          fontSize: big ? 12 : 11,
+        }}
+      >
         {rows.map((r) => (
-          <span key={r.name} style={{ display: "inline-flex", alignItems: "center", gap: 5, color: ct.kpiRow }}>
-            <span style={{ width: 8, height: 8, borderRadius: 2, background: colorOf(r.name) }} />
-            {r.name} <b style={{ color: ct.kpiValue, fontWeight: 700 }}>{Math.round((r.orders / sum) * 100)}%</b>
+          <span
+            key={r.name}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 5,
+              color: ct.kpiRow,
+            }}
+          >
+            <span
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: 2,
+                background: colorOf(r.name),
+              }}
+            />
+            {r.name}{" "}
+            <b style={{ color: ct.kpiValue, fontWeight: 700 }}>
+              {Math.round((r.orders / sum) * 100)}%
+            </b>
           </span>
         ))}
       </div>
@@ -501,13 +1171,19 @@ export default function SalesOverviewSection() {
     let live = true;
     const get = (showLoad) => {
       if (showLoad) setLoading(true);
-      fetchSalesOverview(period).then((r) => live && setD(r)).catch(() => {}).finally(() => live && setLoading(false));
+      fetchSalesOverview(period)
+        .then((r) => live && setD(r))
+        .catch(() => {})
+        .finally(() => live && setLoading(false));
     };
     get(true);
     // Debounce event-driven refreshes so chat/order bursts coalesce into ONE
     // (heavy) query instead of hammering the DB.
     let timer = null;
-    const onChange = () => { if (timer) clearTimeout(timer); timer = setTimeout(() => get(false), 3000); };
+    const onChange = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => get(false), 3000);
+    };
     const onFocus = () => document.visibilityState === "visible" && get(false);
     document.addEventListener("visibilitychange", onFocus);
     window.addEventListener("order:changed", onChange);
@@ -523,58 +1199,181 @@ export default function SalesOverviewSection() {
 
   const big = useBig();
   const ct = chartTheme(useDashDark());
-  const o = d?.orders || {}, nc = d?.new_customers || {}, rc = d?.repeat_customers || {}, ld = d?.leads || {}, ai = d?.ai || {};
+  const o = d?.orders || {},
+    nc = d?.new_customers || {},
+    rc = d?.repeat_customers || {},
+    ld = d?.leads || {},
+    ai = d?.ai || {};
 
   return (
     <div>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14, flexWrap: "wrap", gap: 8 }}>
-        <h3 style={{ fontSize: big ? 24 : 17, fontWeight: 800, color: ct.heading, margin: 0 }}>Sales Overview</h3>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          marginBottom: 14,
+          flexWrap: "wrap",
+          gap: 8,
+        }}
+      >
+        <h3
+          style={{
+            fontSize: big ? 24 : 17,
+            fontWeight: 800,
+            color: ct.heading,
+            margin: 0,
+          }}
+        >
+          Sales Overview
+        </h3>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           {PERIODS.map((p) => (
-            <button key={p.id} onClick={() => setPeriod(p.id)} style={{
-              fontSize: big ? 14 : 12, fontWeight: 700, padding: big ? "8px 16px" : "6px 12px", borderRadius: 8, cursor: "pointer",
-              border: "1px solid " + (period === p.id ? ct.periodActiveBorder : ct.periodBorder),
-              background: period === p.id ? ct.periodActiveBg : ct.cardBg, color: period === p.id ? ct.periodActiveText : ct.periodText,
-            }}>{p.label}</button>
+            <button
+              key={p.id}
+              onClick={() => setPeriod(p.id)}
+              style={{
+                fontSize: big ? 14 : 12,
+                fontWeight: 700,
+                padding: big ? "8px 16px" : "6px 12px",
+                borderRadius: 8,
+                cursor: "pointer",
+                border:
+                  "1px solid " +
+                  (period === p.id ? ct.periodActiveBorder : ct.periodBorder),
+                background: period === p.id ? ct.periodActiveBg : ct.cardBg,
+                color: period === p.id ? ct.periodActiveText : ct.periodText,
+              }}
+            >
+              {p.label}
+            </button>
           ))}
         </div>
       </div>
 
       {/* ── Top KPIs ── */}
-      <div style={{ display: "grid", gridTemplateColumns: `repeat(auto-fit,minmax(min(100%,${big ? 260 : 200}px),1fr))`, gap: big ? 16 : 12, marginBottom: 16 }}>
-        <KpiCard big={big} title="AI Wallet" accent={ai.available && ai.balance_usd < 5 ? "#ef4444" : "#10b981"}
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: `repeat(auto-fit,minmax(min(100%,${big ? 260 : 200}px),1fr))`,
+          gap: big ? 16 : 12,
+          marginBottom: 16,
+        }}
+      >
+        <KpiCard
+          big={big}
+          title="AI Wallet"
+          accent={ai.available && ai.balance_usd < 5 ? "#ef4444" : "#10b981"}
           rows={[
-            { k: "Balance", v: ai.available ? `${inr(ai.balance_inr)} ($${Number(ai.balance_usd).toFixed(2)})` : "—", c: ai.available && ai.balance_usd < 5 ? "#ef4444" : "#10b981" },
-            { k: "Spent (period)", v: `${inr(ai.spent_inr)} ($${Number(ai.spent_usd || 0).toFixed(2)})`, c: "#6366f1" },
-          ]} />
-        <KpiCard big={big} title="Total Orders" value={num(o.total)}
+            {
+              k: "Balance",
+              v: ai.available
+                ? `${inr(ai.balance_inr)} ($${Number(ai.balance_usd).toFixed(2)})`
+                : "—",
+              c: ai.available && ai.balance_usd < 5 ? "#ef4444" : "#10b981",
+            },
+            {
+              k: "Spent (period)",
+              v: `${inr(ai.spent_inr)} ($${Number(ai.spent_usd || 0).toFixed(2)})`,
+              c: "#6366f1",
+            },
+          ]}
+        />
+        <KpiCard
+          big={big}
+          title="Total Orders"
+          value={num(o.total)}
           rows={[
-            { k: "Approved", v: `${num(o.approved)} · ${pctOf(o.approved, o.total)}%`, c: "#10b981" },
-            { k: "Rejected", v: `${num(o.rejected)} · ${pctOf(o.rejected, o.total)}%`, c: "#ef4444" },
-          ]}>
-          <ChannelDistribution channels={d?.channels_kpi || d?.channels || []} big={big} />
+            {
+              k: "Approved",
+              v: `${num(o.approved)} · ${pctOf(o.approved, o.total)}%`,
+              c: "#10b981",
+            },
+            {
+              k: "Rejected",
+              v: `${num(o.rejected)} · ${pctOf(o.rejected, o.total)}%`,
+              c: "#ef4444",
+            },
+          ]}
+        >
+          <ChannelDistribution
+            channels={d?.channels_kpi || d?.channels || []}
+            big={big}
+          />
         </KpiCard>
-        <KpiCard big={big} title="New Customers" value={slash(nc.placed, nc.approved)} accent="#6366f1"
-          rows={[{ k: "placed / approved", v: "1 order ever", c: "#94a3b8" }]} />
-        <KpiCard big={big} title="Repeat Customers" value={slash(rc.placed, rc.approved)} accent="#8b5cf6"
-          rows={[{ k: "placed / approved", v: "2+ orders ever", c: "#94a3b8" }]} />
-        <KpiCard big={big} title="Leads (Chats)" value={num(ld.total)}
-          rows={[{ k: "No response", v: num(ld.no_response), c: "#ef4444" }, { k: "New", v: num(ld.new), c: "#6366f1" }, { k: "Repeat", v: num(ld.repeat), c: "#8b5cf6" }]} />
-        <ItemsOrderedCard big={big} items={d?.items_ordered || []} periodLabel={PERIODS.find((p) => p.id === period)?.label || ""} />
+        <KpiCard
+          big={big}
+          title="New Customers"
+          value={slash(nc.placed, nc.approved)}
+          accent="#6366f1"
+          rows={[{ k: "placed / approved", v: "1 order ever", c: "#94a3b8" }]}
+        />
+        <KpiCard
+          big={big}
+          title="Repeat Customers"
+          value={slash(rc.placed, rc.approved)}
+          accent="#8b5cf6"
+          rows={[{ k: "placed / approved", v: "2+ orders ever", c: "#94a3b8" }]}
+        />
+        <KpiCard
+          big={big}
+          title="Leads (Chats)"
+          value={num(ld.total)}
+          rows={[
+            { k: "No response", v: num(ld.no_response), c: "#ef4444" },
+            { k: "New", v: num(ld.new), c: "#6366f1" },
+            { k: "Repeat", v: num(ld.repeat), c: "#8b5cf6" },
+          ]}
+        />
+        <ItemsOrderedCard
+          big={big}
+          items={d?.items_ordered || []}
+          periodLabel={PERIODS.find((p) => p.id === period)?.label || ""}
+        />
       </div>
 
       {/* ── Bar charts (hidden for the single-day "Today" view) ── */}
       {period === "today" ? null : loading ? (
-        <div style={{ ...themedCard(ct), textAlign: "center", color: ct.labMuted, fontSize: 13, padding: 28 }}>Loading…</div>
+        <div
+          style={{
+            ...themedCard(ct),
+            textAlign: "center",
+            color: ct.labMuted,
+            fontSize: 13,
+            padding: 28,
+          }}
+        >
+          Loading…
+        </div>
       ) : (
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(min(100%,320px),1fr))", gap: 14 }}>
-          <div className="dash-card" style={{ ...themedCard(ct), gridColumn: "1 / -1" }}>
-            <div style={{ ...themedLab(ct), marginBottom: 12 }}>Sales by Channel — {d?.bucket === "day" ? "per day" : "per month"} (hover/tap for details)</div>
-            <GroupedChannelChart series={d?.channel_series || []} bucket={d?.bucket} totals={d?.channels || []} />
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit,minmax(min(100%,320px),1fr))",
+            gap: 14,
+          }}
+        >
+          <div
+            className="dash-card"
+            style={{ ...themedCard(ct), gridColumn: "1 / -1" }}
+          >
+            <div style={{ ...themedLab(ct), marginBottom: 12 }}>
+              Sales by Channel — {d?.bucket === "day" ? "per day" : "per month"}{" "}
+              (hover/tap for details)
+            </div>
+            <GroupedChannelChart
+              series={d?.channel_series || []}
+              bucket={d?.bucket}
+              totals={d?.channels || []}
+            />
           </div>
-          <div className="dash-card" style={{ ...themedCard(ct), gridColumn: "1 / -1" }}>
+          <div
+            className="dash-card"
+            style={{ ...themedCard(ct), gridColumn: "1 / -1" }}
+          >
             <div style={{ ...themedLab(ct), marginBottom: 8 }}>
-              Total Orders {d?.bucket === "day" ? "per day" : "per month"} — bar = received, % on top = converted (approved ÷ received)
+              Total Orders {d?.bucket === "day" ? "per day" : "per month"} — bar
+              = received, % on top = converted (approved ÷ received)
             </div>
             <OrdersChart series={d?.timeseries || []} bucket={d?.bucket} />
           </div>
