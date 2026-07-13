@@ -127,6 +127,10 @@ def _collect_unanswered_user_text(db: Session, session_id: int) -> str:
 # Flat delivery charge shown to the customer — mirrors products.delivery_cost,
 # which the order flow actually charges (currently a uniform ₹90 across products).
 _DELIVERY_CHARGE = os.getenv("AI_DELIVERY_CHARGE", "90")
+# Official WhatsApp support line — ALWAYS appended (deterministically, not left
+# to the LLM) when the customer picks Support from the menu or a service issue
+# is escalated, so they can reach the team directly.
+_SUPPORT_WA_LINK = os.getenv("SUPPORT_WA_LINK", "https://wa.me/message/YWM7XQZDBAECD1")
 _CHAT_SESSION_COLUMNS_READY = False
 
 
@@ -1192,9 +1196,15 @@ async def _handle_menu_choice(
                 "The customer selected 'Support / Help' from the menu. You are handing this off to a human "
                 "teammate who will follow up here on working days — acknowledge warmly in the customer's "
                 "language, mention our office hours are 10:00 AM to 7:00 PM, and ask them to briefly describe "
-                "their issue here in the meantime (any words/photos are fine). Do NOT try to solve it yourself."
+                "their issue here in the meantime (any words/photos are fine). Do NOT try to solve it yourself, "
+                "and do NOT include any link — the official support link is appended automatically."
             )),
         )
+        # The official support line is appended in CODE, not left to the LLM —
+        # option 3 must ALWAYS carry it.
+        if _SUPPORT_WA_LINK:
+            reply = (f"{reply}\n\n📞 {'Support team se direct baat karein' if (language or 'en') != 'en' else 'Talk to our support team directly'}:"
+                     f"\n{_SUPPORT_WA_LINK}")
         await _send_text_and_save_ai(db, session_id, phone, reply,
                                      meta={"flow": "service_escalation", "flag": "urgent"},
                                      log_label="support (menu)")
@@ -1545,9 +1555,14 @@ async def handle_inbound_message(
                 "human agent. You are handing this off to a human teammate who will follow up here on working "
                 "days — acknowledge warmly, in the customer's own language and style, and reassure them someone "
                 "will help. Mention our office hours are 10:00 AM to 7:00 PM. Do NOT try to diagnose or solve "
-                "the technical issue yourself, and do NOT continue selling."
+                "the technical issue yourself, do NOT continue selling, and do NOT include any link — the "
+                "official support link is appended automatically."
             )),
         )
+        # Deterministic: every service escalation carries the official support line.
+        if _SUPPORT_WA_LINK:
+            reply = (f"{reply}\n\n📞 {'Support team se direct baat karein' if (language or 'en') != 'en' else 'Talk to our support team directly'}:"
+                     f"\n{_SUPPORT_WA_LINK}")
         await _send_text_and_save_ai(
             db,
             session_id,
