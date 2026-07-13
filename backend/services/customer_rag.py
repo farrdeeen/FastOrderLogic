@@ -162,10 +162,14 @@ def get_customer_context(db: Session, phone: str) -> str:
         loid = latest.get("order_id")
         if lpay in ("paid", "success", "accepted"):
             lines.append(
-                f"- Latest order {loid} is ALREADY PAID"
+                f"- Latest order {loid} is ALREADY PAID and CONFIRMED"
                 + (f" (UTR/Ref: {lutr})" if lutr else "")
-                + ". Do NOT ask for payment again or send payment reminders — "
-                "thank them and reassure that dispatch is being arranged."
+                + ". This order is DONE. Do NOT ask for payment again, do NOT send any payment "
+                "reminder/link/UPI/QR, and do NOT try to place a new order or collect order details "
+                "(name/address/quantity) — the customer is NOT placing an order now unless they "
+                "explicitly ask to buy something new. Your job here is post-sale: thank them, confirm "
+                "the order is placed and PAID, and reassure them their order is CONFIRMED and DISPATCH "
+                "IS UNDER PROCESS (tracking details will follow here). Then answer any question they ask."
             )
         else:
             lines.append(

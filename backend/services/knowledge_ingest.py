@@ -108,37 +108,163 @@ _CATEGORY_KEYWORDS = {
     "mpos machine": "micro atm mpos card swipe banking withdrawal",
     "pos machine": "pos micro atm card swipe billing",
     "cash counting machine": "note counting cash currency money counter",
-    "computer": "computer laptop desktop pc",
+    # NOTE: no blanket "laptop desktop pc" hint here — appending it to EVERY computer
+    # product made a Desktop's embedding contain the word "laptop", so a "hp laptop"
+    # query could not be told apart from "hp desktop". Product-type words are now
+    # derived per product from its own name instead (see _product_type_hint).
+    "computer": "computer pc AEPS CSP office",
 }
+
+# Map a word found in the product NAME → the specific product-type hint added to
+# ONLY that product's embedding. This disambiguates same-category items (e.g. a
+# Laptop vs a Desktop that both sit under "Computer and Accessories") instead of
+# giving them an identical category hint.
+_PRODUCT_TYPE_HINTS = {
+    "laptop":   "laptop notebook portable computer",
+    "notebook": "laptop notebook portable computer",
+    "desktop":  "desktop tower cpu computer",
+    "mini pc":  "mini desktop pc computer",
+    "elitedesk": "desktop mini pc computer",
+    "tablet":   "tablet tab android touchscreen",
+    "tab ":     "tablet tab android",
+    "keyboard": "keyboard typing input",
+    "mouse":    "mouse pointing input",
+    "monitor":  "monitor screen display",
+}
+
+
+def _product_type_hint(name: str) -> str:
+    """Product-type keywords derived from the product's OWN name — added only to
+    that product's embedding so items sharing a category (Laptop vs Desktop) stay
+    distinguishable. Returns '' when no known type word is present."""
+    n = f" {(name or '').lower()} "
+    hints: list[str] = []
+    for token, hint in _PRODUCT_TYPE_HINTS.items():
+        if token in n:
+            for w in hint.split():
+                if w not in hints:
+                    hints.append(w)
+    return " ".join(hints)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Products (Layer 2)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _product_document(p: dict) -> str:
-    """Build the embeddable text for one product: name, category, price, specs,
-    stock and a few retrieval hints — what a customer might describe."""
+_MAX_PRODUCT_DOC = 3500   # cap the embeddable doc so one product can't dominate
+
+
+def _fmt_specs(specs) -> str:
+    """'Sensor Type: Optical; Resolution: 500 DPI; ...' from the detail API's
+    specifications list ([{key, value}, ...]). '' when absent/malformed."""
+    if not isinstance(specs, list):
+        return ""
+    pairs = []
+    for s in specs:
+        if isinstance(s, dict):
+            k = str(s.get("key") or s.get("name") or "").strip()
+            v = str(s.get("value") or "").strip()
+        elif isinstance(s, (list, tuple)) and len(s) >= 2:
+            k, v = str(s[0]).strip(), str(s[1]).strip()
+        else:
+            continue
+        if k and v:
+            pairs.append(f"{k}: {v}")
+    return "; ".join(pairs)
+
+
+def _fmt_faqs(faqs) -> str:
+    """'Q: … A: …  Q: … A: …' from the detail API's faqs list. '' when absent."""
+    if not isinstance(faqs, list):
+        return ""
+    out = []
+    for f in faqs:
+        if isinstance(f, dict):
+            q = str(f.get("question") or f.get("q") or "").strip()
+            a = str(f.get("answer") or f.get("a") or "").strip()
+        elif isinstance(f, (list, tuple)) and len(f) >= 2:
+            q, a = str(f[0]).strip(), str(f[1]).strip()
+        else:
+            continue
+        if q and a:
+            out.append(f"Q: {q} A: {a}")
+    return "  ".join(out)
+
+
+def _product_document(p: dict, detail: Optional[dict] = None) -> str:
+    """Build the embeddable text for one product. Rich product knowledge:
+    name, type, category, price, delivery, SPECIFICATIONS, benefits/use-cases,
+    FAQs and the full description. `detail` carries specs/FAQ/full-description from
+    the store detail API (product_catalogue.fetch_product_details); when it is None
+    the doc falls back to the list-only fields so seeding still works.
+
+    Order matters: the retrieval-critical, compact fields (name, type, specs,
+    benefits, FAQ) go FIRST so they land inside the embedding model's ~512-token
+    window; the long description goes LAST (still returned in full to the LLM once
+    the product is retrieved by name/spec match)."""
+    detail = detail or {}
     name = (p.get("name") or "").strip()
     category = (p.get("category") or "").strip()
     price = p.get("effective_price") or p.get("price_display") or ""
-    desc = (p.get("description") or "").strip()
     in_stock = p.get("in_stock")
     stock_txt = "in stock" if in_stock else ("out of stock" if in_stock is False else "")
     hints = _CATEGORY_KEYWORDS.get((category or "").lower(), "")
+    type_hint = _product_type_hint(name)   # per-product type (laptop/desktop/…)
+    delivery_cost = p.get("delivery_cost")
+
+    # Prefer the fuller description from the detail API; fall back to the list one.
+    desc = (str(detail.get("description") or "").strip() or (p.get("description") or "").strip())
+    specs_txt = _fmt_specs(detail.get("specifications"))
+    faqs_txt = _fmt_faqs(detail.get("faqs"))
+
+    def _joinlist(v) -> str:
+        return "; ".join(str(x).strip() for x in v if str(x).strip()) if isinstance(v, list) else ""
+    benefits = _joinlist(detail.get("key_benefits"))
+    use_cases = _joinlist(detail.get("use_cases"))
+    compatible = _joinlist(detail.get("compatible_with"))
+    certs = _joinlist(detail.get("certifications"))
+    warranty = str(detail.get("warranty_months") or "").strip()
+    model_no = str(detail.get("model_number") or "").strip()
+    manufacturer = str(detail.get("manufacturer") or "").strip()
 
     parts = [name]
+    # Repeat the type word early so it weighs on the embedding (a Laptop reads as a
+    # laptop, a Desktop as a desktop) — this is what keeps "hp laptop" ≠ "hp desktop".
+    if type_hint:
+        parts.append(type_hint + ".")
+    if manufacturer:
+        parts.append(f"Brand: {manufacturer}.")
+    if model_no and model_no.lower() not in ("varies by model",):
+        parts.append(f"Model: {model_no}.")
     if category:
         parts.append(f"Category: {category}.")
     if price:
         parts.append(f"Price: {price}.")
+    if delivery_cost is not None:
+        parts.append(f"Delivery charge: {'free' if delivery_cost == 0 else f'₹{delivery_cost:.0f}'}.")
+    if warranty:
+        parts.append(f"Warranty: {warranty}.")
+    if specs_txt:
+        parts.append(f"Specifications: {specs_txt}.")
+    if benefits:
+        parts.append(f"Key benefits: {benefits}.")
+    if use_cases:
+        parts.append(f"Use cases: {use_cases}.")
+    if compatible:
+        parts.append(f"Compatible with: {compatible}.")
+    if certs:
+        parts.append(f"Certifications: {certs}.")
+    if faqs_txt:
+        parts.append(f"FAQ: {faqs_txt}")
     if desc:
         parts.append(desc)
     if stock_txt:
         parts.append(stock_txt + ".")
     if hints:
         parts.append(hints)
-    return " ".join(part for part in parts if part).strip()
+    if type_hint:
+        parts.append(type_hint)
+    return " ".join(part for part in parts if part).strip()[:_MAX_PRODUCT_DOC]
 
 
 def _product_id(p: dict) -> str:
@@ -146,9 +272,13 @@ def _product_id(p: dict) -> str:
     return f"prod::{key}"
 
 
-def seed_products_from_list(catalogue: list[dict]) -> int:
+def seed_products_from_list(catalogue: list[dict], details: Optional[dict] = None) -> int:
     """Rebuild product_knowledge from a catalogue list. Recreates the collection so
-    discontinued products don't linger. Returns the number of products seeded."""
+    discontinued products don't linger. Returns the number of products seeded.
+
+    `details` (optional) maps str(product id) → the specs/FAQ/full-description block
+    from product_catalogue.fetch_product_details, used to build the rich doc. When
+    omitted, the doc falls back to the list-only fields."""
     if not vs.is_available():
         return 0
     items = [p for p in (catalogue or []) if (p.get("sku") or p.get("slug") or p.get("name"))]
@@ -156,6 +286,7 @@ def seed_products_from_list(catalogue: list[dict]) -> int:
         logger.info("seed_products: empty catalogue — skipping")
         return 0
 
+    details = details or {}
     ids, docs, metas = [], [], []
     seen: set[str] = set()
     for p in items:
@@ -164,7 +295,7 @@ def seed_products_from_list(catalogue: list[dict]) -> int:
             continue
         seen.add(pid)
         ids.append(pid)
-        docs.append(_product_document(p))
+        docs.append(_product_document(p, detail=details.get(str(p.get("id")))))
         metas.append({
             "sku": (p.get("sku") or "").strip(),
             "name": (p.get("name") or "").strip(),
@@ -178,8 +309,19 @@ def seed_products_from_list(catalogue: list[dict]) -> int:
     return n
 
 
+async def _fetch_details_safe(catalogue: list[dict]) -> dict:
+    """Best-effort specs/FAQ/description enrichment for a catalogue. Never raises —
+    returns {} on any failure so seeding degrades to list-only docs."""
+    try:
+        from services.product_catalogue import fetch_product_details
+        return await fetch_product_details([p.get("id") for p in (catalogue or []) if p.get("id")])
+    except Exception as exc:
+        logger.warning("product detail enrichment failed (%s) — seeding list-only", exc)
+        return {}
+
+
 async def seed_products() -> int:
-    """Fetch the live catalogue and seed product_knowledge."""
+    """Fetch the live catalogue (+ per-product specs/FAQ) and seed product_knowledge."""
     if not vs.is_available():
         return 0
     try:
@@ -188,20 +330,28 @@ async def seed_products() -> int:
     except Exception as exc:
         logger.warning("seed_products: catalogue fetch failed: %s", exc)
         return 0
-    return seed_products_from_list(catalogue)
+    details = await _fetch_details_safe(catalogue)
+    return seed_products_from_list(catalogue, details=details)
 
 
 def schedule_product_reseed(catalogue: list[dict]) -> None:
     """Fire-and-forget product reseed on a daemon thread — used from the catalogue
     refresh hook so embedding (and any first-run model download) never blocks the
-    event loop."""
+    event loop. Enriches with specs/FAQ from the detail API on the SAME background
+    thread, so the hot catalogue-refresh path stays list-only and fast."""
     if not vs.is_available():
         return
-    threading.Thread(
-        target=lambda: seed_products_from_list(catalogue),
-        name="rag-product-reseed",
-        daemon=True,
-    ).start()
+
+    def _run() -> None:
+        import asyncio
+        try:
+            details = asyncio.run(_fetch_details_safe(catalogue))
+        except Exception as exc:
+            logger.warning("reseed: detail enrichment failed (%s) — seeding list-only", exc)
+            details = {}
+        seed_products_from_list(catalogue, details=details)
+
+    threading.Thread(target=_run, name="rag-product-reseed", daemon=True).start()
 
 
 # ─────────────────────────────────────────────────────────────────────────────

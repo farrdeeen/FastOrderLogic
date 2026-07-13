@@ -94,6 +94,7 @@ async def search_products(query: str, limit: int = 5) -> list[dict]:
         return catalogue[:limit]
 
     tokens = [tok for tok in q.split() if len(tok) > 1]
+    query_types = _product_types(query)   # e.g. {"laptop"} for "hp laptop"
     scored = []
     for p in catalogue:
         name  = _normalise_search_text(p.get("name") or "")
@@ -118,8 +119,24 @@ async def search_products(query: str, limit: int = 5) -> list[dict]:
         # return the first few catalogue items — the source of "random products".
         if score <= 0:
             continue
+
+        # Product-type disambiguation: if the customer named a type ("laptop") and
+        # THIS product is a conflicting type ("desktop"), demote it hard so a brand
+        # match alone can't surface the wrong item (root cause of "HP laptop" →
+        # "HP desktop"). Reward the matching type instead.
+        if query_types:
+            name_types = _product_types(p.get("name") or "")
+            if name_types and name_types & query_types:
+                score += 3
+            elif name_types and not (name_types & query_types):
+                score -= 6
+
+        # Prefer in-stock. A larger bonus than before so an out-of-stock item never
+        # ties/beats an in-stock alternative for the same brand+type query.
         if p.get("in_stock") is True:
-            score += 0.25
+            score += 1.5
+        elif p.get("in_stock") is False:
+            score -= 1.0
         scored.append((score, p))
 
     scored.sort(key=lambda x: -x[0])
@@ -128,6 +145,24 @@ async def search_products(query: str, limit: int = 5) -> list[dict]:
 
 def _normalise_search_text(value: str) -> str:
     return re.sub(r"[^0-9a-zA-Z]+", " ", str(value or "")).lower().strip()
+
+
+# Mutually-exclusive product-type words. If the customer asks for one type
+# ("laptop") we must not return a product that is clearly a DIFFERENT type
+# ("desktop") — even if brand/other tokens match. Groups items that share a
+# category (e.g. HP Laptop vs HP Desktop under "Computer and Accessories").
+_TYPE_WORDS = {
+    "laptop":  {"laptop", "notebook"},
+    "desktop": {"desktop", "tower", "cpu", "elitedesk"},
+    "tablet":  {"tablet", "tab"},
+    "printer": {"printer"},
+}
+
+
+def _product_types(text: str) -> set:
+    """Which product-type buckets a piece of text mentions (name or query)."""
+    toks = set(_normalise_search_text(text).split())
+    return {t for t, words in _TYPE_WORDS.items() if toks & words}
 
 
 def format_product_card(product: dict) -> str:
@@ -151,6 +186,12 @@ def format_product_card(product: dict) -> str:
         lines.append(f"💰 Price: {sale_price} ~~{regular_price}~~")
     else:
         lines.append(f"💰 Price: {regular_price}")
+
+    # Delivery charge (per product, from the catalogue). Shown so the customer sees
+    # the real figure the order flow will add — "Free" when 0, "₹X" when set.
+    delivery_cost = product.get("delivery_cost")
+    if delivery_cost is not None:
+        lines.append("🚚 Delivery: Free" if delivery_cost == 0 else f"🚚 Delivery: ₹{delivery_cost:,.0f}")
 
     # NOTE: SKU is intentionally NOT shown — it confuses customers. It stays
     # internal (used only for order placement).
@@ -215,7 +256,17 @@ def get_catalogue_summary_for_prompt() -> str:
         reg_price  = p.get("price_display") or "?"
         price_str  = sale_price if (on_sale and sale_price) else reg_price
 
+        # Delivery charge is per product — quote it so the AI never guesses or uses
+        # a flat figure. "Free" when 0, "₹X" when set, omitted only when unknown.
+        dc = p.get("delivery_cost")
+        if dc is not None:
+            delivery_str = "Free delivery" if dc == 0 else f"Delivery ₹{dc:,.0f}"
+        else:
+            delivery_str = ""
+
         line = f"- {name} | SKU: {sku} | {price_str} | {stock}"
+        if delivery_str:
+            line += f" | {delivery_str}"
         if link:
             line += f" | {link}"
         lines.append(line)
@@ -233,6 +284,48 @@ async def refresh_catalogue() -> dict:
         "product_count": len(_catalogue),
         "last_fetched":  _last_fetched.isoformat() if _last_fetched else None,
     }
+
+
+# Keys pulled from the per-product DETAIL endpoint (/api/products/{id}). The list
+# endpoint returns these as null; only the detail endpoint populates them. Used to
+# enrich the RAG product_knowledge docs (NOT the lean system-prompt summary).
+_DETAIL_FIELDS = (
+    "specifications", "faqs", "description", "key_benefits", "use_cases",
+    "compatible_with", "certifications", "warranty_months", "model_number", "manufacturer",
+)
+
+
+async def fetch_product_details(product_ids: list, concurrency: int = 8) -> dict:
+    """Fetch specifications + FAQs + full description (and a few pitch fields) for
+    each product id from the store detail API, concurrently and bounded.
+
+    Returns {str(id): {field: value, ...}} using _DETAIL_FIELDS. Missing/failed ids
+    are simply absent — this NEVER raises, so RAG seeding degrades gracefully to the
+    list-only doc when the detail API is slow or down.
+    """
+    ids = [str(pid) for pid in (product_ids or []) if pid not in (None, "")]
+    if not ids:
+        return {}
+    out: dict = {}
+    sem = asyncio.Semaphore(max(1, concurrency))
+
+    async with httpx.AsyncClient(timeout=15) as client:
+        async def _one(pid: str) -> None:
+            async with sem:
+                try:
+                    resp = await client.get(f"{_PRODUCTS_API}/{pid}")
+                    if resp.status_code != 200:
+                        return
+                    d = resp.json() or {}
+                except Exception as exc:
+                    logger.debug("fetch_product_details: id=%s failed: %s", pid, exc)
+                    return
+                out[pid] = {k: d.get(k) for k in _DETAIL_FIELDS if d.get(k) not in (None, "", [])}
+
+        await asyncio.gather(*[_one(pid) for pid in ids])
+
+    logger.info("fetch_product_details: enriched %d/%d products with specs/FAQ", len(out), len(ids))
+    return out
 
 
 async def download_product_image_to_media(
@@ -396,6 +489,11 @@ def _normalise_product(raw: dict) -> dict:
     mrp     = _to_float(raw.get("compare_at_price"))
     on_sale = selling is not None and mrp is not None and mrp > selling
 
+    # Per-product delivery charge (from products.delivery_cost, exposed by the API).
+    # This is the REAL amount the order flow charges — the AI must quote it, never
+    # guess or use a flat figure. May be 0 (free delivery) or None (unknown).
+    delivery_cost = _to_float(raw.get("delivery_cost"))
+
     # Struck-through "regular" price = MRP when discounted, else the selling price.
     regular_amount = mrp if on_sale else selling
     sale_amount    = selling if on_sale else None
@@ -442,6 +540,9 @@ def _normalise_product(raw: dict) -> dict:
         "effective_price":    effective_display,   # what the customer actually pays
         "on_sale":            on_sale,
         "currency":           currency,
+        # Delivery
+        "delivery_cost":      delivery_cost,       # numeric ₹, per product (may be 0/None)
+        "delivery_display":   format_price(delivery_cost, currency) if delivery_cost is not None else None,
         # Other fields
         "in_stock":           in_stock,
         "description":        description[:500],   # cap for prompt injection

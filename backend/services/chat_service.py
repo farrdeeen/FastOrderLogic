@@ -333,6 +333,27 @@ def _session_has_placed_order(db: Session, session_id: int) -> bool:
     return False
 
 
+_PAID_STATUSES = ("paid", "success", "accepted")
+
+
+def _order_is_paid(db: Session, order_id: str) -> bool:
+    """True if the order's current payment_status is paid/success/accepted. Used to
+    stop payment reminders, the UPI-QR 'bait', and pay-link resends once the customer
+    has actually paid (e.g. via the Razorpay button) — sending free-UPI details after
+    a paid Razorpay order offends customers who already paid the convenience fee."""
+    if not order_id:
+        return False
+    try:
+        st = db.execute(
+            text("SELECT LOWER(COALESCE(payment_status, '')) FROM orders WHERE order_id = :oid"),
+            {"oid": order_id},
+        ).scalar()
+        return (st or "") in _PAID_STATUSES
+    except Exception as exc:
+        logger.debug("_order_is_paid lookup failed for %s: %s", order_id, exc)
+        return False
+
+
 def _template_reply_context(db: Session, session_id: int) -> Optional[str]:
     """If the customer is replying inside a recently-sent template/confirmation
     context, return 'confirmed_dispatch' (order/address confirmation already done →
@@ -361,6 +382,11 @@ def _template_reply_context(db: Session, session_id: int) -> Optional[str]:
                 return "confirmed_dispatch"
             return None
         if flow in ("payment_pending_template", "payment_link", "payment_qr"):
+            # If that order has SINCE been paid (e.g. via the Razorpay button), do
+            # NOT nudge payment — treat it as confirmed and reassure dispatch.
+            oid = meta.get("order_id") if isinstance(meta, dict) else None
+            if oid and _order_is_paid(db, oid):
+                return "confirmed_dispatch"
             return "payment_pending"
         # A fresh product card, model-confirm, or follow-up nudge means the
         # context has moved on — don't lock into a payment/dispatch shortcut.
@@ -1193,8 +1219,9 @@ async def handle_inbound_message(
             extra_context=_assemble_rag_context(_early_cust_ctx, text_body, extra=(
                 "The customer wants to cancel/stop their order or purchase. You are handing this off to a "
                 "human teammate who will confirm and process it — acknowledge warmly, in the customer's own "
-                "language and style, and reassure them the team will follow up here shortly. Do NOT ask "
-                "further questions, do NOT continue selling, and do NOT claim the cancellation is already done."
+                "language and style, and reassure them the team will follow up here on working days. Mention "
+                "our office hours are 10:00 AM to 7:00 PM. Do NOT ask further questions, do NOT continue "
+                "selling, and do NOT claim the cancellation is already done."
             )),
         )
         _run_policy_check_bg(session_id, reply, reason="cancel_request")
@@ -1227,9 +1254,10 @@ async def handle_inbound_message(
             history_for_context, text_body, language=language,
             extra_context=_assemble_rag_context(_early_cust_ctx, text_body, extra=(
                 "The customer has a service issue, complaint, or repair/replacement request that needs a "
-                "human agent. You are handing this off to a human teammate who will follow up here shortly — "
-                "acknowledge warmly, in the customer's own language and style, and reassure them someone will "
-                "help soon. Do NOT try to diagnose or solve the technical issue yourself, and do NOT continue selling."
+                "human agent. You are handing this off to a human teammate who will follow up here on working "
+                "days — acknowledge warmly, in the customer's own language and style, and reassure them someone "
+                "will help. Mention our office hours are 10:00 AM to 7:00 PM. Do NOT try to diagnose or solve "
+                "the technical issue yourself, and do NOT continue selling."
             )),
         )
         await _send_text_and_save_ai(
@@ -1275,7 +1303,13 @@ async def handle_inbound_message(
             caption_lines = [f"📦 *{name}*", ""]
             if price:
                 caption_lines.append(f"💰 Price: {price}")
-            caption_lines.append(f"🚚 Delivery: ₹{_DELIVERY_CHARGE}")
+            # Use the product's REAL per-product delivery charge (from the catalogue)
+            # instead of a flat figure that misquotes items like laptops (₹450).
+            _dc = share.get("delivery_cost")
+            if _dc is not None:
+                caption_lines.append("🚚 Delivery: Free" if _dc == 0 else f"🚚 Delivery: ₹{_dc:,.0f}")
+            else:
+                caption_lines.append(f"🚚 Delivery: ₹{_DELIVERY_CHARGE}")
             caption_lines += ["", cta]
             caption = "\n".join(caption_lines)
 
@@ -1319,9 +1353,10 @@ async def handle_inbound_message(
             reply = await generate_reply(
                 history_for_context, text_body, language=language,
                 extra_context=_assemble_rag_context(_early_cust_ctx, text_body, extra=(
-                    "The customer just confirmed their order/address, which is already placed and on file. "
-                    "Reassure them warmly, in their own language and style, that dispatch and tracking details "
-                    "will follow here shortly. Do NOT ask any further questions or suggest new products."
+                    "The customer's order is already placed and confirmed. Reassure them warmly, in their own "
+                    "language and style, that their order is CONFIRMED and DISPATCH IS UNDER PROCESS — tracking "
+                    "details will follow here. Do NOT ask for payment, do NOT try to place or collect a new "
+                    "order, do NOT ask further questions, and do NOT suggest new products."
                 )),
             )
             await _send_text_and_save_ai(
@@ -2105,6 +2140,20 @@ async def _send_payment_assets_later(
     try:
         session = get_or_create_session(db, phone)
         session_id = session["id"]
+
+        # CRITICAL: re-check payment status before sending. This runs ~10 min after
+        # the order was placed; if the customer already paid (e.g. via the Razorpay
+        # button), the free-UPI pay-link + QR "bait" must NOT go out — it offends a
+        # customer who just paid the Razorpay convenience fee. The scheduled task
+        # can't be cancelled from the payment webhook, so we gate it here instead.
+        if _order_is_paid(db, order_id):
+            logger.info("payment assets skipped for %s — order already paid", order_id)
+            save_message(
+                db, session_id, "system", f"[payment_assets_skipped_paid] {order_id}",
+                meta={"order_id": order_id, "flow": "payment_assets_skipped_paid"},
+            )
+            return
+
         _UPI_ID = os.getenv("STORE_UPI_ID", "mtm-store@axl")
         language = _chat_language(db, session_id)
         pay_msg, upi_caption = _payment_assets_text(language, _UPI_ID, amount, order_id)
