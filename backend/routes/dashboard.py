@@ -232,13 +232,14 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
 
         # Items ordered in the window — product name + total qty + #orders it appears
         # in. Feeds the "Items Ordered" KPI (top 5 on the card, full list in its
-        # lightbox). Capped at 500 rows so the payload stays lean on 12-month views.
+        # lightbox). Excludes the Offline channel (COALESCE keeps NULL/other channels
+        # in). Capped at 500 rows so the payload stays lean on 12-month views.
         items_ordered = db.execute(text(
             f"SELECT COALESCE(p.name,'Item') name, "
             f"SUM(oi.quantity) qty, COUNT(DISTINCT oi.order_id) orders "
             f"FROM order_items oi JOIN orders o ON o.order_id=oi.order_id "
             f"LEFT JOIN products p ON p.product_id=oi.product_id "
-            f"WHERE o.created_at >= {since} "
+            f"WHERE o.created_at >= {since} AND COALESCE(LOWER(o.channel),'') <> 'offline' "
             f"GROUP BY p.name ORDER BY qty DESC, orders DESC LIMIT 500"
         )).mappings().all()
 
