@@ -124,9 +124,6 @@ def _collect_unanswered_user_text(db: Session, session_id: int) -> str:
         if r[0] and not r[0].startswith("[media") and not r[0].startswith("[image")
     ]
     return "\n".join(parts).strip()
-# Flat delivery charge shown to the customer — mirrors products.delivery_cost,
-# which the order flow actually charges (currently a uniform ₹90 across products).
-_DELIVERY_CHARGE = os.getenv("AI_DELIVERY_CHARGE", "90")
 # Official support contacts — ALWAYS appended (deterministically, not left to
 # the LLM) on every human-handover message: Support menu pick, service
 # escalation, and cancel escalation.
@@ -135,12 +132,16 @@ _SUPPORT_PHONE = os.getenv("SUPPORT_PHONE", "9355754722")
 _SUPPORT_LANDLINE = os.getenv("SUPPORT_LANDLINE", "911147186444")
 
 
-def _has_purchased_current_product(db: Session, phone: str, sku: str) -> bool:
-    """True only if THIS customer has a non-rejected order containing THIS exact
-    product — i.e. they're asking for support on something they actually bought.
-    Not hardcoded to any flow: derived live from the orders table each time."""
-    if not sku:
-        return False
+def _has_purchase_history(db: Session, phone: str) -> bool:
+    """True if this phone has ANY non-rejected order on file — i.e. they're a
+    real customer who has actually bought something from us, not a browser who
+    never ordered. Deliberately NOT scoped to a specific SKU: a support/repair
+    conversation ("device kaam nahi kar raha", "installation kara dijiye") often
+    carries no in-session product card, so current_product is empty even though
+    the customer genuinely owns a device. WHETHER this is a support request is
+    decided entirely by the LLM intent classifier upstream (no keyword
+    triggers) — this check only confirms they're an existing customer before
+    handing them the direct WhatsApp support line."""
     digits = re.sub(r"\D", "", str(phone or ""))[-10:]
     if len(digits) < 7:
         return False
@@ -150,29 +151,26 @@ def _has_purchased_current_product(db: Session, phone: str, sku: str) -> bool:
             text("""
                 SELECT 1
                 FROM orders o
-                JOIN order_items oi ON oi.order_id = o.order_id
-                JOIN products p ON p.product_id = oi.product_id
                 LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
                 LEFT JOIN customer c ON c.customer_id = o.customer_id
                 WHERE (oc.mobile LIKE :t OR c.mobile LIKE :t)
                   AND LOWER(COALESCE(o.order_status,'')) <> 'rejected'
-                  AND p.sku_id = :sku
                 LIMIT 1
             """),
-            {"t": tail, "sku": sku},
+            {"t": tail},
         ).first()
         return bool(row)
     except Exception as exc:
-        logger.debug("_has_purchased_current_product lookup failed: %s", exc)
+        logger.debug("_has_purchase_history lookup failed: %s", exc)
         return False
 
 
 def _support_footer(language: str, include_wa_link: bool = False) -> str:
     """The fixed contact block every handover message must carry: call number
     and office hours (Mon–Sat, 11:00 AM – 8:00 PM). The WhatsApp support link is
-    ONLY included when the caller has verified (via _has_purchased_current_product)
-    that this is a support request about a product the customer actually bought —
-    never sent as a blanket default."""
+    ONLY included when the caller has verified (via _has_purchase_history) that
+    this is a real customer being handed off for support — never sent as a
+    blanket default to a fresh browsing conversation."""
     hi = (language or "en").lower() != "en"
     lines = [
         ("📞 Sales/Dispatch team se office hours me baat karein — Monday se Saturday (11:00 AM to 8:00 PM):" if hi
@@ -1613,11 +1611,10 @@ async def handle_inbound_message(
             )),
         )
         # Deterministic: every service escalation carries the official contact
-        # block. The wa.me link is added ONLY when this is genuinely a support
-        # request about a product the customer actually bought (verified against
-        # their own order history) — not sent as a blanket default.
-        _sku = (current_product or {}).get("sku") or ""
-        _wa_ok = _has_purchased_current_product(db, phone, _sku)
+        # block. The LLM intent classifier already decided this is a service
+        # request (no keyword triggers) — the wa.me link is added when that
+        # customer has real purchase history, i.e. they're not a stranger.
+        _wa_ok = _has_purchase_history(db, phone)
         reply = f"{reply}\n\n{_support_footer(language, include_wa_link=_wa_ok)}"
         await _send_text_and_save_ai(
             db,
@@ -1662,13 +1659,11 @@ async def handle_inbound_message(
             caption_lines = [f"📦 *{name}*", ""]
             if price:
                 caption_lines.append(f"💰 Price: {price}")
-            # Use the product's REAL per-product delivery charge (from the catalogue)
-            # instead of a flat figure that misquotes items like laptops (₹450).
+            # Delivery charge comes ONLY from the catalogue (products.delivery_cost)
+            # — never a guessed flat figure. Omit the line if the DB has no value.
             _dc = share.get("delivery_cost")
             if _dc is not None:
                 caption_lines.append("🚚 Delivery: Free" if _dc == 0 else f"🚚 Delivery: ₹{_dc:,.0f}")
-            else:
-                caption_lines.append(f"🚚 Delivery: ₹{_DELIVERY_CHARGE}")
             caption_lines += ["", cta]
             caption = "\n".join(caption_lines)
 
