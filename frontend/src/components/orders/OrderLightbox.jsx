@@ -707,6 +707,19 @@ export default function OrderLightbox({
     }
   };
 
+  const handleUnreject = async () => {
+    try {
+      const res = await api.put(
+        `/orders/${encodeURIComponent(order.order_id)}/unreject`,
+      );
+      toast.success("Order restored");
+      setLocalOrderStatus(res.data?.order_status || "PEND");
+      onAction && onAction(order.order_id, "refresh");
+    } catch {
+      toast.error("Failed to unreject order");
+    }
+  };
+
   const handlePrintOfflinePOD = async () => {
     try {
       const res = await api.get(
@@ -1887,15 +1900,21 @@ export default function OrderLightbox({
                     Cancel
                   </button>
                 </>
+              ) : currentOrderStatus === "REJECTED" ? (
+                <button
+                  className="lb-btn lb-btn-success"
+                  onClick={handleUnreject}
+                  title="Restore this order — e.g. the customer paid after the rejection"
+                >
+                  ↩️ Unreject
+                </button>
               ) : (
-                currentOrderStatus !== "REJECTED" && (
-                  <button
-                    className="lb-btn lb-btn-danger"
-                    onClick={() => setConfirmReject(true)}
-                  >
-                    ⛔ Reject
-                  </button>
-                )
+                <button
+                  className="lb-btn lb-btn-danger"
+                  onClick={() => setConfirmReject(true)}
+                >
+                  ⛔ Reject
+                </button>
               ))}
           </div>
         </div>

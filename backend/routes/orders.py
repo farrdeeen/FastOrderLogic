@@ -1440,6 +1440,24 @@ def reject_order(order_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail="Failed to reject order")
 
 
+@router.put("/{order_id}/unreject")
+def unreject_order(order_id: str, db: Session = Depends(get_db)):
+    order = db.query(Order).filter(Order.order_id == order_id).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if order.order_status != "REJECTED":
+        raise HTTPException(status_code=400, detail="Order is not rejected")
+    try:
+        order.order_status = "APPR" if order.payment_status == "paid" else "PEND"
+        order.updated_at = datetime.now()
+        db.commit()
+        notify_order_change(order_id, "updated")
+        return {"success": True, "message": "Order restored", "order_status": order.order_status}
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Failed to unreject order")
+
+
 # ================================
 # UPDATE AWB NUMBER MANUALLY
 # ================================
