@@ -132,6 +132,7 @@ _DELIVERY_CHARGE = os.getenv("AI_DELIVERY_CHARGE", "90")
 # escalation, and cancel escalation.
 _SUPPORT_WA_LINK = os.getenv("SUPPORT_WA_LINK", "https://wa.me/message/YWM7XQZDBAECD1")
 _SUPPORT_PHONE = os.getenv("SUPPORT_PHONE", "9355754722")
+_SUPPORT_LANDLINE = os.getenv("SUPPORT_LANDLINE", "911147186444")
 
 
 def _has_purchased_current_product(db: Session, phone: str, sku: str) -> bool:
@@ -174,9 +175,9 @@ def _support_footer(language: str, include_wa_link: bool = False) -> str:
     never sent as a blanket default."""
     hi = (language or "en").lower() != "en"
     lines = [
-        f"📞 Call {_SUPPORT_PHONE} to talk to our customer support.",
-        ("🕚 Office hours: Monday se Saturday, 11:00 AM – 8:00 PM" if hi
-         else "🕚 Office hours: Monday to Saturday, 11:00 AM – 8:00 PM"),
+        ("📞 Sales/Dispatch team se office hours me baat karein — Monday se Saturday (11:00 AM to 8:00 PM):" if hi
+         else "📞 Please contact our Sales/Dispatch team during office hours, Monday to Saturday (11:00 AM to 8:00 PM):"),
+        f"Phone: {_SUPPORT_LANDLINE} | Mobile: {_SUPPORT_PHONE}",
     ]
     if include_wa_link and _SUPPORT_WA_LINK:
         lines.append(
