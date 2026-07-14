@@ -134,16 +134,51 @@ _SUPPORT_WA_LINK = os.getenv("SUPPORT_WA_LINK", "https://wa.me/message/YWM7XQZDB
 _SUPPORT_PHONE = os.getenv("SUPPORT_PHONE", "9355754722")
 
 
-def _support_footer(language: str) -> str:
-    """The fixed contact block every handover message must carry: call number,
-    office hours (Mon–Sat, 11:00 AM – 8:00 PM), and the WhatsApp support line."""
+def _has_purchased_current_product(db: Session, phone: str, sku: str) -> bool:
+    """True only if THIS customer has a non-rejected order containing THIS exact
+    product — i.e. they're asking for support on something they actually bought.
+    Not hardcoded to any flow: derived live from the orders table each time."""
+    if not sku:
+        return False
+    digits = re.sub(r"\D", "", str(phone or ""))[-10:]
+    if len(digits) < 7:
+        return False
+    tail = f"%{digits}"
+    try:
+        row = db.execute(
+            text("""
+                SELECT 1
+                FROM orders o
+                JOIN order_items oi ON oi.order_id = o.order_id
+                JOIN products p ON p.product_id = oi.product_id
+                LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
+                LEFT JOIN customer c ON c.customer_id = o.customer_id
+                WHERE (oc.mobile LIKE :t OR c.mobile LIKE :t)
+                  AND LOWER(COALESCE(o.order_status,'')) <> 'rejected'
+                  AND p.sku_id = :sku
+                LIMIT 1
+            """),
+            {"t": tail, "sku": sku},
+        ).first()
+        return bool(row)
+    except Exception as exc:
+        logger.debug("_has_purchased_current_product lookup failed: %s", exc)
+        return False
+
+
+def _support_footer(language: str, include_wa_link: bool = False) -> str:
+    """The fixed contact block every handover message must carry: call number
+    and office hours (Mon–Sat, 11:00 AM – 8:00 PM). The WhatsApp support link is
+    ONLY included when the caller has verified (via _has_purchased_current_product)
+    that this is a support request about a product the customer actually bought —
+    never sent as a blanket default."""
     hi = (language or "en").lower() != "en"
     lines = [
         f"📞 Call {_SUPPORT_PHONE} to talk to our customer support.",
         ("🕚 Office hours: Monday se Saturday, 11:00 AM – 8:00 PM" if hi
          else "🕚 Office hours: Monday to Saturday, 11:00 AM – 8:00 PM"),
     ]
-    if _SUPPORT_WA_LINK:
+    if include_wa_link and _SUPPORT_WA_LINK:
         lines.append(
             ("WhatsApp par message karein: " if hi else "Message our support team: ")
             + _SUPPORT_WA_LINK
@@ -1576,8 +1611,13 @@ async def handle_inbound_message(
                 "office hours, phone numbers, or links — the official contact block is appended automatically."
             )),
         )
-        # Deterministic: every service escalation carries the official contact block.
-        reply = f"{reply}\n\n{_support_footer(language)}"
+        # Deterministic: every service escalation carries the official contact
+        # block. The wa.me link is added ONLY when this is genuinely a support
+        # request about a product the customer actually bought (verified against
+        # their own order history) — not sent as a blanket default.
+        _sku = (current_product or {}).get("sku") or ""
+        _wa_ok = _has_purchased_current_product(db, phone, _sku)
+        reply = f"{reply}\n\n{_support_footer(language, include_wa_link=_wa_ok)}"
         await _send_text_and_save_ai(
             db,
             session_id,
