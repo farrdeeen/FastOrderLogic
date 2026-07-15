@@ -32,6 +32,14 @@ class Order(Base):
     delivery_status = Column(String(20))
     delivery_method = Column(String(20))
     awb_number = Column(String(50))
+    # Which courier carried the shipment: "delhivery" | "ekart". NULL for orders
+    # pushed before the multi-courier rollout — treat NULL as delhivery.
+    courier_partner = Column(String(20))
+    # Ekart is an aggregator: awb_number holds its tracking_id (used for tracking),
+    # while these hold the underlying vendor's waybill (what the label barcode must
+    # encode) and the vendor it routed to. Both stay NULL for Delhivery.
+    courier_wbn = Column(String(50))
+    courier_vendor = Column(String(40))
     created_at = Column(DateTime)
     updated_at = Column(DateTime)
     order_index = Column(Integer, unique=True, nullable=False)

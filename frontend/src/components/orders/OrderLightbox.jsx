@@ -13,8 +13,9 @@ import AddAddressForm from "./AddAddressForm";
 import AddProductPanel from "./AddProductPanel";
 import ProductSearchInput from "./ProductSearchInput";
 import OfflinePOD from "./OfflinePOD";
-import DelhiveryPushModal from "./DelhiveryPushModal";
+import CourierPushModal from "./CourierPushModal";
 import TrackingModal from "./TrackingModal";
+import { courierTheme, DEFAULT_COURIER } from "./courierTheme";
 
 /* ─── Derive order lifecycle status automatically ──────────────────────────
    Rules (checked in order):
@@ -131,9 +132,14 @@ export default function OrderLightbox({
   const [showPOD, setShowPOD] = useState(false);
   const [podData, setPodData] = useState(null);
 
-  // Delhivery push / track modals (parity with the Orders table row)
+  // Courier push / track modals
   const [showPush, setShowPush] = useState(false);
   const [showTrack, setShowTrack] = useState(false);
+  // Which partner carried this order. Orders shipped before the multi-courier
+  // rollout have no courier recorded, and all of those went via Delhivery.
+  const [courierPartner, setCourierPartner] = useState(
+    order.courier_partner || null,
+  );
 
   // WhatsApp notifications toggle — defaults from the order's channel-set value,
   // but the admin can flip it ON/OFF here at any time after placement.
@@ -162,6 +168,7 @@ export default function OrderLightbox({
       setMobileValue(cust.mobile || "");
     }
     setAwbFieldVal(order.awb_number || "");
+    setCourierPartner(order.courier_partner || null);
   }, [order]);
 
   useEffect(() => {
@@ -739,6 +746,14 @@ export default function OrderLightbox({
     }
   };
 
+  const hasAwb = !!(awbFieldVal && awbFieldVal !== "To be assigned");
+  // Only resolve a courier once a shipment actually exists — an unshipped order
+  // has no partner yet, and defaulting it to Delhivery would mislabel the button.
+  const activeCourier = hasAwb
+    ? (courierPartner || details?.courier_partner || DEFAULT_COURIER).toLowerCase()
+    : null;
+  const activeTheme = courierTheme(activeCourier);
+
   const cust = details?.customer || order.customer;
   const currentInvoice =
     invoiceFieldVal || details?.invoice_number || order.invoice_number;
@@ -906,17 +921,27 @@ export default function OrderLightbox({
               {currentOrderStatus === "REJECTED" && (
                 <span className="badge badge-red">Rejected</span>
               )}
-              {awbFieldVal && awbFieldVal !== "To be assigned" && (
-                <span
-                  style={{
-                    fontFamily: "'DM Mono',monospace",
-                    fontSize: 11,
-                    color: "var(--accent)",
-                    fontWeight: 600,
-                  }}
-                >
-                  AWB: {awbFieldVal}
-                </span>
+              {hasAwb && (
+                <>
+                  {activeTheme && (
+                    <span
+                      className={`badge ${activeTheme.badgeClass}`}
+                      title={`Shipped via ${activeTheme.label}`}
+                    >
+                      {activeTheme.icon} {activeTheme.label}
+                    </span>
+                  )}
+                  <span
+                    style={{
+                      fontFamily: "'DM Mono',monospace",
+                      fontSize: 11,
+                      color: activeTheme?.color || "var(--accent)",
+                      fontWeight: 600,
+                    }}
+                  >
+                    AWB: {awbFieldVal}
+                  </span>
+                </>
               )}
               <button className="lb-close" onClick={onClose}>
                 ✕
@@ -1817,23 +1842,28 @@ export default function OrderLightbox({
               ⬇️ Download POD
             </button>
 
-            {/* ── Delhivery: Push (no AWB) or Track (has AWB) ── */}
-            {awbFieldVal && awbFieldVal !== "To be assigned" ? (
+            {/* ── Courier: Push (no AWB) or Track (has AWB) ── */}
+            {hasAwb ? (
               <button
                 className="lb-btn lb-btn-secondary"
                 onClick={() => setShowTrack(true)}
-                title={`Track ${awbFieldVal}`}
+                title={`Track ${awbFieldVal} with ${activeTheme?.label || "courier"}`}
+                style={
+                  activeTheme
+                    ? { color: activeTheme.color, borderColor: activeTheme.border }
+                    : undefined
+                }
               >
-                📡 Track Delhivery
+                📡 Track {activeTheme?.label || "Shipment"}
               </button>
             ) : (
               <button
                 className="lb-btn lb-btn-orange"
                 onClick={() => setShowPush(true)}
                 disabled={currentOrderStatus === "REJECTED"}
-                title="Push to Delhivery"
+                title="Compare couriers and ship this order"
               >
-                🚚 Push to Delhivery
+                🚚 Push to Courier
               </button>
             )}
 
@@ -1925,11 +1955,12 @@ export default function OrderLightbox({
       )}
 
       {showPush && (
-        <DelhiveryPushModal
+        <CourierPushModal
           order={order}
           onClose={() => setShowPush(false)}
-          onSuccess={(waybill) => {
+          onSuccess={(waybill, courier) => {
             setAwbFieldVal(waybill);
+            setCourierPartner(courier);
             setShowPush(false);
             onAction && onAction(order.order_id, "refresh");
           }}
@@ -1940,6 +1971,7 @@ export default function OrderLightbox({
         <TrackingModal
           waybill={awbFieldVal}
           orderId={order.order_id}
+          courier={activeCourier}
           onClose={() => setShowTrack(false)}
           onPrintPOD={handlePrintOfflinePOD}
         />

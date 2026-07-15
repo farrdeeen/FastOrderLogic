@@ -1,10 +1,12 @@
 import { useState, useEffect } from "react";
 import api from "../../api/axiosInstance";
 import { fmtDate, fmtDateTime } from "./helpers";
+import { courierTheme, DEFAULT_COURIER } from "./courierTheme";
 
 export default function TrackingModal({
   waybill,
   orderId,
+  courier,
   onClose,
   onPrintPOD,
 }) {
@@ -12,20 +14,31 @@ export default function TrackingModal({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
+  const courierKey = (courier || DEFAULT_COURIER).toLowerCase();
+  const theme = courierTheme(courierKey);
+
   useEffect(() => {
+    let cancelled = false;
     (async () => {
+      setLoading(true);
+      setError(null);
       try {
-        const res = await api.get(
-          `/delhivery/track/${encodeURIComponent(waybill)}`,
-        );
-        setData(res.data);
+        // Track by order id: the backend knows which partner shipped it, so the
+        // UI doesn't have to keep courier→endpoint mapping in sync.
+        const res = await api.get(`/couriers/track/${encodeURIComponent(orderId)}`);
+        if (!cancelled) setData(res.data);
       } catch (err) {
-        setError(err?.response?.data?.detail || "Failed to load tracking data");
+        if (!cancelled) {
+          setError(err?.response?.data?.detail || "Failed to load tracking data");
+        }
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     })();
-  }, [waybill]);
+    return () => {
+      cancelled = true;
+    };
+  }, [orderId]);
 
   const statusColor = (s = "") => {
     const lower = s.toLowerCase();
@@ -45,7 +58,7 @@ export default function TrackingModal({
         <div className="track-modal-header">
           <div>
             <div style={{ fontWeight: 600, fontSize: 14 }}>
-              📦 Shipment Tracking
+              {theme?.icon || "📦"} {theme?.label || "Shipment"} Tracking
             </div>
             <div
               style={{
@@ -53,21 +66,32 @@ export default function TrackingModal({
                 alignItems: "center",
                 gap: 8,
                 marginTop: 4,
+                flexWrap: "wrap",
               }}
             >
               <span
                 style={{
                   fontFamily: "'DM Mono',monospace",
                   fontSize: 12,
-                  color: "var(--accent)",
+                  color: theme?.color || "var(--accent)",
                   fontWeight: 600,
                 }}
               >
                 {waybill}
               </span>
               {data?.status && (
-                <span className="badge badge-blue" style={{ fontSize: 11 }}>
+                <span
+                  className={`badge ${theme?.badgeClass || "badge-blue"}`}
+                  style={{ fontSize: 11 }}
+                >
                   {data.status}
+                </span>
+              )}
+              {/* Ekart reports non-delivery reasons separately from status; that's
+                  the actionable bit when a parcel stalls, so don't bury it. */}
+              {data?.ndr_status && (
+                <span className="badge badge-amber" style={{ fontSize: 11 }}>
+                  NDR: {data.ndr_status}
                 </span>
               )}
             </div>
@@ -85,7 +109,10 @@ export default function TrackingModal({
           </div>
         </div>
 
-        {data && (
+        {/* Only render the meta bar when there's something in it — Ekart's track
+            response carries no origin/destination, so this would otherwise be a
+            row of empty dashes. */}
+        {data && (data.origin || data.destination || data.expected_date || data.track_url) && (
           <div
             style={{
               padding: "10px 18px",
@@ -95,18 +122,38 @@ export default function TrackingModal({
               gap: 20,
               flexWrap: "wrap",
               fontSize: 12,
+              alignItems: "center",
             }}
           >
-            <span>
-              <strong>Origin:</strong> {data.origin || "—"}
-            </span>
-            <span>
-              <strong>Dest:</strong> {data.destination || "—"}
-            </span>
+            {data.origin && (
+              <span>
+                <strong>Origin:</strong> {data.origin}
+              </span>
+            )}
+            {data.destination && (
+              <span>
+                <strong>Dest:</strong> {data.destination}
+              </span>
+            )}
             {data.expected_date && (
               <span>
                 <strong>EDD:</strong> {fmtDate(data.expected_date)}
               </span>
+            )}
+            {data.attempts != null && Number(data.attempts) > 0 && (
+              <span>
+                <strong>Attempts:</strong> {data.attempts}
+              </span>
+            )}
+            {data.track_url && (
+              <a
+                href={data.track_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{ color: theme?.color || "var(--accent)", fontWeight: 600 }}
+              >
+                Open courier page ↗
+              </a>
             )}
           </div>
         )}

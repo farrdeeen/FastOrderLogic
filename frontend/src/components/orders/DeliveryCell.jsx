@@ -1,85 +1,31 @@
-import { useState } from "react";
-import api from "../../api/axiosInstance";
 import { DeliveryBadge } from "./Badges";
-import DelhiveryPushModal from "./DelhiveryPushModal";
-import TrackingModal from "./TrackingModal";
-import OfflinePOD from "./OfflinePOD";
-import { toast } from "./ToastSystem";
+import { courierOf, courierTheme } from "./courierTheme";
 
-export default function DeliveryCell({ order, onPushed }) {
-  const [showPush, setShowPush] = useState(false);
-  const [awb, setAwb] = useState(order.awb_number || "");
-  const [showTrack, setShowTrack] = useState(false);
-  const [showPOD, setShowPOD] = useState(false);
-  const [podData, setPodData] = useState(null);
+/* Delivery column — read-only.
 
+   Pushing now lives in the order lightbox (a courier has to be chosen against a
+   cost/TAT comparison, which doesn't fit a table cell). Tracking is triggered by
+   the order ID in the first column. This cell just reports state. */
+export default function DeliveryCell({ order }) {
+  const awb = order.awb_number || "";
   const hasAwb = awb && awb !== "To be assigned";
-
-  const handlePrintPOD = async () => {
-    try {
-      const res = await api.get(
-        `/delhivery/pod-data/${encodeURIComponent(order.order_id)}`,
-      );
-      setPodData(res.data);
-      setShowTrack(false);
-      setShowPOD(true);
-    } catch {
-      toast.error("Failed to load POD data");
-    }
-  };
+  const theme = courierTheme(courierOf(order));
 
   return (
-    <>
-      <div className="delivery-cell" onClick={(e) => e.stopPropagation()}>
-        <DeliveryBadge status={order.delivery_status} />
-        {hasAwb ? (
-          <button
-            className="waybill-link"
-            onClick={(e) => {
-              e.stopPropagation();
-              setShowTrack(true);
-            }}
-          >
-            📡 {awb}
-          </button>
-        ) : (
-          <button
-            className="push-btn"
-            onClick={(e) => {
-              e.stopPropagation();
-              setShowPush(true);
-            }}
-            disabled={order.order_status === "REJECTED"}
-            title="Push to Delhivery"
-          >
-            🚚 Push
-          </button>
-        )}
-      </div>
-
-      {showPush && (
-        <DelhiveryPushModal
-          order={order}
-          onClose={() => setShowPush(false)}
-          onSuccess={(waybill) => {
-            setAwb(waybill);
-            onPushed && onPushed(order.order_id, waybill);
-          }}
-        />
+    <div className="delivery-cell">
+      <DeliveryBadge status={order.delivery_status} />
+      {hasAwb ? (
+        <span
+          className="waybill-link"
+          style={{ cursor: "default", ...(theme ? { color: theme.color } : {}) }}
+          title={theme ? `Shipped via ${theme.label}` : undefined}
+        >
+          {theme ? `${theme.icon} ` : ""}
+          {awb}
+        </span>
+      ) : (
+        <span style={{ fontSize: 10.5, color: "var(--text3)" }}>Not shipped</span>
       )}
-
-      {showTrack && (
-        <TrackingModal
-          waybill={awb}
-          orderId={order.order_id}
-          onClose={() => setShowTrack(false)}
-          onPrintPOD={handlePrintPOD}
-        />
-      )}
-
-      {showPOD && podData && (
-        <OfflinePOD data={podData} onClose={() => setShowPOD(false)} />
-      )}
-    </>
+    </div>
   );
 }

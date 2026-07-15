@@ -3,6 +3,7 @@ import logoSrc from "../../assets/logo.png";
 import BarcodeCanvas from "./BarcodeCanvas";
 import { fmtCurrency, fmtDate } from "./helpers";
 import { toast } from "./ToastSystem";
+import { courierTheme, barcodeValueFor, DEFAULT_COURIER } from "./courierTheme";
 
 const SIZE_CONFIG = {
   A5: { w: "148mm", h: "210mm", pad: "8mm", fontSize: "11.5pt", barcodeH: 68 },
@@ -18,6 +19,14 @@ function buildPrintHtml({ data, cfg, paperSize }) {
   const items = data.items || [];
   const total = items.reduce((s, i) => s + parseFloat(i.total_price || 0), 0);
   const hasAwb = data.awb_number && data.awb_number !== "To be assigned";
+
+  // Courier identity drives the whole slip's colour so packing staff can sort
+  // Ekart from Delhivery across the room without reading anything.
+  const courierKey = hasAwb ? (data.courier_partner || DEFAULT_COURIER).toLowerCase() : null;
+  const theme = courierTheme(courierKey);
+  const accent = theme ? theme.color : "#000";
+  // Ekart's label barcode must carry the vendor waybill, not Ekart's tracking id.
+  const barcodeValue = barcodeValueFor(data);
 
   const itemRows = items
     .map(
@@ -47,26 +56,48 @@ function buildPrintHtml({ data, cfg, paperSize }) {
       <img src="${logoSrc}" alt="Logo" style="max-height:84px;max-width:170px;object-fit:contain;" />
     </div>`;
 
-  const barcodeScript = hasAwb
-    ? `<script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.5/dist/JsBarcode.all.min.js"></script>
+  const barcodeScript =
+    hasAwb && barcodeValue
+      ? `<script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.5/dist/JsBarcode.all.min.js"></script>
        <script>
          window.onload = function() {
            try {
-             JsBarcode("#awb-barcode", "${data.awb_number}", {
+             JsBarcode("#awb-barcode", ${JSON.stringify(barcodeValue)}, {
                format:"CODE128", width:2.2, height:${cfg.barcodeH},
                displayValue:false, margin:4, background:"#fafafa", lineColor:"#000"
              });
            } catch(e) {}
          };
        </script>`
+      : "";
+
+  // Ekart routes through an underlying vendor, so name it — staff handing over to
+  // the rider need to know who is actually collecting.
+  const vendorLine =
+    courierKey === "ekart" && data.courier_vendor
+      ? `<div class="pod-courier-vendor">via ${data.courier_vendor}</div>`
+      : "";
+
+  const courierBanner = theme
+    ? `<div class="pod-courier-banner">
+         <span class="pod-courier-name">${theme.label.toUpperCase()}</span>
+         ${vendorLine}
+       </div>`
     : "";
 
-  const barcodeArea = hasAwb
-    ? `<div class="pod-barcode-area">
+  const barcodeArea =
+    hasAwb && barcodeValue
+      ? `<div class="pod-barcode-area">
          <svg id="awb-barcode"></svg>
-         <div class="pod-barcode-awb">${data.awb_number}</div>
+         <div class="pod-barcode-awb">${barcodeValue}</div>
+         <div class="pod-barcode-sub">${theme ? theme.label : ""} — CODE128</div>
+         ${
+           courierKey === "ekart" && data.awb_number !== barcodeValue
+             ? `<div class="pod-barcode-sub">Tracking ID: ${data.awb_number}</div>`
+             : ""
+         }
        </div>`
-    : `<div class="pod-barcode-area">
+      : `<div class="pod-barcode-area">
          <div class="pod-barcode-empty-label">Stick courier barcode / label here</div>
        </div>`;
 
@@ -84,7 +115,16 @@ function buildPrintHtml({ data, cfg, paperSize }) {
     body {
       font-family: 'DM Sans', Arial, sans-serif; font-size: ${cfg.fontSize};
       color: #000; background: #fff; padding: ${cfg.pad}; line-height: 1.45;
+      /* Browsers strip background colours when printing by default, which would
+         drop the courier banner — the one thing this slip must show at a glance. */
+      -webkit-print-color-adjust: exact; print-color-adjust: exact;
     }
+    .pod-courier-banner {
+      background: ${accent}; color: #fff; border-radius: 3px;
+      padding: 1.5mm 2mm; margin-bottom: 2.5mm; text-align: center; flex-shrink: 0;
+    }
+    .pod-courier-name { font-size: 1.35em; font-weight: 700; letter-spacing: 2px; }
+    .pod-courier-vendor { font-size: 0.7em; opacity: .9; margin-top: 0.5mm; }
     .pod-label { width: 100%; height: 100%; display: flex; flex-direction: column; }
     .pod-header {
       display:grid; grid-template-columns:1fr auto 1fr; align-items:start;
@@ -93,15 +133,17 @@ function buildPrintHtml({ data, cfg, paperSize }) {
     .pod-logo-block { display:flex; flex-direction:column; align-items:flex-start; }
     .pod-website { align-self:center; font-weight:700; font-size:1.2em; line-height:1.1; padding-top:8mm; white-space:nowrap; }
     .pod-meta-right { text-align:center; justify-self:end; min-width:34mm; }
-    .pod-order-id { font-family:'DM Mono',monospace; font-size:1.3em; font-weight:700; }
+    /* Order ID takes the courier colour — matches the colour it has in the table. */
+    .pod-order-id { font-family:'DM Mono',monospace; font-size:1.3em; font-weight:700; color:${accent}; }
     .pod-status-line { font-size:0.86em; color:#111; margin-top:1px; font-weight:700; }
     .pod-date-line { font-size:0.75em; color:#555; margin-top:1px; font-family:'DM Mono',monospace; }
     .pod-barcode-area {
-      border:1.5px dashed #999; border-radius:4px; padding:4px 6px; margin-bottom:4mm;
+      border:1.5px solid ${accent}; border-radius:4px; padding:4px 6px; margin-bottom:4mm;
       display:flex; flex-direction:column; align-items:center; justify-content:center;
       min-height:50px; background:#fafafa; flex-shrink:0;
     }
     .pod-barcode-awb { font-family:'DM Mono',monospace; font-size:1.05em; font-weight:700; letter-spacing:2px; margin-top:2px; text-align:center; }
+    .pod-barcode-sub { font-size:0.62em; color:#777; margin-top:1px; text-align:center; letter-spacing:.4px; }
     .pod-barcode-empty-label { font-size:0.72em; color:#bbb; text-align:center; text-transform:uppercase; letter-spacing:.6px; padding:6px 0; }
     svg#awb-barcode { max-width:100%; height:auto; }
     .pod-section { margin-bottom:3mm; flex-shrink:0; }
@@ -130,6 +172,7 @@ function buildPrintHtml({ data, cfg, paperSize }) {
         <div class="pod-date-line">${fmtDate(data.created_at)}</div>
       </div>
     </div>
+    ${courierBanner}
     ${barcodeArea}
     <div class="pod-section">
       <div class="pod-section-title">Ship To</div>
@@ -177,6 +220,10 @@ export default function OfflinePOD({ data, onClose }) {
   const total = items.reduce((s, i) => s + parseFloat(i.total_price || 0), 0);
   const hasAwb = data.awb_number && data.awb_number !== "To be assigned";
   const cfg = SIZE_CONFIG[paperSize];
+
+  const courierKey = hasAwb ? (data.courier_partner || DEFAULT_COURIER).toLowerCase() : null;
+  const theme = courierTheme(courierKey);
+  const barcodeValue = barcodeValueFor(data);
 
   const openWindow = () => {
     if (printWindowRef.current && !printWindowRef.current.closed) {
@@ -292,7 +339,12 @@ export default function OfflinePOD({ data, onClose }) {
               </div>
               <div className="pod-website">{sellerWebsite}</div>
               <div className="pod-meta-right">
-                <div className="pod-order-id">{data.order_id}</div>
+                <div
+                  className="pod-order-id"
+                  style={theme ? { color: theme.color } : undefined}
+                >
+                  {data.order_id}
+                </div>
                 <div className="pod-status-line">
                   Status: {(data.payment_status || "—").toUpperCase()}
                 </div>
@@ -305,15 +357,40 @@ export default function OfflinePOD({ data, onClose }) {
               </div>
             </div>
 
-            <div className="pod-barcode-area">
-              {hasAwb ? (
+            {theme && (
+              <div
+                className="pod-courier-banner"
+                style={{ background: theme.color }}
+              >
+                <span className="pod-courier-name">
+                  {theme.label.toUpperCase()}
+                </span>
+                {courierKey === "ekart" && data.courier_vendor && (
+                  <div className="pod-courier-vendor">
+                    via {data.courier_vendor}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div
+              className="pod-barcode-area"
+              style={theme ? { borderColor: theme.color } : undefined}
+            >
+              {hasAwb && barcodeValue ? (
                 <>
-                  <BarcodeCanvas
-                    value={data.awb_number}
-                    height={cfg.barcodeH}
-                  />
-                  <div className="pod-barcode-awb">{data.awb_number}</div>
-                  <div className="pod-barcode-sub">Delhivery AWB — CODE128</div>
+                  <BarcodeCanvas value={barcodeValue} height={cfg.barcodeH} />
+                  <div className="pod-barcode-awb">{barcodeValue}</div>
+                  <div className="pod-barcode-sub">
+                    {theme?.label} — CODE128
+                  </div>
+                  {/* Ekart's barcode carries the vendor waybill, so surface the
+                      tracking ID separately or support can't look the order up. */}
+                  {courierKey === "ekart" && data.awb_number !== barcodeValue && (
+                    <div className="pod-barcode-sub">
+                      Tracking ID: {data.awb_number}
+                    </div>
+                  )}
                 </>
               ) : (
                 <div className="pod-barcode-empty-label">

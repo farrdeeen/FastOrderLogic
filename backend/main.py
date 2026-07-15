@@ -13,6 +13,8 @@ from routes import states
 from routes.wix_sync import start_wix_auto_sync
 from routes.device_transactions import router as device_transactions_router
 from routes.delhivery import router as delhivery_router
+from routes.ekart import router as ekart_router
+from routes.couriers import router as couriers_router
 from routes import webhook as webhook_router
 from routes import dashboard as dashboard_router 
 from routes.chat import router as chat_api_router
@@ -56,6 +58,8 @@ app.include_router(customers.router)
 app.include_router(states.router)
 app.include_router(device_transactions_router)
 app.include_router(delhivery_router)
+app.include_router(ekart_router)
+app.include_router(couriers_router)
 app.include_router(chat_api_router)
 app.include_router(knowledge_router)
 app.include_router(webhook_router.router)

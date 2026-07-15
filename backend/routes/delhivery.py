@@ -83,6 +83,16 @@ class PushOrderPayload(BaseModel):
     e_waybill: Optional[str] = None
 
 
+class EstimatePayload(BaseModel):
+    order_id: str
+    weight: Optional[float] = 0.5          # kg
+    length: Optional[float] = 10           # cm
+    breadth: Optional[float] = 10
+    height: Optional[float] = 10
+    payment_mode: Optional[str] = "Prepaid"
+    cod_amount: Optional[float] = 0
+
+
 class CancelPayload(BaseModel):
     waybill: str
 
@@ -199,6 +209,130 @@ async def check_serviceability(pincode: str):
         "repl": pin_data.get("repl", ""),
         "city": pin_data.get("district", ""),
         "state": pin_data.get("state_code", ""),
+    }
+
+
+# ─── 1b. COST + TAT ESTIMATE ──────────────────────────────────────────────────
+# Delhivery has no pre-shipment TAT endpoint on the standard B2C plan — its
+# ExpectedDeliveryDate only appears in tracking, i.e. after the parcel exists.
+# So transit time here is a zone heuristic off the destination pincode, keyed to
+# our Delhi origin. It is an estimate and is labelled as such in the UI; Ekart's
+# TAT, by contrast, is a real quote. Bands are (min_days, max_days).
+_PIN_PREFIX_TAT = {
+    "110": (1, 2),   # Delhi — same city
+    "201": (1, 3),   # Noida / Ghaziabad
+    "121": (1, 3),   # Faridabad
+    "122": (1, 3),   # Gurugram
+    "124": (2, 3),   # Rohtak / Haryana near-NCR
+}
+_PIN_REGION_TAT = {
+    "1": (2, 4),     # Delhi, Haryana, Punjab, HP, J&K
+    "2": (2, 4),     # UP, Uttarakhand
+    "3": (3, 5),     # Rajasthan, Gujarat
+    "4": (3, 5),     # Maharashtra, MP, Chhattisgarh, Goa
+    "5": (4, 6),     # Telangana, AP, Karnataka
+    "6": (4, 6),     # Tamil Nadu, Kerala
+    "7": (5, 8),     # West Bengal, Odisha, North-East
+    "8": (4, 7),     # Bihar, Jharkhand
+}
+_TAT_FALLBACK = (4, 7)
+
+
+def _estimate_tat(dest_pin: str) -> tuple[int, int]:
+    pin = str(dest_pin or "").strip()
+    if len(pin) != 6 or not pin.isdigit():
+        return _TAT_FALLBACK
+    if pin[:3] in _PIN_PREFIX_TAT:
+        return _PIN_PREFIX_TAT[pin[:3]]
+    return _PIN_REGION_TAT.get(pin[0], _TAT_FALLBACK)
+
+
+# The charges API is capped at 40 requests/minute and throttles the whole IP for a
+# minute once exceeded. The compare step refires on every dimension tweak, so cache
+# identical quotes briefly rather than risk locking ourselves out.
+_charge_cache: dict = {}
+_CHARGE_TTL_SECONDS = 300
+
+
+@router.post("/estimate")
+async def estimate_delhivery(payload: EstimatePayload, db: Session = Depends(get_db)):
+    """Serviceability + approximate cost + heuristic TAT for the compare step."""
+    order = db.query(Order).filter(Order.order_id == payload.order_id).first()
+    if not order:
+        raise HTTPException(404, "Order not found")
+
+    address = db.execute(
+        text("SELECT pincode FROM address WHERE address_id = :aid"),
+        {"aid": order.address_id},
+    ).first()
+    if not address or not address.pincode:
+        raise HTTPException(400, "Delivery address has no pincode")
+
+    dest_pin = str(address.pincode).strip()
+    origin_pin = os.getenv("DELHIVERY_PICKUP_PINCODE", "110019")
+
+    # Serviceability first — a cost for an unserviceable pin is meaningless.
+    try:
+        srv = await check_serviceability(dest_pin)
+    except HTTPException:
+        srv = {"serviceable": False, "city": "", "state": ""}
+
+    if not srv.get("serviceable"):
+        return {
+            "courier": "delhivery",
+            "serviceable": False,
+            "pincode": dest_pin,
+            "message": "Pincode not serviceable by Delhivery.",
+        }
+
+    is_cod = str(payload.payment_mode or "").upper() == "COD"
+    grams = max(1, int(round(float(payload.weight or 0) * 1000)))
+    params = {
+        "md": "S",             # Surface — matches shipping_mode on push
+        "cgm": grams,
+        "o_pin": origin_pin,
+        "d_pin": dest_pin,
+        "ss": "Delivered",
+    }
+    if is_cod:
+        params["pt"] = "COD"
+
+    cache_key = tuple(sorted(params.items()))
+    cached = _charge_cache.get(cache_key)
+    now = datetime.now().timestamp()
+    if cached and cached["expires_at"] > now:
+        cost = cached["cost"]
+    else:
+        r = await _get(f"{BASE_URL}/api/kinko/v1/invoice/charges/.json", params=params)
+        if r.status_code != 200:
+            raise HTTPException(502, f"Delhivery charges error: {r.text[:300]}")
+        try:
+            data = r.json()
+        except Exception:
+            raise HTTPException(502, f"Delhivery returned invalid JSON: {r.text[:300]}")
+
+        # The endpoint answers with a single-element list of charge breakdowns.
+        entry = data[0] if isinstance(data, list) and data else (data or {})
+        try:
+            cost = float(entry.get("total_amount") or 0)
+        except (TypeError, ValueError):
+            cost = 0.0
+        _charge_cache[cache_key] = {"cost": cost, "expires_at": now + _CHARGE_TTL_SECONDS}
+
+    tat_min, tat_max = _estimate_tat(dest_pin)
+    return {
+        "courier": "delhivery",
+        "serviceable": True,
+        "pincode": dest_pin,
+        "cost": cost,
+        "tat_min": tat_min,
+        "tat_max": tat_max,
+        "city": srv.get("city", ""),
+        "state": srv.get("state", ""),
+        "cod_available": srv.get("cod") in ("Y", "y", True),
+        # Delhivery's own docs call total_amount approximate, and the transit days
+        # are our heuristic — the UI must not present these as firm quotes.
+        "estimate_quality": "approximate",
     }
 
 
@@ -353,13 +487,6 @@ async def push_order_to_delhivery(
     }
 
 
-    raw_json = json.dumps(body_data)
-    print("TOTAL LENGTH:", len(raw_json))
-
-    error_pos = 558  # from error
-
-    print("\nCHAR AT ERROR:", raw_json[error_pos])
-    print("\nAROUND ERROR:\n", raw_json[error_pos-50:error_pos+50])
     url = f"{BASE_URL}/api/cmu/create.json"
     r = await _post(url, body_data)
 
@@ -398,6 +525,7 @@ async def push_order_to_delhivery(
 
     # ── persist to DB ─────────────────────────────────────────────────────────
     order.awb_number      = waybill
+    order.courier_partner = "delhivery"
     order.delivery_status = "SHIPPED"
     order.updated_at      = datetime.now()
     db.commit()
@@ -413,6 +541,7 @@ async def push_order_to_delhivery(
 
     return {
         "success":    True,
+        "courier_partner": "delhivery",
         "waybill":    waybill,
         "order_id":   payload.order_id,
         "status":     pkg.get("status", ""),
@@ -480,7 +609,11 @@ async def cancel_shipment(payload: CancelPayload, db: Session = Depends(get_db))
 
     # Update DB
     db.execute(
-        text("UPDATE orders SET delivery_status='NOT_SHIPPED', awb_number=NULL WHERE awb_number=:awb"),
+        text("""
+            UPDATE orders
+               SET delivery_status='NOT_SHIPPED', awb_number=NULL, courier_partner=NULL
+             WHERE awb_number=:awb
+        """),
         {"awb": payload.waybill},
     )
     db.commit()
@@ -553,6 +686,11 @@ async def get_pod_data(order_id: str, db: Session = Depends(get_db)):
         "payment_status": order.payment_status,
         "total_amount":   float(order.total_amount),
         "awb_number":     order.awb_number,
+        # Drives the slip's colour coding and which number the barcode encodes.
+        # NULL means the order predates multi-courier, so it's Delhivery.
+        "courier_partner": order.courier_partner or ("delhivery" if order.awb_number else None),
+        "courier_wbn":    order.courier_wbn,
+        "courier_vendor": order.courier_vendor,
         "channel":        order.channel,
         "utr_number":     order.utr_number,
         "seller": {

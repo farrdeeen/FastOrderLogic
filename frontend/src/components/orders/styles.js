@@ -108,6 +108,11 @@ export const STYLES = `
   }
 
   .order-id { font-family: 'DM Mono', monospace; font-size: 11.5px; color: var(--accent); font-weight: 500; }
+  /* Shipped orders: the ID is the track handle, and its colour is the courier
+     (blue = Ekart, red = Delhivery). Underline on hover so it reads as clickable
+     without relying on colour alone. */
+  .order-id-track { cursor: pointer; font-weight: 600; text-decoration-thickness: 1px; text-underline-offset: 2px; }
+  .order-id-track:hover { text-decoration: underline; }
   .invoice-num { font-family: 'DM Mono', monospace; font-size: 11px; color: #027a48; font-weight: 500; }
   .ot-load-more { padding: 14px; text-align: center; color: var(--text3); font-size: 13px; }
 
@@ -434,6 +439,65 @@ export const STYLES = `
     background: var(--surface2); display: flex; gap: 8px; justify-content: flex-end;
   }
 
+  /* ─── Courier push: compare → select → push ───────────────── */
+  /* Wider than the old single-courier modal: it carries two quote cards side by
+     side, and the body scrolls so the footer's Push button stays reachable. */
+  .cp-modal { max-width: 560px; }
+  .cp-modal .dlv-modal-body { max-height: min(70vh, 620px); overflow-y: auto; }
+
+  .cp-step-label {
+    display: flex; align-items: center; gap: 7px;
+    font-size: 11.5px; font-weight: 700; color: var(--text2);
+    text-transform: uppercase; letter-spacing: .4px;
+  }
+  .cp-step-num {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 17px; height: 17px; border-radius: 50%;
+    background: var(--accent); color: #fff;
+    font-size: 10px; font-weight: 700; letter-spacing: 0;
+  }
+
+  .cp-compare-prompt {
+    border: 1px dashed var(--border); border-radius: var(--radius);
+    padding: 14px; text-align: center; background: var(--surface2);
+  }
+
+  .cp-quote-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .cp-quote-card {
+    text-align: left; font: inherit;
+    border: 1.5px solid var(--border); border-radius: var(--radius);
+    padding: 11px 12px; display: flex; flex-direction: column; gap: 5px;
+    transition: border-color .15s, box-shadow .15s, background .15s;
+  }
+  .cp-quote-head { display: flex; align-items: center; gap: 6px; }
+  .cp-quote-name { font-size: 12.5px; font-weight: 700; }
+  .cp-quote-tag { font-size: 9.5px; padding: 1px 5px; }
+  .cp-quote-tick {
+    margin-left: auto; width: 16px; height: 16px; border-radius: 50%;
+    color: #fff; font-size: 10px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .cp-quote-cost { font-size: 19px; font-weight: 700; line-height: 1.2; }
+  .cp-quote-row { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; }
+  .cp-quote-label { color: var(--text3); }
+  .cp-quote-val { color: var(--text); font-weight: 600; text-align: right; }
+  .cp-quote-note {
+    margin-top: 2px; padding-top: 5px; border-top: 1px dashed var(--border);
+    font-size: 10px; color: var(--text3); line-height: 1.4;
+  }
+  .cp-quote-unavailable { padding: 6px 0; font-size: 12px; color: var(--text2); }
+
+  .cp-recheck {
+    align-self: flex-start; background: none; border: none; padding: 0;
+    font-size: 11.5px; color: var(--accent); cursor: pointer; font-weight: 600;
+  }
+  .cp-recheck:hover { text-decoration: underline; }
+
+  /* Stack the quote cards once they'd be too narrow to read. */
+  @media (max-width: 560px) {
+    .cp-quote-grid { grid-template-columns: 1fr; }
+  }
+
   .track-modal-overlay {
     position: fixed; inset: 0; background: rgba(16,24,40,.65);
     backdrop-filter: blur(4px); display: flex; align-items: flex-start;
@@ -526,6 +590,15 @@ export const STYLES = `
   .pod-barcode-sub { font-size: 0.72em; color: #777; margin-top: 2px; text-align: center; }
   .pod-barcode-empty-label { font-size: 0.75em; color: #bbb; text-align: center; text-transform: uppercase; letter-spacing: .6px; padding: 8px 0; }
   .pod-barcode-canvas { max-width: 100%; height: auto; }
+
+  /* Courier banner on the POD preview — mirrors the printed slip so what's on
+     screen is what comes out of the printer. Colour is set inline per courier. */
+  .pod-courier-banner {
+    color: #fff; border-radius: 3px; padding: 2px 6px;
+    margin-bottom: 3mm; text-align: center;
+  }
+  .pod-courier-name { font-size: 1.3em; font-weight: 700; letter-spacing: 2px; }
+  .pod-courier-vendor { font-size: 0.7em; opacity: .9; margin-top: 1px; }
 
   .pod-section { margin-bottom: 4mm; }
   .pod-section-title { font-size: 0.72em; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; color: #555; margin-bottom: 2mm; }

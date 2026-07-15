@@ -1,11 +1,14 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import api from "../../api/axiosInstance";
 import { injectStyles } from "./styles";
-import { ToastContainer } from "./ToastSystem";
+import { ToastContainer, toast } from "./ToastSystem";
 import { PaymentBadge, DeliveryBadge, InvoiceCell } from "./Badges";
 import { fmtCurrency, fmtDate } from "./helpers";
 import DeliveryCell from "./DeliveryCell";
 import OrderLightbox from "./OrderLightbox";
+import TrackingModal from "./TrackingModal";
+import OfflinePOD from "./OfflinePOD";
+import { courierOf, courierTheme } from "./courierTheme";
 
 /* ─── Auto lifecycle badge ──────────────────────────────────────────────────
    Priority: invoice_number → awb_number → utr_number → Pending
@@ -437,7 +440,10 @@ export default function OrdersTable({
   const [activeOrder, setActiveOrder] = useState(null);
   const [detailsCache, setDetailsCache] = useState({});
   const [loadingDetails, setLoadingDetails] = useState({});
-  const [pushedAwbs, setPushedAwbs] = useState({});
+
+  // Tracking is opened from the order ID once an order has shipped.
+  const [trackOrder, setTrackOrder] = useState(null);
+  const [podData, setPodData] = useState(null);
 
   // ── Live order-change state ──
   const [syncing, setSyncing] = useState(false);
@@ -544,27 +550,14 @@ export default function OrdersTable({
     [orders, filters],
   );
 
-  const enrichedOrders = useMemo(() => {
-    if (Object.keys(pushedAwbs).length === 0) return filtered;
-    return filtered.map((o) =>
-      pushedAwbs[o.order_id]
-        ? {
-            ...o,
-            awb_number: pushedAwbs[o.order_id],
-            delivery_status: "SHIPPED",
-          }
-        : o,
-    );
-  }, [filtered, pushedAwbs]);
-
   const deduped = useMemo(() => {
     const seen = new Set();
-    return enrichedOrders.filter((o) => {
+    return filtered.filter((o) => {
       if (seen.has(o.order_id)) return false;
       seen.add(o.order_id);
       return true;
     });
-  }, [enrichedOrders]);
+  }, [filtered]);
 
   const {
     visibleRows,
@@ -611,6 +604,17 @@ export default function OrdersTable({
     },
     [detailsCache],
   );
+
+  /* ── Print POD from the tracking modal ── */
+  const handlePrintPOD = useCallback(async (orderId) => {
+    try {
+      const res = await api.get(`/delhivery/pod-data/${encodeURIComponent(orderId)}`);
+      setPodData(res.data);
+      setTrackOrder(null);
+    } catch {
+      toast.error("Failed to load POD data");
+    }
+  }, []);
 
   /* ── Action handler: intercepts actions for optimistic updates ─────────
      After calling the real onAction (parent), we patch the local state
@@ -730,6 +734,16 @@ export default function OrdersTable({
             if ("send_whatsapp" in res.data) {
               rowPatch.send_whatsapp = res.data.send_whatsapp;
             }
+            // Pushing happens in the lightbox, so the row learns its AWB and
+            // courier through this refresh — without these the order ID keeps its
+            // unshipped styling until a full reload.
+            if ("awb_number" in res.data) {
+              rowPatch.awb_number = res.data.awb_number;
+              rowPatch.delivery_status = res.data.awb_number ? "SHIPPED" : "NOT_SHIPPED";
+            }
+            if ("courier_partner" in res.data) {
+              rowPatch.courier_partner = res.data.courier_partner;
+            }
             if (Object.keys(rowPatch).length > 0) {
               applyLocalUpdate(id, rowPatch);
             }
@@ -809,13 +823,33 @@ export default function OrdersTable({
                 <tbody>
                   {visibleRows.map((order) => {
                     const cust = order.customer || {};
+                    // Colour the order ID by courier: blue = Ekart, red = Delhivery.
+                    // Unshipped orders have no courier and keep the default accent.
+                    const rowCourier = courierOf(order);
+                    const rowTheme = courierTheme(rowCourier);
                     return (
                       <tr key={order.order_id} onClick={() => openOrder(order)}>
                         <td style={{ color: "var(--text2)" }}>
                           {fmtDate(order.created_at)}
                         </td>
                         <td>
-                          <span className="order-id">{order.order_id}</span>
+                          {/* Shipped: the ID tracks. Unshipped: it's inert and the
+                              row click still opens the lightbox. */}
+                          {rowTheme ? (
+                            <span
+                              className="order-id order-id-track"
+                              style={{ color: rowTheme.color }}
+                              title={`Track with ${rowTheme.label} — ${order.awb_number}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setTrackOrder(order);
+                              }}
+                            >
+                              {order.order_id}
+                            </span>
+                          ) : (
+                            <span className="order-id">{order.order_id}</span>
+                          )}
                         </td>
                         <td style={{ fontWeight: 500 }}>{cust.name || "—"}</td>
                         <td
@@ -872,20 +906,7 @@ export default function OrdersTable({
 
                         {/* Delivery */}
                         <td>
-                          <DeliveryCell
-                            order={order}
-                            onPushed={(orderId, waybill) => {
-                              setPushedAwbs((p) => ({
-                                ...p,
-                                [orderId]: waybill,
-                              }));
-                              applyLocalUpdate(orderId, {
-                                awb_number: waybill,
-                                delivery_status: "SHIPPED",
-                              });
-                              onAction && onAction(orderId, "refresh");
-                            }}
-                          />
+                          <DeliveryCell order={order} />
                         </td>
 
                         {/* Status — auto-derived */}
@@ -955,6 +976,18 @@ export default function OrdersTable({
           onAction={handleAction}
         />
       )}
+
+      {trackOrder && (
+        <TrackingModal
+          waybill={trackOrder.awb_number}
+          orderId={trackOrder.order_id}
+          courier={courierOf(trackOrder)}
+          onClose={() => setTrackOrder(null)}
+          onPrintPOD={() => handlePrintPOD(trackOrder.order_id)}
+        />
+      )}
+
+      {podData && <OfflinePOD data={podData} onClose={() => setPodData(null)} />}
     </div>
   );
 }

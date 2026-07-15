@@ -242,6 +242,9 @@ _ORDER_SELECT_SQL = """
         o.fulfillment_status,
         o.order_status,
         o.awb_number,
+        -- Drives the courier colour-coding on the order ID and which partner the
+        -- track click routes to. NULL means the order shipped before Ekart existed.
+        o.courier_partner,
         o.utr_number,
         o.invoice_number,
         o.created_at,
@@ -1171,6 +1174,8 @@ def get_order_details(order_id: str, db: Session = Depends(get_db)):
         "order_status": order.order_status,
         "send_whatsapp": bool(order_allows_whatsapp(db, order.order_id)),
         "affiliate_name": affiliate_name,
+        "awb_number": order.awb_number,
+        "courier_partner": order.courier_partner,
     }
 
 
