@@ -2,8 +2,18 @@
    One place defining how each courier partner looks, so the packaging staff see
    the same colour on the order ID, the slip, and the tracking modal.
 
-   Ekart = blue, Delhivery = red. These are deliberately strong, print-safe hues:
-   the slip gets printed and has to be sorted by eye at a glance.
+   Ekart = blue, Delhivery = red.
+
+   Two colour fields, and the distinction matters:
+
+     `cssVar`  — for anything on screen. Resolves to a token that dark mode
+                 re-points to a lighter variant, so it stays legible on both a
+                 white and a near-black surface.
+     `printColor` — for the POD slip only. Fixed, and deliberately the light-mode
+                 hue: the slip is printed on paper, which has no dark mode, and
+                 the dark variants are too washed out for toner.
+
+   Using `printColor` in the UI is what previously made text vanish in dark mode.
    ───────────────────────────────────────────────────────────────────────────── */
 
 export const COURIERS = {
@@ -11,20 +21,18 @@ export const COURIERS = {
     key: "delhivery",
     label: "Delhivery",
     icon: "🚚",
-    color: "#d92d20",
-    colorDark: "#b42318",
-    bg: "#fef3f2",
-    border: "#fda29b",
+    cssVar: "var(--courier-delhivery)",
+    tint: "rgba(var(--courier-delhivery-rgb), 0.12)",
+    printColor: "#d92d20",
     badgeClass: "badge-red",
   },
   ekart: {
     key: "ekart",
     label: "Ekart",
     icon: "📦",
-    color: "#1570ef",
-    colorDark: "#175cd3",
-    bg: "#eff8ff",
-    border: "#b2ddff",
+    cssVar: "var(--courier-ekart)",
+    tint: "rgba(var(--courier-ekart-rgb), 0.12)",
+    printColor: "#1570ef",
     badgeClass: "badge-blue",
   },
 };

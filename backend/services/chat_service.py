@@ -487,6 +487,36 @@ def _pending_menu(db: Session, session_id: int) -> Optional[dict]:
     return None
 
 
+def _quoted_menu(db: Session, quoted: Optional[dict]) -> Optional[dict]:
+    """The menu meta of the message the customer TAG-REPLIED to, if that message
+    was itself a menu. Takes priority over _pending_menu: a customer who scrolls
+    back and answers "1" on an older list means option 1 of THAT list, but decoded
+    against the newest menu it picks something else entirely (live bug: "1" quoting
+    the GPS model list was read as "Place order" on the product menu shown since).
+    Only an exact wa_id match counts — the approximate fallback resolves to the
+    latest bot message, which is what _pending_menu already covers."""
+    import json as _json
+    if not quoted or quoted.get("missing") or quoted.get("matched_approximately"):
+        return None
+    wa_id = (quoted.get("wa_id") or "").strip()
+    if not wa_id:
+        return None
+    row = db.execute(
+        text("SELECT meta FROM chat_messages WHERE wa_message_id = :wid AND sender IN ('ai','system') LIMIT 1"),
+        {"wid": wa_id},
+    ).first()
+    if not row or not row[0]:
+        return None
+    try:
+        meta = _json.loads(row[0]) if isinstance(row[0], str) else row[0]
+    except Exception:
+        return None
+    from services.menu_service import MENU_FLOW
+    if isinstance(meta, dict) and meta.get("flow") == MENU_FLOW and meta.get("menu_options"):
+        return meta
+    return None
+
+
 def _template_reply_context(db: Session, session_id: int) -> Optional[str]:
     """If the customer is replying inside a recently-sent template/confirmation
     context, return 'confirmed_dispatch' (order/address confirmation already done →
@@ -1404,8 +1434,9 @@ async def handle_inbound_message(
     # bot message was a menu (flow="menu"), so a "2" after a quantity question is
     # never hijacked. A reply that doesn't parse falls through to free text —
     # menus assist, never gate.
+    # A tagged reply is decoded against the menu it quotes; otherwise the last one.
     interaction_style = _get_interaction_style(db, session_id)
-    _last_menu = _pending_menu(db, session_id)
+    _last_menu = _quoted_menu(db, quoted) or _pending_menu(db, session_id)
     if _last_menu:
         from services.menu_service import parse_menu_choice
         _choice = parse_menu_choice(text_body, _last_menu)
@@ -1446,6 +1477,7 @@ async def handle_inbound_message(
         understanding = await understand_message(
             text_body, history_for_context[-6:],
             current_product_name=(current_product or {}).get("name", ""),
+            quoted=quoted,
         )
     except Exception as exc:
         logger.debug("understand_message call failed: %s", exc)
@@ -1465,6 +1497,8 @@ async def handle_inbound_message(
         is_greeting = understanding.get("is_greeting", False)
         field_answer = understanding.get("field_answer") or ""
         confidence = understanding.get("confidence", "medium")
+        confirms_summary = understanding.get("confirms_order_summary", False)
+        wants_more_items = understanding.get("wants_more_items", False)
         # Map the new intent labels onto the existing routing vocabulary.
         cancel_request = (u_intent == "cancel_request")
         intent = {"cod_inquiry": "general", "cancel_request": "general"}.get(u_intent, u_intent)
@@ -1484,6 +1518,8 @@ async def handle_inbound_message(
         is_greeting = _looks_like_greeting(text_body)
         field_answer = ""
         confidence = "medium"
+        confirms_summary = False
+        wants_more_items = False
         cancel_request = _is_cancel_request(text_body)
         awaiting_field = _awaiting_personal_field(history_for_context)
         raw_intent = intent
@@ -1701,7 +1737,20 @@ async def handle_inbound_message(
     # not the customer's wording — so it stays; only the reply TEXT is now AI-composed,
     # and the gate uses the LLM's own is_affirmative instead of a separate keyword
     # yes/no detector.
-    if not awaiting_field and is_affirmative:
+    # Two independent signals for "they just agreed to the order summary", because
+    # the AI does not always tag its summary with the marker (live chats show
+    # summaries going out untagged, after which the customer's "sahi hai" was
+    # misrouted and the order was never placed): the marker-tagged flow, OR the
+    # understanding engine reading the agent's last message as the confirmation ask.
+    # Computed here (not at its use below) so the routes in between can defer to it.
+    _confirming_order_summary = confirms_summary or (
+        is_affirmative and _pending_order_summary_confirm(db, session_id)
+    )
+
+    # A "haan" confirming a NEW order's summary must not be answered with an older
+    # order's dispatch/payment ack — _template_reply_context scans back several
+    # outbound turns, so a previous order's payment template can still be in range.
+    if not awaiting_field and is_affirmative and not _confirming_order_summary:
         tctx = _template_reply_context(db, session_id)
         if tctx == "confirmed_dispatch":
             reply = await generate_reply(
@@ -1752,7 +1801,6 @@ async def handle_inbound_message(
     # we just showed — that must go straight back to the AI to emit the order
     # JSON, not into an order-status/dispatch detour (see _pending_order_summary_confirm).
     _order_facts_context = ""
-    _confirming_order_summary = is_affirmative and _pending_order_summary_confirm(db, session_id)
     if not awaiting_field and not _confirming_order_summary and is_order_management_intent(intent):
         _order_facts_context = await build_order_facts_for_phone(db, phone)
 
@@ -1804,8 +1852,15 @@ async def handle_inbound_message(
     # photo to attach and would hallucinate a fake "sending your photo" text with
     # a made-up link instead of actually resending the image (reproduced live).
     _wants_current_photo = wants_photo and _reshare_sku and (refers_current or not llm_product_query)
+    # A bare "haan" / "sahi hai" / "ok" agrees to move the ORDER forward — it is not
+    # a request to see the card again. refers_current is true for those replies, so
+    # without this guard the card gets re-shared instead, and the AI then re-opens
+    # the confirmation ("Confirm karen?") → "ha" → card → … which is the live loop
+    # where the customer confirmed three times and no order was ever placed.
+    # Affirmatives fall through to the AI, which continues the order instead.
     _wants_current_details = (
         refers_current and not llm_product_query and _reshare_sku
+        and not is_affirmative and not confirms_summary
         and intent in ("product_browse", "place_order")
     )
     if not awaiting_field and not non_product_query and (_wants_current_photo or _wants_current_details):
@@ -2003,6 +2058,33 @@ async def handle_inbound_message(
         rag_context = (rag_context + "\n\n" + quote_note).strip() if rag_context else quote_note
     if _order_facts_context:
         rag_context = (rag_context + "\n\n" + _order_facts_context).strip() if rag_context else _order_facts_context
+
+    # ORDER STAGE — tell the model where this order actually stands, from session
+    # state rather than leaving it to re-read 40 turns of history. Without it the
+    # model kept re-summarising and re-asking "Confirm karen?" after the customer
+    # had already said yes, and the order never got its JSON.
+    _stage_directive = ""
+    if _confirming_order_summary:
+        _stage_directive = (
+            "ORDER STAGE — THE CUSTOMER HAS JUST CONFIRMED THE ORDER SUMMARY. Place the order NOW: your "
+            "ENTIRE reply must be the single ```json order block and nothing else — no summary, no "
+            "\"Confirm karen?\", no product card/photo/price, no \"ab main order place kar raha hoon\" "
+            "(announcing it does not create the order, only the JSON does). Build it from the details "
+            "already collected in this conversation, including EVERY item the customer added (extras go in "
+            "`items`). If exactly one required field is genuinely missing from the chat, ask only for that "
+            "one field instead — never re-ask for a confirmation they have already given."
+        )
+    elif wants_more_items:
+        _stage_directive = (
+            "ORDER STAGE — THE CUSTOMER WANTS TO ADD MORE ITEMS to this order. Keep everything they already "
+            "chose and add the new item(s). Every item must be a REAL entry from the PRODUCT CATALOGUE or "
+            "this product's AVAILABLE ADD-ONS block — never invent a product, accessory or price. If they "
+            "haven't said which product yet, ask that ONE question. Once they name it, show ONE updated "
+            "summary listing every item with its quantity, and on their agreement place the order with the "
+            "extra products in the JSON `items` list."
+        )
+    if _stage_directive:
+        rag_context = (rag_context + "\n\n" + _stage_directive).strip() if rag_context else _stage_directive
     # Lock the product identity as an explicit fact rather than leaving the model to
     # re-infer it from free-text history alone. Root cause of a real production bug:
     # after several tangential turns (warranty, photo, WhatsApp number, video call,
@@ -2014,10 +2096,12 @@ async def handle_inbound_message(
     if current_product and current_product.get("sku"):
         product_lock = (
             f"CURRENT PRODUCT IN THIS CONVERSATION (locked fact — do not alter or drop): "
-            f"{current_product.get('name')} (SKU: {current_product.get('sku')}). This is the product "
+            f"{current_product.get('name')} (SKU: {current_product.get('sku')}). This is the MAIN product "
             "being discussed/ordered unless the customer's latest message explicitly names a "
             "different product. If you emit the order JSON, use this exact sku and product_name — "
-            "never leave sku blank, and never put a quantity or other phrase in product_name."
+            "never leave sku blank, and never put a quantity or other phrase in product_name. Any FURTHER "
+            "products the customer added to the same order go in `items`/`add_ons` alongside it — this lock "
+            "fixes the main product, it does not limit the order to one item."
         )
         rag_context = (rag_context + "\n\n" + product_lock).strip() if rag_context else product_lock
 

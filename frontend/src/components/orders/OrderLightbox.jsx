@@ -935,7 +935,7 @@ export default function OrderLightbox({
                     style={{
                       fontFamily: "'DM Mono',monospace",
                       fontSize: 11,
-                      color: activeTheme?.color || "var(--accent)",
+                      color: activeTheme?.cssVar || "var(--accent)",
                       fontWeight: 600,
                     }}
                   >
@@ -1850,7 +1850,7 @@ export default function OrderLightbox({
                 title={`Track ${awbFieldVal} with ${activeTheme?.label || "courier"}`}
                 style={
                   activeTheme
-                    ? { color: activeTheme.color, borderColor: activeTheme.border }
+                    ? { color: activeTheme.cssVar, borderColor: activeTheme.cssVar }
                     : undefined
                 }
               >

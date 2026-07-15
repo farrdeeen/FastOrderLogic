@@ -73,7 +73,7 @@ export default function TrackingModal({
                 style={{
                   fontFamily: "'DM Mono',monospace",
                   fontSize: 12,
-                  color: theme?.color || "var(--accent)",
+                  color: theme?.cssVar || "var(--accent)",
                   fontWeight: 600,
                 }}
               >
@@ -150,7 +150,7 @@ export default function TrackingModal({
                 href={data.track_url}
                 target="_blank"
                 rel="noopener noreferrer"
-                style={{ color: theme?.color || "var(--accent)", fontWeight: 600 }}
+                style={{ color: theme?.cssVar || "var(--accent)", fontWeight: 600 }}
               >
                 Open courier page ↗
               </a>

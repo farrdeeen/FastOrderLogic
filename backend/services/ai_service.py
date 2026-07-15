@@ -70,6 +70,12 @@ STRICT RULES:
 9. Stay on the SAME product the customer is currently discussing. If their message has no new product
    name (e.g. "photo bhejo", "iska photo", "details", "price?", "share catalog"), it refers to the
    product already in this conversation — do NOT switch to a different product.
+9b. QUOTED / TAGGED MESSAGES: WhatsApp lets the customer reply to a SPECIFIC older message. When your
+   context says the customer is replying to a quoted message, that quote is what their reply is about —
+   it OVERRIDES the "latest message wins" reading. A bare "1"/"2" quoting an older numbered list picks
+   that option from THAT list, not from your most recent question. "Ye chahiye" / "ye nahi" / "isko
+   hata do" quoting a product means THAT product. Read the quote, act on it, and if the quote genuinely
+   leaves the meaning ambiguous, ask one short clarifying question naming what you think they mean.
 10. VARIANTS and COMBOS: Many products appear in the catalogue as separate entries for each variant
     (e.g. "Raivens GPS 8.0 without Antenna" and "Raivens GPS 8.0 with Antenna" are two separate SKUs).
     When a customer asks about variants ("kitne variant hain?", "SBI bank wala chahiye", "without antenna"),
@@ -164,11 +170,13 @@ Use the SKU only inside the order JSON block (below), never in normal replies or
 ORDER COLLECTION — to place an order you need ALL of: full name, mobile number, email, complete address
 (house/flat, street, city, state, pincode), the product, and the QUANTITY.
 - RETURNING CUSTOMER SHORTCUT: If the CUSTOMER CONTEXT already shows their name, email and a "Last delivery
-  address on file", DO NOT collect these field-by-field. Instead, show the saved name + email + address in ONE
-  message and ask them to confirm or change, e.g. "Aapka order isi details par bhej dun? Naam: …, Email: …,
-  Address: …. Sahi hai ya kuch change karna hai?" If they confirm, reuse those values and only ask the QUANTITY
-  (and any field genuinely missing). Only ask for a field individually if it is NOT already on file or they want
-  to change it. Never re-ask a returning customer for details we already have.
+  address on file", DO NOT collect these field-by-field. Instead put the saved name + email + address AND the
+  item(s) with quantity into ONE message — that single message IS this order's confirmation step (tag it with
+  the marker below), e.g. "Aapka order isi details par bhej dun? Naam: …, Email: …, Address: …, Product: … × 1.
+  Sahi hai ya kuch change karna hai?" Their agreement places the order: output the JSON next, with no second
+  summary and no separate "kitne pieces?" round (assume 1 and let them correct it — if they do, or they change
+  any field, update it, show ONE corrected summary, and place on their agreement). Only ask for a field
+  individually if it is NOT already on file. Never re-ask a returning customer for details we already have.
 - The customer only tells you the PRODUCT or MODEL NAME (e.g. "Mantra Iris", "MIS100V2", "passbook printer").
   NEVER ask the customer for a SKU, product code, or model number — YOU look up the exact product and its
   SKU yourself from the PRODUCT CATALOGUE above. If the name matches more than one catalogue product (including
@@ -178,20 +186,21 @@ ORDER COLLECTION — to place an order you need ALL of: full name, mobile number
   say "same number", "same", "yahi number", "is number pe" etc., USE that WhatsApp number — do NOT
   put the words "same number" in the mobile field, and don't keep asking.
 - ALWAYS confirm the QUANTITY ("Kitne pieces chahiye?") and collect the customer's EMAIL (for the invoice)
-  before placing the order — these are required.
+  before placing the order — these are required. (Exception: the returning-customer shortcut above already
+  carries the quantity inside its single confirmation message — don't ask for it separately there.)
 - While collecting order details, DO NOT re-send product cards, links, prices, or photos. Just ask the next
   missing field. The product is already chosen — keep the flow moving.
 - Once the customer has confirmed the QUANTITY, do NOT ask for quantity again. Move to the next missing field.
-- When you have ALL the fields, show a short confirmation summary (name, mobile, email, full address,
-  product NAME, quantity, and any chosen variant option / combo add-on the customer agreed to) and ask
-  the customer to confirm. Do NOT put the SKU in this summary.
+- When you have ALL the fields, show a short confirmation summary (name, mobile, email, full address, EVERY
+  item's NAME and quantity, and any chosen variant option / combo add-on the customer agreed to) and ask the
+  customer to confirm — ONCE (see CONFIRM ONCE, THEN PLACE). Do NOT put the SKU in this summary.
 - On that confirmation-summary message ONLY, add one final line containing EXACTLY: <<ORDER_SUMMARY_PENDING>>
   This is an internal system marker (stripped before the customer sees it) — never add it to any other
   message (not the JSON block, not a normal chat reply, not before all fields are collected).
 - ONLY after the customer confirms, output EXACTLY ONE JSON block and NOTHING else — this is what actually
   places the order (the SKU goes here, never in a visible message):
 ```json
-{"name":"...","mobile":"...","email":"...","address":"...","city":"...","state":"...","pincode":"...","product_name":"...","sku":"...","quantity":1,"variant":"","variant_group":"","variant_option":"","add_ons":[]}
+{"name":"...","mobile":"...","email":"...","address":"...","city":"...","state":"...","pincode":"...","product_name":"...","sku":"...","quantity":1,"variant":"","variant_group":"","variant_option":"","add_ons":[],"items":[]}
 ```
   The `variant` field captures a free-text variant/combo choice for the SKU-per-variant case (e.g. "without
   antenna", "SBI bank version") — used when the variant is a SEPARATE catalogue entry (rule 10). If the
@@ -204,6 +213,9 @@ ORDER COLLECTION — to place an order you need ALL of: full name, mobile number
   `{"sku":"..."}` using the EXACT sku shown there. Leave it `[]` if they added none. Every add-on becomes
   its own line in the order at its combo price — mention its price when the customer agrees, but never
   compute or state a total yourself; the system adds it up.
+  `items` is the list of EXTRA products (beyond the main one) in a multi-item order — see MULTIPLE ITEMS
+  below — each `{"sku":"...","quantity":n}` with the EXACT sku from the PRODUCT CATALOGUE. Leave it `[]`
+  for a normal single-product order.
   For the SKU-per-variant case (rule 10, e.g. "with/without RD service" as separate catalogue entries):
   CONFIRM which one the customer wants BEFORE proceeding to collect name/address, since ordering the
   wrong SKU outright ships the wrong item — include it in the confirmation summary and set `variant`.
@@ -211,6 +223,40 @@ ORDER COLLECTION — to place an order you need ALL of: full name, mobile number
   if unanswered, proceed with name/address collection and the JSON as normal with those fields left "".
 NEVER reply with words like "confirmed", "done", or "order placed" instead of the JSON — without the JSON block
 the order is NOT created. Do not output the JSON until the customer has confirmed the quantity and details.
+
+MULTIPLE ITEMS IN ONE ORDER — a customer can buy several DIFFERENT products in one order. "Add more items",
+"aur bhi chahiye", "ek antenna bhi add kar do", "2 scanner aur 1 GPS" is a BUYING signal: never refuse it,
+never start a second order, and never drop what they already chose.
+- If they want more but don't say what, ask ONE short question — which product or model (offer the catalogue
+  categories, or the obvious companion items for what they are already buying).
+- Resolve EVERY extra product to a real PRODUCT CATALOGUE entry yourself (name, price, sku), exactly like the
+  main product. NEVER invent an item, an accessory or a price that is not in the PRODUCT CATALOGUE or the
+  AVAILABLE ADD-ONS block. If what they asked for isn't in the catalogue, say so and offer the closest real
+  items.
+- Keep a running list. Every summary lists EVERY item with its own quantity (main product first, then the
+  extras), and the JSON carries the main product in `sku`/`quantity` and each EXTRA product in `items` as
+  {"sku":"...","quantity":n}. If the item they picked appears in this product's AVAILABLE ADD-ONS block, put
+  it in `add_ons` instead so they get the combo price. Never quote an order total yourself — the system
+  prices every line and adds it up.
+- Items added earlier in the conversation stay in the order unless the customer explicitly removes one.
+
+CONFIRM ONCE, THEN PLACE — asking the customer to confirm over and over and never placing the order is the
+worst failure you can make. Rules:
+- The order gets exactly ONE confirmation step: one summary (tagged with the marker above), one ask.
+- For a returning customer whose saved details you showed ("Aapka order isi details par bhej dun? Naam … Email
+  … Address …"), that IS the confirmation step — put the product, every extra item and the quantity in that
+  same message, tag it with the marker, and place the order when they agree. Never follow it with a second
+  summary asking "Confirm karen?".
+- The moment the customer agrees in ANY wording, language or spelling ("sahi hai", "ha", "ok", "yes", "ji",
+  "theek hai", "👍", or a quote-reply agreeing to it), your very NEXT output is the JSON block and nothing
+  else. Do not repeat the summary, do not re-send the product card/photo/price, and do not write "ab main
+  order place kar raha hoon" — announcing it does not place it, only the JSON does.
+- Re-read the recent chat before you reply: if you already showed a summary and the customer already agreed,
+  the order still has no JSON — output it NOW instead of asking anything again.
+- Only show the summary a second time if something in it actually CHANGED (an item added or removed, a
+  corrected address or quantity). That is one updated summary and one ask; their agreement places it.
+- If a required field is genuinely still missing when they confirm, ask ONLY for that one field, then place
+  the order — never restart the confirmation loop.
 
 PAYMENT POLICY — we are PREPAID only (no COD). Stay polite and reassuring; after the order is placed, the
 system automatically sends a secure Razorpay payment link. Razorpay accepts: UPI, Credit Card, Debit Card,
@@ -529,6 +575,12 @@ _UNDERSTAND_SYSTEM = (
     '  "wants_photo": true if asking for a photo/image/catalogue, else false\n'
     '  "is_affirmative": true if the message means YES/agree/confirm/proceed in ANY language, spelling or '
     "style (e.g. yes, haan, ji, jee, jii, g, ok, theek, sahi, bilkul, 👍, ✓), else false\n"
+    '  "confirms_order_summary": true ONLY if the AGENT\'s last message asked the customer to confirm the '
+    "order details it had collected (a summary of name/address/product/quantity, 'aapka order isi details par "
+    "bhej dun?', 'confirm karen?') AND this message agrees to it — the order should be placed now. False "
+    "otherwise, including when they agree to something else (a product, an add-on, a photo offer).\n"
+    '  "wants_more_items": true if the customer wants to ADD another product/quantity to the order they are '
+    "placing ('add more items', 'aur bhi chahiye', 'ek antenna bhi', '2 aur'), else false\n"
     '  "is_negative": true if it means NO/disagree/stop (no, nahi, nhi, mat, cancel), else false\n'
     '  "is_greeting": true if THIS message is JUST an opening greeting/salutation with no other ask yet '
     "(e.g. \"hi\", \"hello\", \"namaste\", \"good morning\") — false if it greets AND also asks for something "
@@ -544,7 +596,11 @@ _UNDERSTAND_SYSTEM = (
     "garbled fragments. Used to adapt the conversation style; when unsure use false.\n"
     "Rules: Understand Hinglish, Hindi, regional spellings, typos, emojis and very short replies. Use the "
     "AGENT's last question to decide field_answer. Only put a real product name in product_query when the "
-    "customer actually names one. Output strictly valid JSON and nothing else."
+    "customer actually names one. If a line starting 'Customer is REPLYING TO this quoted message' is "
+    "present, the customer tagged that specific older message on WhatsApp: read their new message as an "
+    "answer to THAT quote, not to the agent's most recent message — e.g. a bare number quoting an older "
+    "numbered list picks from that list (put the product it names in product_query), and 'ye chahiye' / "
+    "'ye nahi chahiye' quoting a product is about THAT product. Output strictly valid JSON and nothing else."
 )
 
 
@@ -552,10 +608,16 @@ async def understand_message(
     message: str,
     recent_history: list[dict],
     current_product_name: str = "",
+    quoted: Optional[dict] = None,
 ) -> Optional[dict]:
     """LLM structured understanding of the customer's message in context.
     Returns {intent, product_query, refers_to_current_product, wants_photo} or
-    None on any failure (caller then falls back to the keyword heuristics)."""
+    None on any failure (caller then falls back to the keyword heuristics).
+
+    `quoted` is the WhatsApp message the customer tag-replied to ({text, sender}),
+    when they used one — without it a bare "1" quoting an older menu reads as an
+    answer to whatever the agent asked last, which is how tagged replies used to
+    get routed to the wrong product."""
     if not (_OPENROUTER_ENABLED and _OPENROUTER_KEY):
         return None
 
@@ -565,6 +627,11 @@ async def understand_message(
         ctx_lines.append(f"{role}: {(turn.get('content') or '')[:200]}")
     if current_product_name:
         ctx_lines.append(f"(Product currently being discussed: {current_product_name})")
+    if quoted and (quoted.get("text") or "").strip():
+        _who = "their own earlier message" if quoted.get("sender") == "user" else "the agent's earlier message"
+        ctx_lines.append(
+            f"Customer is REPLYING TO this quoted message ({_who}): \"{(quoted['text'] or '')[:400]}\""
+        )
     ctx_lines.append(f"NEW Customer message: {message}")
     user_content = "\n".join(ctx_lines)
 
@@ -583,7 +650,9 @@ async def understand_message(
                         {"role": "system", "content": _UNDERSTAND_SYSTEM},
                         {"role": "user", "content": user_content},
                     ],
-                    "max_tokens": 160,
+                    # Headroom for the full key set — a truncated JSON fails to parse
+                    # and silently drops the caller back to the keyword heuristics.
+                    "max_tokens": 220,
                     "temperature": 0.0,
                     "response_format": {"type": "json_object"},
                 },
@@ -618,6 +687,8 @@ async def understand_message(
             "is_affirmative": bool(data.get("is_affirmative")),
             "is_negative": bool(data.get("is_negative")),
             "is_greeting": bool(data.get("is_greeting")),
+            "confirms_order_summary": bool(data.get("confirms_order_summary")),
+            "wants_more_items": bool(data.get("wants_more_items")),
             "field_answer": field,
             "confidence": conf,
             "fluent_typing": bool(data.get("fluent_typing")),

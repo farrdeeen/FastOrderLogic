@@ -33,28 +33,26 @@ function QuoteCard({ courierKey, quote, selected, recommended, onSelect }) {
       type="button"
       onClick={() => serviceable && onSelect(courierKey)}
       disabled={!serviceable}
-      className="cp-quote-card"
+      className={`cp-quote-card${selected ? " is-selected" : ""}`}
+      // Hand the courier's accent to CSS as a custom property. The card's colours
+      // are then derived in the stylesheet, which is what lets dark mode re-point
+      // them — an inline literal here could not be overridden by a theme rule.
       style={{
-        borderColor: selected ? theme.color : "var(--border)",
-        background: selected ? theme.bg : "var(--surface)",
-        boxShadow: selected ? `0 0 0 2px ${theme.color}33` : "none",
+        "--cp-accent": theme.cssVar,
+        "--cp-tint": theme.tint,
         cursor: serviceable ? "pointer" : "not-allowed",
         opacity: serviceable ? 1 : 0.6,
       }}
     >
       <div className="cp-quote-head">
-        <span className="cp-quote-name" style={{ color: theme.color }}>
+        <span className="cp-quote-name">
           {theme.icon} {theme.label}
         </span>
         {recommended && serviceable && (
           <span className="badge badge-green cp-quote-tag">Cheapest</span>
         )}
         {selected && (
-          <span
-            className="cp-quote-tick"
-            style={{ background: theme.color }}
-            aria-label="Selected"
-          >
+          <span className="cp-quote-tick" aria-label="Selected">
             ✓
           </span>
         )}
@@ -62,7 +60,7 @@ function QuoteCard({ courierKey, quote, selected, recommended, onSelect }) {
 
       {serviceable ? (
         <>
-          <div className="cp-quote-cost" style={{ color: theme.color }}>
+          <div className="cp-quote-cost">
             {quote.cost > 0 ? fmtCurrency(quote.cost) : "Not quoted"}
           </div>
           <div className="cp-quote-row">
@@ -347,7 +345,11 @@ export default function CourierPushModal({ order, onClose, onSuccess }) {
             }
             style={
               selected
-                ? { background: selectedTheme.color, borderColor: selectedTheme.color }
+                ? {
+                    background: selectedTheme.cssVar,
+                    borderColor: selectedTheme.cssVar,
+                    color: "#fff",
+                  }
                 : undefined
             }
           >

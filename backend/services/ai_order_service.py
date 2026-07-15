@@ -28,7 +28,7 @@ import json
 import logging
 from datetime import datetime
 from decimal import Decimal
-from typing import Optional, Dict
+from typing import Optional, Dict, List
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -55,6 +55,9 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
             products.variants, added to the main item's unit price.
         add_ons — [{"sku": "..."}] combo items, priced from this product's
             own products.combo_offers combo_price, added as separate order_items.
+        items — [{"sku": "...", "quantity": n}] any OTHER catalogue products the
+            customer wants in the same order (multi-item orders), each priced from
+            its own catalogue price. Unknown/duplicate SKUs are dropped.
 
     Returns dict:
         success, order_id, message, total,
@@ -168,6 +171,7 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
 
     valid_combos = {c["sku"]: c for c in addons["combos"]}
     seen_addon_skus: set[str] = set()
+    addon_names: List[str] = []
     for entry in (order_data.get("add_ons") or []):
         addon_sku = str((entry or {}).get("sku") or "").strip()
         if not addon_sku or addon_sku in seen_addon_skus:
@@ -182,12 +186,46 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
             continue
         seen_addon_skus.add(addon_sku)
         combo_price = Decimal(str(combo.get("combo_price") or 0))
+        addon_names.append(combo.get("name") or addon_product["name"])
         line_items.append({
             "product_id":  addon_product["product_id"],
             "name":        combo.get("name") or addon_product["name"],
             "quantity":    1,
             "unit_price":  combo_price,
             "total_price": combo_price,
+        })
+
+    # ── 1c. Extra catalogue products in the SAME order ("aur ek antenna bhi
+    # chahiye"). Unlike combo add-ons these are ordinary catalogue items at their
+    # own catalogue price and are not limited to this product's combo_offers, so
+    # the customer can order any mix of products in one go. The LLM supplies only
+    # sku + quantity; every price is re-read from the DB here.
+    extra_names: List[str] = []
+    seen_item_skus = {sku.strip().lower(), *(s.lower() for s in seen_addon_skus)}
+    for entry in (order_data.get("items") or []):
+        item_sku = str((entry or {}).get("sku") or "").strip()
+        if not item_sku or item_sku.lower() in seen_item_skus:
+            continue
+        item_product = _fetch_product_by_sku(item_sku, db)
+        if not item_product:
+            logger.warning("AI order: extra item sku '%s' not in catalogue — dropping", item_sku)
+            continue
+        item_price = Decimal(str(item_product["sale_price"] or item_product["price"] or 0))
+        if item_price <= 0:
+            logger.warning("AI order: extra item sku '%s' has no usable price — dropping", item_sku)
+            continue
+        try:
+            item_qty = max(1, int((entry or {}).get("quantity") or 1))
+        except (TypeError, ValueError):
+            item_qty = 1
+        seen_item_skus.add(item_sku.lower())
+        extra_names.append(item_product["name"])
+        line_items.append({
+            "product_id":  item_product["product_id"],
+            "name":        item_product["name"],
+            "quantity":    item_qty,
+            "unit_price":  item_price,
+            "total_price": item_price * item_qty,
         })
 
     subtotal = sum((li["total_price"] for li in line_items), Decimal("0"))
@@ -204,9 +242,10 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
         remark_parts.append(f"Variant: {variant_note}")
     elif variant:
         remark_parts.append(f"Variant: {variant}")
-    if len(line_items) > 1:
-        addon_names = ", ".join(li["name"] for li in line_items[1:])
-        remark_parts.append(f"Add-ons: {addon_names}")
+    if addon_names:
+        remark_parts.append(f"Add-ons: {', '.join(addon_names)}")
+    if extra_names:
+        remark_parts.append(f"Extra items: {', '.join(extra_names)}")
     remarks = " | ".join(remark_parts) or None
 
     # ── 2. Offline customer (name + mobile + email) ────────────────────────────

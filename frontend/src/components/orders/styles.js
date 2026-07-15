@@ -25,6 +25,16 @@ export const STYLES = `
     --shadow-md: 0 4px 8px -2px rgba(16,24,40,.1), 0 2px 4px -2px rgba(16,24,40,.06);
     --shadow-xl: 0 20px 24px -4px rgba(16,24,40,.08), 0 8px 8px -4px rgba(16,24,40,.03);
     --radius: 8px; --radius-lg: 12px; --radius-xl: 16px;
+    /* Courier identity — Ekart blue, Delhivery red. Tokens rather than literals so
+       dark mode can re-point them to lighter variants (same approach as --red).
+       The -rgb triplets exist so backgrounds can be a translucent tint of the
+       accent, which reads correctly on both a white and a near-black surface.
+       Note: the printable .pod-* slip does NOT use these — it stays fixed-light,
+       since paper has no dark mode. */
+    --courier-ekart: #1570ef;
+    --courier-ekart-rgb: 21,112,239;
+    --courier-delhivery: #d92d20;
+    --courier-delhivery-rgb: 217,45,32;
     font-family: 'DM Sans', sans-serif;
   }
 
@@ -463,21 +473,34 @@ export const STYLES = `
   }
 
   .cp-quote-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  /* --cp-accent / --cp-tint are set inline per card from the courier's theme, and
+     resolve to tokens that flip with dark mode. The selected background is a
+     translucent tint of the accent rather than a fixed pastel, so the card's text
+     (var(--text), which flips) always has a surface it contrasts against. */
   .cp-quote-card {
     text-align: left; font: inherit;
     border: 1.5px solid var(--border); border-radius: var(--radius);
+    background: var(--surface); color: var(--text);
     padding: 11px 12px; display: flex; flex-direction: column; gap: 5px;
     transition: border-color .15s, box-shadow .15s, background .15s;
   }
+  .cp-quote-card.is-selected {
+    border-color: var(--cp-accent);
+    background: var(--cp-tint);
+    box-shadow: 0 0 0 2px var(--cp-tint);
+  }
   .cp-quote-head { display: flex; align-items: center; gap: 6px; }
-  .cp-quote-name { font-size: 12.5px; font-weight: 700; }
+  .cp-quote-name { font-size: 12.5px; font-weight: 700; color: var(--cp-accent); }
   .cp-quote-tag { font-size: 9.5px; padding: 1px 5px; }
   .cp-quote-tick {
     margin-left: auto; width: 16px; height: 16px; border-radius: 50%;
+    background: var(--cp-accent);
+    /* Fixed white tick: the accent is a mid-tone in both themes, so a flipping
+       text colour would fail against it in one of them. */
     color: #fff; font-size: 10px; font-weight: 700;
     display: inline-flex; align-items: center; justify-content: center;
   }
-  .cp-quote-cost { font-size: 19px; font-weight: 700; line-height: 1.2; }
+  .cp-quote-cost { font-size: 19px; font-weight: 700; line-height: 1.2; color: var(--cp-accent); }
   .cp-quote-row { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; }
   .cp-quote-label { color: var(--text3); }
   .cp-quote-val { color: var(--text); font-weight: 600; text-align: right; }
@@ -1028,6 +1051,13 @@ export const STYLES = `
     --red: #fb7185;   --red-bg: rgba(251,113,133,0.15);
     --amber: #fbbf24; --amber-bg: rgba(251,191,36,0.15);
     --purple: #c4b5fd; --purple-bg: rgba(196,181,253,0.16);
+    /* Courier accents lightened for dark surfaces — the light-mode #1570ef and
+       #d92d20 don't carry enough contrast against #141b2a. Same hue, same
+       blue=Ekart / red=Delhivery meaning. */
+    --courier-ekart: #6ea8ff;
+    --courier-ekart-rgb: 110,168,255;
+    --courier-delhivery: #fb7185;
+    --courier-delhivery-rgb: 251,113,133;
     --shadow-sm: 0 1px 2px rgba(0,0,0,.5);
     --shadow-md: 0 4px 10px -2px rgba(0,0,0,.55);
     --shadow-xl: 0 20px 30px -8px rgba(0,0,0,.7);

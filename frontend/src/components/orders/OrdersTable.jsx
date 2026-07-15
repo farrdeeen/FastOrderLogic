@@ -838,7 +838,7 @@ export default function OrdersTable({
                           {rowTheme ? (
                             <span
                               className="order-id order-id-track"
-                              style={{ color: rowTheme.color }}
+                              style={{ color: rowTheme.cssVar }}
                               title={`Track with ${rowTheme.label} — ${order.awb_number}`}
                               onClick={(e) => {
                                 e.stopPropagation();

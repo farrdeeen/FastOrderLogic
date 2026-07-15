@@ -17,7 +17,7 @@ export default function DeliveryCell({ order }) {
       {hasAwb ? (
         <span
           className="waybill-link"
-          style={{ cursor: "default", ...(theme ? { color: theme.color } : {}) }}
+          style={{ cursor: "default", ...(theme ? { color: theme.cssVar } : {}) }}
           title={theme ? `Shipped via ${theme.label}` : undefined}
         >
           {theme ? `${theme.icon} ` : ""}

@@ -24,7 +24,7 @@ function buildPrintHtml({ data, cfg, paperSize }) {
   // Ekart from Delhivery across the room without reading anything.
   const courierKey = hasAwb ? (data.courier_partner || DEFAULT_COURIER).toLowerCase() : null;
   const theme = courierTheme(courierKey);
-  const accent = theme ? theme.color : "#000";
+  const accent = theme ? theme.printColor : "#000";
   // Ekart's label barcode must carry the vendor waybill, not Ekart's tracking id.
   const barcodeValue = barcodeValueFor(data);
 
@@ -341,7 +341,7 @@ export default function OfflinePOD({ data, onClose }) {
               <div className="pod-meta-right">
                 <div
                   className="pod-order-id"
-                  style={theme ? { color: theme.color } : undefined}
+                  style={theme ? { color: theme.printColor } : undefined}
                 >
                   {data.order_id}
                 </div>
@@ -360,7 +360,7 @@ export default function OfflinePOD({ data, onClose }) {
             {theme && (
               <div
                 className="pod-courier-banner"
-                style={{ background: theme.color }}
+                style={{ background: theme.printColor }}
               >
                 <span className="pod-courier-name">
                   {theme.label.toUpperCase()}
@@ -375,7 +375,7 @@ export default function OfflinePOD({ data, onClose }) {
 
             <div
               className="pod-barcode-area"
-              style={theme ? { borderColor: theme.color } : undefined}
+              style={theme ? { borderColor: theme.printColor } : undefined}
             >
               {hasAwb && barcodeValue ? (
                 <>
