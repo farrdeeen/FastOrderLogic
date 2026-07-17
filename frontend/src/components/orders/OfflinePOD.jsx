@@ -5,15 +5,19 @@ import { fmtCurrency, fmtDate } from "./helpers";
 import { toast } from "./ToastSystem";
 import { courierTheme, barcodeValueFor, DEFAULT_COURIER } from "./courierTheme";
 
+// showItems controls how much of the slip prints on each size:
+//   A5 (148×210mm) — full slip through the order items + total.
+//   A6 (105×148mm) — a compact label ending at the seller/return address; the
+//   items table is dropped so shipping details always fit on the small page.
 const SIZE_CONFIG = {
-  A5: { w: "148mm", h: "210mm", pad: "8mm", fontSize: "11.5pt", barcodeH: 68 },
-  A6: { w: "105mm", h: "148mm", pad: "6mm", fontSize: "9.5pt", barcodeH: 50 },
+  A5: { w: "148mm", h: "210mm", pad: "7mm", fontSize: "10.5pt", barcodeH: 60, logoH: 64, showItems: true },
+  A6: { w: "105mm", h: "148mm", pad: "5mm", fontSize: "8.5pt", barcodeH: 42, logoH: 42, showItems: false },
 };
 const DISPATCH_WEBSITE = "www.mtm-store.com";
 const DISPATCH_PHONE = "9355754722";
-const DISPATCH_EMAIL = "orders@mtm-store.com";
+const DISPATCH_EMAIL = "support@mtm-store.com";
 
-function buildPrintHtml({ data, cfg, paperSize }) {
+function buildPrintHtml({ data, cfg }) {
   const addr = data.address || {};
   const seller = data.seller || {};
   const items = data.items || [];
@@ -34,6 +38,7 @@ function buildPrintHtml({ data, cfg, paperSize }) {
       <tr>
         <td>${i + 1}</td>
         <td>${it.product_name || ""}</td>
+        <td style="font-family:'DM Mono',monospace">${it.sku_id || "—"}</td>
         <td style="text-align:center">${it.quantity}</td>
         <td>${fmtCurrency(it.unit_price)}</td>
         <td>${fmtCurrency(it.total_price)}</td>
@@ -43,17 +48,29 @@ function buildPrintHtml({ data, cfg, paperSize }) {
 
   const totalRow = `
     <tr style="border-top:2px solid #000;font-weight:700">
-      <td colspan="3"></td>
+      <td colspan="4"></td>
       <td><strong>Total</strong></td>
       <td><strong>${fmtCurrency(total)}</strong></td>
     </tr>`;
+
+  // A6 is a compact shipping label: it stops at the seller/return address, so the
+  // items table is only emitted for A5.
+  const itemsSection = cfg.showItems
+    ? `<div class="pod-items-section">
+      <div class="pod-section-title">Order Items</div>
+      <table class="pod-items-table">
+        <thead><tr><th>#</th><th>Product</th><th>SKU</th><th>Qty</th><th>Unit Price</th><th>Total</th></tr></thead>
+        <tbody>${itemRows}${totalRow}</tbody>
+      </table>
+    </div>`
+    : "";
 
   const sellerPhone = DISPATCH_PHONE;
   const sellerEmail = DISPATCH_EMAIL;
   const sellerWebsite = DISPATCH_WEBSITE;
   const logoHtml = `
     <div class="pod-logo-block">
-      <img src="${logoSrc}" alt="Logo" style="max-height:84px;max-width:170px;object-fit:contain;" />
+      <img src="${logoSrc}" alt="Logo" style="max-height:${cfg.logoH}px;max-width:150px;object-fit:contain;" />
     </div>`;
 
   const barcodeScript =
@@ -71,16 +88,20 @@ function buildPrintHtml({ data, cfg, paperSize }) {
        </script>`
       : "";
 
-  // Ekart routes through an underlying vendor, so name it — staff handing over to
-  // the rider need to know who is actually collecting.
-  const vendorLine =
-    courierKey === "ekart" && data.courier_vendor
-      ? `<div class="pod-courier-vendor">via ${data.courier_vendor}</div>`
-      : "";
+  // Ekart routes through an underlying vendor, so name it when it's genuinely a
+  // different carrier — staff handing over to the rider need to know who's
+  // collecting. Suppressed when the vendor is just "Ekart" again (redundant).
+  const showVendor =
+    courierKey === "ekart" &&
+    data.courier_vendor &&
+    data.courier_vendor.trim().toLowerCase() !== (theme ? theme.label.toLowerCase() : "");
+  const vendorLine = showVendor
+    ? `<div class="pod-courier-vendor">Carrier: ${data.courier_vendor}</div>`
+    : "";
 
   const courierBanner = theme
     ? `<div class="pod-courier-banner">
-         <span class="pod-courier-name">${theme.label.toUpperCase()}</span>
+         <span class="pod-courier-name">Shipped via ${theme.label}</span>
          ${vendorLine}
        </div>`
     : "";
@@ -123,15 +144,15 @@ function buildPrintHtml({ data, cfg, paperSize }) {
       background: ${accent}; color: #fff; border-radius: 3px;
       padding: 1.5mm 2mm; margin-bottom: 2.5mm; text-align: center; flex-shrink: 0;
     }
-    .pod-courier-name { font-size: 1.35em; font-weight: 700; letter-spacing: 2px; }
-    .pod-courier-vendor { font-size: 0.7em; opacity: .9; margin-top: 0.5mm; }
+    .pod-courier-name { font-size: 1.1em; font-weight: 700; letter-spacing: .5px; }
+    .pod-courier-vendor { font-size: 0.72em; opacity: .92; margin-top: 0.5mm; }
     .pod-label { width: 100%; height: 100%; display: flex; flex-direction: column; }
     .pod-header {
-      display:grid; grid-template-columns:1fr auto 1fr; align-items:start;
-      border-bottom:2px solid #000; padding-bottom:4mm; margin-bottom:4mm; gap:8px; flex-shrink:0;
+      display:grid; grid-template-columns:1fr auto 1fr; align-items:center;
+      border-bottom:2px solid #000; padding-bottom:3mm; margin-bottom:3mm; gap:8px; flex-shrink:0;
     }
     .pod-logo-block { display:flex; flex-direction:column; align-items:flex-start; }
-    .pod-website { align-self:center; font-weight:700; font-size:1.2em; line-height:1.1; padding-top:8mm; white-space:nowrap; }
+    .pod-website { align-self:center; font-weight:700; font-size:1.1em; line-height:1.1; white-space:nowrap; }
     .pod-meta-right { text-align:center; justify-self:end; min-width:34mm; }
     /* Order ID takes the courier colour — matches the colour it has in the table. */
     .pod-order-id { font-family:'DM Mono',monospace; font-size:1.3em; font-weight:700; color:${accent}; }
@@ -193,13 +214,7 @@ function buildPrintHtml({ data, cfg, paperSize }) {
         <br/>Email: ${sellerEmail}
       </div>
     </div>
-    <div class="pod-items-section">
-      <div class="pod-section-title">Order Items</div>
-      <table class="pod-items-table">
-        <thead><tr><th>#</th><th>Product</th><th>Qty</th><th>Unit Price</th><th>Total</th></tr></thead>
-        <tbody>${itemRows}${totalRow}</tbody>
-      </table>
-    </div>
+    ${itemsSection}
   </div>
 </body>
 </html>`;
@@ -240,7 +255,7 @@ export default function OfflinePOD({ data, onClose }) {
     }
     printWindowRef.current = win;
     win.document.open();
-    win.document.write(buildPrintHtml({ data, cfg, paperSize }));
+    win.document.write(buildPrintHtml({ data, cfg }));
     win.document.close();
     return win;
   };
@@ -363,13 +378,16 @@ export default function OfflinePOD({ data, onClose }) {
                 style={{ background: theme.printColor }}
               >
                 <span className="pod-courier-name">
-                  {theme.label.toUpperCase()}
+                  Shipped via {theme.label}
                 </span>
-                {courierKey === "ekart" && data.courier_vendor && (
-                  <div className="pod-courier-vendor">
-                    via {data.courier_vendor}
-                  </div>
-                )}
+                {courierKey === "ekart" &&
+                  data.courier_vendor &&
+                  data.courier_vendor.trim().toLowerCase() !==
+                    theme.label.toLowerCase() && (
+                    <div className="pod-courier-vendor">
+                      Carrier: {data.courier_vendor}
+                    </div>
+                  )}
               </div>
             )}
 
@@ -431,70 +449,50 @@ export default function OfflinePOD({ data, onClose }) {
               </div>
             </div>
 
-            <div className="pod-section">
-              <div className="pod-section-title">Order Items</div>
-              <table className="pod-items-table">
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    <th>Product</th>
-                    <th>SKU</th>
-                    <th>Qty</th>
-                    <th>Unit Price</th>
-                    <th>Total</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {items.map((it, i) => (
-                    <tr key={it.item_id}>
-                      <td>{i + 1}</td>
-                      <td>{it.product_name}</td>
-                      <td style={{ fontFamily: "monospace" }}>
-                        {it.sku_id || "—"}
-                      </td>
-                      <td style={{ textAlign: "center" }}>{it.quantity}</td>
-                      <td>{fmtCurrency(it.unit_price)}</td>
-                      <td>{fmtCurrency(it.total_price)}</td>
+            {/* A5 prints the full items table + total; A6 is a compact label that
+                stops at the seller/return address. Kept in lock-step with the
+                printed slip via cfg.showItems so the preview never promises rows
+                that won't print. */}
+            {cfg.showItems && (
+              <div className="pod-section">
+                <div className="pod-section-title">Order Items</div>
+                <table className="pod-items-table">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>Product</th>
+                      <th>SKU</th>
+                      <th>Qty</th>
+                      <th>Unit Price</th>
+                      <th>Total</th>
                     </tr>
-                  ))}
-                  <tr className="pod-total-row">
-                    <td colSpan={4}></td>
-                    <td>
-                      <strong>Total</strong>
-                    </td>
-                    <td>
-                      <strong>{fmtCurrency(total)}</strong>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-
-            <div className="pod-footer">
-              <div className="pod-footer-left">
-                Payment:{" "}
-                <strong>{data.payment_type?.toUpperCase() || "—"}</strong>
-                <br />
-                Status:{" "}
-                <strong>{data.payment_status?.toUpperCase() || "—"}</strong>
-                {data.utr_number && (
-                  <>
-                    <br />
-                    <span
-                      style={{ fontFamily: "monospace", fontSize: "0.82em" }}
-                    >
-                      UTR: {data.utr_number}
-                    </span>
-                  </>
-                )}
+                  </thead>
+                  <tbody>
+                    {items.map((it, i) => (
+                      <tr key={it.item_id}>
+                        <td>{i + 1}</td>
+                        <td>{it.product_name}</td>
+                        <td style={{ fontFamily: "monospace" }}>
+                          {it.sku_id || "—"}
+                        </td>
+                        <td style={{ textAlign: "center" }}>{it.quantity}</td>
+                        <td>{fmtCurrency(it.unit_price)}</td>
+                        <td>{fmtCurrency(it.total_price)}</td>
+                      </tr>
+                    ))}
+                    <tr className="pod-total-row">
+                      <td colSpan={4}></td>
+                      <td>
+                        <strong>Total</strong>
+                      </td>
+                      <td>
+                        <strong>{fmtCurrency(total)}</strong>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
               </div>
-              <div className="pod-sig-box">Receiver's Signature</div>
-            </div>
-
-            <div className="pod-fine-print">
-              Computer-generated document.
-              {` Queries: ${sellerPhone} | ${sellerEmail}`}
-            </div>
+            )}
           </div>
         </div>
 
@@ -508,8 +506,9 @@ export default function OfflinePOD({ data, onClose }) {
             borderRadius: "0 0 var(--radius-xl) var(--radius-xl)",
           }}
         >
-          💡 Select <strong>A5</strong> or <strong>A6</strong> above, then click
-          Print. In the browser dialog, set paper size to match and disable
+          💡 <strong>A5</strong> prints the full slip through the order total;{" "}
+          <strong>A6</strong> prints a compact label ending at the seller/return
+          address. In the browser dialog, set paper size to match and disable
           headers/footers for best results.
         </div>
       </div>

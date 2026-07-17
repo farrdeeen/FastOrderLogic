@@ -577,8 +577,10 @@ export const STYLES = `
     line-height: 1.45;
   }
 
-  .pod-label-a5 { width: 148mm; padding: 8mm; font-size: 11.5pt; }
-  .pod-label-a6 { width: 105mm; padding: 6mm; font-size: 9.5pt; }
+  /* Keep these in step with SIZE_CONFIG in OfflinePOD.jsx so the preview matches
+     the printed slip's density, not just its width. */
+  .pod-label-a5 { width: 148mm; padding: 7mm; font-size: 10.5pt; }
+  .pod-label-a6 { width: 105mm; padding: 5mm; font-size: 8.5pt; }
 
   .pod-size-selector { display: flex; gap: 8px; align-items: center; }
   .pod-size-btn {
