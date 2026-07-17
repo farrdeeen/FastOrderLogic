@@ -52,6 +52,14 @@ RETURN_ALIAS      = os.getenv("EKART_RETURN_ALIAS", "") or PICKUP_ALIAS
 CATEGORY_OF_GOODS = os.getenv("EKART_CATEGORY_OF_GOODS", "Electronics")
 DEFAULT_TAX_PCT   = float(os.getenv("EKART_DEFAULT_TAX_PCT", "18") or 18)
 
+# Ekart requires consignee_alternate_phone and rejects it when it matches the
+# primary, but ~81% of our orders hold no second customer number. This is the
+# seller's own dispatch line, used as the alternate for those orders: when Ekart
+# can't reach the customer, the non-delivery call comes to us and we chase the
+# customer ourselves. Env-overridable so the desk number can change without a
+# code deploy.
+FALLBACK_ALT_PHONE = os.getenv("EKART_FALLBACK_ALT_PHONE", "9355754722")
+
 # Seller identity is shared with the Delhivery integration — same warehouse.
 SELLER_GST     = os.getenv("DELHIVERY_SELLER_GST", "")
 SELLER_NAME    = os.getenv("DELHIVERY_SELLER_NAME", "")
@@ -201,17 +209,28 @@ def _cm(value: float) -> int:
     return max(1, int(round(float(value or 0))))
 
 
-def _clean_phone(raw) -> int:
+def _normalize_phone(raw) -> Optional[int]:
     """
-    locationV1.phone is an int64 constrained to 1000000000..9999999999, i.e. a bare
-    10-digit number. Strip +91 / 0 prefixes and any punctuation the DB may hold.
+    Reduce whatever the DB holds to a bare 10-digit number, or None if it isn't one.
+
+    locationV1.phone is an int64 constrained to 1000000000..9999999999, so +91 /
+    leading-0 / punctuation all have to come off. Normalising through one function
+    also means the primary/alternate comparison below is digit-for-digit — the same
+    number stored as "+91 93557 54722" and "9355754722" must not read as distinct,
+    or Ekart rejects the shipment for duplicate phones.
     """
     digits = "".join(ch for ch in str(raw or "") if ch.isdigit())
     if len(digits) > 10:
         digits = digits[-10:]          # drop country code / trunk prefix
-    if len(digits) != 10:
+    return int(digits) if len(digits) == 10 else None
+
+
+def _clean_phone(raw) -> int:
+    """_normalize_phone, but for fields Ekart cannot accept as missing."""
+    phone = _normalize_phone(raw)
+    if phone is None:
         raise HTTPException(400, f"Recipient mobile is not a valid 10-digit number: {raw!r}")
-    return int(digits)
+    return phone
 
 
 def _split_gst(total: float, tax_percent: Optional[float]) -> tuple[float, float]:
@@ -411,6 +430,25 @@ async def push_order_to_ekart(payload: EkartPushPayload, db: Session = Depends(g
         raise HTTPException(400, "Delivery address is missing recipient name")
     consignee_phone = _clean_phone(address_map.get("mobile") or customer.get("mobile"))
 
+    # Ekart rejects the shipment (SWIFT_VALIDATION_EXCEPTION) if the alternate phone
+    # equals the primary, so send the first candidate that is genuinely different:
+    # the customer's own second number where we have one, else the seller dispatch
+    # line. Comparing against consignee_phone at every step also covers the case
+    # where the delivery contact IS the dispatch line (test orders), which would
+    # otherwise trip the same rejection.
+    alternate_phone = next(
+        (
+            candidate
+            for candidate in (
+                _normalize_phone(address_map.get("alternate_phone")),
+                _normalize_phone(customer.get("mobile")),
+                _normalize_phone(FALLBACK_ALT_PHONE),
+            )
+            if candidate is not None and candidate != consignee_phone
+        ),
+        None,
+    )
+
     addr_line = str(address.address_line or "").strip()
     locality = str(address.locality or "").strip()
     full_address = f"{addr_line}, {locality}" if locality else addr_line
@@ -449,9 +487,6 @@ async def push_order_to_ekart(payload: EkartPushPayload, db: Session = Depends(g
         "invoice_number": invoice_number,
         "invoice_date":   datetime.now().strftime("%Y-%m-%d"),
         "consignee_name": consignee_name,
-        # We hold a single mobile per address; Ekart requires an alternate, so we
-        # repeat the primary rather than send an empty string it would reject.
-        "consignee_alternate_phone": str(consignee_phone),
         "payment_mode":   "COD" if is_cod else "Prepaid",
         "category_of_goods": CATEGORY_OF_GOODS,
         "products_desc":  products_desc,
@@ -484,6 +519,8 @@ async def push_order_to_ekart(payload: EkartPushPayload, db: Session = Depends(g
         "return_location": {"name": RETURN_ALIAS},
     }
 
+    if alternate_phone is not None:
+        shipment["consignee_alternate_phone"] = str(alternate_phone)
     if payload.hsn_code:
         shipment["hsn_code"] = payload.hsn_code
     if payload.e_waybill:
@@ -491,7 +528,18 @@ async def push_order_to_ekart(payload: EkartPushPayload, db: Session = Depends(g
 
     r = await _request("PUT", "/api/v1/package/create", json_body=shipment)
     if r.status_code not in (200, 201):
-        raise HTTPException(502, _ekart_error(r, f"Ekart API error {r.status_code}"))
+        message = _ekart_error(r, f"Ekart API error {r.status_code}")
+        # We only omit the alternate phone when even the dispatch-line fallback
+        # matches the primary — i.e. the order is being delivered to our own number.
+        # Ekart requires the field, so name the actual cause rather than let the
+        # operator retry a push that cannot succeed.
+        if alternate_phone is None and "alternate" in message.lower():
+            message += (
+                f" — no alternate phone could be sent: this order's delivery number "
+                f"is {consignee_phone}, which matches the fallback alternate. Add a "
+                f"different alternate phone to the delivery address and push again."
+            )
+        raise HTTPException(502, message)
 
     try:
         result = r.json()
