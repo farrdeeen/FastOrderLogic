@@ -30,6 +30,7 @@ from routes.notifications import router as notifications_router
 from services.order_notification_poller import start_order_notify_poller
 from services.chat_followup_poller import start_chat_followup_poller
 from services.affiliate_lead_poller import start_affiliate_lead_poller
+from services.chat_summary_scheduler import start_daily_chat_summary_scheduler
 from routes.affiliate_webhook import router as affiliate_webhook_router
 
 
@@ -81,6 +82,7 @@ async def on_startup():
     start_order_notify_poller()
     start_chat_followup_poller()
     start_affiliate_lead_poller()
+    start_daily_chat_summary_scheduler()
 
     # Pre-warm the product catalogue so first WhatsApp message is fast
     try:

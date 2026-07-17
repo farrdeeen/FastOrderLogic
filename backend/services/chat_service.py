@@ -2365,6 +2365,11 @@ async def handle_inbound_message(
     _reply_meta = {**(ai_failure_context or {}), **_usage}
     if _addon_suggest_sku:
         _reply_meta["addon_suggested_sku"] = _addon_suggest_sku
+    # Persist the un-remapped intent label (e.g. "cod_inquiry") so it can be
+    # counted later — the classifier already computes this for routing, this
+    # just stops it being thrown away. Feeds the daily chat-summary digest.
+    if raw_intent:
+        _reply_meta["raw_intent"] = raw_intent
 
     clean_reply = ai_reply.strip()
 

@@ -4,7 +4,7 @@
 // by 15 days / 3 / 6 / 12 months. Pure inline-SVG, mobile-safe (no chart dep).
 
 import { useEffect, useRef, useState } from "react";
-import { fetchSalesOverview } from "./dashboardApi";
+import { fetchSalesOverview, fetchChatSummaryLatest } from "./dashboardApi";
 import { useDashDark, chartTheme } from "./theme";
 
 // Channel order/colours now come from chartTheme().CH (theme-aware — the near-
@@ -1161,10 +1161,179 @@ function ChannelDistribution({ channels = [], big = false }) {
   );
 }
 
+const fmtTime = (iso) => {
+  if (!iso) return "";
+  const dt = new Date(iso);
+  return isNaN(dt) ? "" : dt.toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+};
+const scoreColor = (s) => (s >= 70 ? "#10b981" : s >= 45 ? "#f59e0b" : "#ef4444");
+
+/* AI daily chat summary — generated once/day at 8 PM (services/chat_summary_
+   scheduler.py), shown only on the "Today" filter in place of the (irrelevant
+   for a single day) trend charts. Digest-based: the narrative/score/
+   recommendations come from a compact SQL digest, never raw transcripts. */
+function ChatSummaryCard({ data, loading, big }) {
+  const ct = chartTheme(useDashDark());
+  const boxStyle = { ...themedCard(ct), textAlign: "center", color: ct.labMuted, fontSize: 13, padding: 28 };
+
+  if (loading) return <div style={boxStyle}>Loading chat summary…</div>;
+  if (!data || !data.summary_date)
+    return <div style={boxStyle}>No AI chat summary yet — the first one generates today at 8 PM.</div>;
+  if (data.status === "failed")
+    return (
+      <div style={boxStyle}>
+        Chat summary generation failed for {data.summary_date}. It'll retry at the next scheduled run.
+      </div>
+    );
+
+  const stats = data.stats || {};
+  const sb = stats.started_by || { customer: 0, template: 0 };
+  const sbTotal = (sb.customer || 0) + (sb.template || 0);
+  const byChannel = stats.orders_placed_paid_by_channel || {};
+  const paragraphs = (data.narrative || "").split(/\n{2,}/).filter(Boolean);
+  const recs = data.recommendations || [];
+  const notable = data.notable_sessions || [];
+
+  const Chip = ({ label, value, c }) => (
+    <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+      <span style={{ fontSize: big ? 12 : 10.5, color: ct.labMuted, whiteSpace: "nowrap" }}>{label}</span>
+      <span style={{ fontSize: big ? 20 : 16, fontWeight: 800, color: c || ct.kpiValue }}>{value}</span>
+    </div>
+  );
+
+  return (
+    <div style={{ ...themedCard(ct), display: "flex", flexDirection: "column", gap: big ? 16 : 12 }}>
+      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+        <div>
+          <div style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>Today's Chat Intelligence — AI Generated</div>
+          <div style={{ fontSize: big ? 12.5 : 11, color: ct.labMuted, marginTop: 3 }}>
+            {data.summary_date} · generated {fmtTime(data.generated_at)}
+          </div>
+        </div>
+        {data.score != null && (
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <div
+              style={{
+                display: "flex", alignItems: "center", justifyContent: "center",
+                width: big ? 60 : 48, height: big ? 60 : 48, borderRadius: "50%",
+                border: `3px solid ${scoreColor(data.score)}`, flexShrink: 0,
+              }}
+            >
+              <span style={{ fontSize: big ? 20 : 16, fontWeight: 800, color: scoreColor(data.score) }}>
+                {data.score}
+              </span>
+            </div>
+            {data.score_reason && (
+              <span style={{ fontSize: big ? 12.5 : 11, color: ct.kpiRow, maxWidth: 260 }}>
+                {data.score_reason}
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div style={{ display: "flex", gap: big ? 28 : 18, flexWrap: "wrap" }}>
+        <Chip label="Sessions" value={num(stats.total_sessions)} />
+        <Chip label="Orders placed & paid" value={num(stats.orders_placed_paid)} c="#10b981" />
+        <Chip label="COD requests (policy)" value={num(stats.cod_requests)} c={stats.cod_requests > 0 ? "#ef4444" : ct.kpiValue} />
+        <Chip label="Escalated" value={num(stats.escalated)} c="#f59e0b" />
+        <Chip label="AI failures" value={num(stats.ai_failures)} c={stats.ai_failures > 0 ? "#ef4444" : ct.kpiValue} />
+        <Chip label="Awaiting reply" value={num(stats.awaiting_reply)} />
+      </div>
+
+      {sbTotal > 0 && (
+        <div>
+          <div style={{ fontSize: big ? 12 : 10.5, fontWeight: 700, letterSpacing: 0.3, textTransform: "uppercase", color: ct.labMuted, marginBottom: 6 }}>
+            How chats started
+          </div>
+          <div style={{ display: "flex", height: big ? 10 : 8, borderRadius: 99, overflow: "hidden", background: ct.track }}>
+            <div style={{ width: `${(sb.customer / sbTotal) * 100}%`, background: "#6366f1" }} title={`Customer-initiated: ${sb.customer}`} />
+            <div style={{ width: `${(sb.template / sbTotal) * 100}%`, background: "#8b5cf6" }} title={`Template/business-initiated: ${sb.template}`} />
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 12px", marginTop: 7, fontSize: big ? 12 : 11 }}>
+            <span style={{ color: ct.kpiRow }}>
+              Customer messaged first <b style={{ color: ct.kpiValue }}>{sb.customer}</b>
+            </span>
+            <span style={{ color: ct.kpiRow }}>
+              WhatsApp template (business-initiated) <b style={{ color: ct.kpiValue }}>{sb.template}</b>
+            </span>
+          </div>
+        </div>
+      )}
+
+      {Object.keys(byChannel).length > 0 && (
+        <div style={{ fontSize: big ? 12.5 : 11, color: ct.kpiRow }}>
+          Paid orders by channel:{" "}
+          {Object.entries(byChannel).map(([ch, n]) => (
+            <span key={ch} style={{ marginRight: 12 }}>
+              {ch} <b style={{ color: ct.kpiValue }}>{num(n)}</b>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {paragraphs.length > 0 && (
+        <div style={{ fontSize: big ? 14.5 : 13, lineHeight: 1.55, color: ct.kpiRow }}>
+          {paragraphs.map((p, i) => (
+            <p key={i} style={{ margin: i === 0 ? "0 0 8px" : "8px 0 0" }}>{p}</p>
+          ))}
+        </div>
+      )}
+
+      {recs.length > 0 && (
+        <div>
+          <div style={{ fontSize: big ? 12 : 10.5, fontWeight: 700, letterSpacing: 0.3, textTransform: "uppercase", color: ct.labMuted, marginBottom: 6 }}>
+            Suggestions to improve conversion (no COD)
+          </div>
+          <ul style={{ margin: 0, paddingLeft: big ? 20 : 18, fontSize: big ? 13.5 : 12, lineHeight: 1.6, color: ct.kpiRow }}>
+            {recs.map((r, i) => <li key={i}>{r}</li>)}
+          </ul>
+        </div>
+      )}
+
+      {notable.length > 0 && (
+        <div>
+          <div style={{ fontSize: big ? 12 : 10.5, fontWeight: 700, letterSpacing: 0.3, textTransform: "uppercase", color: ct.labMuted, marginBottom: 6 }}>
+            Chats worth a look
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+            {notable.map((n) => (
+              <div key={n.session_id} style={{ display: "flex", gap: 8, fontSize: big ? 13 : 11.5, flexWrap: "wrap" }}>
+                <span style={{ fontWeight: 800, color: ct.hover, flexShrink: 0 }}>#{n.session_id}</span>
+                {n.phone && (
+                  <span style={{ color: ct.labMuted, flexShrink: 0 }}>{n.phone}</span>
+                )}
+                <span style={{ color: ct.kpiRow }}>{n.reason}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function SalesOverviewSection() {
   const [d, setD] = useState(null);
   const [period, setPeriod] = useState("15d");
   const [loading, setLoading] = useState(true);
+  const [chatSummary, setChatSummary] = useState(null);
+  const [chatSummaryLoading, setChatSummaryLoading] = useState(false);
+
+  // The summary is only regenerated once/day at 8 PM server-side — fetch it
+  // when the Today tab opens rather than on every order/chat event.
+  useEffect(() => {
+    if (period !== "today") return;
+    let live = true;
+    setChatSummaryLoading(true);
+    fetchChatSummaryLatest()
+      .then((r) => live && setChatSummary(r))
+      .catch(() => {})
+      .finally(() => live && setChatSummaryLoading(false));
+    return () => {
+      live = false;
+    };
+  }, [period]);
 
   // Event-driven (no polling): refreshes on order/chat events + tab focus.
   useEffect(() => {
@@ -1203,7 +1372,8 @@ export default function SalesOverviewSection() {
     nc = d?.new_customers || {},
     rc = d?.repeat_customers || {},
     ld = d?.leads || {},
-    ai = d?.ai || {};
+    ai = d?.ai || {},
+    cu = d?.customers || {};
 
   return (
     <div>
@@ -1278,7 +1448,31 @@ export default function SalesOverviewSection() {
               c: "#6366f1",
             },
           ]}
-        />
+        >
+          <div
+            style={{
+              marginTop: big ? 6 : 4,
+              paddingTop: big ? 12 : 10,
+              borderTop: ct.cardBorder,
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "baseline",
+            }}
+          >
+            <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>
+              Total Customers
+            </span>
+            <span
+              style={{
+                fontSize: big ? 22 : 17,
+                fontWeight: 800,
+                color: ct.kpiValue,
+              }}
+            >
+              {num(cu.total)}
+            </span>
+          </div>
+        </KpiCard>
         <KpiCard
           big={big}
           title="Total Orders"
@@ -1332,8 +1526,10 @@ export default function SalesOverviewSection() {
         />
       </div>
 
-      {/* ── Bar charts (hidden for the single-day "Today" view) ── */}
-      {period === "today" ? null : loading ? (
+      {/* ── "Today": AI chat summary instead of trend charts (a single day has no trend) ── */}
+      {period === "today" ? (
+        <ChatSummaryCard data={chatSummary} loading={chatSummaryLoading} big={big} />
+      ) : loading ? (
         <div
           style={{
             ...themedCard(ct),

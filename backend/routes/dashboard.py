@@ -266,9 +266,10 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
             f"(SELECT m2.sender FROM chat_messages m2 WHERE m2.session_id=cs.id ORDER BY m2.timestamp DESC LIMIT 1) last_s, "
             f"(SELECT MAX(INSTR(m3.meta,'service_escalation')>0) FROM chat_messages m3 WHERE m3.session_id=cs.id) esc "
             f"FROM chat_sessions cs WHERE cs.created_at >= {since}), "
-            f"life AS (SELECT {_NM} mob, COUNT(*) cnt FROM orders o "
-            f"LEFT JOIN customer c ON c.customer_id=o.customer_id "
-            f"LEFT JOIN offline_customer oc ON oc.customer_id=o.offline_customer_id GROUP BY mob) "
+            # Lifetime chat-session count per phone (all-time, no date filter) — repeat
+            # means "has chatted with us before", not "has ordered before".
+            f"life AS (SELECT RIGHT(REGEXP_REPLACE(phone_number COLLATE utf8mb4_0900_ai_ci,'[^0-9]',''),10) mob, "
+            f"COUNT(*) cnt FROM chat_sessions GROUP BY mob) "
             "SELECT COUNT(*) total, "
             "SUM(CASE WHEN uc>=1 AND last_s IN ('ai','system') AND last_message_at < NOW()-INTERVAL 1 DAY THEN 1 ELSE 0 END) no_response, "
             "SUM(CASE WHEN COALESCE(l.cnt,0)>=2 THEN 1 ELSE 0 END) repeat_sess, "
@@ -280,6 +281,18 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
         spend = dict(db.execute(text(
             "SELECT COALESCE(SUM(CAST(JSON_EXTRACT(meta,'$.ai_cost') AS DECIMAL(14,6))),0) cost "
             f"FROM chat_messages WHERE INSTR(meta,'ai_cost')>0 AND timestamp >= {since}"
+        )).mappings().first())
+
+        # Total customer base (all-time, not period-scoped) — dedup online (`customer`)
+        # and offline (`offline_customer`) rows by normalized mobile, so someone who
+        # exists in both tables is counted once. No-mobile rows fall back to a
+        # table-prefixed synthetic key so they still count as distinct customers.
+        cust_total = dict(db.execute(text(
+            "WITH allc AS ("
+            "SELECT customer_id, RIGHT(REGEXP_REPLACE(COALESCE(mobile,'') COLLATE utf8mb4_0900_ai_ci,'[^0-9]',''),10) mob, 'c' src FROM customer "
+            "UNION ALL "
+            "SELECT customer_id, RIGHT(REGEXP_REPLACE(COALESCE(mobile,'') COLLATE utf8mb4_0900_ai_ci,'[^0-9]',''),10) mob, 'o' src FROM offline_customer"
+            ") SELECT COUNT(DISTINCT CASE WHEN mob<>'' THEN mob ELSE CONCAT(src,':',customer_id) END) total FROM allc"
         )).mappings().first())
 
         fx = _usd_inr()
@@ -294,6 +307,7 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
                 "balance_usd": bal.get("balance_usd"), "balance_inr": round((bal.get("balance_usd") or 0) * fx, 0) if bal.get("available") else None,
                 "spent_usd": round(spent_usd, 4), "spent_inr": round(spent_usd * fx, 0), "available": bal.get("available", False),
             },
+            "customers": {"total": g(cust_total, "total")},
             "orders": {"total": g(kpi, "total"), "approved": g(kpi, "approved"), "rejected": g(kpi, "rejected")},
             "new_customers": {"placed": g(kpi, "new_cust"), "approved": g(kpi, "new_appr")},
             "repeat_customers": {"placed": g(kpi, "repeat_cust"), "approved": g(kpi, "repeat_appr")},
@@ -309,9 +323,18 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
     except Exception as exc:
         logger.warning("sales_overview failed: %s", exc)
         return {"period": period, "error": str(exc), "orders": {}, "new_customers": {}, "repeat_customers": {},
-                "leads": {}, "channels": [], "items_ordered": [], "timeseries": [], "ai": {}}
+                "leads": {}, "channels": [], "items_ordered": [], "timeseries": [], "ai": {}, "customers": {}}
     finally:
         db.close()
+
+
+@router.get("/chat-summary/latest")
+def chat_summary_latest(_=Depends(require_user)):
+    """Most recent AI-generated daily chat summary (generated once/day at 8 PM —
+    stays as-is until the next run replaces it). Powers the "Today" filter's
+    chat-intelligence card. Returns {} if none has been generated yet."""
+    from services.chat_summary_service import get_latest_summary
+    return get_latest_summary() or {}
 
 
 @router.get("/todays-orders")

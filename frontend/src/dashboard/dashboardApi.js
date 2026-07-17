@@ -16,6 +16,11 @@ export async function fetchSalesOverview(period = "15d") {
   return res.data;
 }
 
+export async function fetchChatSummaryLatest() {
+  const res = await api.get("/dashboard/chat-summary/latest");
+  return res.data;
+}
+
 export async function fetchTodaysOrders() {
   const res = await api.get("/dashboard/todays-orders");
   return res.data;
