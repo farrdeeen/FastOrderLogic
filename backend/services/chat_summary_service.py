@@ -53,6 +53,11 @@ _NM_ORD = "RIGHT(REGEXP_REPLACE(COALESCE(c.mobile,oc.mobile,'') COLLATE utf8mb4_
 _MAX_NOTABLE = 18
 _EXCERPT_CHARS = 140
 _MAX_TOKENS = 900
+# Middle ground for resolution detection: only the already-capped notable set
+# gets its closing messages sent (never all sessions, never full transcripts)
+# so the LLM can tell "closed naturally" from "cut off mid-need".
+_TAIL_MESSAGES = 3
+_TAIL_EXCERPT_CHARS = 110
 
 _CREATE_SQL = """
 CREATE TABLE IF NOT EXISTS daily_chat_summaries (
@@ -199,6 +204,30 @@ def _build_digest(db: Session, d: date) -> tuple[dict, dict]:
         {k: v for k, v in c.items() if k != "severity"}
         for c in notable_candidates[:_MAX_NOTABLE]
     ]
+
+    # Resolution signal: last few messages of ONLY the capped notable sessions
+    # (never the full day), so the LLM can judge "closed naturally" vs "cut
+    # off mid-need" instead of guessing from just the opening line.
+    notable_ids = [c["session_id"] for c in digest["notable_sessions"]]
+    if notable_ids:
+        nid_list = ",".join(str(i) for i in notable_ids)
+        tail_rows = db.execute(text(
+            "SELECT session_id, sender, message FROM ("
+            "  SELECT m.session_id, m.sender, m.message, "
+            "    ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.timestamp DESC, m.id DESC) rn "
+            f"  FROM chat_messages m WHERE m.session_id IN ({nid_list})"
+            f") x WHERE rn <= {_TAIL_MESSAGES}"
+        )).mappings().all()
+        tails: dict = {}
+        for r in tail_rows:
+            tails.setdefault(int(r["session_id"]), []).append({
+                "sender": r["sender"], "text": (r["message"] or "")[:_TAIL_EXCERPT_CHARS],
+            })
+        for c in digest["notable_sessions"]:
+            # Rows come back newest-first per session — reverse so the tail
+            # reads chronologically (oldest first, most recent message last).
+            c["tail"] = list(reversed(tails.get(c["session_id"], [])))
+
     phone_by_session = {
         c["session_id"]: by_id.get(c["session_id"], {}).get("phone_number")
         for c in digest["notable_sessions"]
@@ -239,12 +268,22 @@ customer chats (counts + a shortlist of notable sessions, not full \
 transcripts). Write a specific, non-generic analysis — reference the actual \
 numbers you were given, don't restate generic customer-service platitudes.
 
+Each notable session includes "excerpt" (the customer's opening message) and \
+"tail" (its last few messages, oldest first). Use "tail" to judge whether the \
+conversation reached a natural close (order placed, question actually \
+answered, customer said thanks/bye) or was left hanging (customer's question \
+never answered, chat cut off mid-need, last message unreplied). When a \
+session looks unresolved/incomplete, say so explicitly and specifically in \
+its "reason" — e.g. "asked about installation charges, chat ended before \
+getting an answer" — don't just restate its flags.
+
 Score rubric (0-100, weigh all of these): conversion (orders placed & paid \
 relative to total sessions), COD-request pressure (more requests = more \
-friction to fix, but never by allowing COD), escalation/AI-failure rate, and \
-how many sessions ended awaiting a customer reply (a large number here often \
-means the AI or the team dropped the thread). 90+ is an excellent day, \
-50-70 is average, below 40 means real problems occurred.
+friction to fix, but never by allowing COD), escalation/AI-failure rate, how \
+many sessions ended awaiting a customer reply, and how many notable sessions \
+look genuinely unresolved from their tail (a large number here often means \
+the AI or the team dropped the thread). 90+ is an excellent day, 50-70 is \
+average, below 40 means real problems occurred.
 
 Return ONLY a JSON object, no markdown fences, matching exactly:
 {
@@ -252,7 +291,7 @@ Return ONLY a JSON object, no markdown fences, matching exactly:
   "score_reason": "<one sentence tying the score to the specific numbers>",
   "narrative": "<1-2 plain-prose paragraphs analysing today's chats>",
   "recommendations": ["<specific, policy-compliant suggestion to improve chat-to-order conversion>", ...],
-  "notable_sessions": [{"session_id": <int, must be one from the digest>, "reason": "<short, specific>"}]
+  "notable_sessions": [{"session_id": <int, must be one from the digest>, "reason": "<short, specific — call out unresolved/incomplete chats explicitly>"}]
 }
 Give 3-6 recommendations and pick only the sessions genuinely worth a human's time \
 (cap at 10) — quality over quantity."""

@@ -1172,8 +1172,22 @@ const scoreColor = (s) => (s >= 70 ? "#10b981" : s >= 45 ? "#f59e0b" : "#ef4444"
    scheduler.py), shown only on the "Today" filter in place of the (irrelevant
    for a single day) trend charts. Digest-based: the narrative/score/
    recommendations come from a compact SQL digest, never raw transcripts. */
+// Reuses the exact deep-link mechanism ChatNotificationListener.jsx uses for
+// notification clicks: switch the SPA to the chat tab, then hand off the
+// session id via both the pending-global (fresh mount) and the live event
+// (already-mounted ChatPage) so it opens regardless of current app state.
+function openChatSession(sessionId) {
+  if (!sessionId) return;
+  window.__folPendingChatSessionId = sessionId;
+  window.dispatchEvent(new CustomEvent("app:navigate", { detail: { page: "chat" } }));
+  window.dispatchEvent(
+    new CustomEvent("chat:open-session-by-id", { detail: { session_id: sessionId } }),
+  );
+}
+
 function ChatSummaryCard({ data, loading, big }) {
   const ct = chartTheme(useDashDark());
+  const isMobile = useIsMobile();
   const boxStyle = { ...themedCard(ct), textAlign: "center", color: ct.labMuted, fontSize: 13, padding: 28 };
 
   if (loading) return <div style={boxStyle}>Loading chat summary…</div>;
@@ -1203,7 +1217,7 @@ function ChatSummaryCard({ data, loading, big }) {
 
   return (
     <div style={{ ...themedCard(ct), display: "flex", flexDirection: "column", gap: big ? 16 : 12 }}>
-      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+      <div style={{ display: "flex", flexDirection: isMobile ? "column" : "row", alignItems: isMobile ? "stretch" : "flex-start", justifyContent: "space-between", gap: 12 }}>
         <div>
           <div style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>Today's Chat Intelligence — AI Generated</div>
           <div style={{ fontSize: big ? 12.5 : 11, color: ct.labMuted, marginTop: 3 }}>
@@ -1211,7 +1225,7 @@ function ChatSummaryCard({ data, loading, big }) {
           </div>
         </div>
         {data.score != null && (
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <div
               style={{
                 display: "flex", alignItems: "center", justifyContent: "center",
@@ -1224,7 +1238,7 @@ function ChatSummaryCard({ data, loading, big }) {
               </span>
             </div>
             {data.score_reason && (
-              <span style={{ fontSize: big ? 12.5 : 11, color: ct.kpiRow, maxWidth: 260 }}>
+              <span style={{ fontSize: big ? 12.5 : 11, color: ct.kpiRow, flex: "1 1 160px", minWidth: 0 }}>
                 {data.score_reason}
               </span>
             )}
@@ -1232,7 +1246,7 @@ function ChatSummaryCard({ data, loading, big }) {
         )}
       </div>
 
-      <div style={{ display: "flex", gap: big ? 28 : 18, flexWrap: "wrap" }}>
+      <div style={{ display: "flex", gap: isMobile ? "10px 16px" : big ? 28 : 18, flexWrap: "wrap" }}>
         <Chip label="Sessions" value={num(stats.total_sessions)} />
         <Chip label="Orders placed & paid" value={num(stats.orders_placed_paid)} c="#10b981" />
         <Chip label="COD requests (policy)" value={num(stats.cod_requests)} c={stats.cod_requests > 0 ? "#ef4444" : ct.kpiValue} />
@@ -1298,11 +1312,20 @@ function ChatSummaryCard({ data, loading, big }) {
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
             {notable.map((n) => (
-              <div key={n.session_id} style={{ display: "flex", gap: 8, fontSize: big ? 13 : 11.5, flexWrap: "wrap" }}>
-                <span style={{ fontWeight: 800, color: ct.hover, flexShrink: 0 }}>#{n.session_id}</span>
-                {n.phone && (
-                  <span style={{ color: ct.labMuted, flexShrink: 0 }}>{n.phone}</span>
-                )}
+              <div key={n.session_id} style={{ display: "flex", gap: 8, fontSize: big ? 13 : 11.5, flexWrap: "wrap", alignItems: "baseline" }}>
+                <button
+                  type="button"
+                  onClick={() => openChatSession(n.session_id)}
+                  title="Open this chat"
+                  style={{
+                    background: "none", border: "none", padding: 0, margin: 0,
+                    cursor: "pointer", fontFamily: "inherit", fontSize: "inherit",
+                    fontWeight: 800, color: ct.hover, textDecoration: "underline",
+                    flexShrink: 0,
+                  }}
+                >
+                  {n.phone || "Open chat"}
+                </button>
                 <span style={{ color: ct.kpiRow }}>{n.reason}</span>
               </div>
             ))}
