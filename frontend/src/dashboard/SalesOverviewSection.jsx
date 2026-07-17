@@ -558,6 +558,7 @@ function GroupedChannelChart({ series, bucket, totals }) {
   const fmt = (b) => fmtBucketLabel(b, bucket);
   const showEvery = Math.ceil(n / (big ? 12 : 6));
   const tmap = Object.fromEntries((totals || []).map((t) => [t.channel, t]));
+  const periodRevenue = (totals || []).reduce((s, t) => s + (Number(t.revenue) || 0), 0);
 
   const onMove = (e) => {
     if (hideTimer.current) {
@@ -590,6 +591,7 @@ function GroupedChannelChart({ series, bucket, totals }) {
   };
 
   const hb = hover != null ? series[hover.i] : null;
+  const hbRevenue = hb ? CHt.reduce((s, ch) => s + (hb.ch?.[ch.k]?.revenue || 0), 0) : 0;
   return (
     <div
       ref={wrapRef}
@@ -602,7 +604,7 @@ function GroupedChannelChart({ series, bucket, totals }) {
         style={{
           display: "flex",
           gap: big ? 20 : 14,
-          marginBottom: 8,
+          marginBottom: 4,
           fontSize: legFs,
           fontWeight: 700,
           flexWrap: "wrap",
@@ -627,11 +629,21 @@ function GroupedChannelChart({ series, bucket, totals }) {
               }}
             />
             {ch.k}
-            <span style={{ color: ct.labMuted }}>
-              ({num(tmap[ch.k]?.orders || 0)})
+            <span style={{ color: ct.labMuted, fontWeight: 600 }}>
+              ({num(tmap[ch.k]?.orders || 0)} · {inr(tmap[ch.k]?.revenue || 0)})
             </span>
           </span>
         ))}
+      </div>
+      <div
+        style={{
+          fontSize: big ? 13 : 11.5,
+          fontWeight: 800,
+          color: ct.kpiValue,
+          marginBottom: 8,
+        }}
+      >
+        Total revenue (selected period): {inr(periodRevenue)}
       </div>
       <svg
         width="100%"
@@ -702,9 +714,9 @@ function GroupedChannelChart({ series, bucket, totals }) {
         <div
           style={{
             position: "absolute",
-            left: Math.min(Math.max(hover.x - 70, 0), W - (big ? 200 : 160)),
-            top: Math.max(hover.y - (big ? 116 : 96), 0),
-            width: big ? 190 : 150,
+            left: Math.min(Math.max(hover.x - 70, 0), W - (big ? 210 : 165)),
+            top: Math.max(hover.y - (big ? 132 : 112), 0),
+            width: big ? 200 : 160,
             pointerEvents: "none",
             zIndex: 5,
             background: ct.tipBg,
@@ -717,6 +729,19 @@ function GroupedChannelChart({ series, bucket, totals }) {
           }}
         >
           <div style={{ fontWeight: 800, marginBottom: 5 }}>{hb.bucket}</div>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              gap: 8,
+              marginBottom: 5,
+              paddingBottom: 5,
+              borderBottom: "1px solid rgba(148,163,184,0.22)",
+            }}
+          >
+            <span style={{ color: "#cbd5e1" }}>Total revenue</span>
+            <span style={{ fontWeight: 800 }}>{inr(hbRevenue)}</span>
+          </div>
           {CHt.map((ch) => (
             <div
               key={ch.k}
