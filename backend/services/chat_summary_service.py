@@ -114,7 +114,12 @@ def _build_digest(db: Session, d: date) -> tuple[dict, dict]:
         "started_by": {"customer": 0, "template": 0},
         "orders_placed_paid": 0, "orders_placed_paid_by_channel": {},
         "cod_requests": 0, "escalated": 0, "ai_failures": 0,
-        "awaiting_reply": 0, "human_handled": 0, "notable_sessions": [],
+        "awaiting_reply": 0, "human_handled": 0,
+        # Resolved = order dispatched: chat has both the AWB/tracking-link message
+        # and the dispatch-slip PDF — that's the terminal step, our work is done.
+        # needs_attention = everything still open (order placed but not yet
+        # dispatched, escalation, AI failure) — the "pick up tomorrow" list.
+        "resolved": 0, "needs_attention": 0, "notable_sessions": [],
     }
     if not sessions:
         return digest, {}
@@ -156,6 +161,10 @@ def _build_digest(db: Session, d: date) -> tuple[dict, dict]:
         "SUM(CASE WHEN meta LIKE '%service_escalation%' OR meta LIKE '%cancel_escalation%' THEN 1 ELSE 0 END) esc_hits, "
         "SUM(CASE WHEN meta LIKE '%ai_failure%' THEN 1 ELSE 0 END) fail_hits, "
         "SUM(CASE WHEN message LIKE '%[ai_order_json]%' THEN 1 ELSE 0 END) order_hits, "
+        # Successful dispatch steps (failed variants have distinct flow names, so
+        # they don't count here). Both present ⇒ order shipped ⇒ chat resolved.
+        "SUM(CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(meta,'$.flow'))='dispatch_tracking' THEN 1 ELSE 0 END) track_hits, "
+        "SUM(CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(meta,'$.flow'))='dispatch_slip' THEN 1 ELSE 0 END) slip_hits, "
         "MIN(CASE WHEN sender='user' THEN message END) first_customer_msg "
         f"FROM chat_messages WHERE session_id IN ({id_list}) GROUP BY session_id"
     )).mappings().all()
@@ -168,6 +177,7 @@ def _build_digest(db: Session, d: date) -> tuple[dict, dict]:
         esc = int(r["esc_hits"] or 0) > 0
         fail = int(r["fail_hits"] or 0) > 0
         ordered = int(r["order_hits"] or 0) > 0
+        resolved = int(r["track_hits"] or 0) > 0 and int(r["slip_hits"] or 0) > 0
         human = bool(sess.get("is_human")) or sess.get("flag") == "flagged"
         waiting = last_sender.get(sid) in ("ai", "system")
 
@@ -181,15 +191,30 @@ def _build_digest(db: Session, d: date) -> tuple[dict, dict]:
             digest["awaiting_reply"] += 1
         if human:
             digest["human_handled"] += 1
+        if resolved:
+            digest["resolved"] += 1
 
+        # A dispatched chat is done — never surface it as pending, whatever else
+        # it tripped. Everything else with a signal is "needs attention" and
+        # becomes a candidate for the pick-up-tomorrow list.
+        if resolved:
+            continue
+        order_open = ordered  # order placed but NOT dispatched → must be shipped
         flags = [f for f, hit in (
-            ("cod_requested", cod), ("escalated", esc), ("ai_failure", fail),
-            ("human_handled", human), ("order_placed", ordered), ("awaiting_reply", waiting),
+            ("order_placed_not_dispatched", order_open), ("cod_requested", cod),
+            ("escalated", esc), ("ai_failure", fail), ("human_handled", human),
+            ("awaiting_reply", waiting),
         ) if hit]
         if flags:
-            # Priority: policy/quality issues first, conversions last — keeps the
-            # most actionable sessions inside the _MAX_NOTABLE cap on a busy day.
-            severity = (2 if (cod or esc or fail) else 1 if human else 0)
+            digest["needs_attention"] += 1
+            # An undispatched order is the costliest thing to leave hanging
+            # (money committed, nothing shipped) → top priority; then policy/
+            # quality issues; then human-handled; then stalled leads.
+            severity = (
+                3 if order_open
+                else 2 if (cod or esc or fail)
+                else 1 if human else 0
+            )
             excerpt = (r["first_customer_msg"] or "")[:_EXCERPT_CHARS]
             notable_candidates.append({
                 "severity": severity, "session_id": sid,
@@ -263,38 +288,44 @@ def _build_digest(db: Session, d: date) -> tuple[dict, dict]:
 
 _SYSTEM_PROMPT = """You are the daily chat-operations analyst for mTm, a prepaid-only \
 online store — Cash on Delivery is strictly against policy and must NEVER be \
-suggested as a fix. You're given a compact digest of one day's WhatsApp \
-customer chats (counts + a shortlist of notable sessions, not full \
-transcripts). Write a specific, non-generic analysis — reference the actual \
-numbers you were given, don't restate generic customer-service platitudes.
+suggested as a fix. You write an end-of-day SCORECARD + WORK SUMMARY: staff \
+read it next morning to pick up whatever was left pending. You're given a \
+compact digest of one day's WhatsApp customer chats (counts + a shortlist of \
+notable sessions, not full transcripts). Be specific — reference the actual \
+numbers, don't restate generic customer-service platitudes.
 
-Each notable session includes "excerpt" (the customer's opening message) and \
-"tail" (its last few messages, oldest first). Use "tail" to judge whether the \
-conversation reached a natural close (order placed, question actually \
-answered, customer said thanks/bye) or was left hanging (customer's question \
-never answered, chat cut off mid-need, last message unreplied). When a \
-session looks unresolved/incomplete, say so explicitly and specifically in \
-its "reason" — e.g. "asked about installation charges, chat ended before \
-getting an answer" — don't just restate its flags.
+Key definitions in the digest:
+- "resolved" = order DISPATCHED (the chat has both the AWB/tracking-link \
+message and the dispatch-slip). That is the finish line — our work on that \
+chat is done, do NOT flag resolved chats as pending.
+- "needs_attention" = chats still open. The notable_sessions list is exactly \
+this pick-up-tomorrow queue. A flag of "order_placed_not_dispatched" is the \
+most urgent: money is committed but nothing shipped — it must be dispatched.
+- Each notable session has "excerpt" (customer's opening line) and "tail" \
+(its last few messages, oldest first). Use "tail" to judge whether it closed \
+naturally or was left hanging, and to write a concrete next action.
 
-Score rubric (0-100, weigh all of these): conversion (orders placed & paid \
-relative to total sessions), COD-request pressure (more requests = more \
-friction to fix, but never by allowing COD), escalation/AI-failure rate, how \
-many sessions ended awaiting a customer reply, and how many notable sessions \
-look genuinely unresolved from their tail (a large number here often means \
-the AI or the team dropped the thread). 90+ is an excellent day, 50-70 is \
-average, below 40 means real problems occurred.
+For every notable session, "reason" must be a specific, actionable next step \
+for the staff — e.g. "order placed, not yet dispatched — generate AWB and \
+send dispatch slip" or "asked about installation charges, never answered — \
+reply with pricing" — not a bare restatement of its flags.
+
+Score rubric (0-100): reward resolution (resolved ÷ chats that had an order), \
+penalise undispatched orders heavily, then weigh COD-request pressure (never \
+fix by allowing COD), escalation/AI-failure rate, and stalled/unanswered \
+chats. 90+ = excellent (little left open), 50-70 = average, below 40 = real \
+problems / lots left pending.
 
 Return ONLY a JSON object, no markdown fences, matching exactly:
 {
   "score": <int 0-100>,
   "score_reason": "<one sentence tying the score to the specific numbers>",
-  "narrative": "<1-2 plain-prose paragraphs analysing today's chats>",
+  "narrative": "<1-2 plain-prose paragraphs: how the day went + what is left to do>",
   "recommendations": ["<specific, policy-compliant suggestion to improve chat-to-order conversion>", ...],
-  "notable_sessions": [{"session_id": <int, must be one from the digest>, "reason": "<short, specific — call out unresolved/incomplete chats explicitly>"}]
+  "notable_sessions": [{"session_id": <int, must be one from the digest>, "reason": "<short, specific NEXT ACTION for staff>"}]
 }
-Give 3-6 recommendations and pick only the sessions genuinely worth a human's time \
-(cap at 10) — quality over quantity."""
+Give 3-6 recommendations and list only sessions genuinely needing follow-up \
+(cap at 10), most urgent first — quality over quantity."""
 
 
 def _call_llm(digest: dict) -> tuple[dict, dict]:

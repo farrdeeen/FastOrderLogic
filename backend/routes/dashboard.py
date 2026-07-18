@@ -134,6 +134,9 @@ _APPROVED = (
     "AND o.invoice_number<>'' AND UPPER(o.invoice_number)<>'NA' AND INSTR(LOWER(o.invoice_number),'replace')=0"
 )
 _REJECTED = "LEFT(UPPER(COALESCE(o.order_status,'')),3)='REJ'"
+# Replacement/exchange orders (invoice_number "Replacement" / "NA-Replacement")
+# are logistics artefacts, not fresh sales — excluded from the Total Orders KPI.
+_REPLACEMENT = "INSTR(LOWER(o.invoice_number),'replace')>0"
 # Fulfilled = mTm-series invoice, paid, and not rejected (UTR may be null/empty).
 # Drives the "approved" (dark) portion + conversion % of the Total Orders chart so
 # it matches the Sales-by-Channel graph. (The KPI keeps the looser _APPROVED.)
@@ -181,15 +184,25 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
             f"WITH om AS (SELECT o.order_id, o.created_at, o.total_amount, o.channel, "
             f"CASE WHEN {_APPROVED} THEN 1 ELSE 0 END approved, "
             f"CASE WHEN {_FULFILLED} THEN 1 ELSE 0 END fulfilled, "
-            f"CASE WHEN {_REJECTED} THEN 1 ELSE 0 END rejected, {_OKEY} mob "
+            f"CASE WHEN {_REJECTED} THEN 1 ELSE 0 END rejected, "
+            f"CASE WHEN {_REPLACEMENT} THEN 1 ELSE 0 END replacement, {_OKEY} mob "
             f"FROM orders o LEFT JOIN customer c ON c.customer_id=o.customer_id "
             f"LEFT JOIN offline_customer oc ON oc.customer_id=o.offline_customer_id), "
             f"life AS (SELECT mob, COUNT(*) cnt FROM om WHERE mob<>'' GROUP BY mob), "
             f"p AS (SELECT om.*, COALESCE(life.cnt,1) life FROM om LEFT JOIN life ON life.mob=om.mob "
             f"WHERE om.created_at >= {since})"
         )
+        # Total excludes replacement/exchange orders. Approved/Rejected/Pending are
+        # mutually exclusive and exhaustive over that non-replacement set so their
+        # percentages always sum to 100%: paid+valid-invoice → Approved (a paid
+        # order counts as approved even if order_status still says REJ — matches the
+        # "unreject once paid" rule); else order_status REJ → Rejected; else (no/
+        # invalid invoice, unpaid) → Pending.
         kpi = dict(db.execute(text(om_cte + """
-            SELECT COUNT(*) total, SUM(approved) approved, SUM(rejected) rejected,
+            SELECT SUM(CASE WHEN replacement=0 THEN 1 ELSE 0 END) total,
+              SUM(CASE WHEN replacement=0 AND approved=1 THEN 1 ELSE 0 END) approved,
+              SUM(CASE WHEN replacement=0 AND approved=0 AND rejected=1 THEN 1 ELSE 0 END) rejected,
+              SUM(CASE WHEN replacement=0 AND approved=0 AND rejected=0 THEN 1 ELSE 0 END) pending,
               COUNT(DISTINCT CASE WHEN life=1 THEN mob END) new_cust,
               COUNT(DISTINCT CASE WHEN life>=2 THEN mob END) repeat_cust,
               COUNT(DISTINCT CASE WHEN life=1 AND approved=1 THEN mob END) new_appr,
@@ -265,7 +278,10 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
             f"(SELECT COUNT(*) FROM chat_messages m WHERE m.session_id=cs.id AND m.sender='user') uc, "
             f"(SELECT m2.sender FROM chat_messages m2 WHERE m2.session_id=cs.id ORDER BY m2.timestamp DESC LIMIT 1) last_s, "
             f"(SELECT MAX(INSTR(m3.meta,'service_escalation')>0) FROM chat_messages m3 WHERE m3.session_id=cs.id) esc "
-            f"FROM chat_sessions cs WHERE cs.created_at >= {since}), "
+            # Count chats by ACTIVITY in the window, not creation date — matches the
+            # chat box, which lists by COALESCE(last_message_at, created_at). A chat
+            # started earlier but messaged again today is a lead we handled today.
+            f"FROM chat_sessions cs WHERE COALESCE(cs.last_message_at, cs.created_at) >= {since}), "
             # Lifetime chat-session count per phone (all-time, no date filter) — repeat
             # means "has chatted with us before", not "has ordered before".
             f"life AS (SELECT RIGHT(REGEXP_REPLACE(phone_number COLLATE utf8mb4_0900_ai_ci,'[^0-9]',''),10) mob, "
@@ -308,7 +324,8 @@ def sales_overview(period: str = "15d", _=Depends(require_user)):
                 "spent_usd": round(spent_usd, 4), "spent_inr": round(spent_usd * fx, 0), "available": bal.get("available", False),
             },
             "customers": {"total": g(cust_total, "total")},
-            "orders": {"total": g(kpi, "total"), "approved": g(kpi, "approved"), "rejected": g(kpi, "rejected")},
+            "orders": {"total": g(kpi, "total"), "approved": g(kpi, "approved"),
+                       "rejected": g(kpi, "rejected"), "pending": g(kpi, "pending")},
             "new_customers": {"placed": g(kpi, "new_cust"), "approved": g(kpi, "new_appr")},
             "repeat_customers": {"placed": g(kpi, "repeat_cust"), "approved": g(kpi, "repeat_appr")},
             "leads": {"total": g(leads, "total"), "no_response": g(leads, "no_response"),

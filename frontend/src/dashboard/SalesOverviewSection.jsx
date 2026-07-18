@@ -1274,6 +1274,8 @@ function ChatSummaryCard({ data, loading, big }) {
       <div style={{ display: "flex", gap: isMobile ? "10px 16px" : big ? 28 : 18, flexWrap: "wrap" }}>
         <Chip label="Sessions" value={num(stats.total_sessions)} />
         <Chip label="Orders placed & paid" value={num(stats.orders_placed_paid)} c="#10b981" />
+        <Chip label="Resolved (dispatched)" value={num(stats.resolved)} c="#10b981" />
+        <Chip label="Needs attention" value={num(stats.needs_attention)} c={stats.needs_attention > 0 ? "#f59e0b" : ct.kpiValue} />
         <Chip label="COD requests (policy)" value={num(stats.cod_requests)} c={stats.cod_requests > 0 ? "#ef4444" : ct.kpiValue} />
         <Chip label="Escalated" value={num(stats.escalated)} c="#f59e0b" />
         <Chip label="AI failures" value={num(stats.ai_failures)} c={stats.ai_failures > 0 ? "#ef4444" : ct.kpiValue} />
@@ -1333,7 +1335,7 @@ function ChatSummaryCard({ data, loading, big }) {
       {notable.length > 0 && (
         <div>
           <div style={{ fontSize: big ? 12 : 10.5, fontWeight: 700, letterSpacing: 0.3, textTransform: "uppercase", color: ct.labMuted, marginBottom: 6 }}>
-            Chats worth a look
+            Needs attention — pick up next morning
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
             {notable.map((n) => (
@@ -1535,6 +1537,16 @@ export default function SalesOverviewSection() {
               k: "Rejected",
               v: `${num(o.rejected)} · ${pctOf(o.rejected, o.total)}%`,
               c: "#ef4444",
+            },
+            {
+              // Pending % = remainder, so Approved + Rejected + Pending is always 100%.
+              k: "Pending",
+              v: `${num(o.pending)} · ${
+                Number(o.total) > 0
+                  ? 100 - pctOf(o.approved, o.total) - pctOf(o.rejected, o.total)
+                  : 0
+              }%`,
+              c: "#f59e0b",
             },
           ]}
         >
