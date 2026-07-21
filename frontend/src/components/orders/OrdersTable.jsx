@@ -865,9 +865,12 @@ export default function OrdersTable({
                             // to rendering or fetching the orders list.
                             <button
                               type="button"
-                              onClick={() =>
-                                openChatPeek({ phone: cust.mobile, name: cust.name })
-                              }
+                              onClick={(e) => {
+                                // Row click opens the order lightbox — keep the
+                                // number scoped to the chat preview only.
+                                e.stopPropagation();
+                                openChatPeek({ phone: cust.mobile, name: cust.name });
+                              }}
                               title="Read this WhatsApp chat"
                               style={{
                                 background: "none",
