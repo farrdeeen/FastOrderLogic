@@ -9,6 +9,7 @@ import OrderLightbox from "./OrderLightbox";
 import TrackingModal from "./TrackingModal";
 import OfflinePOD from "./OfflinePOD";
 import { courierOf, courierTheme } from "./courierTheme";
+import { openChatPeek } from "../../chat/chatPeekBus";
 
 /* ─── Auto lifecycle badge ──────────────────────────────────────────────────
    Priority: invoice_number → awb_number → utr_number → Pending
@@ -859,7 +860,30 @@ export default function OrdersTable({
                             color: "var(--text2)",
                           }}
                         >
-                          {cust.mobile || "—"}
+                          {cust.mobile ? (
+                            // Session is resolved on click, so this adds no work
+                            // to rendering or fetching the orders list.
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openChatPeek({ phone: cust.mobile, name: cust.name })
+                              }
+                              title="Read this WhatsApp chat"
+                              style={{
+                                background: "none",
+                                border: "none",
+                                padding: 0,
+                                font: "inherit",
+                                color: "var(--brand, #075e54)",
+                                textDecoration: "underline",
+                                cursor: "pointer",
+                              }}
+                            >
+                              {cust.mobile}
+                            </button>
+                          ) : (
+                            "—"
+                          )}
                         </td>
                         <td
                           className="ot-col-hide-md"

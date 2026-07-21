@@ -1503,6 +1503,44 @@ def resolve_session(
 
 # ─── GET /chat/conversations/count ───────────────────────────────────────────
 
+@router.get("/session-by-phone")
+def session_by_phone(
+    _=Depends(require_user),
+    phone: str = Query(..., description="Any format; matched on the last 10 digits"),
+    db: Session = Depends(get_db),
+):
+    """Resolve a customer phone number to its chat session.
+
+    Deliberately a single indexed-ish lookup rather than reusing
+    /chat/conversations — the peek drawer calls this on click, so it must stay
+    cheap and must not drag in that endpoint's correlated customer subqueries.
+    """
+    local = normalize_local_phone(phone or "")
+    if len(local) != 10:
+        return {"session": None}
+
+    row = db.execute(
+        text("""
+            SELECT id, phone_number, wa_contact_name
+            FROM chat_sessions
+            WHERE RIGHT(REGEXP_REPLACE(COALESCE(phone_number, ''), '[^0-9]', ''), 10) = :phone
+            ORDER BY COALESCE(last_message_at, created_at) DESC, id DESC
+            LIMIT 1
+        """),
+        {"phone": local},
+    ).mappings().first()
+
+    if not row:
+        return {"session": None}
+    return {
+        "session": {
+            "session_id": row["id"],
+            "phone_number": row["phone_number"],
+            "name": row["wa_contact_name"] or "",
+        }
+    }
+
+
 @router.get("/conversations/count")
 def count_conversations(
     _=Depends(require_user),

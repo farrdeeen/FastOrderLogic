@@ -8,6 +8,7 @@ import SearchBar from "./components/SearchBar";
 import NavDrawer from "./components/NavDrawer";
 import ChatPage from "./chat/ChatPage";
 import ChatNotificationListener from "./chat/ChatNotificationListener";
+import ChatPeekHost from "./chat/ChatPeekHost";
 import PublicSite from "./landing/PublicSite";
 import DeviceTransactionForm from "./components/DeviceTransactionForm";
 import DashboardPage from "./dashboard/DashboardPage";
@@ -647,6 +648,7 @@ function AppInner() {
           </Box>
         </Dialog>
         {canAccess("chat") && <ChatNotificationListener />}
+        {canAccess("chat") && <ChatPeekHost />}
         {stockReconBanner?.active && canUseFeature(access, "stock-recon") && (
           <Box
             role="button"

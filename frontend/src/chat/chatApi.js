@@ -221,6 +221,13 @@ export async function toggleHumanMode(sessionId, phone, isHuman) {
   return res.data;
 }
 
+// GET /chat/session-by-phone  — resolve a customer number to its chat session.
+// Called lazily on click (never during list rendering) so order lists stay fast.
+export async function fetchSessionByPhone(phone) {
+  const res = await api.get("/chat/session-by-phone", { params: { phone } });
+  return res.data?.session || null;
+}
+
 // GET /chat/conversations/count
 export async function fetchConversationCount(status = "") {
   const params = status ? { status } : {};

@@ -5,6 +5,7 @@
 
 import { useEffect, useState, useCallback } from "react";
 import { fetchTodaysOrders } from "./dashboardApi";
+import { openChatPeek } from "../chat/chatPeekBus";
 
 const inr = (n) => "₹" + Number(n || 0).toLocaleString("en-IN", { maximumFractionDigits: 0 });
 const PAID = ["paid", "success", "accepted"];
@@ -29,6 +30,32 @@ function payChip(o) {
 }
 const itemsText = (o) => (o.items || []).map((i) => `${i.name} ×${i.qty}`).join(", ") || "—";
 const qtyTotal = (o) => (o.items || []).reduce((s, i) => s + (i.qty || 0), 0) || "—";
+
+// Opens the chat peek drawer. The session is resolved from the number on click,
+// so rendering the link costs nothing.
+function PhoneLink({ phone, name }) {
+  if (!phone) return <span style={{ color: "var(--dt-border3)" }}>—</span>;
+  return (
+    <button
+      type="button"
+      onClick={() => openChatPeek({ phone, name })}
+      title="Read this WhatsApp chat"
+      style={{
+        background: "none",
+        border: "none",
+        padding: 0,
+        font: "inherit",
+        fontFamily: "ui-monospace,monospace",
+        fontWeight: 700,
+        color: "var(--dt-green)",
+        textDecoration: "underline",
+        cursor: "pointer",
+      }}
+    >
+      {phone}
+    </button>
+  );
+}
 
 export default function TodaysOrders() {
   const [data, setData] = useState(null);
@@ -77,7 +104,10 @@ export default function TodaysOrders() {
                 <span style={{ fontFamily: "ui-monospace,monospace", fontSize: 12.5, fontWeight: 800, color: "var(--dt-text2)" }}>{o.order_id}</span>
                 <span style={{ fontSize: 15, fontWeight: 800, color: "var(--dt-text)" }}>{inr(o.amount)}</span>
               </div>
-              <div style={{ fontSize: 12.5, color: "var(--dt-text3)", marginTop: 4 }}>{o.customer}</div>
+              <div style={{ fontSize: 12.5, color: "var(--dt-text3)", marginTop: 4, display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: 8 }}>
+                <span>{o.customer}</span>
+                {o.phone && <PhoneLink phone={o.phone} name={o.customer} />}
+              </div>
               <div style={{ fontSize: 12.5, color: "var(--dt-text2)", marginTop: 6, lineHeight: 1.4 }}>{itemsText(o)}</div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 8, fontSize: 11.5, color: "var(--dt-text4)" }}>
                 <span>Qty: <b style={{ color: "var(--dt-text2)" }}>{qtyTotal(o)}</b></span>
@@ -104,9 +134,9 @@ export default function TodaysOrders() {
     <div>{header}
       <div style={{ ...card, overflow: "hidden" }}>
         <div style={{ overflowX: "auto" }}>
-          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 860 }}>
+          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 980 }}>
             <thead><tr>
-              <th style={th}>Order ID</th><th style={th}>Customer</th><th style={th}>Item(s)</th>
+              <th style={th}>Order ID</th><th style={th}>Customer</th><th style={th}>Number</th><th style={th}>Item(s)</th>
               <th style={{ ...th, textAlign: "center" }}>Qty</th><th style={{ ...th, textAlign: "right" }}>Amount</th>
               <th style={th}>AWB</th><th style={th}>Invoice</th><th style={th}>Payment</th><th style={th}>Remarks</th>
             </tr></thead>
@@ -115,6 +145,7 @@ export default function TodaysOrders() {
                 <tr key={o.order_id}>
                   <td style={{ ...td, fontFamily: "ui-monospace,monospace", fontWeight: 700 }}>{o.order_id}</td>
                   <td style={{ ...td, fontWeight: 600 }}>{o.customer}</td>
+                  <td style={td}><PhoneLink phone={o.phone} name={o.customer} /></td>
                   <td style={{ ...td, maxWidth: 240 }}>{itemsText(o)}</td>
                   <td style={{ ...td, textAlign: "center" }}>{qtyTotal(o)}</td>
                   <td style={{ ...td, textAlign: "right", fontWeight: 800, color: "var(--dt-text)" }}>{inr(o.amount)}</td>

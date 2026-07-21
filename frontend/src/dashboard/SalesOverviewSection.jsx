@@ -7,6 +7,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchSalesOverview, fetchChatSummaryLatest } from "./dashboardApi";
 import { useDashDark, chartTheme } from "./theme";
 import { useFeature } from "../auth/AccessContext";
+import { openChatPeek } from "../chat/chatPeekBus";
 
 // Channel order/colours now come from chartTheme().CH (theme-aware — the near-
 // black "AI Assistant" swatch becomes legible in dark mode). See ./theme.js.
@@ -1198,19 +1199,6 @@ const scoreColor = (s) => (s >= 70 ? "#10b981" : s >= 45 ? "#f59e0b" : "#ef4444"
    scheduler.py), shown only on the "Today" filter in place of the (irrelevant
    for a single day) trend charts. Digest-based: the narrative/score/
    recommendations come from a compact SQL digest, never raw transcripts. */
-// Reuses the exact deep-link mechanism ChatNotificationListener.jsx uses for
-// notification clicks: switch the SPA to the chat tab, then hand off the
-// session id via both the pending-global (fresh mount) and the live event
-// (already-mounted ChatPage) so it opens regardless of current app state.
-function openChatSession(sessionId) {
-  if (!sessionId) return;
-  window.__folPendingChatSessionId = sessionId;
-  window.dispatchEvent(new CustomEvent("app:navigate", { detail: { page: "chat" } }));
-  window.dispatchEvent(
-    new CustomEvent("chat:open-session-by-id", { detail: { session_id: sessionId } }),
-  );
-}
-
 function ChatSummaryCard({ data, loading, big }) {
   const ct = chartTheme(useDashDark());
   const isMobile = useIsMobile();
@@ -1343,8 +1331,8 @@ function ChatSummaryCard({ data, loading, big }) {
               <div key={n.session_id} style={{ display: "flex", gap: 8, fontSize: big ? 13 : 11.5, flexWrap: "wrap", alignItems: "baseline" }}>
                 <button
                   type="button"
-                  onClick={() => openChatSession(n.session_id)}
-                  title="Open this chat"
+                  onClick={() => openChatPeek({ sessionId: n.session_id, phone: n.phone })}
+                  title="Read this chat"
                   style={{
                     background: "none", border: "none", padding: 0, margin: 0,
                     cursor: "pointer", fontFamily: "inherit", fontSize: "inherit",

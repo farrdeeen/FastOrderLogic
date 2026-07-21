@@ -375,7 +375,8 @@ def todays_orders(_=Depends(require_user)):
             SELECT o.order_id, o.created_at, o.total_amount, o.total_items,
                    o.awb_number, o.invoice_number, o.utr_number, o.payment_status, o.order_status, o.channel,
                    o.remarks,
-                   COALESCE(c.name, oc.name) AS cust_name
+                   COALESCE(c.name, oc.name) AS cust_name,
+                   COALESCE(c.mobile, oc.mobile) AS cust_mobile
             FROM orders o
             LEFT JOIN customer c          ON c.customer_id  = o.customer_id
             LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
@@ -401,6 +402,8 @@ def todays_orders(_=Depends(require_user)):
             out.append({
                 "order_id": o["order_id"],
                 "customer": o["cust_name"] or "—",
+                # Already joined for the name — no extra query for the chat link.
+                "phone": o["cust_mobile"] or "",
                 "created_at": o["created_at"].isoformat() if o["created_at"] else None,
                 "amount": float(o["total_amount"] or 0),
                 "awb": o["awb_number"] or "",
