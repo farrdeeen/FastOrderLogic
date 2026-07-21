@@ -23,9 +23,14 @@ from sqlalchemy.orm import Session
 from sqlalchemy import text
 
 from database import SessionLocal
-from auth.clerk_auth import get_current_user as require_user
+from auth.clerk_auth import get_current_user as require_user, require_feature
 
 logger = logging.getLogger(__name__)
+
+# Super-admin-only surfaces. Admins keep the Dashboard page but not these.
+require_ai_failures = require_feature("ai-failures")
+require_invoice_pending = require_feature("invoice-pending")
+require_stock_recon = require_feature("stock-recon")
 
 router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
 
@@ -174,7 +179,13 @@ def _usd_inr() -> float:
 
 
 @router.get("/sales-overview")
-def sales_overview(period: str = "15d", _=Depends(require_user)):
+def sales_overview(period: str = "15d", user=Depends(require_user)):
+    # Historical ranges are super-admin only; admins get "today" and nothing else.
+    if period != "today" and not (
+        user.get("fol_is_super_admin")
+        or "dashboard:history" in (user.get("fol_features") or [])
+    ):
+        raise HTTPException(status_code=403, detail="Super admin access required")
     days, bucket = _PERIODS.get(period, _PERIODS["15d"])
     # "today" filters from midnight; others from N days ago.
     since = "CURDATE()" if period == "today" else f"NOW() - INTERVAL {days} DAY"
@@ -645,7 +656,7 @@ def get_dashboard_stats(
 
 @router.get("/ai-failures")
 def get_ai_failures(
-    _=Depends(require_user),
+    _=Depends(require_ai_failures),
     limit: int = 50,
     db: Session = Depends(get_db),
 ):
@@ -731,7 +742,7 @@ def get_recent_conversations(
 
 @router.get("/invoice-pending")
 def get_invoice_pending(
-    _=Depends(require_user),
+    _=Depends(require_invoice_pending),
     limit: int = 50,
     db: Session = Depends(get_db),
 ):
@@ -885,7 +896,7 @@ def get_invoice_pending(
 @router.put("/invoice-pending/invoice-number")
 def update_invoice_pending_numbers(
     payload: InvoicePendingBulkUpdatePayload,
-    _=Depends(require_user),
+    _=Depends(require_invoice_pending),
     db: Session = Depends(get_db),
 ):
     invoice_number = (payload.invoice_number or "").strip()
@@ -1202,7 +1213,7 @@ def _format_stock_recon_run(row) -> Optional[dict]:
 
 @router.get("/stock-recon/status")
 def get_stock_recon_status(
-    _=Depends(require_user),
+    _=Depends(require_stock_recon),
     db: Session = Depends(get_db),
 ):
     _ensure_stock_recon_missed_weeks(db)
@@ -1240,7 +1251,7 @@ def get_stock_recon_status(
 
 @router.get("/stock-recon/logs")
 def get_stock_recon_logs(
-    _=Depends(require_user),
+    _=Depends(require_stock_recon),
     limit: int = 20,
     db: Session = Depends(get_db),
 ):
@@ -1288,7 +1299,7 @@ def get_stock_recon_logs(
 
 @router.post("/stock-recon/start")
 def start_stock_recon(
-    user=Depends(require_user),
+    user=Depends(require_stock_recon),
     db: Session = Depends(get_db),
 ):
     _ensure_stock_recon_missed_weeks(db)
@@ -1357,7 +1368,7 @@ def start_stock_recon(
 @router.post("/stock-recon/stop")
 def stop_stock_recon(
     payload: StockReconStopPayload,
-    _=Depends(require_user),
+    _=Depends(require_stock_recon),
     db: Session = Depends(get_db),
 ):
     params = {"run_id": payload.run_id} if payload.run_id else {}
@@ -1396,7 +1407,7 @@ def stop_stock_recon(
 @router.post("/stock-recon/complete")
 def complete_stock_recon(
     payload: StockReconCompletePayload,
-    user=Depends(require_user),
+    user=Depends(require_stock_recon),
     db: Session = Depends(get_db),
 ):
     run_row = db.execute(

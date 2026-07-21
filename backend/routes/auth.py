@@ -25,7 +25,9 @@ def me(user=Depends(require_user)):
     return {
         "user_id": user_id,
         "allowed_pages": access["allowed_pages"],
+        "features": access["features"],
         "is_admin": access["is_admin"],
+        "is_super_admin": access["is_super_admin"],
         "role": metadata.get("role") or metadata.get("fol_role"),
         "source": source,
     }

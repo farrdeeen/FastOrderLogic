@@ -1,5 +1,5 @@
 // src/dashboard/DashboardPage.jsx
-import { useEffect, useState, useCallback, useRef } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { UserButton } from "@clerk/clerk-react";
 import SalesOverviewSection from "./SalesOverviewSection";
 import TodaysOrders from "./TodaysOrders";
@@ -22,6 +22,7 @@ import {
   completeStockRecon,
   getOrdersWsUrl,
 } from "./dashboardApi";
+import { useFeature } from "../auth/AccessContext";
 
 const STOCK_RECON_STORAGE_KEY = "fol_stock_recon_in_progress";
 
@@ -612,6 +613,10 @@ function StockReconSection({
 // ─── Main Dashboard ───────────────────────────────────────────────────────────
 export default function DashboardPage({ onOpenNav }) {
   injectDashChrome();
+  // Super-admin-only surfaces. Admins keep Sales Overview and nothing else.
+  const canSeeAiFailures = useFeature("ai-failures");
+  const canSeeInvoicePending = useFeature("invoice-pending");
+  const canSeeStockRecon = useFeature("stock-recon");
   const { mode, setMode, dark } = useThemeController();
   const isMobile = useIsMobile();
   const isWide = !useIsMobile(1700); // large monitor (27") — use full screen width
@@ -633,6 +638,10 @@ export default function DashboardPage({ onOpenNav }) {
   const [invoiceUpdateMessages, setInvoiceUpdateMessages] = useState({});
 
   const loadStockRecon = useCallback(async (silent = false) => {
+    if (!canSeeStockRecon) {
+      publishStockReconBanner(null);
+      return;
+    }
     if (!silent) setStockReconLoading(true);
     try {
       const status = await fetchStockReconStatus();
@@ -659,15 +668,17 @@ export default function DashboardPage({ onOpenNav }) {
     } finally {
       setStockReconLoading(false);
     }
-  }, []);
+  }, [canSeeStockRecon]);
 
   const load = useCallback(async () => {
     try {
+      // Skip the calls this user is not allowed to make — they would 403 and
+      // blank the whole dashboard through the shared catch below.
       const [s, f, r, i] = await Promise.all([
         fetchDashboardStats(),
-        fetchAiFailures(30),
+        canSeeAiFailures ? fetchAiFailures(30) : Promise.resolve([]),
         fetchRecentConversations(8),
-        fetchInvoicePending(50),
+        canSeeInvoicePending ? fetchInvoicePending(50) : Promise.resolve([]),
       ]);
       setStats(s);
       setFailures(f);
@@ -679,7 +690,7 @@ export default function DashboardPage({ onOpenNav }) {
       setLoading(false);
     }
     loadStockRecon(true);
-  }, [loadStockRecon]);
+  }, [loadStockRecon, canSeeAiFailures, canSeeInvoicePending]);
 
   // Live updates via the orders websocket (no polling). Reconnects on drop and
   // re-fetches when the tab regains focus. Re-broadcasts an `order:changed` window
@@ -927,12 +938,43 @@ export default function DashboardPage({ onOpenNav }) {
   const cardStyle = isMobile ? { ...styles.card, ...styles.cardMobile } : styles.card;
   const tableStyle = isMobile ? { ...styles.table, ...styles.tableMobile } : styles.table;
 
-  const tabButtons = [
-    { id: "overview", label: "Sales Overview" },
-    { id: "failures", label: `AI Failures${failures.length ? ` (${failures.length})` : ""}` },
-    { id: "invoice_pending", label: `Invoice Pending${invoicePending.length ? ` (${invoicePending.length})` : ""}` },
-    { id: "stock_recon", label: `Stock Recon${stockReconStatus?.in_progress ? " (Live)" : ""}` },
-  ].map((tab) => (
+  const visibleTabs = useMemo(
+    () =>
+      [
+        { id: "overview", label: "Sales Overview", show: true },
+        {
+          id: "failures",
+          label: `AI Failures${failures.length ? ` (${failures.length})` : ""}`,
+          show: canSeeAiFailures,
+        },
+        {
+          id: "invoice_pending",
+          label: `Invoice Pending${invoicePending.length ? ` (${invoicePending.length})` : ""}`,
+          show: canSeeInvoicePending,
+        },
+        {
+          id: "stock_recon",
+          label: `Stock Recon${stockReconStatus?.in_progress ? " (Live)" : ""}`,
+          show: canSeeStockRecon,
+        },
+      ].filter((tab) => tab.show),
+    [
+      failures.length,
+      invoicePending.length,
+      stockReconStatus?.in_progress,
+      canSeeAiFailures,
+      canSeeInvoicePending,
+      canSeeStockRecon,
+    ],
+  );
+
+  // Permissions arrive after the first render, so a tab can disappear while it
+  // is selected — fall back to the one tab everyone has.
+  useEffect(() => {
+    if (!visibleTabs.some((tab) => tab.id === activeTab)) setActiveTab("overview");
+  }, [visibleTabs, activeTab]);
+
+  const tabButtons = visibleTabs.map((tab) => (
     <button
       key={tab.id}
       onClick={() => setActiveTab(tab.id)}
@@ -1066,18 +1108,20 @@ export default function DashboardPage({ onOpenNav }) {
               icon="🚚"
               loading={loading}
             />
-            <StatCard
-              label="AI Failures Today"
-              value={s.ai_failures_today}
-              sub={
-                s.avg_response_time_s
-                  ? `Avg response: ${s.avg_response_time_s}s`
-                  : "No errors detected"
-              }
-              accent={s.ai_failures_today > 0 ? "#ef4444" : "var(--dt-green)"}
-              icon="🤖"
-              loading={loading}
-            />
+            {canSeeAiFailures && (
+              <StatCard
+                label="AI Failures Today"
+                value={s.ai_failures_today}
+                sub={
+                  s.avg_response_time_s
+                    ? `Avg response: ${s.avg_response_time_s}s`
+                    : "No errors detected"
+                }
+                accent={s.ai_failures_today > 0 ? "#ef4444" : "var(--dt-green)"}
+                icon="🤖"
+                loading={loading}
+              />
+            )}
             <StatCard
               label="Offline Channel"
               value={s.channel_offline_today?.toLocaleString()}
@@ -1182,7 +1226,7 @@ export default function DashboardPage({ onOpenNav }) {
       )}
 
       {/* ══════════ FAILURES TAB ══════════ */}
-      {activeTab === "failures" && (
+      {activeTab === "failures" && canSeeAiFailures && (
         <div style={cardStyle}>
           <SectionHeader
             title="AI Failure Log"
@@ -1257,7 +1301,7 @@ export default function DashboardPage({ onOpenNav }) {
       )}
 
       {/* ══════════ INVOICE PENDING TAB ══════════ */}
-      {activeTab === "invoice_pending" && (
+      {activeTab === "invoice_pending" && canSeeInvoicePending && (
         <InvoicePendingSection
           items={invoicePending}
           loading={loading}
@@ -1271,7 +1315,7 @@ export default function DashboardPage({ onOpenNav }) {
       )}
 
       {/* ══════════ STOCK RECON TAB ══════════ */}
-      {activeTab === "stock_recon" && (
+      {activeTab === "stock_recon" && canSeeStockRecon && (
         <StockReconSection
           status={stockReconStatus}
           logs={stockReconLogs}

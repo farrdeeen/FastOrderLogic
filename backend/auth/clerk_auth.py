@@ -2,7 +2,7 @@
 
 import os
 import requests
-from fastapi import Request, HTTPException
+from fastapi import Depends, Request, HTTPException
 from jose import jwt, JWTError
 
 from services.access_control import access_from_metadata, fetch_clerk_metadata, metadata_from_jwt
@@ -70,7 +70,9 @@ def get_current_user(request: Request):
         request.state.user_id = user_id
         request.state.user_access = access
         payload["fol_access"] = access["allowed_pages"]
+        payload["fol_features"] = access["features"]
         payload["fol_is_admin"] = access["is_admin"]
+        payload["fol_is_super_admin"] = access["is_super_admin"]
         return payload
 
     except HTTPException:
@@ -78,3 +80,33 @@ def get_current_user(request: Request):
     except JWTError as e:
         print("Clerk auth error:", e)
         raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+
+def require_page(page: str):
+    """Dependency factory gating a route behind page access."""
+
+    def _dependency(user=Depends(get_current_user)):
+        if page not in (user.get("fol_access") or []):
+            raise HTTPException(status_code=403, detail=f"No access to {page}")
+        return user
+
+    return _dependency
+
+
+def require_feature(feature: str):
+    """Dependency factory gating a route behind a super-admin feature.
+
+    Server-side twin of the UI gating — hiding a tab is not access control.
+    """
+
+    def _dependency(user=Depends(get_current_user)):
+        if user.get("fol_is_super_admin"):
+            return user
+        if feature in (user.get("fol_features") or []):
+            return user
+        raise HTTPException(status_code=403, detail="Super admin access required")
+
+    return _dependency
+
+
+require_super_admin = require_feature("__super_admin_only__")

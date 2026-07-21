@@ -30,6 +30,35 @@ ALIAS_TO_PAGE = {
     for alias in ({page} | aliases)
 }
 
+# Feature-level permissions. Pages answer "which screens?"; features answer
+# "which parts of a screen?" — admin keeps the Dashboard page but loses the
+# historical ranges and the three ops tabs on it.
+ALL_FEATURE_IDS = [
+    "dashboard:history",  # 15d / 3m / 6m / 12m periods (today is always allowed)
+    "ai-failures",
+    "invoice-pending",
+    "stock-recon",
+]
+
+FEATURE_ALIASES = {
+    "dashboard:history": {"dashboard:history", "dashboard_history", "history", "reports"},
+    "ai-failures": {"ai-failures", "ai_failures", "aifailures", "failures"},
+    "invoice-pending": {"invoice-pending", "invoice_pending", "invoicepending", "invoice"},
+    "stock-recon": {"stock-recon", "stock_recon", "stockrecon", "recon"},
+}
+
+ALIAS_TO_FEATURE = {
+    alias: feature
+    for feature, aliases in FEATURE_ALIASES.items()
+    for alias in ({feature} | aliases)
+}
+
+# Admin is a downgraded tier: every page except the Knowledge Base.
+ADMIN_PAGE_IDS = [page for page in ALL_PAGE_IDS if page != "knowledge"]
+
+SUPER_ADMIN_ROLES = {"superadmin", "super_admin", "super-admin", "owner"}
+ADMIN_ROLES = {"admin"}
+
 _USER_CACHE: Dict[str, tuple[float, dict]] = {}
 
 
@@ -71,17 +100,71 @@ def _parse_access_value(value: Any) -> Optional[List[str]]:
     return None
 
 
+def _normalize_feature(value: Any) -> Optional[str]:
+    if not value:
+        return None
+    return ALIAS_TO_FEATURE.get(str(value).strip().lower().replace(" ", "-"))
+
+
+def _parse_feature_value(value: Any) -> Optional[List[str]]:
+    if value is None:
+        return None
+
+    if isinstance(value, str):
+        if value.strip().lower() in {"all", "full", "full_access"}:
+            return list(ALL_FEATURE_IDS)
+        feats = [_normalize_feature(item) for item in value.split(",")]
+        return [f for f in feats if f]
+
+    if isinstance(value, list):
+        feats = [_normalize_feature(item) for item in value]
+        return [f for f in feats if f]
+
+    if isinstance(value, dict):
+        feats = [_normalize_feature(f) for f, allowed in value.items() if _truthy(allowed)]
+        return [f for f in feats if f]
+
+    return None
+
+
+def _extra_features(meta: dict) -> List[str]:
+    """Features granted individually via `fol_features`, for non-super-admins."""
+    raw = (
+        meta.get("fol_features")
+        if "fol_features" in meta
+        else meta.get("features")
+        if "features" in meta
+        else meta.get("extra_features")
+    )
+    return list(dict.fromkeys(_parse_feature_value(raw) or []))
+
+
 def access_from_metadata(metadata: Optional[dict], default_allowed: Optional[bool] = None) -> dict:
     meta = metadata or {}
     if default_allowed is None:
         default_allowed = os.getenv("CLERK_ACCESS_DEFAULT", "deny").strip().lower() == "allow"
 
     if meta.get("active") is False or _truthy(meta.get("blocked")) or _truthy(meta.get("disabled")):
-        return {"allowed_pages": [], "is_admin": False}
+        return {"allowed_pages": [], "features": [], "is_admin": False, "is_super_admin": False}
 
     role = str(meta.get("role") or meta.get("fol_role") or "").strip().lower()
-    if role in {"admin", "owner", "superadmin"} or _truthy(meta.get("is_admin")):
-        return {"allowed_pages": list(ALL_PAGE_IDS), "is_admin": True}
+
+    if role in SUPER_ADMIN_ROLES or _truthy(meta.get("is_super_admin")):
+        return {
+            "allowed_pages": list(ALL_PAGE_IDS),
+            "features": list(ALL_FEATURE_IDS),
+            "is_admin": True,
+            "is_super_admin": True,
+        }
+
+    # Plain `admin` (and the legacy `is_admin` flag) is now the downgraded tier.
+    if role in ADMIN_ROLES or _truthy(meta.get("is_admin")):
+        return {
+            "allowed_pages": list(ADMIN_PAGE_IDS),
+            "features": _extra_features(meta),
+            "is_admin": True,
+            "is_super_admin": False,
+        }
 
     raw = (
         meta.get("fol_access")
@@ -98,12 +181,25 @@ def access_from_metadata(metadata: Optional[dict], default_allowed: Optional[boo
     )
     parsed = _parse_access_value(raw)
     if parsed is not None:
-        return {"allowed_pages": list(dict.fromkeys(parsed)), "is_admin": False}
+        return {
+            "allowed_pages": list(dict.fromkeys(parsed)),
+            "features": _extra_features(meta),
+            "is_admin": False,
+            "is_super_admin": False,
+        }
 
     return {
-        "allowed_pages": list(ALL_PAGE_IDS) if default_allowed else [],
+        "allowed_pages": list(ADMIN_PAGE_IDS) if default_allowed else [],
+        "features": [],
         "is_admin": False,
+        "is_super_admin": False,
     }
+
+
+def has_feature(access: dict, feature: str) -> bool:
+    if access.get("is_super_admin"):
+        return True
+    return _normalize_feature(feature) in (access.get("features") or [])
 
 
 def _clerk_secret_key() -> str:
@@ -129,20 +225,25 @@ def fetch_clerk_metadata(user_id: str) -> dict:
     )
     response.raise_for_status()
     data = response.json()
+    # unsafe_metadata is deliberately excluded: it is writable by the signed-in
+    # user from the browser, so honouring it here would let anyone grant
+    # themselves `role: superadmin`. Only public/private metadata — which only a
+    # Clerk admin or the backend can set — may decide access.
     metadata = {
         **(data.get("public_metadata") or {}),
         **(data.get("private_metadata") or {}),
-        **(data.get("unsafe_metadata") or {}),
     }
     _USER_CACHE[user_id] = (now, metadata)
     return metadata
 
 
 def metadata_from_jwt(payload: dict) -> dict:
-    """Support Clerk token templates that expose metadata as custom claims."""
+    """Support Clerk token templates that expose metadata as custom claims.
+
+    Mirrors fetch_clerk_metadata: unsafe_metadata is never trusted for access.
+    """
     return {
         **(payload.get("public_metadata") or {}),
         **(payload.get("private_metadata") or {}),
-        **(payload.get("unsafe_metadata") or {}),
         **(payload.get("metadata") or {}),
     }

@@ -8,6 +8,52 @@ export const ALL_PAGE_IDS = [
   "knowledge",
 ];
 
+// Feature-level permissions. Pages answer "which screens?"; features answer
+// "which parts of a screen?" — needed because admin keeps the Dashboard page
+// but loses the historical ranges and the three ops tabs on it.
+export const ALL_FEATURE_IDS = [
+  "dashboard:history", // 15 Days / 3 / 6 / 12 Months periods (Today is always on)
+  "ai-failures",
+  "invoice-pending",
+  "stock-recon",
+];
+
+const FEATURE_ALIASES = {
+  "dashboard:history": [
+    "dashboard:history",
+    "dashboard_history",
+    "dashboardHistory",
+    "history",
+    "reports",
+  ],
+  "ai-failures": ["ai-failures", "ai_failures", "aiFailures", "failures"],
+  "invoice-pending": [
+    "invoice-pending",
+    "invoice_pending",
+    "invoicePending",
+    "invoice",
+  ],
+  "stock-recon": ["stock-recon", "stock_recon", "stockRecon", "recon"],
+};
+
+const ALIAS_TO_FEATURE = Object.entries(FEATURE_ALIASES).reduce(
+  (acc, [feature, aliases]) => {
+    acc[feature.toLowerCase()] = feature;
+    aliases.forEach((alias) => {
+      acc[String(alias).toLowerCase()] = feature;
+    });
+    return acc;
+  },
+  {},
+);
+
+// Admin is a downgraded tier: every page except the Knowledge Base, and none
+// of the feature-gated surfaces. Super admin retains everything.
+export const ADMIN_PAGE_IDS = ALL_PAGE_IDS.filter((page) => page !== "knowledge");
+
+const SUPER_ADMIN_ROLES = ["superadmin", "super_admin", "super-admin", "owner"];
+const ADMIN_ROLES = ["admin"];
+
 const PAGE_ALIASES = {
   dashboard: ["dashboard", "home"],
   orders: ["orders", "order"],
@@ -70,15 +116,73 @@ function parseAccessValue(value) {
   return null;
 }
 
+function normalizeFeature(value) {
+  if (!value) return null;
+  return ALIAS_TO_FEATURE[String(value).trim().toLowerCase()] || null;
+}
+
+function parseFeatureValue(value) {
+  if (!value) return null;
+
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (["all", "full", "full_access"].includes(normalized)) {
+      return [...ALL_FEATURE_IDS];
+    }
+    return value
+      .split(",")
+      .map((item) => normalizeFeature(item))
+      .filter(Boolean);
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeFeature(item)).filter(Boolean);
+  }
+
+  if (typeof value === "object") {
+    return Object.entries(value)
+      .filter(([, allowed]) => isTruthy(allowed))
+      .map(([feature]) => normalizeFeature(feature))
+      .filter(Boolean);
+  }
+
+  return null;
+}
+
+// Extra features can be granted to a non-super-admin via `fol_features`, so a
+// single admin can be handed (say) Invoice Pending without a code change.
+function extraFeatures(meta) {
+  const parsed = parseFeatureValue(
+    meta.fol_features ?? meta.features ?? meta.extra_features,
+  );
+  return parsed || [];
+}
+
 export function accessFromMetadata(metadata = {}, defaultAllowed = false) {
   const meta = metadata || {};
   if (meta.active === false || isTruthy(meta.blocked) || isTruthy(meta.disabled)) {
-    return { allowedPages: [], isAdmin: false };
+    return { allowedPages: [], features: [], isAdmin: false, isSuperAdmin: false };
   }
 
   const role = String(meta.role || meta.fol_role || "").trim().toLowerCase();
-  if (["admin", "owner", "superadmin"].includes(role) || isTruthy(meta.is_admin)) {
-    return { allowedPages: [...ALL_PAGE_IDS], isAdmin: true };
+
+  if (SUPER_ADMIN_ROLES.includes(role) || isTruthy(meta.is_super_admin)) {
+    return {
+      allowedPages: [...ALL_PAGE_IDS],
+      features: [...ALL_FEATURE_IDS],
+      isAdmin: true,
+      isSuperAdmin: true,
+    };
+  }
+
+  // Plain `admin` (and the legacy `is_admin` flag) is now the downgraded tier.
+  if (ADMIN_ROLES.includes(role) || isTruthy(meta.is_admin)) {
+    return {
+      allowedPages: [...ADMIN_PAGE_IDS],
+      features: Array.from(new Set(extraFeatures(meta))),
+      isAdmin: true,
+      isSuperAdmin: false,
+    };
   }
 
   const raw =
@@ -91,21 +195,31 @@ export function accessFromMetadata(metadata = {}, defaultAllowed = false) {
 
   const parsed = parseAccessValue(raw);
   if (parsed !== null) {
-    return { allowedPages: Array.from(new Set(parsed)), isAdmin: false };
+    return {
+      allowedPages: Array.from(new Set(parsed)),
+      features: Array.from(new Set(extraFeatures(meta))),
+      isAdmin: false,
+      isSuperAdmin: false,
+    };
   }
 
   return {
-    allowedPages: defaultAllowed ? [...ALL_PAGE_IDS] : [],
+    allowedPages: defaultAllowed ? [...ADMIN_PAGE_IDS] : [],
+    features: [],
     isAdmin: false,
+    isSuperAdmin: false,
   };
 }
 
 export function accessFromServer(serverAccess, user, defaultAllowed = false) {
   if (serverAccess?.allowed_pages || serverAccess?.allowedPages) {
     const pages = serverAccess.allowed_pages || serverAccess.allowedPages || [];
+    const feats = serverAccess.features || serverAccess.allowed_features || [];
     return {
       allowedPages: Array.from(new Set(pages.map((p) => normalizePage(p)).filter(Boolean))),
+      features: Array.from(new Set(feats.map((f) => normalizeFeature(f)).filter(Boolean))),
       isAdmin: Boolean(serverAccess.is_admin || serverAccess.isAdmin),
+      isSuperAdmin: Boolean(serverAccess.is_super_admin || serverAccess.isSuperAdmin),
     };
   }
   return accessFromMetadata(user?.publicMetadata, defaultAllowed);
@@ -115,6 +229,13 @@ export function canAccessPage(access, pageId) {
   const page = normalizePage(pageId);
   if (!page) return false;
   return Boolean(access?.allowedPages?.includes(page));
+}
+
+export function canUseFeature(access, featureId) {
+  const feature = normalizeFeature(featureId);
+  if (!feature) return false;
+  if (access?.isSuperAdmin) return true;
+  return Boolean(access?.features?.includes(feature));
 }
 
 export function firstAllowedPage(access) {

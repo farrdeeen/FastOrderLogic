@@ -17,8 +17,10 @@ import { useThemeController } from "./dashboard/theme";
 import {
   accessFromServer,
   canAccessPage,
+  canUseFeature,
   firstAllowedPage,
 } from "./auth/accessControl";
+import { AccessProvider } from "./auth/AccessContext";
 
 // ── Forms now live in components/forms/ ──────────────────────────────────────
 import CreateOrderForm from "./components/forms/CreateOrderForm";
@@ -587,7 +589,7 @@ function AppInner() {
   // RENDER
   // ─────────────────────────────────────────────────────────────────────────
   return (
-    <>
+    <AccessProvider access={access}>
       {/* ═════════════ SIGNED OUT ═════════════ */}
       <SignedOut>
         <PublicSite />
@@ -645,7 +647,7 @@ function AppInner() {
           </Box>
         </Dialog>
         {canAccess("chat") && <ChatNotificationListener />}
-        {stockReconBanner?.active && (
+        {stockReconBanner?.active && canUseFeature(access, "stock-recon") && (
           <Box
             role="button"
             tabIndex={0}
@@ -999,6 +1001,6 @@ function AppInner() {
           </Box>
         </Box>
       </SignedIn>
-    </>
+    </AccessProvider>
   );
 }

@@ -3,9 +3,10 @@
 // stacked bar chart (approved vs pending, with new/repeat trend lines), filtered
 // by 15 days / 3 / 6 / 12 months. Pure inline-SVG, mobile-safe (no chart dep).
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchSalesOverview, fetchChatSummaryLatest } from "./dashboardApi";
 import { useDashDark, chartTheme } from "./theme";
+import { useFeature } from "../auth/AccessContext";
 
 // Channel order/colours now come from chartTheme().CH (theme-aware — the near-
 // black "AI Assistant" swatch becomes legible in dark mode). See ./theme.js.
@@ -1364,9 +1365,34 @@ function ChatSummaryCard({ data, loading, big }) {
 }
 
 export default function SalesOverviewSection() {
+  // Without `dashboard:history` only Today is available, so it is also the
+  // landing period — an admin never sees (or requests) a historical range.
+  const canUseHistory = useFeature("dashboard:history");
+  const periods = useMemo(
+    () => (canUseHistory ? PERIODS : PERIODS.filter((p) => p.id === "today")),
+    [canUseHistory],
+  );
+
   const [d, setD] = useState(null);
-  const [period, setPeriod] = useState("15d");
+  const [period, setPeriod] = useState(canUseHistory ? "15d" : "today");
   const [loading, setLoading] = useState(true);
+  const periodTouchedRef = useRef(false);
+
+  // `/auth/me` resolves after the first render, so the permission can flip from
+  // false to true underneath us: restore the 15-day default for super admins who
+  // haven't picked a period yet, and force Today back if history is revoked.
+  useEffect(() => {
+    if (!canUseHistory) {
+      setPeriod((p) => (p === "today" ? p : "today"));
+    } else if (!periodTouchedRef.current) {
+      setPeriod((p) => (p === "today" ? "15d" : p));
+    }
+  }, [canUseHistory]);
+
+  const selectPeriod = (id) => {
+    periodTouchedRef.current = true;
+    setPeriod(id);
+  };
   const [chatSummary, setChatSummary] = useState(null);
   const [chatSummaryLoading, setChatSummaryLoading] = useState(false);
 
@@ -1448,10 +1474,10 @@ export default function SalesOverviewSection() {
           Sales Overview
         </h3>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          {PERIODS.map((p) => (
+          {periods.map((p) => (
             <button
               key={p.id}
-              onClick={() => setPeriod(p.id)}
+              onClick={() => selectPeriod(p.id)}
               style={{
                 fontSize: big ? 14 : 12,
                 fontWeight: 700,

@@ -20,13 +20,19 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
 from pydantic import BaseModel
 
-from auth.clerk_auth import get_current_user as require_user
+from auth.clerk_auth import get_current_user as require_user, require_page
 from services import vector_store as vs
 from services import knowledge_ingest as ki
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/knowledge", tags=["Knowledge"])
+# The Knowledge Base is super-admin only — enforced for every route here, not
+# just hidden in the nav.
+router = APIRouter(
+    prefix="/knowledge",
+    tags=["Knowledge"],
+    dependencies=[Depends(require_page("knowledge"))],
+)
 
 # Human-friendly labels for the admin UI.
 _COLLECTION_LABELS = {
