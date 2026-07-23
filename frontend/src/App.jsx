@@ -14,6 +14,7 @@ import DeviceTransactionForm from "./components/DeviceTransactionForm";
 import DashboardPage from "./dashboard/DashboardPage";
 import SerialSearchPage from "./components/SerialSearchPage";
 import KnowledgeBasePage from "./knowledge/KnowledgeBasePage";
+import ProductReelsPage from "./reels/ProductReelsPage";
 import { useThemeController } from "./dashboard/theme";
 import {
   accessFromServer,
@@ -196,7 +197,7 @@ function AppInner() {
   const { dark } = useThemeController();
   // Dashboard, Orders, Chat and Knowledge are dark-aware; the shell goes dark on
   // those pages.
-  const shellDark = dark && ["dashboard", "orders", "chat", "knowledge"].includes(activePage);
+  const shellDark = dark && ["dashboard", "orders", "chat", "knowledge", "product-reels"].includes(activePage);
   const shellBg = shellDark ? "#070b16" : "#f7f6f3";
 
   // Drive the global theme attribute that the Orders + Chat stylesheets key off
@@ -270,6 +271,15 @@ function AppInner() {
     (pageId) => canAccessPage(access, pageId),
     [access],
   );
+  // Product Reels is not part of the page-access model — it's a super-admin-only
+  // surface tucked under Knowledge. canView() is canAccess() plus that one gate,
+  // used by the nav guards so navigating to it isn't bounced back to a fallback.
+  const canView = useCallback(
+    (pageId) =>
+      canAccessPage(access, pageId) ||
+      (pageId === "product-reels" && access.isSuperAdmin),
+    [access],
+  );
   const hasAnyAccess = access.allowedPages.length > 0;
 
   useEffect(() => {
@@ -294,21 +304,21 @@ function AppInner() {
   useEffect(() => {
     const handleAppNavigate = (event) => {
       const page = event.detail?.page;
-      if (!page || !canAccess(page)) return;
+      if (!page || !canView(page)) return;
       setActivePage(page);
       setMobileNavOpen(false);
     };
     window.addEventListener("app:navigate", handleAppNavigate);
     return () => window.removeEventListener("app:navigate", handleAppNavigate);
-  }, [canAccess]);
+  }, [canView]);
 
   useEffect(() => {
     if (!isLoaded || !isSignedIn) return;
-    if (canAccess(activePage)) return;
+    if (canView(activePage)) return;
 
     const fallback = firstAllowedPage(access);
     if (fallback) setActivePage(fallback);
-  }, [access, activePage, canAccess, isLoaded, isSignedIn]);
+  }, [access, activePage, canView, isLoaded, isSignedIn]);
 
   useEffect(() => {
     if (!isLoaded || !isSignedIn || !canAccess("chat")) return;
@@ -326,6 +336,7 @@ function AppInner() {
     "device-entry": "Bulk Device In/Out",
     "serial-search": "🔎 Serial & Order Search",
     knowledge: "🧠 AI Knowledge Base",
+    "product-reels": "🎬 AI Product Reels",
   }[activePage];
 
   // ── Core fetch: parallel count + page-0, then concurrent batches ──────────
@@ -728,6 +739,7 @@ function AppInner() {
             mobileOpen={mobileNavOpen}
             onMobileClose={() => setMobileNavOpen(false)}
             allowedPages={access.allowedPages}
+            isSuperAdmin={access.isSuperAdmin}
           />
 
           <Box
@@ -998,6 +1010,17 @@ function AppInner() {
             >
               <div style={{ width: "100%", minWidth: 0 }}>
                 <KnowledgeBasePage />
+              </div>
+            </Fade>
+
+            {/* ═══════════ AI PRODUCT REELS PAGE (super admin only) ═══════════ */}
+            <Fade
+              in={activePage === "product-reels" && access.isSuperAdmin}
+              mountOnEnter
+              unmountOnExit
+            >
+              <div style={{ width: "100%", minWidth: 0 }}>
+                <ProductReelsPage />
               </div>
             </Fade>
           </Box>

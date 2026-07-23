@@ -23,6 +23,7 @@ import {
   ShoppingCart as ShoppingCartIcon,
   Forum as ForumIcon,
   Psychology as PsychologyIcon,
+  Movie as MovieIcon,
   Logout as LogoutIcon,
 } from "@mui/icons-material";
 import { useThemeController } from "../dashboard/theme";
@@ -68,6 +69,7 @@ export default function NavDrawer({
   mobileOpen = false,
   onMobileClose,
   allowedPages,
+  isSuperAdmin = false,
 }) {
   const [open, setOpen] = useState(false);
   const { signOut } = useClerk();
@@ -83,7 +85,15 @@ export default function NavDrawer({
     { text: "Orders", icon: <ShoppingCartIcon />, id: "orders" },
     { text: "Chat", icon: <ForumIcon />, id: "chat" },
     { text: "Knowledge", icon: <PsychologyIcon />, id: "knowledge" },
-  ].filter((item) => !allowedSet || allowedSet.has(item.id));
+    // Product Reels sits under Knowledge and is super-admin only — it isn't part
+    // of the page-access model, so it's gated purely on isSuperAdmin (never
+    // filtered by allowedPages).
+    { text: "Product Reels", icon: <MovieIcon />, id: "product-reels", superAdminOnly: true },
+  ].filter((item) =>
+    item.superAdminOnly
+      ? isSuperAdmin
+      : !allowedSet || allowedSet.has(item.id),
+  );
 
   const drawerContent = (isMobile = false) => {
     const expanded = isMobile || open;

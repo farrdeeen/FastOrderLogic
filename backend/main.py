@@ -32,6 +32,7 @@ from services.chat_followup_poller import start_chat_followup_poller
 from services.affiliate_lead_poller import start_affiliate_lead_poller
 from services.chat_summary_scheduler import start_daily_chat_summary_scheduler
 from routes.affiliate_webhook import router as affiliate_webhook_router
+from routes.reels import router as reels_router
 
 
 
@@ -70,6 +71,7 @@ app.include_router(razorpay_router)
 app.include_router(serial_search_router)
 app.include_router(payment_webhook_router)
 app.include_router(affiliate_webhook_router)
+app.include_router(reels_router)
 
 @app.get("/")
 def home():
