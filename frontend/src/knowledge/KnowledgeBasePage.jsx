@@ -7,13 +7,14 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Box, Paper, Typography, Button, TextField, Chip, IconButton, Stack,
   CircularProgress, Tooltip, InputAdornment, ThemeProvider, createTheme,
+  Tabs, Tab,
 } from "@mui/material";
 import {
   Search as SearchIcon, Delete as DeleteIcon, Edit as EditIcon, Save as SaveIcon,
   Close as CloseIcon, Refresh as RefreshIcon, Psychology as BrainIcon,
   Inventory2 as ProductIcon, MenuBook as FaqIcon, School as LearnIcon,
   UploadFile as UploadIcon, Article as DocIcon, ReportProblem as GapIcon,
-  CheckCircle as ResolveIcon,
+  CheckCircle as ResolveIcon, Hub as HubIcon,
 } from "@mui/icons-material";
 import {
   fetchKnowledgeStats, fetchKnowledgeEntries, updateKnowledgeEntry, deleteKnowledgeEntry,
@@ -21,6 +22,7 @@ import {
   teachAnswer, fetchKnowledgeGaps, resolveKnowledgeGap, dismissKnowledgeGap,
 } from "./knowledgeApi";
 import { useThemeController } from "../dashboard/theme";
+import BrainMapPage from "./BrainMapPage";
 
 const COLLECTIONS = [
   { id: "knowledge_gaps", label: "Gaps", hint: "Questions the bot could NOT answer — add the answer and it's live instantly", icon: <GapIcon />, color: "#dc2626", bg: "#fee2e2" },
@@ -399,11 +401,12 @@ function DocsAndTrainingPanel({ onChanged }) {
   );
 }
 
-export default function KnowledgeBasePage() {
+export default function KnowledgeBasePage({ isSuperAdmin = false }) {
   injectKbStyles();
   const { dark } = useThemeController();
   const t = kbTokens(dark);
   const muiTheme = useMemo(() => makeMuiTheme(dark), [dark]);
+  const [mainTab, setMainTab] = useState("kb");
 
   const [stats, setStats] = useState(null);
   const [collection, setCollection] = useState("knowledge_gaps");
@@ -487,6 +490,27 @@ export default function KnowledgeBasePage() {
       // Breathing room on phones — the dashboard shell may not pad small screens.
       px: { xs: 1, sm: 0 }, pb: { xs: 3, sm: 0 },
     }}>
+      {/* Brain Map is a super-admin-only tab tucked inside Knowledge, rather than
+          its own nav page — everything below only shows when the "kb" tab is active. */}
+      {isSuperAdmin && (
+        <Tabs
+          value={mainTab}
+          onChange={(_, v) => setMainTab(v)}
+          sx={{
+            mb: 2, minHeight: 40,
+            "& .MuiTab-root": { minHeight: 40, textTransform: "none", fontWeight: 700, fontSize: 13.5, color: t.text3 },
+            "& .MuiTab-root.Mui-selected": { color: t.text },
+          }}
+        >
+          <Tab value="kb" icon={<BrainIcon sx={{ fontSize: 18 }} />} iconPosition="start" label="Knowledge Base" />
+          <Tab value="brain" icon={<HubIcon sx={{ fontSize: 18 }} />} iconPosition="start" label="Brain Map" />
+        </Tabs>
+      )}
+
+      {mainTab === "brain" ? (
+        <BrainMapPage />
+      ) : (
+      <>
       {/* ── Hero header — the "brain centre" ── */}
       <Paper sx={{
         ...kbCard(t), p: { xs: 1.75, sm: 2.5 }, mb: 2.5, color: "#fff", border: "none",
@@ -606,6 +630,8 @@ export default function KnowledgeBasePage() {
               : <EntryCard key={entry.id} collection={collection} entry={entry} onDelete={handleDelete} onSave={handleSave} />
           ))}
         </Stack>
+      )}
+      </>
       )}
     </Box>
     </ThemeProvider>

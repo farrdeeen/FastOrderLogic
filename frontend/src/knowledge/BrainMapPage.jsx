@@ -10,17 +10,22 @@
 //   • Gaps            — ChromaDB knowledge_gaps (unanswered questions)
 //   • Customer Memory — MySQL relationship tags + thresholds
 //
-// A radial "neural map" is the home view; tapping a hub drills into that region;
-// tapping a node opens an inspector where the admin can edit / delete / teach /
-// toggle. A "Trace a question" tool lights up exactly which memories would answer
-// a given customer message — so the admin is never blind about where Aria got X.
+// The graph is a real, multi-depth neural map: the central "Aria" core wires out
+// to region hubs, and expanding a hub grows its actual memories as child nodes
+// around it. Pan (drag the canvas), scroll to zoom, and drag any node to
+// rearrange it. Tapping a leaf opens the inspector drawer where the admin can
+// edit / delete / teach / toggle — the exact same editors as before, just
+// launched from an SVG node instead of a list row. A "Trace a question" tool
+// auto-expands the hubs that would answer a customer message and lights up the
+// specific memories (and their hub→leaf synapse) that fire.
 //
-// Fully theme-aware (shares the dashboard light/dark tokens) and mobile-first:
-// the graph scales to the viewport and every hub has a redundant pill for easy
-// tapping; the inspector is a bottom sheet on phones, a side drawer on desktop.
+// Pan/zoom/drag are implemented with native pointer + wheel events and React
+// state (no external graph library). Theme-aware (shares the dashboard tokens)
+// and mobile-first: on phones hubs start collapsed and the graph fits to the
+// viewport; on desktop the three high-traffic regions auto-expand on load.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Box, Paper, Typography, Button, TextField, Chip, IconButton, Stack,
   CircularProgress, InputAdornment, Drawer, Switch, Divider,
@@ -34,6 +39,7 @@ import {
   ArrowBack as BackIcon, RestartAlt as ResetIcon, Add as AddIcon,
   UploadFile as UploadIcon, Article as DocIcon, CheckCircle as ResolveIcon,
   AutoAwesome as TraceIcon, Lock as LockIcon, Bolt as BoltIcon,
+  ZoomIn as ZoomInIcon, ZoomOut as ZoomOutIcon, CenterFocusStrong as FitIcon,
 } from "@mui/icons-material";
 import { useThemeController } from "../dashboard/theme";
 import {
@@ -52,6 +58,11 @@ const REGION_ICON = {
 const RegionIcon = ({ name, ...p }) => {
   const C = REGION_ICON[name] || BrainIcon;
   return <C {...p} />;
+};
+// Emoji echoes of the region icons, drawn inside SVG hubs (MUI icons can't render
+// as SVG glyphs directly).
+const REGION_EMOJI = {
+  rules: "⚡", product: "📦", faq: "📖", learn: "🎓", gap: "❗", people: "👥",
 };
 
 // ── Theme tokens (mirror KnowledgeBasePage so the two pages feel identical) ────
@@ -72,6 +83,7 @@ const tk = (dark) => (dark
       inputBg: "rgba(255,255,255,0.03)",
       rowBg: "rgba(148,163,184,0.06)", rowBorder: "rgba(148,163,184,0.14)",
       edge: "rgba(148,163,184,0.30)", centerText: "#fff", teachBorder: "rgba(168,85,247,0.38)",
+      leafStroke: "#0b1120",
       bannerOkBg: "rgba(34,197,94,0.14)", bannerOkBorder: "rgba(34,197,94,0.32)", bannerOkText: "#5fe39a",
       bannerErrBg: "rgba(244,63,94,0.14)", bannerErrBorder: "rgba(244,63,94,0.32)", bannerErrText: "#ff8fa0",
     }
@@ -79,14 +91,16 @@ const tk = (dark) => (dark
       text: "#1e293b", text2: "#475569", text3: "#64748b", text4: "#94a3b8",
       cardBg: "#fff", cardBorder: "#eceef3", cardShadow: "0 1px 3px rgba(16,24,40,0.04)",
       canvasBg:
-        "radial-gradient(120% 120% at 50% 0%, rgba(99,102,241,0.08), transparent 55%)," +
-        "linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%)",
+        "radial-gradient(120% 120% at 50% 0%, rgba(124,58,237,0.10), transparent 55%)," +
+        "radial-gradient(120% 120% at 50% 100%, rgba(14,165,233,0.08), transparent 55%)," +
+        "linear-gradient(180deg, #f7f7fb 0%, #eef1f8 100%)",
       heroGradient: "linear-gradient(135deg, #6366f1 0%, #8b5cf6 55%, #0ea5e9 120%)",
       pillBg: "#fff", pillBorder: "#e5e7eb", pillText: "#64748b",
       chipBg: "#f1f5f9",
       inputBg: "#fafbfc",
       rowBg: "#f8fafc", rowBorder: "#eef1f6",
       edge: "rgba(100,116,139,0.35)", centerText: "#fff", teachBorder: "#e9d5ff",
+      leafStroke: "#ffffff",
       bannerOkBg: "#ecfdf5", bannerOkBorder: "#a7f3d0", bannerOkText: "#047857",
       bannerErrBg: "#fef2f2", bannerErrBorder: "#fecaca", bannerErrText: "#b91c1c",
     });
@@ -113,129 +127,418 @@ function injectBrainStyles() {
   s.id = "brainmap-styles";
   s.textContent = `
     @keyframes bm-flow { to { stroke-dashoffset: -220; } }
-    @keyframes bm-pulse {
-      0%,100% { transform: scale(1);   opacity: .95; }
-      50%     { transform: scale(1.05); opacity: 1; }
-    }
-    @keyframes bm-ring {
-      0%   { r: 96; opacity: .55; }
-      100% { r: 150; opacity: 0; }
-    }
-    .bm-hub { cursor: pointer; transition: transform .18s ease; transform-box: fill-box; transform-origin: center; }
-    .bm-hub:hover { transform: scale(1.05); }
-    .bm-hub:active { transform: scale(.97); }
-    .bm-fire { animation: bm-pulse 1.4s ease-in-out infinite; }
+    @keyframes bm-pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.06); } }
+    @keyframes bm-glow  { 0%,100% { stroke-opacity: .6; } 50% { stroke-opacity: 1; } }
+    .bm-fire { transform-box: fill-box; transform-origin: center; animation: bm-pulse 1.6s ease-in-out infinite; }
+    .bm-flow { animation: bm-flow 3.4s linear infinite; }
+    .bm-glow { animation: bm-glow 1.2s ease-in-out infinite; }
     @media (prefers-reduced-motion: reduce) {
-      .bm-flow, .bm-fire, .bm-ringpulse { animation: none !important; }
+      .bm-fire, .bm-flow, .bm-glow { animation: none !important; }
     }`;
   document.head.appendChild(s);
 }
 
+// ── Graph geometry constants ──────────────────────────────────────────────────
+const CORE_R = 54, HUB_R = 50, LEAF_R = 26, MORE_R = 20;
+const CAP_STEP = 8;
+const EMPTY_SET = new Set();
+
+// Short human labels for a leaf, per region kind.
+const firstWords = (s, n = 6) => {
+  const w = String(s || "").split(/\s+/).filter(Boolean);
+  return w.slice(0, n).join(" ") + (w.length > n ? "…" : "");
+};
+function leafLabel(rid, item) {
+  if (rid === "core_rules") return item.title || item.text || "Rule";
+  if (rid === "customer_memory") return item.label || "Tag";
+  if (rid === "knowledge_gaps") return item.question || item.document || "Gap";
+  const m = item.metadata || {};
+  if (rid === "product_knowledge") return m.name || firstWords(item.document);
+  if (rid === "faq_policy") return m.label || firstWords(item.document);
+  if (rid === "admin_knowledge") return m.question || firstWords(item.document);
+  return firstWords(item.document) || "Memory";
+}
+const leafIdOf = (rid, item) => `${rid}:${item.id ?? item.label ?? leafLabel(rid, item)}`;
+
+// Wrap a label into up to `maxLines` short lines for tspans.
+function wrapLabel(text, max = 14, maxLines = 3) {
+  const words = String(text || "").split(/\s+/).filter(Boolean);
+  const lines = [];
+  let cur = "";
+  for (const wd of words) {
+    if ((`${cur} ${wd}`).trim().length > max) {
+      if (cur) lines.push(cur.trim());
+      cur = wd;
+      if (lines.length >= maxLines) break;
+    } else {
+      cur = (`${cur} ${wd}`).trim();
+    }
+  }
+  if (cur && lines.length < maxLines) lines.push(cur.trim());
+  const out = lines.slice(0, maxLines);
+  const joined = out.join(" ").length;
+  const whole = String(text || "").replace(/\s+/g, " ").trim().length;
+  if (out.length && joined < whole) out[out.length - 1] = `${out[out.length - 1]}…`;
+  return out;
+}
+
+const shortCount = (n) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : `${n ?? 0}`);
+const matchPct = (dist) => (typeof dist === "number" ? Math.max(0, Math.round((1 - dist) * 100)) : null);
+
 // ─────────────────────────────────────────────────────────────────────────────
-// Radial brain graph (home view)
+// Pure layout: radial hubs around the core, each expanded hub fanning its
+// (capped) children outward. Returns positioned nodes + links in canvas pixels.
 // ─────────────────────────────────────────────────────────────────────────────
-function BrainGraph({ map, onSelectRegion, traceFired, compact, t }) {
+function computeLayout({ regions, expanded, childrenByRegion, capByRegion, w, h, defaultCap, traceLeaves }) {
+  const cx = w / 2, cy = h / 2;
+  const R = Math.max(150, Math.min(w, h) * 0.33);
+  const nodes = [{ id: "__core", kind: "core", x: cx, y: cy }];
+  const links = [];
+  const nHubs = regions.length || 1;
+
+  regions.forEach((r, i) => {
+    const ang = (-90 + (360 / nHubs) * i) * (Math.PI / 180);
+    const hx = cx + R * Math.cos(ang), hy = cy + R * Math.sin(ang);
+    nodes.push({ id: r.id, kind: "hub", region: r, x: hx, y: hy });
+    links.push({ id: `lk-${r.id}`, source: "__core", target: r.id, color: r.color, rid: r.id, kind: "spoke" });
+
+    if (!expanded.has(r.id)) return;
+
+    let kids = childrenByRegion[r.id] || [];
+    // Traced leaves float to the front so they land inside the visible cap.
+    if (traceLeaves && traceLeaves.size) {
+      kids = [...kids].sort((a, b) =>
+        (traceLeaves.has(leafIdOf(r.id, b)) ? 1 : 0) - (traceLeaves.has(leafIdOf(r.id, a)) ? 1 : 0));
+    }
+    const cap = capByRegion[r.id] || defaultCap;
+    const shown = kids.slice(0, cap);
+    const extra = kids.length - shown.length;
+
+    const dir = Math.atan2(hy - cy, hx - cx);   // outward direction from the core
+    const N = shown.length + (extra > 0 ? 1 : 0);
+    const span = Math.min(2.8, Math.max(0.35, (N - 1) * 0.32));
+    const dist = HUB_R + LEAF_R + 46 + Math.max(0, N - 6) * 8;
+
+    shown.forEach((c, j) => {
+      const a = dir + (N <= 1 ? 0 : (j / (N - 1) - 0.5) * span);
+      const lid = leafIdOf(r.id, c);
+      nodes.push({ id: lid, kind: "leaf", region: r, item: c, x: hx + Math.cos(a) * dist, y: hy + Math.sin(a) * dist });
+      links.push({ id: `lk-${lid}`, source: r.id, target: lid, color: r.color, rid: r.id, kind: "twig" });
+    });
+    if (extra > 0) {
+      const j = shown.length;
+      const a = dir + (N <= 1 ? 0 : (j / (N - 1) - 0.5) * span);
+      nodes.push({ id: `more-${r.id}`, kind: "more", region: r, extra, x: hx + Math.cos(a) * dist, y: hy + Math.sin(a) * dist });
+      links.push({ id: `lk-more-${r.id}`, source: r.id, target: `more-${r.id}`, color: r.color, rid: r.id, kind: "twig" });
+    }
+  });
+
+  return { nodes, links };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The interactive graph. Owns its own pan/zoom (`view`) and per-node drag
+// offsets (`pos`); everything else (which hubs are open, their children, trace
+// state) is lifted to the page so the data layer stays in one place.
+// ─────────────────────────────────────────────────────────────────────────────
+function BrainGraph({
+  map, expanded, childrenByRegion, capByRegion, loadingRegions,
+  traceActive, traceFired, traceLeaves, focus,
+  onToggleHub, onSelectLeaf, onShowMore, t, compact,
+}) {
+  const wrapRef = useRef(null);
+  const svgRef = useRef(null);
+  const H = compact ? 460 : 600;
+  const defaultCap = compact ? 5 : 8;
+
+  const [w, setW] = useState(0);
+  const [view, setView] = useState({ x: 0, y: 0, k: 1 });
+  const [pos, setPos] = useState({});          // per-node drag overrides
+  const viewRef = useRef(view); viewRef.current = view;
+  const gestureRef = useRef(null);
+  const rafRef = useRef(0);
+
   const regions = useMemo(() => map?.regions || [], [map]);
   const relations = useMemo(() => map?.relations || [], [map]);
-  const C = 500, R = 330, cR = 96, hR = 82;
 
-  // Position each region hub evenly around the circle, starting at the top.
-  const nodes = useMemo(() => {
-    const n = regions.length || 1;
-    return regions.map((reg, i) => {
-      const a = (-90 + (360 / n) * i) * (Math.PI / 180);
-      return { ...reg, x: C + R * Math.cos(a), y: C + R * Math.sin(a) };
+  // Measure the canvas width so the radial math fills the viewport.
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => setW(entries[0].contentRect.width));
+    ro.observe(el);
+    setW(el.clientWidth);
+    return () => ro.disconnect();
+  }, []);
+
+  const layout = useMemo(
+    () => (w > 0
+      ? computeLayout({ regions, expanded, childrenByRegion, capByRegion, w, h: H, defaultCap, traceLeaves })
+      : { nodes: [], links: [] }),
+    [regions, expanded, childrenByRegion, capByRegion, w, H, defaultCap, traceLeaves],
+  );
+  const layoutRef = useRef(layout); layoutRef.current = layout;
+
+  const basePos = useMemo(
+    () => Object.fromEntries(layout.nodes.map((n) => [n.id, { x: n.x, y: n.y }])),
+    [layout],
+  );
+  const effPos = useCallback(
+    (id) => pos[id] || basePos[id] || { x: w / 2, y: H / 2 },
+    [pos, basePos, w, H],
+  );
+
+  // ── Smooth camera tweening (fit / focus-a-hub / reset) ──────────────────────
+  const animateTo = useCallback((target, dur = 460) => {
+    cancelAnimationFrame(rafRef.current);
+    const start = { ...viewRef.current };
+    const t0 = performance.now();
+    const ease = (p) => 1 - Math.pow(1 - p, 3);
+    const step = (now) => {
+      const p = Math.min(1, (now - t0) / dur);
+      const e = ease(p);
+      setView({
+        x: start.x + (target.x - start.x) * e,
+        y: start.y + (target.y - start.y) * e,
+        k: start.k + (target.k - start.k) * e,
+      });
+      if (p < 1) rafRef.current = requestAnimationFrame(step);
+    };
+    rafRef.current = requestAnimationFrame(step);
+  }, []);
+
+  const bboxOf = (ns, rad = LEAF_R) => {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    ns.forEach((n) => {
+      minX = Math.min(minX, n.x - rad); minY = Math.min(minY, n.y - rad);
+      maxX = Math.max(maxX, n.x + rad); maxY = Math.max(maxY, n.y + rad);
     });
-  }, [regions]);
-  const byId = useMemo(() => Object.fromEntries(nodes.map((n) => [n.id, n])), [nodes]);
+    return { minX, minY, maxX, maxY };
+  };
+  const viewForBox = useCallback((box, maxK = 1.15) => {
+    const pad = compact ? 38 : 72;
+    const bw = Math.max(1, box.maxX - box.minX), bh = Math.max(1, box.maxY - box.minY);
+    let k = Math.min((w - 2 * pad) / bw, (H - 2 * pad) / bh);
+    k = Math.max(0.4, Math.min(maxK, k));
+    const cxb = (box.minX + box.maxX) / 2, cyb = (box.minY + box.maxY) / 2;
+    return { x: w / 2 - k * cxb, y: H / 2 - k * cyb, k };
+  }, [w, H, compact]);
+
+  // React to camera requests from the page (bumped `focus.nonce`).
+  useEffect(() => {
+    if (!focus || w <= 0) return;
+    const id = requestAnimationFrame(() => {
+      const L = layoutRef.current;
+      if (!L.nodes.length) return;
+      if (focus.kind === "reset") { animateTo({ x: 0, y: 0, k: 1 }); return; }
+      if (focus.kind === "hub") {
+        const sub = L.nodes.filter((n) => n.id === focus.rid || n.region?.id === focus.rid);
+        if (sub.length) animateTo(viewForBox(bboxOf(sub, HUB_R), compact ? 1.1 : 1.4));
+        return;
+      }
+      animateTo(viewForBox(bboxOf(L.nodes, HUB_R), 1.15));   // fit
+    });
+    return () => cancelAnimationFrame(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focus?.nonce, w]);
+
+  // ── Scroll-to-zoom (native, non-passive so we can preventDefault) ───────────
+  useEffect(() => {
+    const el = svgRef.current;
+    if (!el) return;
+    const onWheel = (e) => {
+      e.preventDefault();
+      const r = el.getBoundingClientRect();
+      const px = e.clientX - r.left, py = e.clientY - r.top;
+      const v = viewRef.current;
+      const factor = Math.exp(-e.deltaY * 0.0015);
+      const k2 = Math.max(0.4, Math.min(2.4, v.k * factor));
+      cancelAnimationFrame(rafRef.current);
+      setView({ x: px - ((px - v.x) / v.k) * k2, y: py - ((py - v.y) / v.k) * k2, k: k2 });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+
+  // ── Pointer: pan the canvas, drag nodes, tap-to-open ────────────────────────
+  const onBackgroundPointerDown = (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    cancelAnimationFrame(rafRef.current);
+    gestureRef.current = { type: "pan", sx: e.clientX, sy: e.clientY, ox: viewRef.current.x, oy: viewRef.current.y };
+    try { svgRef.current.setPointerCapture(e.pointerId); } catch { /* no-op */ }
+  };
+  const onNodePointerDown = (e, node) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.stopPropagation();                          // don't also start a canvas pan
+    cancelAnimationFrame(rafRef.current);
+    const cur = effPos(node.id);
+    gestureRef.current = { type: "node", node, sx: e.clientX, sy: e.clientY, ox: cur.x, oy: cur.y, moved: false };
+    try { svgRef.current.setPointerCapture(e.pointerId); } catch { /* no-op */ }
+  };
+  const onPointerMove = (e) => {
+    const gz = gestureRef.current;
+    if (!gz) return;
+    if (gz.type === "pan") {
+      setView((v) => ({ ...v, x: gz.ox + (e.clientX - gz.sx), y: gz.oy + (e.clientY - gz.sy) }));
+      return;
+    }
+    const dx = e.clientX - gz.sx, dy = e.clientY - gz.sy;
+    if (!gz.moved && Math.hypot(dx, dy) <= 4) return;   // still a tap
+    gz.moved = true;
+    const k = viewRef.current.k;
+    setPos((p) => ({ ...p, [gz.node.id]: { x: gz.ox + dx / k, y: gz.oy + dy / k } }));
+  };
+  const onPointerUp = (e) => {
+    const gz = gestureRef.current;
+    gestureRef.current = null;
+    try { svgRef.current.releasePointerCapture(e.pointerId); } catch { /* no-op */ }
+    if (!gz || gz.type !== "node" || gz.moved) return;  // a genuine tap only
+    const n = gz.node;
+    if (n.kind === "hub") onToggleHub(n.region.id);
+    else if (n.kind === "leaf") onSelectLeaf(n.region.id, n.item);
+    else if (n.kind === "more") onShowMore(n.region.id);
+  };
+
+  const zoomBy = (mult) => {
+    const v = viewRef.current;
+    const cx = w / 2, cy = H / 2;
+    const k2 = Math.max(0.4, Math.min(2.4, v.k * mult));
+    animateTo({ x: cx - ((cx - v.x) / v.k) * k2, y: cy - ((cy - v.y) / v.k) * k2, k: k2 }, 200);
+  };
+  const fit = () => { if (layoutRef.current.nodes.length) animateTo(viewForBox(bboxOf(layoutRef.current.nodes, HUB_R), 1.15)); };
+
+  const total = map?.total_entries ?? 0;
 
   return (
-    <Box sx={{ width: "100%", maxWidth: { xs: "100%", sm: 540 }, mx: "auto" }}>
-      <svg viewBox="0 0 1000 1000" width="100%" height="auto"
-        preserveAspectRatio="xMidYMid meet" role="img"
-        aria-label="AI brain map: tap a hub to open that knowledge region">
+    <Box ref={wrapRef} sx={{ position: "relative", width: "100%", borderRadius: 2, overflow: "hidden" }}>
+      <svg
+        ref={svgRef} width="100%" height={H} role="img"
+        aria-label="AI brain map — pan, zoom and tap a memory to edit it"
+        onPointerDown={onBackgroundPointerDown} onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp} onPointerLeave={onPointerUp}
+        style={{ display: "block", touchAction: "none", cursor: "grab", userSelect: "none" }}
+      >
         <defs>
           <radialGradient id="bm-core" cx="50%" cy="40%" r="65%">
             <stop offset="0%" stopColor="#a78bfa" />
             <stop offset="55%" stopColor="#7c3aed" />
             <stop offset="100%" stopColor="#4c1d95" />
           </radialGradient>
-          <marker id="bm-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M0,0 L10,5 L0,10 z" fill={t.edge} />
-          </marker>
         </defs>
 
-        {/* synapse edges: center → each hub, with flowing dashes toward the brain */}
-        {nodes.map((n) => (
-          <line key={`e-${n.id}`} x1={C} y1={C} x2={n.x} y2={n.y}
-            stroke={n.color} strokeOpacity={0.5} strokeWidth={traceFired?.has(n.id) ? 7 : 4}
-            strokeLinecap="round" strokeDasharray="10 14"
-            className="bm-flow"
-            style={{ animation: "bm-flow 3.2s linear infinite" }} />
-        ))}
+        <g transform={`translate(${view.x},${view.y}) scale(${view.k})`}>
+          {/* faint hub↔hub relation arcs, bowed toward the core */}
+          {!compact && relations.map((rel, i) => {
+            const a = basePos[rel.from], b = basePos[rel.to];
+            if (!a || !b) return null;
+            const pa = effPos(rel.from), pb = effPos(rel.to);
+            const mx = (pa.x + pb.x) / 2, my = (pa.y + pb.y) / 2;
+            const qx = mx + (w / 2 - mx) * 0.28, qy = my + (H / 2 - my) * 0.28;
+            return (
+              <path key={`rel-${i}`} d={`M ${pa.x} ${pa.y} Q ${qx} ${qy} ${pb.x} ${pb.y}`}
+                fill="none" stroke={t.edge} strokeWidth={1.6} strokeDasharray="2 7"
+                opacity={traceActive ? 0.14 : 0.5} />
+            );
+          })}
 
-        {/* relation edges between hubs (the "chroma relations") */}
-        {!compact && relations.map((rel, i) => {
-          const a = byId[rel.from], b = byId[rel.to];
-          if (!a || !b) return null;
-          const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
-          // Bow the path toward the center a little so it reads as a synapse arc.
-          const cx = mx + (C - mx) * 0.28, cy = my + (C - my) * 0.28;
-          return (
-            <g key={`r-${i}`} opacity={0.85}>
-              <path d={`M ${a.x} ${a.y} Q ${cx} ${cy} ${b.x} ${b.y}`}
-                fill="none" stroke={t.edge} strokeWidth={2.5} strokeDasharray="2 7"
-                markerEnd="url(#bm-arrow)" />
-              <text x={cx} y={cy} textAnchor="middle" dominantBaseline="middle"
-                fontSize="19" fontWeight="700" fill={t.text4}
-                style={{ paintOrder: "stroke", stroke: t.cardBg, strokeWidth: 5 }}>
-                {rel.label}
-              </text>
-            </g>
-          );
-        })}
+          {/* synapse links: core→hub spokes and hub→leaf twigs */}
+          {layout.links.map((l) => {
+            const s = effPos(l.source), e = effPos(l.target);
+            const lit = l.kind === "twig" && traceActive && traceLeaves.has(l.target);
+            const dim = traceActive && !lit && !traceFired.has(l.rid);
+            const opacity = lit ? 0.95 : dim ? 0.08 : l.kind === "spoke" ? 0.5 : 0.35;
+            return (
+              <line key={l.id} x1={s.x} y1={s.y} x2={e.x} y2={e.y}
+                stroke={l.color} strokeOpacity={opacity} strokeLinecap="round"
+                strokeWidth={lit ? 4 : l.kind === "spoke" ? 3 : 2}
+                strokeDasharray={l.kind === "spoke" ? "9 12" : "5 8"}
+                className={lit ? "bm-glow" : l.kind === "spoke" ? "bm-flow" : undefined} />
+            );
+          })}
 
-        {/* central "Aria" brain node */}
-        <circle className="bm-ringpulse" cx={C} cy={C} fill="none" stroke="#a78bfa" strokeWidth="3"
-          style={{ animation: "bm-ring 2.8s ease-out infinite" }} />
-        <g className="bm-fire" style={{ transformOrigin: `${C}px ${C}px` }}>
-          <circle cx={C} cy={C} r={cR} fill="url(#bm-core)"
-            stroke="#c4b5fd" strokeWidth="3" />
-          <text x={C} y={C - 20} textAnchor="middle" fontSize="34" fill={t.centerText} fontWeight="800">Aria</text>
-          <text x={C} y={C + 14} textAnchor="middle" fontSize="19" fill="#e9d5ff" fontWeight="700">AI BRAIN</text>
-          <text x={C} y={C + 44} textAnchor="middle" fontSize="18" fill="#ddd6fe">
-            {(map?.total_entries ?? 0).toLocaleString()} memories
-          </text>
+          {/* nodes */}
+          {layout.nodes.map((n) => {
+            const p = effPos(n.id);
+            const tf = `translate(${p.x},${p.y})`;
+
+            if (n.kind === "core") {
+              return (
+                <g key={n.id} transform={tf}>
+                  <circle className="bm-fire" r={CORE_R} fill="url(#bm-core)" stroke="#c4b5fd" strokeWidth={3} />
+                  <text y={-8} textAnchor="middle" fontSize={22} fontWeight={800} fill="#fff">Aria</text>
+                  <text y={12} textAnchor="middle" fontSize={11} fontWeight={700} fill="#e9d5ff">AI BRAIN</text>
+                  <text y={30} textAnchor="middle" fontSize={11} fill="#ddd6fe">{total.toLocaleString()} memories</text>
+                </g>
+              );
+            }
+
+            if (n.kind === "hub") {
+              const rid = n.region.id;
+              const fired = traceActive && traceFired.has(rid);
+              const dim = traceActive && !fired;
+              const isOpen = expanded.has(rid);
+              const busy = loadingRegions.has(rid);
+              return (
+                <g key={n.id} transform={tf} style={{ cursor: "pointer", opacity: dim ? 0.45 : 1 }}
+                  onPointerDown={(e) => onNodePointerDown(e, n)}>
+                  <circle className={fired ? "bm-fire" : undefined} r={HUB_R}
+                    fill={n.region.color} fillOpacity={fired ? 0.26 : isOpen ? 0.2 : 0.12}
+                    stroke={n.region.color} strokeWidth={fired ? 5 : 3} />
+                  <text textAnchor="middle" dominantBaseline="central" fontSize={26} y={-2}>{REGION_EMOJI[n.region.icon] || "🧠"}</text>
+                  <text y={HUB_R + 18} textAnchor="middle" fontSize={13} fontWeight={800} fill={t.text}>{n.region.label}</text>
+                  <text y={HUB_R + 34} textAnchor="middle" fontSize={11} fill={t.text3}>
+                    {busy ? "loading…" : `${shortCount(n.region.count)} · ${isOpen ? "tap to close" : "tap to open"}`}
+                  </text>
+                </g>
+              );
+            }
+
+            if (n.kind === "more") {
+              return (
+                <g key={n.id} transform={tf} style={{ cursor: "pointer" }} onPointerDown={(e) => onNodePointerDown(e, n)}>
+                  <circle r={MORE_R} fill={t.cardBg} stroke={n.region.color} strokeWidth={1.5} strokeDasharray="3 3" />
+                  <text textAnchor="middle" dominantBaseline="central" fontSize={10.5} fontWeight={700} fill={n.region.color}>+{n.extra}</text>
+                </g>
+              );
+            }
+
+            // leaf
+            const lid = n.id;
+            const lit = traceActive && traceLeaves.has(lid);
+            const dim = traceActive && !lit;
+            const lines = wrapLabel(leafLabel(n.region.id, n.item), 14, 3);
+            const off = (lines.length - 1) * 5.5;
+            return (
+              <g key={n.id} transform={tf} style={{ cursor: "pointer", opacity: dim ? 0.4 : 1 }}
+                onPointerDown={(e) => onNodePointerDown(e, n)}>
+                <circle className={lit ? "bm-fire" : undefined} r={LEAF_R}
+                  fill={t.cardBg} stroke={n.region.color} strokeWidth={lit ? 3.4 : 1.6} />
+                {lit && <circle r={LEAF_R} fill={n.region.color} fillOpacity={0.16} />}
+                <text textAnchor="middle" fontSize={9.5} fontWeight={600} fill={t.text} style={{ pointerEvents: "none" }}>
+                  {lines.map((ln, i) => <tspan key={i} x={0} y={-off + i * 11}>{ln}</tspan>)}
+                </text>
+              </g>
+            );
+          })}
         </g>
-
-        {/* region hubs */}
-        {nodes.map((n) => {
-          const fired = traceFired?.has(n.id);
-          return (
-            <g key={n.id} className={`bm-hub${fired ? " bm-fire" : ""}`}
-              onClick={() => onSelectRegion(n.id)}
-              role="button" aria-label={`${n.label}: ${n.count} entries`}>
-              <circle cx={n.x} cy={n.y} r={hR} fill={n.color} fillOpacity={0.14} />
-              <circle cx={n.x} cy={n.y} r={hR} fill="none"
-                stroke={n.color} strokeWidth={fired ? 6 : 3}
-                strokeOpacity={fired ? 1 : 0.85} />
-              <text x={n.x} y={n.y - 26} textAnchor="middle" fontSize="40" fontWeight="800" fill={n.color}>
-                {shortCount(n.count)}
-              </text>
-              <text x={n.x} y={n.y + 8} textAnchor="middle" fontSize="21" fontWeight="800" fill={t.text}>
-                {n.label}
-              </text>
-              <text x={n.x} y={n.y + 34} textAnchor="middle" fontSize="16" fill={t.text3}>
-                {n.editable ? "tap to edit" : "tap to view"}
-              </text>
-            </g>
-          );
-        })}
       </svg>
+
+      {/* zoom / fit controls */}
+      <Stack sx={{ position: "absolute", right: 10, bottom: 10, gap: 0.5 }}>
+        {[
+          { ic: <ZoomInIcon fontSize="small" />, fn: () => zoomBy(1.25), lbl: "Zoom in" },
+          { ic: <ZoomOutIcon fontSize="small" />, fn: () => zoomBy(0.8), lbl: "Zoom out" },
+          { ic: <FitIcon fontSize="small" />, fn: fit, lbl: "Fit to view" },
+        ].map((b) => (
+          <IconButton key={b.lbl} onClick={b.fn} aria-label={b.lbl} size="small"
+            sx={{ bgcolor: t.cardBg, border: `1px solid ${t.cardBorder}`, color: t.text2, "&:hover": { bgcolor: t.rowBg } }}>
+            {b.ic}
+          </IconButton>
+        ))}
+      </Stack>
     </Box>
   );
 }
-const shortCount = (n) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : `${n ?? 0}`);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Small pieces
@@ -251,8 +554,6 @@ function Banner({ msg, t }) {
     }}>{msg.text}</Box>
   );
 }
-
-const matchPct = (dist) => (typeof dist === "number" ? Math.max(0, Math.round((1 - dist) * 100)) : null);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Inspector editors (one per node kind) — rendered inside the drawer
@@ -557,6 +858,7 @@ function TeachInline({ t, flash, onTaught }) {
     </Paper>
   );
 }
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Main page
 // ─────────────────────────────────────────────────────────────────────────────
@@ -574,20 +876,28 @@ export default function BrainMapPage() {
     setBanner({ text, type }); setTimeout(() => setBanner(null), 3800);
   }, []);
 
-  const [regionId, setRegionId] = useState(null);   // null = home
-  const [items, setItems] = useState([]);
-  const [loadingItems, setLoadingItems] = useState(false);
-  const [query, setQuery] = useState("");
-  const [reseeding, setReseeding] = useState(false);
+  // ── Graph state (lifted so the data layer lives in one place) ───────────────
+  const [expanded, setExpanded] = useState(() => new Set());
+  const expandedRef = useRef(expanded);
+  useEffect(() => { expandedRef.current = expanded; }, [expanded]);
+  const [childrenByRegion, setChildrenByRegion] = useState({});
+  const childrenRef = useRef(childrenByRegion);
+  useEffect(() => { childrenRef.current = childrenByRegion; }, [childrenByRegion]);
+  const [loadingRegions, setLoadingRegions] = useState(() => new Set());
+  const [capByRegion, setCapByRegion] = useState({});
 
   const [selected, setSelected] = useState(null);   // { kind, data }
+  const [reseeding, setReseeding] = useState(false);
+
+  // Camera requests to the graph: bump `nonce` to trigger fit/focus/reset.
+  const nonceRef = useRef(0);
+  const [focus, setFocus] = useState(null);
+  const bumpFocus = useCallback((kind, rid) => setFocus({ kind, rid, nonce: ++nonceRef.current }), []);
 
   // Trace-a-question
   const [traceQ, setTraceQ] = useState("");
   const [tracing, setTracing] = useState(false);
-  const [trace, setTrace] = useState(null);         // { fired:Set, groups:[{region,label,color,items}] }
-
-  const region = useMemo(() => (map?.regions || []).find((r) => r.id === regionId) || null, [map, regionId]);
+  const [trace, setTrace] = useState(null);          // { q, fired:Set, leaves:Set, groups:[] }
 
   const loadMap = useCallback(async () => {
     setLoadingMap(true);
@@ -597,44 +907,74 @@ export default function BrainMapPage() {
   }, [flash]);
   useEffect(() => { loadMap(); }, [loadMap]);
 
-  // ── Load a region's nodes ───────────────────────────────────────────────────
-  const loadRegion = useCallback(async (rid, q = "") => {
-    setLoadingItems(true);
+  const unavailable = map && map.available === false;
+
+  // ── Load one region's real children into node data ──────────────────────────
+  const loadRegionChildren = useCallback(async (rid) => {
+    setLoadingRegions((s) => new Set(s).add(rid));
     try {
+      let rows = [];
       if (rid === "core_rules") {
-        const res = await fetchCoreRules();
-        let rows = res.blocks || [];
-        if (q) { const n = q.toLowerCase(); rows = rows.filter((b) => `${b.title} ${b.text}`.toLowerCase().includes(n)); }
-        setItems(rows);
+        const res = await fetchCoreRules(); rows = res.blocks || [];
       } else if (rid === "customer_memory") {
-        let rows = map?.customer_rules?.tags || [];
-        if (q) { const n = q.toLowerCase(); rows = rows.filter((x) => `${x.label} ${x.when}`.toLowerCase().includes(n)); }
-        setItems(rows);
+        rows = map?.customer_rules?.tags || [];
       } else if (rid === "knowledge_gaps") {
-        const data = await fetchKnowledgeGaps("open");
-        let rows = data.items || [];
-        if (q) { const n = q.toLowerCase(); rows = rows.filter((g) => (g.question || g.document || "").toLowerCase().includes(n)); }
-        setItems(rows);
+        const data = await fetchKnowledgeGaps("open"); rows = data.items || [];
       } else {
-        const data = await fetchKnowledgeEntries(rid, { q, limit: 100 });
-        setItems(data.items || []);
+        const data = await fetchKnowledgeEntries(rid, { q: "", limit: 100 }); rows = data.items || [];
       }
-    } catch (e) { flash(e?.response?.data?.detail || "Failed to load region.", "error"); setItems([]); }
-    finally { setLoadingItems(false); }
+      setChildrenByRegion((prev) => ({ ...prev, [rid]: rows }));
+      return rows;
+    } catch (e) {
+      flash(e?.response?.data?.detail || "Failed to load region.", "error");
+      setChildrenByRegion((prev) => ({ ...prev, [rid]: [] }));
+      return [];
+    } finally {
+      setLoadingRegions((s) => { const n = new Set(s); n.delete(rid); return n; });
+    }
   }, [map, flash]);
 
-  const openRegion = useCallback((rid) => {
-    setRegionId(rid); setQuery(""); setSelected(null); setItems([]);
-    loadRegion(rid, "");
-  }, [loadRegion]);
+  // Auto-expand the three high-traffic regions on first load (desktop only);
+  // phones start collapsed and just fit the hub ring.
+  const didInit = useRef(false);
+  useEffect(() => {
+    if (loadingMap || !map || didInit.current) return;
+    didInit.current = true;
+    if (map.available === false) { bumpFocus("fit"); return; }
+    const defaults = compact ? [] : ["product_knowledge", "faq_policy", "admin_knowledge"];
+    if (!defaults.length) { bumpFocus("fit"); return; }
+    setExpanded(new Set(defaults));
+    Promise.all(defaults.map(loadRegionChildren)).then(() => bumpFocus("fit"));
+  }, [loadingMap, map, compact, loadRegionChildren, bumpFocus]);
 
-  const goHome = () => { setRegionId(null); setSelected(null); setItems([]); setQuery(""); };
+  // ── Hub open/close, "show more", leaf select ────────────────────────────────
+  const toggleHub = useCallback(async (rid) => {
+    const willExpand = !expandedRef.current.has(rid);
+    setExpanded((prev) => { const n = new Set(prev); if (willExpand) n.add(rid); else n.delete(rid); return n; });
+    if (willExpand) {
+      if (!childrenRef.current[rid]) await loadRegionChildren(rid);
+      bumpFocus("hub", rid);
+    } else {
+      bumpFocus("fit");
+    }
+  }, [loadRegionChildren, bumpFocus]);
 
-  // ── Trace a question across the retrieval collections ───────────────────────
+  const showMore = useCallback((rid) => {
+    setCapByRegion((prev) => ({ ...prev, [rid]: (prev[rid] || (compact ? 5 : 8)) + CAP_STEP }));
+  }, [compact]);
+
+  const onSelectLeaf = useCallback((rid, item) => setSelected({ kind: rid, data: item }), []);
+
+  // ── Reflect drawer edits back into node data + hub counts ───────────────────
+  const replaceChild = (rid, id, next) => setChildrenByRegion((prev) => ({ ...prev, [rid]: (prev[rid] || []).map((x) => (x.id === id ? next : x)) }));
+  const removeChild = (rid, id) => setChildrenByRegion((prev) => ({ ...prev, [rid]: (prev[rid] || []).filter((x) => x.id !== id) }));
+  const bumpCount = (rid, delta) => setMap((m) => (m ? { ...m, regions: m.regions.map((r) => (r.id === rid ? { ...r, count: Math.max(0, (r.count || 0) + delta) } : r)) } : m));
+
+  // ── Trace a question: light up the memories that would fire ─────────────────
   const runTrace = async () => {
     const q = traceQ.trim();
     if (q.length < 2) return;
-    setTracing(true); setTrace(null);
+    setTracing(true);
     try {
       const cols = [
         { id: "product_knowledge", label: "Products", color: "#2563eb" },
@@ -642,43 +982,61 @@ export default function BrainMapPage() {
         { id: "admin_knowledge", label: "Team Answers", color: "#7c3aed" },
       ];
       const results = await Promise.all(cols.map((c) =>
-        fetchKnowledgeEntries(c.id, { q, limit: 3 }).then((d) => ({ ...c, items: d.items || [] })).catch(() => ({ ...c, items: [] }))
+        fetchKnowledgeEntries(c.id, { q, limit: 4 }).then((d) => ({ ...c, items: d.items || [] })).catch(() => ({ ...c, items: [] }))
       ));
-      // Team Answers only "fire" above the 0.6-distance trust threshold the bot uses.
+      // Team Answers only "fire" above the trust threshold the bot uses.
       const thr = map?.retrieval?.admin_distance_threshold ?? 0.6;
-      const fired = new Set(["customer_memory", "core_rules"]); // always injected
+      const fired = new Set(["core_rules", "customer_memory"]);   // always injected
+      const leaves = new Set();
+      const toExpand = [];
       const groups = results.map((r) => {
         const its = r.id === "admin_knowledge"
           ? r.items.filter((x) => typeof x.distance !== "number" || x.distance <= thr)
           : r.items;
-        if (its.length) fired.add(r.id);
+        if (its.length) {
+          fired.add(r.id); toExpand.push(r.id);
+          its.forEach((it) => leaves.add(leafIdOf(r.id, it)));
+        }
         return { ...r, items: its };
       });
-      setTrace({ fired, groups, q });
+
+      // Expand the firing hubs and make sure the matched entries are present as
+      // real leaf nodes (prepend any the paged children list is missing).
+      setExpanded((prev) => { const n = new Set(prev); toExpand.forEach((id) => n.add(id)); return n; });
+      await Promise.all(toExpand.map(async (rid) => {
+        let rows = childrenRef.current[rid];
+        if (!rows) rows = await loadRegionChildren(rid);
+        const matched = groups.find((g) => g.id === rid).items;
+        setChildrenByRegion((prev) => {
+          const existing = prev[rid] || rows || [];
+          const ids = new Set(existing.map((x) => x.id));
+          const missing = matched.filter((m) => !ids.has(m.id));
+          return missing.length ? { ...prev, [rid]: [...missing, ...existing] } : prev;
+        });
+      }));
+
+      setTrace({ q, fired, leaves, groups });
+      bumpFocus("fit");
     } catch (e) { flash(e?.response?.data?.detail || "Trace failed.", "error"); }
     finally { setTracing(false); }
   };
-  const clearTrace = () => { setTrace(null); setTraceQ(""); };
+  const clearTrace = () => { setTrace(null); setTraceQ(""); bumpFocus("fit"); };
 
   const handleReseed = async () => {
     if (!window.confirm("Rebuild Products + FAQ knowledge from the live catalogue and docs?")) return;
     setReseeding(true);
-    try { const res = await reseedKnowledge(); flash(`Reseeded: ${res.products || 0} products, ${res.faq || 0} FAQ chunks.`); loadMap(); loadRegion(regionId, query); }
-    catch (e) { flash(e?.response?.data?.detail || "Reseed failed.", "error"); }
+    try {
+      const res = await reseedKnowledge();
+      flash(`Reseeded: ${res.products || 0} products, ${res.faq || 0} FAQ chunks.`);
+      await loadMap();
+      ["product_knowledge", "faq_policy"].forEach((rid) => { if (childrenRef.current[rid]) loadRegionChildren(rid); });
+    } catch (e) { flash(e?.response?.data?.detail || "Reseed failed.", "error"); }
     finally { setReseeding(false); }
   };
 
-  // Reflect an edit/delete back into the map counts + open list without a full reload.
-  const afterMutate = (delta = 0) => {
-    if (delta && region) {
-      setMap((m) => m ? { ...m, regions: m.regions.map((r) => r.id === region.id ? { ...r, count: Math.max(0, (r.count || 0) + delta) } : r) } : m);
-    }
-  };
-
-  const unavailable = map && map.available === false;
-
-  // ── Inspector title/subtitle by kind ────────────────────────────────────────
-  const inspectorTitle = selected?.kind === "core_rules" ? selected.data.title
+  // ── Inspector title + region (for the drawer chrome) ────────────────────────
+  const selectedRegion = useMemo(() => (map?.regions || []).find((r) => r.id === selected?.kind) || null, [map, selected]);
+  const inspectorTitle = selected?.kind === "core_rules" ? (selected.data.title || "Core rule")
     : selected?.kind === "customer_memory" ? selected.data.label
     : selected?.kind === "knowledge_gaps" ? "Unanswered question"
     : selected?.kind === "admin_knowledge" ? "Team answer"
@@ -687,7 +1045,7 @@ export default function BrainMapPage() {
 
   return (
     <ThemeProvider theme={muiTheme}>
-      <Box sx={{ maxWidth: 980, width: "100%", mx: "auto", px: { xs: 1, sm: 0 }, pb: { xs: 4, sm: 2 }, boxSizing: "border-box" }}>
+      <Box sx={{ maxWidth: 1040, width: "100%", mx: "auto", px: { xs: 1, sm: 0 }, pb: { xs: 4, sm: 2 }, boxSizing: "border-box" }}>
 
         {/* ── Hero ── */}
         <Paper sx={{ ...card(t), p: { xs: 1.75, sm: 2.5 }, mb: 2, color: "#fff", border: "none", background: t.heroGradient }}>
@@ -702,13 +1060,13 @@ export default function BrainMapPage() {
                 {map?.embedder ? ` · ${map.embedder}` : ""}
               </Typography>
             </Box>
-            {region && (
-              <Button onClick={goHome} startIcon={<BackIcon />} variant="outlined"
-                sx={{ color: "#fff", borderColor: "rgba(255,255,255,0.5)", textTransform: "none", fontWeight: 700,
-                  "&:hover": { borderColor: "#fff", background: "rgba(255,255,255,0.12)" }, width: { xs: "100%", sm: "auto" } }}>
-                Back to brain
-              </Button>
-            )}
+            <Button onClick={handleReseed} disabled={reseeding || unavailable}
+              startIcon={reseeding ? <CircularProgress size={15} sx={{ color: "#fff" }} /> : <RefreshIcon />}
+              variant="outlined"
+              sx={{ color: "#fff", borderColor: "rgba(255,255,255,0.5)", textTransform: "none", fontWeight: 700,
+                "&:hover": { borderColor: "#fff", background: "rgba(255,255,255,0.12)" }, width: { xs: "100%", sm: "auto" } }}>
+              {reseeding ? "Reseeding…" : "Reseed products + FAQ"}
+            </Button>
           </Stack>
         </Paper>
 
@@ -719,8 +1077,7 @@ export default function BrainMapPage() {
 
         {loadingMap ? (
           <Box sx={{ textAlign: "center", py: 8 }}><CircularProgress /></Box>
-        ) : !region ? (
-          // ═══════════ HOME (brain graph) ═══════════
+        ) : (
           <>
             {/* Trace-a-question */}
             <Paper sx={{ ...card(t), p: { xs: 1.5, sm: 2 }, mb: 2 }}>
@@ -728,7 +1085,7 @@ export default function BrainMapPage() {
                 <TraceIcon sx={{ color: "#8b5cf6" }} />
                 <Box sx={{ flex: 1 }}>
                   <Typography sx={{ fontSize: 14, fontWeight: 800, color: t.text }}>Trace a question</Typography>
-                  <Typography sx={{ fontSize: 12, color: t.text3 }}>Type any customer message to see exactly which memories Aria would use to answer it.</Typography>
+                  <Typography sx={{ fontSize: 12, color: t.text3 }}>Type any customer message — the graph auto-opens the hubs and lights up the exact memories Aria would use.</Typography>
                 </Box>
               </Stack>
               <Stack direction={{ xs: "column", sm: "row" }} spacing={1}>
@@ -744,15 +1101,42 @@ export default function BrainMapPage() {
               </Stack>
             </Paper>
 
-            {/* The brain */}
-            <Paper sx={{ ...card(t), p: { xs: 1, sm: 2 }, mb: 2, background: t.canvasBg }}>
-              <BrainGraph map={map} onSelectRegion={openRegion} traceFired={trace?.fired} compact={compact} t={t} />
-              <Typography sx={{ textAlign: "center", fontSize: 12, color: t.text3, mt: 1 }}>
-                {trace ? "Highlighted hubs are the memories answering your traced question." : "Tap any hub to open, inspect and edit that part of Aria's brain."}
+            {/* The interactive brain */}
+            <Paper sx={{ ...card(t), p: { xs: 0.5, sm: 1 }, mb: 2, background: t.canvasBg, overflow: "hidden" }}>
+              <BrainGraph
+                map={map} expanded={expanded} childrenByRegion={childrenByRegion} capByRegion={capByRegion}
+                loadingRegions={loadingRegions} traceActive={!!trace} traceFired={trace?.fired || EMPTY_SET}
+                traceLeaves={trace?.leaves || EMPTY_SET} focus={focus}
+                onToggleHub={toggleHub} onSelectLeaf={onSelectLeaf} onShowMore={showMore}
+                t={t} compact={compact}
+              />
+              <Typography sx={{ textAlign: "center", fontSize: 12, color: t.text3, py: 1 }}>
+                {trace ? "Glowing memories are what Aria would draw on — tap any to edit it."
+                  : "Tap a hub to open it · tap a memory to edit · drag to rearrange · scroll to zoom."}
               </Typography>
             </Paper>
 
-            {/* Trace results */}
+            {/* Redundant, very tappable region pills (double as mobile nav) */}
+            <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap mb={2}>
+              {(map?.regions || []).map((r) => {
+                const on = expanded.has(r.id);
+                return (
+                  <Box key={r.id} onClick={() => toggleHub(r.id)} sx={{
+                    cursor: "pointer", display: "flex", alignItems: "center", gap: 1, px: 1.5, py: 1, borderRadius: 2.5,
+                    border: `1.5px solid ${on ? r.color : `${r.color}55`}`, background: on ? `${r.color}22` : `${r.color}12`,
+                    color: t.text, fontWeight: 700, fontSize: 13, flex: { xs: "1 1 44%", sm: "0 1 auto" }, minWidth: 0,
+                  }}>
+                    <RegionIcon name={r.icon} sx={{ fontSize: 20, color: r.color }} />
+                    <Box sx={{ minWidth: 0 }}>
+                      <Typography sx={{ fontSize: 13, fontWeight: 800, color: t.text, lineHeight: 1.1, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{r.label}</Typography>
+                      <Typography sx={{ fontSize: 11, color: t.text4 }}>{shortCount(r.count)} · {on ? "open" : "tap to open"}</Typography>
+                    </Box>
+                  </Box>
+                );
+              })}
+            </Stack>
+
+            {/* Trace results — click a match to jump straight into its editor */}
             {trace && (
               <Paper sx={{ ...card(t), p: 2, mb: 2 }}>
                 <Typography sx={{ fontSize: 13.5, fontWeight: 800, color: t.text, mb: 1 }}>
@@ -772,11 +1156,11 @@ export default function BrainMapPage() {
                     <Stack direction="row" alignItems="center" spacing={1} mb={0.5}>
                       <Box sx={{ width: 10, height: 10, borderRadius: "50%", bgcolor: g.color }} />
                       <Typography sx={{ fontSize: 12.5, fontWeight: 800, color: t.text }}>{g.label}</Typography>
-                      <Button size="small" sx={{ ml: "auto" }} onClick={() => openRegion(g.id)}>Open</Button>
+                      <Button size="small" sx={{ ml: "auto" }} onClick={() => toggleHub(g.id)}>{expanded.has(g.id) ? "Focus" : "Open"}</Button>
                     </Stack>
                     <Stack spacing={0.75}>
                       {g.items.map((it) => (
-                        <Box key={it.id} onClick={() => openRegion(g.id)} sx={{ p: 1, borderRadius: 2, bgcolor: t.rowBg, border: `1px solid ${t.rowBorder}`, cursor: "pointer" }}>
+                        <Box key={it.id} onClick={() => onSelectLeaf(g.id, it)} sx={{ p: 1, borderRadius: 2, bgcolor: t.rowBg, border: `1px solid ${t.rowBorder}`, cursor: "pointer" }}>
                           <Stack direction="row" spacing={1} alignItems="flex-start">
                             {matchPct(it.distance) != null && <Chip size="small" label={`${matchPct(it.distance)}%`} sx={{ bgcolor: "#eef2ff", color: "#4338ca", height: 20, fontSize: 11, flexShrink: 0 }} />}
                             <Typography sx={{ fontSize: 12.5, color: t.text2, overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" }}>
@@ -791,32 +1175,10 @@ export default function BrainMapPage() {
               </Paper>
             )}
 
-            {/* Redundant, very tappable region pills (mobile-friendly nav) */}
-            <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
-              {(map?.regions || []).map((r) => (
-                <Box key={r.id} onClick={() => openRegion(r.id)} sx={{
-                  cursor: "pointer", display: "flex", alignItems: "center", gap: 1, px: 1.5, py: 1, borderRadius: 2.5,
-                  border: `1.5px solid ${r.color}55`, background: `${r.color}14`, color: t.text, fontWeight: 700, fontSize: 13,
-                  flex: { xs: "1 1 44%", sm: "0 1 auto" }, minWidth: 0,
-                }}>
-                  <RegionIcon name={r.icon} sx={{ fontSize: 20, color: r.color }} />
-                  <Box sx={{ minWidth: 0 }}>
-                    <Typography sx={{ fontSize: 13, fontWeight: 800, color: t.text, lineHeight: 1.1, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{r.label}</Typography>
-                    <Typography sx={{ fontSize: 11, color: t.text4 }}>{shortCount(r.count)} · {r.editable ? "editable" : "read-only"}</Typography>
-                  </Box>
-                </Box>
-              ))}
-            </Stack>
+            {/* Region-level tools (no longer behind a list page) */}
+            <TeachInline t={t} flash={flash} onTaught={() => { loadMap(); if (childrenRef.current.admin_knowledge) loadRegionChildren("admin_knowledge"); }} />
+            <FaqSources t={t} flash={flash} onChanged={() => { loadMap(); if (childrenRef.current.faq_policy) loadRegionChildren("faq_policy"); }} />
           </>
-        ) : (
-          // ═══════════ REGION VIEW ═══════════
-          <RegionView
-            region={region} items={items} loading={loadingItems} query={query} setQuery={setQuery}
-            onSearch={(q) => loadRegion(region.id, q)} onReload={() => loadRegion(region.id, query)}
-            onOpenNode={(kind, data) => setSelected({ kind, data })}
-            onReseed={handleReseed} reseeding={reseeding} unavailable={unavailable}
-            flash={flash} t={t} compact={compact} map={map}
-          />
         )}
 
         {/* ── Inspector drawer ── */}
@@ -830,23 +1192,23 @@ export default function BrainMapPage() {
           {selected && (
             <Box sx={{ p: 2 }}>
               <Stack direction="row" alignItems="center" spacing={1} mb={1.5}>
-                <RegionIcon name={region?.icon} sx={{ color: region?.color }} />
+                <RegionIcon name={selectedRegion?.icon} sx={{ color: selectedRegion?.color }} />
                 <Typography sx={{ fontSize: 15, fontWeight: 800, color: t.text, flex: 1 }}>{inspectorTitle}</Typography>
                 <IconButton onClick={() => setSelected(null)}><CloseIcon /></IconButton>
               </Stack>
               {selected.kind === "core_rules" && (
                 <CoreRuleEditor block={selected.data} t={t} flash={flash}
-                  onSaved={(b) => { setSelected({ kind: "core_rules", data: b }); setItems((p) => p.map((x) => x.id === b.id ? b : x)); }} />
+                  onSaved={(b) => { setSelected({ kind: "core_rules", data: b }); replaceChild("core_rules", b.id, b); }} />
               )}
               {(selected.kind === "product_knowledge" || selected.kind === "faq_policy" || selected.kind === "admin_knowledge") && (
                 <ChromaEntryEditor collection={selected.kind} entry={selected.data} t={t} flash={flash}
-                  onSaved={(e) => { if (e) { setSelected({ kind: selected.kind, data: e }); setItems((p) => p.map((x) => x.id === e.id ? e : x)); } }}
-                  onDeleted={(id) => { setItems((p) => p.filter((x) => x.id !== id)); afterMutate(-1); setSelected(null); }} />
+                  onSaved={(e) => { if (e) { setSelected({ kind: selected.kind, data: e }); replaceChild(selected.kind, e.id, e); } }}
+                  onDeleted={(id) => { removeChild(selected.kind, id); bumpCount(selected.kind, -1); setSelected(null); }} />
               )}
               {selected.kind === "knowledge_gaps" && (
                 <GapEditor entry={selected.data} t={t} flash={flash}
-                  onResolved={(id) => { setItems((p) => p.filter((x) => x.id !== id)); afterMutate(-1); setSelected(null); loadMap(); }}
-                  onDismissed={(id) => { setItems((p) => p.filter((x) => x.id !== id)); afterMutate(-1); setSelected(null); }} />
+                  onResolved={(id) => { removeChild("knowledge_gaps", id); bumpCount("knowledge_gaps", -1); setSelected(null); loadMap(); }}
+                  onDismissed={(id) => { removeChild("knowledge_gaps", id); bumpCount("knowledge_gaps", -1); setSelected(null); }} />
               )}
               {selected.kind === "customer_memory" && <TagView tag={selected.data} t={t} />}
             </Box>
@@ -854,149 +1216,5 @@ export default function BrainMapPage() {
         </Drawer>
       </Box>
     </ThemeProvider>
-  );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Region view (list of nodes + region-level actions)
-// ─────────────────────────────────────────────────────────────────────────────
-function RegionView({ region, items, loading, query, setQuery, onSearch, onReload, onOpenNode, onReseed, reseeding, unavailable, flash, t }) {
-  const rid = region.id;
-  const searchable = rid !== "customer_memory";
-  const isChroma = ["product_knowledge", "faq_policy", "admin_knowledge"].includes(rid);
-
-  return (
-    <>
-      {/* Region header */}
-      <Paper sx={{ ...card(t), p: 2, mb: 1.5, borderLeft: `4px solid ${region.color}` }}>
-        <Stack direction="row" alignItems="center" spacing={1.25}>
-          <Box sx={{ width: 40, height: 40, borderRadius: 2, display: "grid", placeItems: "center", background: `${region.color}1f` }}>
-            <RegionIcon name={region.icon} sx={{ color: region.color }} />
-          </Box>
-          <Box sx={{ flex: 1, minWidth: 0 }}>
-            <Stack direction="row" alignItems="center" spacing={1} flexWrap="wrap" useFlexGap>
-              <Typography sx={{ fontSize: 16, fontWeight: 800, color: t.text }}>{region.label}</Typography>
-              <Chip size="small" label={`${(region.count ?? 0).toLocaleString()} ${region.editable ? "" : "· read-only"}`.trim()} sx={{ bgcolor: `${region.color}1f`, color: region.color, fontWeight: 700 }} />
-            </Stack>
-            <Typography sx={{ fontSize: 12.5, color: t.text3, mt: 0.25 }}>{region.description}</Typography>
-            {region.source && <Typography sx={{ fontSize: 11.5, color: t.text4, mt: 0.25 }}>Source: {region.source}</Typography>}
-          </Box>
-          {rid === "product_knowledge" && (
-            <Button onClick={onReseed} disabled={reseeding || unavailable} variant="outlined" size="small"
-              startIcon={reseeding ? <CircularProgress size={14} /> : <RefreshIcon />} sx={{ flexShrink: 0 }}>
-              {reseeding ? "…" : "Reseed"}
-            </Button>
-          )}
-        </Stack>
-      </Paper>
-
-      {/* Region-level extras */}
-      {rid === "admin_knowledge" && <TeachInline t={t} flash={flash} onTaught={onReload} />}
-      {rid === "faq_policy" && <FaqSources t={t} flash={flash} onChanged={onReload} />}
-
-      {/* Search */}
-      {searchable && (
-        <Stack direction={{ xs: "column", sm: "row" }} spacing={1} mb={1.5}>
-          <TextField size="small" fullWidth value={query} onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && onSearch(query)} disabled={unavailable && isChroma}
-            placeholder={`Search ${region.label}…`}
-            InputProps={{ startAdornment: <InputAdornment position="start"><SearchIcon sx={{ fontSize: 18, color: t.text4 }} /></InputAdornment>, sx: { borderRadius: 2.5 } }} />
-          <Stack direction="row" spacing={1}>
-            <Button variant="contained" onClick={() => onSearch(query)} disabled={unavailable && isChroma} sx={{ borderRadius: 2.5, px: 3, flex: { xs: 1, sm: "0 0 auto" } }}>Search</Button>
-            {query && <Button onClick={() => { setQuery(""); onSearch(""); }}>Clear</Button>}
-          </Stack>
-        </Stack>
-      )}
-
-      {/* Node list */}
-      {loading ? (
-        <Box sx={{ textAlign: "center", py: 5 }}><CircularProgress size={26} /></Box>
-      ) : items.length === 0 ? (
-        <Paper sx={{ ...card(t), py: 5, textAlign: "center" }}>
-          <Typography sx={{ color: t.text4, fontSize: 14 }}>
-            {rid === "knowledge_gaps" ? "No open gaps — Aria could answer everything customers asked 🎉" : "Nothing here yet."}
-          </Typography>
-        </Paper>
-      ) : (
-        <Stack spacing={1.25}>
-          {items.map((it) => (
-            <NodeCard key={nodeKey(rid, it)} rid={rid} item={it} region={region} t={t} onOpen={onOpenNode} />
-          ))}
-        </Stack>
-      )}
-    </>
-  );
-}
-
-const nodeKey = (rid, it) => rid === "core_rules" ? it.id : rid === "customer_memory" ? it.id : it.id;
-
-// One card per node, styled by region kind.
-function NodeCard({ rid, item, region, t, onOpen }) {
-  const open = () => onOpen(rid, item);
-
-  if (rid === "core_rules") {
-    const off = item.enabled === false;
-    return (
-      <Paper onClick={open} sx={{ ...card(t), p: 1.5, cursor: "pointer", borderLeft: `4px solid ${off ? t.text4 : region.color}`, opacity: off ? 0.7 : 1, "&:hover": { borderColor: region.color } }}>
-        <Stack direction="row" alignItems="center" spacing={1} mb={0.5} flexWrap="wrap" useFlexGap>
-          <Typography sx={{ fontSize: 13.5, fontWeight: 800, color: t.text }}>{item.title}</Typography>
-          <Chip size="small" label={item.group} sx={{ height: 20, fontSize: 11, bgcolor: t.chipBg, color: t.text3 }} />
-          {item.overridden && <Chip size="small" label="customised" sx={{ height: 20, fontSize: 11, bgcolor: "#fef3c7", color: "#b45309", fontWeight: 700 }} />}
-          {off && <Chip size="small" label="OFF" sx={{ height: 20, fontSize: 11, bgcolor: "#fee2e2", color: "#b91c1c", fontWeight: 700 }} />}
-          <Box sx={{ flex: 1 }} />
-          <EditIcon sx={{ fontSize: 18, color: t.text4 }} />
-        </Stack>
-        <Typography sx={{ fontSize: 12.5, color: t.text3, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>{item.text}</Typography>
-      </Paper>
-    );
-  }
-
-  if (rid === "customer_memory") {
-    return (
-      <Paper onClick={open} sx={{ ...card(t), p: 1.5, cursor: "pointer", borderLeft: `4px solid ${region.color}` }}>
-        <Stack direction="row" alignItems="center" spacing={1}>
-          <PeopleIcon sx={{ color: region.color, fontSize: 20 }} />
-          <Box sx={{ flex: 1, minWidth: 0 }}>
-            <Typography sx={{ fontSize: 13.5, fontWeight: 800, color: t.text }}>{item.label}</Typography>
-            <Typography sx={{ fontSize: 12, color: t.text3, display: "-webkit-box", WebkitLineClamp: 1, WebkitBoxOrient: "vertical", overflow: "hidden" }}>{item.when}</Typography>
-          </Box>
-          {item.threshold_env ? <Chip size="small" label={String(item.value)} sx={{ bgcolor: t.chipBg, color: t.text2, fontWeight: 700 }} /> : <LockIcon sx={{ fontSize: 16, color: t.text4 }} />}
-        </Stack>
-      </Paper>
-    );
-  }
-
-  if (rid === "knowledge_gaps") {
-    const asked = Number(item.count || 1);
-    return (
-      <Paper onClick={open} sx={{ ...card(t), p: 1.5, cursor: "pointer", borderLeft: "4px solid #dc2626" }}>
-        <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap mb={0.5}>
-          <Chip size="small" label={item.kind === "product_missing" ? "Product not found" : "Info missing"} sx={{ height: 20, fontSize: 11, bgcolor: "#fee2e2", color: "#b91c1c", fontWeight: 700 }} />
-          {asked > 1 && <Chip size="small" label={`asked ${asked}×`} sx={{ height: 20, fontSize: 11, bgcolor: "#fef3c7", color: "#b45309", fontWeight: 700 }} />}
-        </Stack>
-        <Typography sx={{ fontSize: 13, fontWeight: 700, color: t.text }}>{item.question || item.document}</Typography>
-      </Paper>
-    );
-  }
-
-  // Chroma content nodes (products / faq / team answers)
-  const meta = item.metadata || {};
-  const isQA = rid === "admin_knowledge";
-  return (
-    <Paper onClick={open} sx={{ ...card(t), p: 1.5, cursor: "pointer", "&:hover": { borderColor: region.color } }}>
-      <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap mb={0.5}>
-        {meta.name && <Chip size="small" label={meta.name} sx={{ height: 22, fontWeight: 700, bgcolor: "#dbeafe", color: "#1d4ed8" }} />}
-        {meta.category && <Chip size="small" variant="outlined" label={meta.category} sx={{ height: 22 }} />}
-        {meta.price && <Chip size="small" label={meta.price} sx={{ height: 22, bgcolor: "#dcfce7", color: "#15803d", fontWeight: 700 }} />}
-        {meta.label && <Chip size="small" label={meta.label} sx={{ height: 22, bgcolor: "#fef3c7", color: "#b45309", fontWeight: 700 }} />}
-        {meta.source && !meta.label && <Chip size="small" variant="outlined" label={meta.source} sx={{ height: 22 }} />}
-        {matchPct(item.distance) != null && <Chip size="small" label={`${matchPct(item.distance)}%`} sx={{ height: 22, bgcolor: "#eef2ff", color: "#4338ca" }} />}
-        <Box sx={{ flex: 1 }} />
-        <EditIcon sx={{ fontSize: 18, color: t.text4 }} />
-      </Stack>
-      <Typography sx={{ fontSize: 12.5, color: t.text2, whiteSpace: "pre-wrap", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
-        {isQA ? `${meta.question || item.document}${meta.answer ? `  →  ${meta.answer}` : ""}` : item.document}
-      </Typography>
-    </Paper>
   );
 }
