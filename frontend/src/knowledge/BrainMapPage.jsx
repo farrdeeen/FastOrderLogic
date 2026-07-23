@@ -19,13 +19,22 @@
 // auto-expands the hubs that would answer a customer message and lights up the
 // specific memories (and their hub→leaf synapse) that fire.
 //
-// Pan/zoom/drag are implemented with native pointer + wheel events and React
-// state (no external graph library). Theme-aware (shares the dashboard tokens)
-// and mobile-first: on phones hubs start collapsed and the graph fits to the
-// viewport; on desktop the three high-traffic regions auto-expand on load.
+// Positions come from a live `d3-force` simulation (charge + collide + springy
+// links + a weak "home angle" pull on hubs), kept perpetually warm at a low
+// alphaTarget so the nodes drift/settle like gas molecules instead of snapping
+// to fixed trig coordinates. The sim owns x/y in a ref and writes them straight
+// to each SVG element's transform on every tick — React never re-renders on
+// motion (it only renders which nodes/links EXIST). Pan/zoom is still native
+// pointer + wheel; dragging pins a node (.fx/.fy) into the sim and releases it
+// back to floating on drop. `prefers-reduced-motion` disables the ambient jiggle
+// (the sim settles to rest after each layout change). Theme-aware and
+// mobile-first: phones start collapsed; desktop auto-expands the 3 busy regions.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  forceSimulation, forceManyBody, forceCollide, forceLink, forceX, forceY,
+} from "d3-force";
 import {
   Box, Paper, Typography, Button, TextField, Chip, IconButton, Stack,
   CircularProgress, InputAdornment, Drawer, Switch, Divider,
@@ -142,6 +151,7 @@ function injectBrainStyles() {
 const CORE_R = 54, HUB_R = 50, LEAF_R = 26, MORE_R = 20;
 const CAP_STEP = 8;
 const EMPTY_SET = new Set();
+const nodeRadius = (n) => (n.kind === "core" ? CORE_R : n.kind === "hub" ? HUB_R : n.kind === "more" ? MORE_R : LEAF_R);
 
 // Short human labels for a leaf, per region kind.
 const firstWords = (s, n = 6) => {
@@ -186,60 +196,12 @@ const shortCount = (n) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)
 const matchPct = (dist) => (typeof dist === "number" ? Math.max(0, Math.round((1 - dist) * 100)) : null);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Pure layout: radial hubs around the core, each expanded hub fanning its
-// (capped) children outward. Returns positioned nodes + links in canvas pixels.
-// ─────────────────────────────────────────────────────────────────────────────
-function computeLayout({ regions, expanded, childrenByRegion, capByRegion, w, h, defaultCap, traceLeaves }) {
-  const cx = w / 2, cy = h / 2;
-  const R = Math.max(150, Math.min(w, h) * 0.33);
-  const nodes = [{ id: "__core", kind: "core", x: cx, y: cy }];
-  const links = [];
-  const nHubs = regions.length || 1;
-
-  regions.forEach((r, i) => {
-    const ang = (-90 + (360 / nHubs) * i) * (Math.PI / 180);
-    const hx = cx + R * Math.cos(ang), hy = cy + R * Math.sin(ang);
-    nodes.push({ id: r.id, kind: "hub", region: r, x: hx, y: hy });
-    links.push({ id: `lk-${r.id}`, source: "__core", target: r.id, color: r.color, rid: r.id, kind: "spoke" });
-
-    if (!expanded.has(r.id)) return;
-
-    let kids = childrenByRegion[r.id] || [];
-    // Traced leaves float to the front so they land inside the visible cap.
-    if (traceLeaves && traceLeaves.size) {
-      kids = [...kids].sort((a, b) =>
-        (traceLeaves.has(leafIdOf(r.id, b)) ? 1 : 0) - (traceLeaves.has(leafIdOf(r.id, a)) ? 1 : 0));
-    }
-    const cap = capByRegion[r.id] || defaultCap;
-    const shown = kids.slice(0, cap);
-    const extra = kids.length - shown.length;
-
-    const dir = Math.atan2(hy - cy, hx - cx);   // outward direction from the core
-    const N = shown.length + (extra > 0 ? 1 : 0);
-    const span = Math.min(2.8, Math.max(0.35, (N - 1) * 0.32));
-    const dist = HUB_R + LEAF_R + 46 + Math.max(0, N - 6) * 8;
-
-    shown.forEach((c, j) => {
-      const a = dir + (N <= 1 ? 0 : (j / (N - 1) - 0.5) * span);
-      const lid = leafIdOf(r.id, c);
-      nodes.push({ id: lid, kind: "leaf", region: r, item: c, x: hx + Math.cos(a) * dist, y: hy + Math.sin(a) * dist });
-      links.push({ id: `lk-${lid}`, source: r.id, target: lid, color: r.color, rid: r.id, kind: "twig" });
-    });
-    if (extra > 0) {
-      const j = shown.length;
-      const a = dir + (N <= 1 ? 0 : (j / (N - 1) - 0.5) * span);
-      nodes.push({ id: `more-${r.id}`, kind: "more", region: r, extra, x: hx + Math.cos(a) * dist, y: hy + Math.sin(a) * dist });
-      links.push({ id: `lk-more-${r.id}`, source: r.id, target: `more-${r.id}`, color: r.color, rid: r.id, kind: "twig" });
-    }
-  });
-
-  return { nodes, links };
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// The interactive graph. Owns its own pan/zoom (`view`) and per-node drag
-// offsets (`pos`); everything else (which hubs are open, their children, trace
-// state) is lifted to the page so the data layer stays in one place.
+// The interactive graph. A live d3-force simulation owns every node's x/y and
+// writes them straight to the SVG on each tick; React only decides which nodes /
+// links exist and how they're styled. Pan/zoom (`view`) stays native pointer +
+// wheel. Kept perpetually warm at a low alphaTarget for ambient drift (disabled
+// under prefers-reduced-motion). Dragging pins a node into the sim and releases
+// it back to floating on drop.
 // ─────────────────────────────────────────────────────────────────────────────
 function BrainGraph({
   map, expanded, childrenByRegion, capByRegion, loadingRegions,
@@ -253,13 +215,25 @@ function BrainGraph({
 
   const [w, setW] = useState(0);
   const [view, setView] = useState({ x: 0, y: 0, k: 1 });
-  const [pos, setPos] = useState({});          // per-node drag overrides
+  const [graphView, setGraphView] = useState({ nodes: [], links: [] });   // structure only
   const viewRef = useRef(view); viewRef.current = view;
   const gestureRef = useRef(null);
+  const pointersRef = useRef(new Map());   // active pointerId → screen {x,y} (multi-touch)
   const rafRef = useRef(0);
 
   const regions = useMemo(() => map?.regions || [], [map]);
-  const relations = useMemo(() => map?.relations || [], [map]);
+  const relations = useMemo(() => (compact ? [] : map?.relations || []), [map, compact]);
+
+  // ── Simulation + imperative-write plumbing (all refs; never triggers render) ──
+  const simRef = useRef(null);
+  const graphRef = useRef({ nodes: [], links: [], byId: new Map() });   // sim's live x/y
+  const geomRef = useRef({ cx: 0, cy: 0, R: 150 });                     // center + ring radius
+  const reduceRef = useRef(false);
+  const gEls = useRef(new Map());     // node id  → <g>
+  const lineEls = useRef(new Map());  // link id  → <line>
+  const relEls = useRef(new Map());   // rel idx  → <path>
+  const relListRef = useRef(relations);
+  relListRef.current = relations;
 
   // Measure the canvas width so the radial math fills the viewport.
   useEffect(() => {
@@ -271,24 +245,187 @@ function BrainGraph({
     return () => ro.disconnect();
   }, []);
 
-  const layout = useMemo(
-    () => (w > 0
-      ? computeLayout({ regions, expanded, childrenByRegion, capByRegion, w, h: H, defaultCap, traceLeaves })
-      : { nodes: [], links: [] }),
-    [regions, expanded, childrenByRegion, capByRegion, w, H, defaultCap, traceLeaves],
-  );
-  const layoutRef = useRef(layout); layoutRef.current = layout;
+  // Write every sim position straight to the DOM — the hot path, no React here.
+  const tickWrite = useCallback(() => {
+    const g = graphRef.current;
+    for (const n of g.nodes) {
+      const el = gEls.current.get(n.id);
+      if (el) el.setAttribute("transform", `translate(${n.x},${n.y})`);
+    }
+    for (const l of g.links) {
+      const el = lineEls.current.get(l.id);
+      if (!el) continue;
+      const s = l.source, tt = l.target;
+      if (typeof s !== "object" || typeof tt !== "object") continue;
+      el.setAttribute("x1", s.x); el.setAttribute("y1", s.y);
+      el.setAttribute("x2", tt.x); el.setAttribute("y2", tt.y);
+    }
+    const { cx, cy } = geomRef.current;
+    relListRef.current.forEach((rel, i) => {
+      const el = relEls.current.get(i);
+      if (!el) return;
+      const a = g.byId.get(rel.from), b = g.byId.get(rel.to);
+      if (!a || !b) return;
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      const qx = mx + (cx - mx) * 0.28, qy = my + (cy - my) * 0.28;
+      el.setAttribute("d", `M ${a.x} ${a.y} Q ${qx} ${qy} ${b.x} ${b.y}`);
+    });
+  }, []);
 
-  const basePos = useMemo(
-    () => Object.fromEntries(layout.nodes.map((n) => [n.id, { x: n.x, y: n.y }])),
-    [layout],
-  );
-  const effPos = useCallback(
-    (id) => pos[id] || basePos[id] || { x: w / 2, y: H / 2 },
-    [pos, basePos, w, H],
-  );
+  // Create the simulation once. Force accessors read refs so tuning tracks resize
+  // and reduced-motion without rebuilding the sim.
+  useEffect(() => {
+    reduceRef.current = typeof window !== "undefined"
+      && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const sim = forceSimulation()
+      .velocityDecay(0.28)
+      .force("charge", forceManyBody()
+        .strength((n) => (n.kind === "core" ? -450 : n.kind === "hub" ? -240 : -90))
+        .distanceMax(340))
+      .force("collide", forceCollide().radius((n) => nodeRadius(n) + 6).iterations(2).strength(0.9))
+      .force("link", forceLink().id((n) => n.id)
+        .distance((l) => (l.kind === "spoke" ? geomRef.current.R : HUB_R + LEAF_R + 30))
+        .strength((l) => (l.kind === "spoke" ? 0.05 : 0.25)))
+      .force("homeX", forceX((n) => n.homeX ?? geomRef.current.cx).strength((n) => (n.kind === "hub" ? 0.07 : 0)))
+      .force("homeY", forceY((n) => n.homeY ?? geomRef.current.cy).strength((n) => (n.kind === "hub" ? 0.07 : 0)))
+      .alphaTarget(reduceRef.current ? 0 : 0.02)
+      .on("tick", tickWrite);
+    simRef.current = sim;
 
-  // ── Smooth camera tweening (fit / focus-a-hub / reset) ──────────────────────
+    // Follow live changes to the reduced-motion preference.
+    const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const onMq = () => {
+      reduceRef.current = mq.matches;
+      sim.alphaTarget(mq.matches ? 0 : 0.02);
+      if (!mq.matches) sim.alpha(0.3).restart();
+    };
+    mq?.addEventListener?.("change", onMq);
+
+    return () => { mq?.removeEventListener?.("change", onMq); sim.stop(); simRef.current = null; };
+  }, [tickWrite]);
+
+  // Keep geometry (center + ring radius + hub home slots + core pin) in sync with
+  // the measured size — no node-set change, just re-tune and gently reheat.
+  useEffect(() => {
+    if (w <= 0) return;
+    const cx = w / 2, cy = H / 2, R = Math.max(150, Math.min(w, H) * 0.33);
+    geomRef.current = { cx, cy, R };
+    const nH = regions.length || 1;
+    graphRef.current.nodes.forEach((n) => {
+      if (n.kind === "core") { n.fx = cx; n.fy = cy; n.x = cx; n.y = cy; }
+      else if (n.kind === "hub" && typeof n.hubIndex === "number") {
+        const ang = (-90 + (360 / nH) * n.hubIndex) * (Math.PI / 180);
+        n.homeX = cx + R * Math.cos(ang); n.homeY = cy + R * Math.sin(ang);
+      }
+    });
+    simRef.current?.alpha(0.3).restart();
+  }, [w, H, regions]);
+
+  // ── Reconcile the node/link SET (expand/collapse, trace, drawer edits) ───────
+  // Reuses existing sim-node objects by id so physics state (x/y/vx/vy) carries
+  // over; brand-new leaves are seeded next to their hub so they emerge from it.
+  useEffect(() => {
+    if (w <= 0 || !simRef.current) return;
+    const { cx, cy, R } = geomRef.current;
+    const nH = regions.length || 1;
+
+    const desiredNodes = [{ id: "__core", kind: "core" }];
+    const desiredLinks = [];
+    regions.forEach((r, i) => {
+      const ang = (-90 + (360 / nH) * i) * (Math.PI / 180);
+      desiredNodes.push({ id: r.id, kind: "hub", region: r, hubIndex: i, homeX: cx + R * Math.cos(ang), homeY: cy + R * Math.sin(ang) });
+      desiredLinks.push({ id: `lk-${r.id}`, sourceId: "__core", targetId: r.id, color: r.color, rid: r.id, kind: "spoke" });
+      if (!expanded.has(r.id)) return;
+
+      let kids = childrenByRegion[r.id] || [];
+      if (traceLeaves && traceLeaves.size) {
+        kids = [...kids].sort((a, b) =>
+          (traceLeaves.has(leafIdOf(r.id, b)) ? 1 : 0) - (traceLeaves.has(leafIdOf(r.id, a)) ? 1 : 0));
+      }
+      const cap = capByRegion[r.id] || defaultCap;
+      const shown = kids.slice(0, cap);
+      const extra = kids.length - shown.length;
+      shown.forEach((c) => {
+        const lid = leafIdOf(r.id, c);
+        desiredNodes.push({ id: lid, kind: "leaf", region: r, item: c, hubId: r.id });
+        desiredLinks.push({ id: `lk-${lid}`, sourceId: r.id, targetId: lid, color: r.color, rid: r.id, kind: "twig" });
+      });
+      if (extra > 0) {
+        desiredNodes.push({ id: `more-${r.id}`, kind: "more", region: r, extra, hubId: r.id });
+        desiredLinks.push({ id: `lk-more-${r.id}`, sourceId: r.id, targetId: `more-${r.id}`, color: r.color, rid: r.id, kind: "twig" });
+      }
+    });
+
+    const prev = graphRef.current.byId;
+    const nextById = new Map();
+    const nodes = desiredNodes.map((d) => {
+      const ex = prev.get(d.id);
+      if (ex) {
+        if (d.region) ex.region = d.region;
+        if ("item" in d) ex.item = d.item;
+        if ("extra" in d) ex.extra = d.extra;
+        if (d.kind === "hub") { ex.hubIndex = d.hubIndex; ex.homeX = d.homeX; ex.homeY = d.homeY; }
+        nextById.set(d.id, ex);
+        return ex;
+      }
+      const n = { ...d };
+      if (d.kind === "core") { n.x = cx; n.y = cy; n.fx = cx; n.fy = cy; }
+      else if (d.kind === "hub") { n.x = d.homeX; n.y = d.homeY; }
+      else {
+        const hub = nextById.get(d.hubId) || prev.get(d.hubId);
+        const hx = hub ? hub.x : cx, hy = hub ? hub.y : cy;
+        const dir = Math.atan2(hy - cy, hx - cx);
+        n.x = hx + Math.cos(dir) * 90 + (Math.random() * 16 - 8);
+        n.y = hy + Math.sin(dir) * 90 + (Math.random() * 16 - 8);
+      }
+      nextById.set(d.id, n);
+      return n;
+    });
+    const links = desiredLinks.map((d) => ({ ...d, source: d.sourceId, target: d.targetId }));
+
+    // Prune DOM-element refs for nodes/links that no longer exist.
+    const linkIds = new Set(links.map((l) => l.id));
+    for (const id of [...gEls.current.keys()]) if (!nextById.has(id)) gEls.current.delete(id);
+    for (const id of [...lineEls.current.keys()]) if (!linkIds.has(id)) lineEls.current.delete(id);
+
+    graphRef.current = { nodes, links, byId: nextById };
+    const s = simRef.current;
+    s.nodes(nodes);
+    s.force("link").links(links);
+    s.alpha(0.6).restart();
+    setGraphView({ nodes, links });
+  }, [regions, expanded, childrenByRegion, capByRegion, traceLeaves, defaultCap, w, H]);
+
+  // ── Stable ref callbacks: register element + seed its initial geometry ───────
+  const nodeRefCb = useCallback((el) => {
+    if (!el) return;
+    const id = el.getAttribute("data-nid");
+    gEls.current.set(id, el);
+    const n = graphRef.current.byId.get(id);
+    if (n) el.setAttribute("transform", `translate(${n.x},${n.y})`);
+  }, []);
+  const linkRefCb = useCallback((el) => {
+    if (!el) return;
+    lineEls.current.set(el.getAttribute("data-lid"), el);
+    const g = graphRef.current;
+    const s = g.byId.get(el.getAttribute("data-s")), tt = g.byId.get(el.getAttribute("data-t"));
+    if (s && tt) { el.setAttribute("x1", s.x); el.setAttribute("y1", s.y); el.setAttribute("x2", tt.x); el.setAttribute("y2", tt.y); }
+  }, []);
+  const relRefCb = useCallback((el) => {
+    if (!el) return;
+    const i = +el.getAttribute("data-rel");
+    relEls.current.set(i, el);
+    const rel = relListRef.current[i], g = graphRef.current;
+    const a = rel && g.byId.get(rel.from), b = rel && g.byId.get(rel.to);
+    if (a && b) {
+      const { cx, cy } = geomRef.current;
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      el.setAttribute("d", `M ${a.x} ${a.y} Q ${mx + (cx - mx) * 0.28} ${my + (cy - my) * 0.28} ${b.x} ${b.y}`);
+    }
+  }, []);
+
+  // ── Camera tweening (fit / focus-a-hub / reset) — from stable home slots so it
+  //    frames the layout regardless of live jiggle ─────────────────────────────
   const animateTo = useCallback((target, dur = 460) => {
     cancelAnimationFrame(rafRef.current);
     const start = { ...viewRef.current };
@@ -306,15 +443,6 @@ function BrainGraph({
     };
     rafRef.current = requestAnimationFrame(step);
   }, []);
-
-  const bboxOf = (ns, rad = LEAF_R) => {
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    ns.forEach((n) => {
-      minX = Math.min(minX, n.x - rad); minY = Math.min(minY, n.y - rad);
-      maxX = Math.max(maxX, n.x + rad); maxY = Math.max(maxY, n.y + rad);
-    });
-    return { minX, minY, maxX, maxY };
-  };
   const viewForBox = useCallback((box, maxK = 1.15) => {
     const pad = compact ? 38 : 72;
     const bw = Math.max(1, box.maxX - box.minX), bh = Math.max(1, box.maxY - box.minY);
@@ -323,20 +451,41 @@ function BrainGraph({
     const cxb = (box.minX + box.maxX) / 2, cyb = (box.minY + box.maxY) / 2;
     return { x: w / 2 - k * cxb, y: H / 2 - k * cyb, k };
   }, [w, H, compact]);
+  const homeSlot = useCallback((i, nH) => {
+    const { cx, cy, R } = geomRef.current;
+    const ang = (-90 + (360 / nH) * i) * (Math.PI / 180);
+    return { x: cx + R * Math.cos(ang), y: cy + R * Math.sin(ang) };
+  }, []);
+  const boxAll = useCallback(() => {
+    const { cx, cy } = geomRef.current;
+    const nH = regions.length || 1;
+    const b = { minX: cx - CORE_R, minY: cy - CORE_R, maxX: cx + CORE_R, maxY: cy + CORE_R };
+    regions.forEach((r, i) => {
+      const h = homeSlot(i, nH);
+      // Hubs drift ~1.25×R outward under core repulsion; frame generously so a
+      // settled expanded fan is never clipped (slightly over-zoomed beats a leaf
+      // poking off-edge).
+      const rad = expanded.has(r.id) ? 220 : HUB_R + 50;
+      b.minX = Math.min(b.minX, h.x - rad); b.minY = Math.min(b.minY, h.y - rad);
+      b.maxX = Math.max(b.maxX, h.x + rad); b.maxY = Math.max(b.maxY, h.y + rad);
+    });
+    return b;
+  }, [regions, expanded, homeSlot]);
 
-  // React to camera requests from the page (bumped `focus.nonce`).
   useEffect(() => {
     if (!focus || w <= 0) return;
     const id = requestAnimationFrame(() => {
-      const L = layoutRef.current;
-      if (!L.nodes.length) return;
       if (focus.kind === "reset") { animateTo({ x: 0, y: 0, k: 1 }); return; }
       if (focus.kind === "hub") {
-        const sub = L.nodes.filter((n) => n.id === focus.rid || n.region?.id === focus.rid);
-        if (sub.length) animateTo(viewForBox(bboxOf(sub, HUB_R), compact ? 1.1 : 1.4));
+        const nH = regions.length || 1;
+        const i = regions.findIndex((r) => r.id === focus.rid);
+        if (i < 0) { animateTo(viewForBox(boxAll(), 1.15)); return; }
+        const h = homeSlot(i, nH);
+        const rad = expanded.has(focus.rid) ? 220 : HUB_R + 50;
+        animateTo(viewForBox({ minX: h.x - rad, minY: h.y - rad, maxX: h.x + rad, maxY: h.y + rad }, compact ? 1.1 : 1.4));
         return;
       }
-      animateTo(viewForBox(bboxOf(L.nodes, HUB_R), 1.15));   // fit
+      animateTo(viewForBox(boxAll(), 1.15));   // fit
     });
     return () => cancelAnimationFrame(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -360,40 +509,102 @@ function BrainGraph({
     return () => el.removeEventListener("wheel", onWheel);
   }, []);
 
-  // ── Pointer: pan the canvas, drag nodes, tap-to-open ────────────────────────
+  // Screen-space pointer (relative to the svg box).
+  const screenXY = (e) => {
+    const r = svgRef.current.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  };
+  // Pointer → world (undo pan/zoom) for pinning a dragged node.
+  const worldPointer = (e) => {
+    const s = screenXY(e), v = viewRef.current;
+    return { x: (s.x - v.x) / v.k, y: (s.y - v.y) / v.k };
+  };
+  // Two touches on the graph → pinch: snapshot the finger distance/midpoint + view
+  // so moves can scale around the midpoint. Releases any in-flight node drag first.
+  const ensurePinch = () => {
+    if (pointersRef.current.size < 2) return false;
+    const gz = gestureRef.current;
+    if (gz && gz.type === "node" && gz.moved) { gz.node.fx = null; gz.node.fy = null; }
+    const [a, b] = [...pointersRef.current.values()];
+    gestureRef.current = {
+      type: "pinch",
+      startDist: Math.hypot(a.x - b.x, a.y - b.y) || 1,
+      startMid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+      startView: { ...viewRef.current },
+    };
+    cancelAnimationFrame(rafRef.current);
+    return true;
+  };
+
+  // ── Pointer: pinch-zoom (2 touches), pan (1), drag nodes, tap-to-open ────────
   const onBackgroundPointerDown = (e) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
     cancelAnimationFrame(rafRef.current);
-    gestureRef.current = { type: "pan", sx: e.clientX, sy: e.clientY, ox: viewRef.current.x, oy: viewRef.current.y };
+    pointersRef.current.set(e.pointerId, screenXY(e));
     try { svgRef.current.setPointerCapture(e.pointerId); } catch { /* no-op */ }
+    if (ensurePinch()) return;
+    gestureRef.current = { type: "pan", sx: e.clientX, sy: e.clientY, ox: viewRef.current.x, oy: viewRef.current.y };
   };
-  const onNodePointerDown = (e, node) => {
+  const onNodePointerDown = (e) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
     e.stopPropagation();                          // don't also start a canvas pan
     cancelAnimationFrame(rafRef.current);
-    const cur = effPos(node.id);
-    gestureRef.current = { type: "node", node, sx: e.clientX, sy: e.clientY, ox: cur.x, oy: cur.y, moved: false };
+    pointersRef.current.set(e.pointerId, screenXY(e));
     try { svgRef.current.setPointerCapture(e.pointerId); } catch { /* no-op */ }
+    if (ensurePinch()) return;                    // a 2nd finger turns a touch into a pinch
+    const node = graphRef.current.byId.get(e.currentTarget.getAttribute("data-nid"));
+    if (!node) { gestureRef.current = { type: "pan", sx: e.clientX, sy: e.clientY, ox: viewRef.current.x, oy: viewRef.current.y }; return; }
+    gestureRef.current = { type: "node", node, sx: e.clientX, sy: e.clientY, moved: false, gdx: 0, gdy: 0 };
   };
   const onPointerMove = (e) => {
+    if (pointersRef.current.has(e.pointerId)) pointersRef.current.set(e.pointerId, screenXY(e));
     const gz = gestureRef.current;
     if (!gz) return;
+    if (gz.type === "pinch") {
+      if (pointersRef.current.size < 2) return;
+      const [a, b] = [...pointersRef.current.values()];
+      const dist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      const sv = gz.startView;
+      const k2 = Math.max(0.4, Math.min(2.4, sv.k * (dist / gz.startDist)));
+      // keep the world point that was under the initial midpoint under the current one
+      const wx = (gz.startMid.x - sv.x) / sv.k, wy = (gz.startMid.y - sv.y) / sv.k;
+      setView({ x: mid.x - wx * k2, y: mid.y - wy * k2, k: k2 });
+      return;
+    }
     if (gz.type === "pan") {
       setView((v) => ({ ...v, x: gz.ox + (e.clientX - gz.sx), y: gz.oy + (e.clientY - gz.sy) }));
       return;
     }
-    const dx = e.clientX - gz.sx, dy = e.clientY - gz.sy;
-    if (!gz.moved && Math.hypot(dx, dy) <= 4) return;   // still a tap
-    gz.moved = true;
-    const k = viewRef.current.k;
-    setPos((p) => ({ ...p, [gz.node.id]: { x: gz.ox + dx / k, y: gz.oy + dy / k } }));
+    if (!gz.moved) {
+      if (Math.hypot(e.clientX - gz.sx, e.clientY - gz.sy) <= 4) return;   // still a tap
+      gz.moved = true;
+      const wp = worldPointer(e);
+      gz.gdx = gz.node.x - wp.x; gz.gdy = gz.node.y - wp.y;     // preserve grab offset
+      gz.node.fx = gz.node.x; gz.node.fy = gz.node.y;          // pin into the sim
+      simRef.current?.alphaTarget(0.3).restart();               // neighbours react to the shove
+    } else {
+      const wp = worldPointer(e);
+      gz.node.fx = wp.x + gz.gdx; gz.node.fy = wp.y + gz.gdy;
+    }
   };
   const onPointerUp = (e) => {
-    const gz = gestureRef.current;
-    gestureRef.current = null;
+    pointersRef.current.delete(e.pointerId);
     try { svgRef.current.releasePointerCapture(e.pointerId); } catch { /* no-op */ }
-    if (!gz || gz.type !== "node" || gz.moved) return;  // a genuine tap only
-    const n = gz.node;
+    const gz = gestureRef.current;
+    if (!gz) return;
+    if (gz.type === "pinch") {
+      if (pointersRef.current.size < 2) gestureRef.current = null;   // lift a finger → end pinch
+      return;
+    }
+    gestureRef.current = null;
+    if (gz.type !== "node") return;
+    if (gz.moved) {                                             // release back to floating
+      gz.node.fx = null; gz.node.fy = null;
+      simRef.current?.alphaTarget(reduceRef.current ? 0 : 0.02);
+      return;
+    }
+    const n = gz.node;                                          // a genuine tap
     if (n.kind === "hub") onToggleHub(n.region.id);
     else if (n.kind === "leaf") onSelectLeaf(n.region.id, n.item);
     else if (n.kind === "more") onShowMore(n.region.id);
@@ -405,7 +616,7 @@ function BrainGraph({
     const k2 = Math.max(0.4, Math.min(2.4, v.k * mult));
     animateTo({ x: cx - ((cx - v.x) / v.k) * k2, y: cy - ((cy - v.y) / v.k) * k2, k: k2 }, 200);
   };
-  const fit = () => { if (layoutRef.current.nodes.length) animateTo(viewForBox(bboxOf(layoutRef.current.nodes, HUB_R), 1.15)); };
+  const fit = () => animateTo(viewForBox(boxAll(), 1.15));
 
   const total = map?.total_entries ?? 0;
 
@@ -413,10 +624,10 @@ function BrainGraph({
     <Box ref={wrapRef} sx={{ position: "relative", width: "100%", borderRadius: 2, overflow: "hidden" }}>
       <svg
         ref={svgRef} width="100%" height={H} role="img"
-        aria-label="AI brain map — pan, zoom and tap a memory to edit it"
+        aria-label="AI brain map — a live force graph; pan, zoom and tap a memory to edit it"
         onPointerDown={onBackgroundPointerDown} onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp} onPointerLeave={onPointerUp}
-        style={{ display: "block", touchAction: "none", cursor: "grab", userSelect: "none" }}
+        onPointerUp={onPointerUp} onPointerCancel={onPointerUp}
+        style={{ display: "block", touchAction: "none", cursor: "grab", userSelect: "none", WebkitTapHighlightColor: "transparent" }}
       >
         <defs>
           <radialGradient id="bm-core" cx="50%" cy="40%" r="65%">
@@ -427,28 +638,20 @@ function BrainGraph({
         </defs>
 
         <g transform={`translate(${view.x},${view.y}) scale(${view.k})`}>
-          {/* faint hub↔hub relation arcs, bowed toward the core */}
-          {!compact && relations.map((rel, i) => {
-            const a = basePos[rel.from], b = basePos[rel.to];
-            if (!a || !b) return null;
-            const pa = effPos(rel.from), pb = effPos(rel.to);
-            const mx = (pa.x + pb.x) / 2, my = (pa.y + pb.y) / 2;
-            const qx = mx + (w / 2 - mx) * 0.28, qy = my + (H / 2 - my) * 0.28;
-            return (
-              <path key={`rel-${i}`} d={`M ${pa.x} ${pa.y} Q ${qx} ${qy} ${pb.x} ${pb.y}`}
-                fill="none" stroke={t.edge} strokeWidth={1.6} strokeDasharray="2 7"
-                opacity={traceActive ? 0.14 : 0.5} />
-            );
-          })}
+          {/* faint hub↔hub relation arcs, bowed toward the core (positions written on tick) */}
+          {relations.map((rel, i) => (
+            <path key={`rel-${i}`} data-rel={i} ref={relRefCb}
+              fill="none" stroke={t.edge} strokeWidth={1.6} strokeDasharray="2 7"
+              opacity={traceActive ? 0.14 : 0.5} />
+          ))}
 
           {/* synapse links: core→hub spokes and hub→leaf twigs */}
-          {layout.links.map((l) => {
-            const s = effPos(l.source), e = effPos(l.target);
-            const lit = l.kind === "twig" && traceActive && traceLeaves.has(l.target);
+          {graphView.links.map((l) => {
+            const lit = l.kind === "twig" && traceActive && traceLeaves.has(l.targetId);
             const dim = traceActive && !lit && !traceFired.has(l.rid);
             const opacity = lit ? 0.95 : dim ? 0.08 : l.kind === "spoke" ? 0.5 : 0.35;
             return (
-              <line key={l.id} x1={s.x} y1={s.y} x2={e.x} y2={e.y}
+              <line key={l.id} data-lid={l.id} data-s={l.sourceId} data-t={l.targetId} ref={linkRefCb}
                 stroke={l.color} strokeOpacity={opacity} strokeLinecap="round"
                 strokeWidth={lit ? 4 : l.kind === "spoke" ? 3 : 2}
                 strokeDasharray={l.kind === "spoke" ? "9 12" : "5 8"}
@@ -456,14 +659,11 @@ function BrainGraph({
             );
           })}
 
-          {/* nodes */}
-          {layout.nodes.map((n) => {
-            const p = effPos(n.id);
-            const tf = `translate(${p.x},${p.y})`;
-
+          {/* nodes (transform written imperatively on tick / on mount) */}
+          {graphView.nodes.map((n) => {
             if (n.kind === "core") {
               return (
-                <g key={n.id} transform={tf}>
+                <g key={n.id} data-nid={n.id} ref={nodeRefCb}>
                   <circle className="bm-fire" r={CORE_R} fill="url(#bm-core)" stroke="#c4b5fd" strokeWidth={3} />
                   <text y={-8} textAnchor="middle" fontSize={22} fontWeight={800} fill="#fff">Aria</text>
                   <text y={12} textAnchor="middle" fontSize={11} fontWeight={700} fill="#e9d5ff">AI BRAIN</text>
@@ -479,8 +679,8 @@ function BrainGraph({
               const isOpen = expanded.has(rid);
               const busy = loadingRegions.has(rid);
               return (
-                <g key={n.id} transform={tf} style={{ cursor: "pointer", opacity: dim ? 0.45 : 1 }}
-                  onPointerDown={(e) => onNodePointerDown(e, n)}>
+                <g key={n.id} data-nid={n.id} ref={nodeRefCb} onPointerDown={onNodePointerDown}
+                  style={{ cursor: "pointer", opacity: dim ? 0.45 : 1 }}>
                   <circle className={fired ? "bm-fire" : undefined} r={HUB_R}
                     fill={n.region.color} fillOpacity={fired ? 0.26 : isOpen ? 0.2 : 0.12}
                     stroke={n.region.color} strokeWidth={fired ? 5 : 3} />
@@ -495,7 +695,7 @@ function BrainGraph({
 
             if (n.kind === "more") {
               return (
-                <g key={n.id} transform={tf} style={{ cursor: "pointer" }} onPointerDown={(e) => onNodePointerDown(e, n)}>
+                <g key={n.id} data-nid={n.id} ref={nodeRefCb} onPointerDown={onNodePointerDown} style={{ cursor: "pointer" }}>
                   <circle r={MORE_R} fill={t.cardBg} stroke={n.region.color} strokeWidth={1.5} strokeDasharray="3 3" />
                   <text textAnchor="middle" dominantBaseline="central" fontSize={10.5} fontWeight={700} fill={n.region.color}>+{n.extra}</text>
                 </g>
@@ -503,14 +703,13 @@ function BrainGraph({
             }
 
             // leaf
-            const lid = n.id;
-            const lit = traceActive && traceLeaves.has(lid);
+            const lit = traceActive && traceLeaves.has(n.id);
             const dim = traceActive && !lit;
             const lines = wrapLabel(leafLabel(n.region.id, n.item), 14, 3);
             const off = (lines.length - 1) * 5.5;
             return (
-              <g key={n.id} transform={tf} style={{ cursor: "pointer", opacity: dim ? 0.4 : 1 }}
-                onPointerDown={(e) => onNodePointerDown(e, n)}>
+              <g key={n.id} data-nid={n.id} ref={nodeRefCb} onPointerDown={onNodePointerDown}
+                style={{ cursor: "pointer", opacity: dim ? 0.4 : 1 }}>
                 <circle className={lit ? "bm-fire" : undefined} r={LEAF_R}
                   fill={t.cardBg} stroke={n.region.color} strokeWidth={lit ? 3.4 : 1.6} />
                 {lit && <circle r={LEAF_R} fill={n.region.color} fillOpacity={0.16} />}
@@ -524,14 +723,19 @@ function BrainGraph({
       </svg>
 
       {/* zoom / fit controls */}
-      <Stack sx={{ position: "absolute", right: 10, bottom: 10, gap: 0.5 }}>
+      <Stack sx={{ position: "absolute", right: 10, bottom: 10, gap: { xs: 0.75, sm: 0.5 } }}>
         {[
           { ic: <ZoomInIcon fontSize="small" />, fn: () => zoomBy(1.25), lbl: "Zoom in" },
           { ic: <ZoomOutIcon fontSize="small" />, fn: () => zoomBy(0.8), lbl: "Zoom out" },
           { ic: <FitIcon fontSize="small" />, fn: fit, lbl: "Fit to view" },
         ].map((b) => (
-          <IconButton key={b.lbl} onClick={b.fn} aria-label={b.lbl} size="small"
-            sx={{ bgcolor: t.cardBg, border: `1px solid ${t.cardBorder}`, color: t.text2, "&:hover": { bgcolor: t.rowBg } }}>
+          <IconButton key={b.lbl} onClick={b.fn} aria-label={b.lbl}
+            sx={{
+              // ≥44px tap target on touch; a bit tighter on desktop.
+              width: { xs: 44, sm: 36 }, height: { xs: 44, sm: 36 },
+              bgcolor: t.cardBg, border: `1px solid ${t.cardBorder}`, color: t.text2,
+              boxShadow: t.cardShadow, "&:hover": { bgcolor: t.rowBg },
+            }}>
             {b.ic}
           </IconButton>
         ))}
