@@ -14,6 +14,7 @@ import DeviceTransactionForm from "./components/DeviceTransactionForm";
 import DashboardPage from "./dashboard/DashboardPage";
 import SerialSearchPage from "./components/SerialSearchPage";
 import KnowledgeBasePage from "./knowledge/KnowledgeBasePage";
+import BrainMapPage from "./knowledge/BrainMapPage";
 import ProductReelsPage from "./reels/ProductReelsPage";
 import { useThemeController } from "./dashboard/theme";
 import {
@@ -197,7 +198,7 @@ function AppInner() {
   const { dark } = useThemeController();
   // Dashboard, Orders, Chat and Knowledge are dark-aware; the shell goes dark on
   // those pages.
-  const shellDark = dark && ["dashboard", "orders", "chat", "knowledge", "product-reels"].includes(activePage);
+  const shellDark = dark && ["dashboard", "orders", "chat", "knowledge", "brain-map", "product-reels"].includes(activePage);
   const shellBg = shellDark ? "#070b16" : "#f7f6f3";
 
   // Drive the global theme attribute that the Orders + Chat stylesheets key off
@@ -277,7 +278,7 @@ function AppInner() {
   const canView = useCallback(
     (pageId) =>
       canAccessPage(access, pageId) ||
-      (pageId === "product-reels" && access.isSuperAdmin),
+      ((pageId === "product-reels" || pageId === "brain-map") && access.isSuperAdmin),
     [access],
   );
   const hasAnyAccess = access.allowedPages.length > 0;
@@ -336,6 +337,7 @@ function AppInner() {
     "device-entry": "Bulk Device In/Out",
     "serial-search": "🔎 Serial & Order Search",
     knowledge: "🧠 AI Knowledge Base",
+    "brain-map": "🧠 AI Brain Map",
     "product-reels": "🎬 AI Product Reels",
   }[activePage];
 
@@ -1010,6 +1012,17 @@ function AppInner() {
             >
               <div style={{ width: "100%", minWidth: 0 }}>
                 <KnowledgeBasePage />
+              </div>
+            </Fade>
+
+            {/* ═══════════ AI BRAIN MAP PAGE (super admin only) ═══════════ */}
+            <Fade
+              in={activePage === "brain-map" && access.isSuperAdmin}
+              mountOnEnter
+              unmountOnExit
+            >
+              <div style={{ width: "100%", minWidth: 0 }}>
+                <BrainMapPage />
               </div>
             </Fade>
 

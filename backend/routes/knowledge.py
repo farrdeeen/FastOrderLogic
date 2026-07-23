@@ -48,6 +48,13 @@ class EntryUpdate(BaseModel):
     metadata: Optional[dict] = None
 
 
+class CoreRuleUpdate(BaseModel):
+    # text="" clears the text override (revert to default); enabled toggles the
+    # block on/off in the live prompt.
+    text: Optional[str] = None
+    enabled: Optional[bool] = None
+
+
 class TrainingDocUpdate(BaseModel):
     content: str
 
@@ -82,6 +89,195 @@ def knowledge_stats(_=Depends(require_user)):
     s = vs.stats()
     s["labels"] = _COLLECTION_LABELS
     return s
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Brain Map — the whole "brain" topology in one call (regions, counts, relations,
+# retrieval config, customer-tag rules). Powers the graphical Knowledge interface.
+#
+# NOTE: these specific GET/PUT routes MUST be registered BEFORE the generic
+# "/{collection}" and "/{collection}/{entry_id}" routes below — otherwise the
+# catch-all shadows them and they 404 as an "unknown collection".
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Retrieval config — mirrors services/customer_rag.py so the map documents exactly
+# how a customer message is matched to knowledge (kept here as the single place the
+# UI reads it from).
+_RETRIEVAL = {
+    "product_k": 4,
+    "faq_k": 4,
+    "admin_distance_threshold": 0.6,
+    "embed_window_tokens": 512,
+}
+
+
+def _customer_tag_rules() -> list[dict]:
+    """The five relationship tags Aria infers from MySQL order history, with their
+    live (env-tunable) thresholds — read straight from customer_rag so the map can
+    never drift from the code."""
+    from services import customer_rag as cr
+    return [
+        {"id": "existing", "label": "Existing Customer",
+         "when": "Has at least 1 non-rejected order.", "threshold_env": None, "value": None},
+        {"id": "repeat", "label": "Repeat Buyer",
+         "when": "2+ paid orders (or 2+ orders total).", "threshold_env": None, "value": None},
+        {"id": "high_value", "label": "High-Value Customer",
+         "when": f"Lifetime value ≥ ₹{int(cr._HIGH_VALUE_LTV):,}.",
+         "threshold_env": "RAG_HIGH_VALUE_LTV", "value": cr._HIGH_VALUE_LTV},
+        {"id": "wholesale", "label": "Wholesale Buyer",
+         "when": f"Any single order line quantity ≥ {cr._WHOLESALE_QTY}.",
+         "threshold_env": "RAG_WHOLESALE_QTY", "value": cr._WHOLESALE_QTY},
+        {"id": "long_gap", "label": "Returning After Long Gap",
+         "when": f"Idle ≥ {cr._LONG_GAP_DAYS} days since last order.",
+         "threshold_env": "RAG_LONG_GAP_DAYS", "value": cr._LONG_GAP_DAYS},
+    ]
+
+
+@router.get("/brain-map")
+def brain_map(_=Depends(require_user)):
+    """One-shot topology for the Brain-Map graph: every knowledge region with its
+    live entry count, how the regions feed each other, the retrieval mechanics, and
+    the customer-relationship rules. Read-only aggregation — safe & cheap."""
+    from services import core_rules as cr
+
+    s = vs.stats()
+    counts = s.get("collections", {}) if isinstance(s, dict) else {}
+    available = bool(s.get("available"))
+
+    core_stats = cr.stats()
+    open_gaps = 0
+    if available:
+        try:
+            from services import knowledge_gaps as kg
+            open_gaps = kg.open_gap_count()
+        except Exception:
+            open_gaps = counts.get(vs.KNOWLEDGE_GAPS, 0)
+
+    tag_rules = _customer_tag_rules()
+
+    regions = [
+        {
+            "id": "core_rules", "kind": "core", "label": "Core Rules",
+            "icon": "rules", "color": "#f59e0b",
+            "count": core_stats["count"], "editable": True,
+            "children_kind": "rule",
+            "overridden": core_stats["overridden"], "disabled": core_stats["disabled"],
+            "description": "Aria's hardcoded persona and selling instincts — the rules baked into every reply.",
+            "source": "System prompt (editable per rule)",
+        },
+        {
+            "id": "product_knowledge", "kind": "chroma", "label": "Products",
+            "icon": "product", "color": "#2563eb",
+            "count": counts.get(vs.PRODUCT_KNOWLEDGE, 0), "editable": True,
+            "children_kind": "product",
+            "description": "One memory per catalogue product — name, specs, price, delivery, FAQ.",
+            "source": "Live catalogue (auto-seeded / reseed)",
+        },
+        {
+            "id": "faq_policy", "kind": "chroma", "label": "FAQ & Policy",
+            "icon": "faq", "color": "#0d9488",
+            "count": counts.get(vs.FAQ_POLICY, 0), "editable": True,
+            "children_kind": "chunk",
+            "description": "Store policies, warranty, delivery, payment — chunked from the training doc, uploaded docs and product FAQs.",
+            "source": "Training doc + uploaded documents + product FAQs",
+        },
+        {
+            "id": "admin_knowledge", "kind": "chroma", "label": "Team Answers",
+            "icon": "learn", "color": "#7c3aed",
+            "count": counts.get(vs.ADMIN_KNOWLEDGE, 0), "editable": True,
+            "children_kind": "qa",
+            "description": "Curated question→answer pairs your team taught. The most trusted source after the live catalogue.",
+            "source": "Taught by admin / resolved gaps",
+        },
+        {
+            "id": "knowledge_gaps", "kind": "chroma", "label": "Gaps",
+            "icon": "gap", "color": "#dc2626",
+            "count": open_gaps, "editable": True,
+            "children_kind": "gap",
+            "description": "Questions the bot could NOT answer. Answer one and it becomes a live Team Answer instantly.",
+            "source": "Logged automatically when Aria misses",
+        },
+        {
+            "id": "customer_memory", "kind": "mysql", "label": "Customer Memory",
+            "icon": "people", "color": "#0891b2",
+            "count": len(tag_rules), "editable": False,
+            "children_kind": "tag",
+            "description": "Who each customer is — tags, order history and lifetime value looked up live from the order system for every chat.",
+            "source": "MySQL orders (env-tuned thresholds)",
+        },
+    ]
+
+    # Directed relations between regions (the "chroma DB relations" the graph draws
+    # as edges between hubs).
+    relations = [
+        {"from": "knowledge_gaps", "to": "admin_knowledge", "label": "resolve → teach", "kind": "feeds"},
+        {"from": "faq_policy", "to": "core_rules", "label": "policy facts", "kind": "supports"},
+        {"from": "product_knowledge", "to": "admin_knowledge", "label": "specs backstop", "kind": "supports"},
+    ]
+
+    return {
+        "available": available,
+        "embedder": s.get("embedder"),
+        "embed_model": s.get("embed_model"),
+        "path": s.get("path"),
+        "total_entries": sum(v for v in counts.values() if isinstance(v, int)),
+        "regions": regions,
+        "relations": relations,
+        "retrieval": {
+            **_RETRIEVAL,
+            "order": ["Customer Memory (MySQL)", "Products + FAQ (vector search)", "Team Answers (vector search)"],
+            "note": "Every customer message is embedded and matched against Products, FAQ and Team Answers; "
+                    "the closest chunks plus the customer's own record are injected into Aria's prompt before she replies.",
+        },
+        "customer_rules": {"tags": tag_rules},
+    }
+
+
+# ── Core rules (editable Layer-1 blocks) ──────────────────────────────────────
+
+@router.get("/core-rules")
+def get_core_rules(_=Depends(require_user)):
+    """Every hardcoded core-rule block with its effective + default text and
+    override state. This is Aria's Layer-1 'instinct' — editable live."""
+    from services import core_rules as cr
+    return {"blocks": cr.get_blocks(), **cr.stats()}
+
+
+@router.put("/core-rules/{block_id}")
+def update_core_rule(block_id: str, body: CoreRuleUpdate, _=Depends(require_user)):
+    """Edit a core rule's text and/or switch it on/off. Takes effect on the very
+    next customer message (no restart, no reseed)."""
+    from services import core_rules as cr
+    if body.text is not None and len(body.text) > 20000:
+        raise HTTPException(status_code=400, detail="Rule text is too long (max 20,000 chars).")
+    block = cr.set_block(block_id, text=body.text, enabled=body.enabled)
+    if block is None:
+        raise HTTPException(status_code=404, detail=f"Unknown core rule: {block_id}")
+    return {"success": True, "block": block, **cr.stats()}
+
+
+@router.post("/core-rules/{block_id}/reset")
+def reset_core_rule(block_id: str, _=Depends(require_user)):
+    """Revert a core rule to its hardcoded default (drops any edit/toggle)."""
+    from services import core_rules as cr
+    cr.reset_block(block_id)
+    block = next((b for b in cr.get_blocks() if b["id"] == block_id), None)
+    if block is None:
+        raise HTTPException(status_code=404, detail=f"Unknown core rule: {block_id}")
+    return {"success": True, "block": block, **cr.stats()}
+
+
+# ── Training document & labeled documents (GET relocated above the catch-all so
+#    the generic "/{collection}" route doesn't shadow them). ───────────────────
+
+@router.get("/training-doc")
+def get_training_doc(_=Depends(require_user)):
+    return {"content": ki.read_training_doc()}
+
+
+@router.get("/documents")
+def list_documents(_=Depends(require_user)):
+    return {"documents": ki.list_documents()}
 
 
 @router.get("/{collection}")
@@ -228,12 +424,7 @@ def dismiss_knowledge_gap(gap_id: str, _=Depends(require_user)):
     return {"success": True, "gap_id": gap_id}
 
 
-# ── Training document editor ──────────────────────────────────────────────────
-
-@router.get("/training-doc")
-def get_training_doc(_=Depends(require_user)):
-    return {"content": ki.read_training_doc()}
-
+# ── Training document editor (GET is registered above the catch-all) ──────────
 
 @router.put("/training-doc")
 async def put_training_doc(body: TrainingDocUpdate, _=Depends(require_user)):
@@ -243,11 +434,6 @@ async def put_training_doc(body: TrainingDocUpdate, _=Depends(require_user)):
 
 
 # ── Labeled document upload (company details, policies, etc.) ──────────────────
-
-@router.get("/documents")
-def list_documents(_=Depends(require_user)):
-    return {"documents": ki.list_documents()}
-
 
 @router.post("/documents")
 async def upload_document(

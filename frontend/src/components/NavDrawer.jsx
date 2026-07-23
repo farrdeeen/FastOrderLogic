@@ -23,6 +23,7 @@ import {
   ShoppingCart as ShoppingCartIcon,
   Forum as ForumIcon,
   Psychology as PsychologyIcon,
+  Hub as HubIcon,
   Movie as MovieIcon,
   Logout as LogoutIcon,
 } from "@mui/icons-material";
@@ -85,9 +86,10 @@ export default function NavDrawer({
     { text: "Orders", icon: <ShoppingCartIcon />, id: "orders" },
     { text: "Chat", icon: <ForumIcon />, id: "chat" },
     { text: "Knowledge", icon: <PsychologyIcon />, id: "knowledge" },
-    // Product Reels sits under Knowledge and is super-admin only — it isn't part
-    // of the page-access model, so it's gated purely on isSuperAdmin (never
-    // filtered by allowedPages).
+    // Brain Map + Product Reels sit under Knowledge and are super-admin only — they
+    // aren't part of the page-access model, so they're gated purely on isSuperAdmin
+    // (never filtered by allowedPages).
+    { text: "Brain Map", icon: <HubIcon />, id: "brain-map", superAdminOnly: true },
     { text: "Product Reels", icon: <MovieIcon />, id: "product-reels", superAdminOnly: true },
   ].filter((item) =>
     item.superAdminOnly

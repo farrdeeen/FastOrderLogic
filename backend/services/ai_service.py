@@ -800,7 +800,15 @@ def _get_cached_training_doc() -> str:
 
 async def build_system_prompt() -> str:
     cat = await _get_cached_catalogue_summary()
-    prompt = _BASE_SYSTEM_PROMPT
+    # Core rules are assembled from the editable block store (Brain-Map admin can
+    # edit/disable individual rules live). Falls back to _BASE_SYSTEM_PROMPT
+    # verbatim when there are no overrides, or if the store errors.
+    try:
+        from services.core_rules import assemble_core_prompt
+        prompt = assemble_core_prompt()
+    except Exception as exc:
+        logger.warning("core_rules assemble failed (%s) — using base prompt", exc)
+        prompt = _BASE_SYSTEM_PROMPT
     if cat:
         prompt += f"\n\n{cat}"
     doc = _get_cached_training_doc()
