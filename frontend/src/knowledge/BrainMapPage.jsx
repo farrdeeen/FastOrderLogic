@@ -213,10 +213,11 @@ function BrainGraph({
 }) {
   const wrapRef = useRef(null);
   const svgRef = useRef(null);
-  const H = compact ? 460 : 600;
   const defaultCap = compact ? 5 : 8;
 
-  const [w, setW] = useState(0);
+  // The canvas fills whatever box the layout gives it — both dimensions are
+  // measured, so the graph grows with the viewport instead of a hardcoded height.
+  const [{ w, h }, setDims] = useState({ w: 0, h: 0 });
   const [view, setView] = useState({ x: 0, y: 0, k: 1 });
   const [graphView, setGraphView] = useState({ nodes: [], links: [] });   // structure only
   const viewRef = useRef(view); viewRef.current = view;
@@ -238,13 +239,17 @@ function BrainGraph({
   const relListRef = useRef(relations);
   relListRef.current = relations;
 
-  // Measure the canvas width so the radial math fills the viewport.
+  // Measure the canvas box so the radial math fills whatever space it's given.
   useEffect(() => {
     const el = wrapRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver((entries) => setW(entries[0].contentRect.width));
+    const read = (cw, ch) => setDims((p) => (Math.abs(p.w - cw) < 1 && Math.abs(p.h - ch) < 1 ? p : { w: cw, h: ch }));
+    const ro = new ResizeObserver((entries) => {
+      const r = entries[0].contentRect;
+      read(r.width, r.height);
+    });
     ro.observe(el);
-    setW(el.clientWidth);
+    read(el.clientWidth, el.clientHeight);
     return () => ro.disconnect();
   }, []);
 
@@ -310,8 +315,8 @@ function BrainGraph({
   // Keep geometry (center + ring radius + hub home slots + core pin) in sync with
   // the measured size — no node-set change, just re-tune and gently reheat.
   useEffect(() => {
-    if (w <= 0) return;
-    const cx = w / 2, cy = H / 2, R = Math.max(150, Math.min(w, H) * 0.33);
+    if (w <= 0 || h <= 0) return;
+    const cx = w / 2, cy = h / 2, R = Math.max(150, Math.min(w, h) * 0.33);
     geomRef.current = { cx, cy, R };
     const nH = regions.length || 1;
     graphRef.current.nodes.forEach((n) => {
@@ -322,13 +327,13 @@ function BrainGraph({
       }
     });
     simRef.current?.alpha(0.3).restart();
-  }, [w, H, regions]);
+  }, [w, h, regions]);
 
   // ── Reconcile the node/link SET (expand/collapse, trace, drawer edits) ───────
   // Reuses existing sim-node objects by id so physics state (x/y/vx/vy) carries
   // over; brand-new leaves are seeded next to their hub so they emerge from it.
   useEffect(() => {
-    if (w <= 0 || !simRef.current) return;
+    if (w <= 0 || h <= 0 || !simRef.current) return;
     const { cx, cy, R } = geomRef.current;
     const nH = regions.length || 1;
 
@@ -397,7 +402,7 @@ function BrainGraph({
     s.force("link").links(links);
     s.alpha(0.6).restart();
     setGraphView({ nodes, links });
-  }, [regions, expanded, childrenByRegion, capByRegion, traceLeaves, defaultCap, w, H]);
+  }, [regions, expanded, childrenByRegion, capByRegion, traceLeaves, defaultCap, w, h]);
 
   // ── Stable ref callbacks: register element + seed its initial geometry ───────
   const nodeRefCb = useCallback((el) => {
@@ -449,11 +454,11 @@ function BrainGraph({
   const viewForBox = useCallback((box, maxK = 1.15) => {
     const pad = compact ? 38 : 72;
     const bw = Math.max(1, box.maxX - box.minX), bh = Math.max(1, box.maxY - box.minY);
-    let k = Math.min((w - 2 * pad) / bw, (H - 2 * pad) / bh);
+    let k = Math.min((w - 2 * pad) / bw, (h - 2 * pad) / bh);
     k = Math.max(0.4, Math.min(maxK, k));
     const cxb = (box.minX + box.maxX) / 2, cyb = (box.minY + box.maxY) / 2;
-    return { x: w / 2 - k * cxb, y: H / 2 - k * cyb, k };
-  }, [w, H, compact]);
+    return { x: w / 2 - k * cxb, y: h / 2 - k * cyb, k };
+  }, [w, h, compact]);
   const homeSlot = useCallback((i, nH) => {
     const { cx, cy, R } = geomRef.current;
     const ang = (-90 + (360 / nH) * i) * (Math.PI / 180);
@@ -476,7 +481,7 @@ function BrainGraph({
   }, [regions, expanded, homeSlot]);
 
   useEffect(() => {
-    if (!focus || w <= 0) return;
+    if (!focus || w <= 0 || h <= 0) return;
     const id = requestAnimationFrame(() => {
       if (focus.kind === "reset") { animateTo({ x: 0, y: 0, k: 1 }); return; }
       if (focus.kind === "hub") {
@@ -492,7 +497,7 @@ function BrainGraph({
     });
     return () => cancelAnimationFrame(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focus?.nonce, w]);
+  }, [focus?.nonce, w, h]);
 
   // ── Scroll-to-zoom (native, non-passive so we can preventDefault) ───────────
   useEffect(() => {
@@ -615,7 +620,7 @@ function BrainGraph({
 
   const zoomBy = (mult) => {
     const v = viewRef.current;
-    const cx = w / 2, cy = H / 2;
+    const cx = w / 2, cy = h / 2;
     const k2 = Math.max(0.4, Math.min(2.4, v.k * mult));
     animateTo({ x: cx - ((cx - v.x) / v.k) * k2, y: cy - ((cy - v.y) / v.k) * k2, k: k2 }, 200);
   };
@@ -624,9 +629,9 @@ function BrainGraph({
   const total = map?.total_entries ?? 0;
 
   return (
-    <Box ref={wrapRef} sx={{ position: "relative", width: "100%", borderRadius: 2, overflow: "hidden" }}>
+    <Box ref={wrapRef} sx={{ position: "relative", width: "100%", height: "100%", minHeight: 0, borderRadius: 2, overflow: "hidden" }}>
       <svg
-        ref={svgRef} width="100%" height={H} role="img"
+        ref={svgRef} width="100%" height="100%" role="img"
         aria-label="AI brain map — a live force graph; pan, zoom and tap a memory to edit it"
         onPointerDown={onBackgroundPointerDown} onPointerMove={onPointerMove}
         onPointerUp={onPointerUp} onPointerCancel={onPointerUp}
@@ -1336,7 +1341,7 @@ export default function BrainMapPage() {
 
   return (
     <ThemeProvider theme={muiTheme}>
-      <Box sx={{ maxWidth: 1040, width: "100%", mx: "auto", px: { xs: 1, sm: 0 }, pb: { xs: 4, sm: 2 }, boxSizing: "border-box" }}>
+      <Box sx={{ maxWidth: 1800, width: "100%", mx: "auto", px: { xs: 1, sm: 2, lg: 3 }, pb: { xs: 4, sm: 3 }, boxSizing: "border-box" }}>
 
         {/* ── Hero ── */}
         <Paper sx={{ ...card(t), p: { xs: 1.75, sm: 2.5 }, mb: 2, color: "#fff", border: "none", background: t.heroGradient }}>
@@ -1392,23 +1397,39 @@ export default function BrainMapPage() {
               </Stack>
             </Paper>
 
-            {/* The interactive brain */}
-            <Paper sx={{ ...card(t), p: { xs: 0.5, sm: 1 }, mb: 2, background: t.canvasBg, overflow: "hidden" }}>
-              <BrainGraph
-                map={map} expanded={expanded} childrenByRegion={childrenByRegion} capByRegion={capByRegion}
-                loadingRegions={loadingRegions} traceActive={!!trace} traceFired={trace?.fired || EMPTY_SET}
-                traceLeaves={trace?.leaves || EMPTY_SET} focus={focus}
-                onToggleHub={toggleHub} onSelectLeaf={onSelectLeaf} onShowMore={showMore}
-                t={t} compact={compact}
-              />
-              <Typography sx={{ textAlign: "center", fontSize: 12, color: t.text3, py: 1 }}>
+            {/* Graph + tools rail. On a wide screen the graph takes all the room
+                it can get and the secondary tools sit beside it rather than far
+                below the fold; below lg everything stacks in the old order. */}
+            <Box sx={{
+              display: "grid", gap: 2, alignItems: "start",
+              gridTemplateColumns: { xs: "1fr", lg: "minmax(0, 1fr) 360px", xl: "minmax(0, 1fr) 420px" },
+            }}>
+
+            {/* ── Main column: the interactive brain ── */}
+            <Box sx={{ minWidth: 0 }}>
+            <Paper sx={{
+              ...card(t), p: { xs: 0.5, sm: 1 }, mb: 2, background: t.canvasBg, overflow: "hidden",
+              display: "flex", flexDirection: "column",
+              // Fills the viewport on desktop instead of a hardcoded 600px box.
+              height: { xs: 440, sm: 560, lg: "clamp(560px, calc(100vh - 240px), 940px)" },
+            }}>
+              <Box sx={{ flex: 1, minHeight: 0 }}>
+                <BrainGraph
+                  map={map} expanded={expanded} childrenByRegion={childrenByRegion} capByRegion={capByRegion}
+                  loadingRegions={loadingRegions} traceActive={!!trace} traceFired={trace?.fired || EMPTY_SET}
+                  traceLeaves={trace?.leaves || EMPTY_SET} focus={focus}
+                  onToggleHub={toggleHub} onSelectLeaf={onSelectLeaf} onShowMore={showMore}
+                  t={t} compact={compact}
+                />
+              </Box>
+              <Typography sx={{ textAlign: "center", fontSize: 12, color: t.text3, pt: 1, pb: 0.5, flexShrink: 0 }}>
                 {trace ? "Glowing memories are what Aria would draw on — tap any to edit it."
                   : "Tap a hub to open it · tap a memory to edit · drag to rearrange · scroll to zoom."}
               </Typography>
             </Paper>
 
             {/* Redundant, very tappable region pills (double as mobile nav) */}
-            <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap mb={2}>
+            <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap mb={{ xs: 2, lg: 0 }}>
               {(map?.regions || []).map((r) => {
                 const on = expanded.has(r.id);
                 return (
@@ -1426,10 +1447,18 @@ export default function BrainMapPage() {
                 );
               })}
             </Stack>
+            </Box>
+            {/* ── Right rail: trace results + the region-level tools. Sticky on
+                 desktop so it stays put while the graph is being explored. ── */}
+            <Box sx={{
+              minWidth: 0,
+              position: { lg: "sticky" }, top: { lg: 16 },
+              maxHeight: { lg: "calc(100vh - 32px)" }, overflowY: { lg: "auto" },
+            }}>
 
             {/* Trace results — click a match to jump straight into its editor */}
             {trace && (
-              <Paper sx={{ ...card(t), p: 2, mb: 2 }}>
+              <Paper sx={{ ...card(t), p: 2, mb: 1.5 }}>
                 <Typography sx={{ fontSize: 13.5, fontWeight: 800, color: t.text, mb: 1 }}>
                   For “{trace.q}”, Aria would draw on:
                 </Typography>
@@ -1475,6 +1504,9 @@ export default function BrainMapPage() {
             }} />
             <TeachInline t={t} flash={flash} onTaught={() => { loadMap(); if (childrenRef.current.admin_knowledge) loadRegionChildren("admin_knowledge"); }} />
             <FaqSources t={t} flash={flash} onChanged={() => { loadMap(); if (childrenRef.current.faq_policy) loadRegionChildren("faq_policy"); }} />
+            </Box>
+
+            </Box>
           </>
         )}
 
