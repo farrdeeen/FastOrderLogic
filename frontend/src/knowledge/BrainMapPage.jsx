@@ -13,7 +13,7 @@
 // The graph is a real, multi-depth neural map: the central "Aria" core wires out
 // to region hubs, and expanding a hub grows its actual memories as child nodes
 // around it. Pan (drag the canvas), scroll to zoom, and drag any node to
-// rearrange it. Tapping a leaf opens the inspector drawer where the admin can
+// rearrange it. Tapping a leaf opens a centred inspector lightbox where the admin can
 // edit / delete / teach / toggle — the exact same editors as before, just
 // launched from an SVG node instead of a list row. A "Trace a question" tool
 // auto-expands the hubs that would answer a customer message and lights up the
@@ -37,7 +37,7 @@ import {
 } from "d3-force";
 import {
   Box, Paper, Typography, Button, TextField, Chip, IconButton, Stack,
-  CircularProgress, InputAdornment, Drawer, Switch, Divider,
+  CircularProgress, InputAdornment, Dialog, Switch, Divider,
   ThemeProvider, createTheme, useMediaQuery,
 } from "@mui/material";
 import {
@@ -1478,21 +1478,29 @@ export default function BrainMapPage() {
           </>
         )}
 
-        {/* ── Inspector drawer ── */}
-        <Drawer anchor={compact ? "bottom" : "right"} open={!!selected} onClose={() => setSelected(null)}
+        {/* ── Inspector lightbox — centred so there's real room to edit on a big
+             screen; full-screen on phones where a centred box would be cramped. ── */}
+        <Dialog open={!!selected} onClose={() => setSelected(null)}
+          fullWidth maxWidth="md" fullScreen={compact}
           PaperProps={{ sx: {
-            width: compact ? "100%" : 460, maxWidth: "100%",
-            maxHeight: compact ? "88vh" : "100%",
-            borderTopLeftRadius: compact ? 18 : 0, borderTopRightRadius: compact ? 18 : 0,
             background: t.cardBg, backgroundImage: "none",
+            borderRadius: compact ? 0 : 3,
+            maxHeight: compact ? "100%" : "88vh",
           } }}>
           {selected && (
-            <Box sx={{ p: 2 }}>
-              <Stack direction="row" alignItems="center" spacing={1} mb={1.5}>
+            <Box sx={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
+              {/* sticky header so the close button stays reachable in long rules */}
+              <Stack direction="row" alignItems="center" spacing={1}
+                sx={{
+                  position: "sticky", top: 0, zIndex: 1, flexShrink: 0,
+                  px: { xs: 2, sm: 2.5 }, py: 1.75,
+                  background: t.cardBg, borderBottom: `1px solid ${t.cardBorder}`,
+                }}>
                 <RegionIcon name={selectedRegion?.icon} sx={{ color: selectedRegion?.color }} />
                 <Typography sx={{ fontSize: 15, fontWeight: 800, color: t.text, flex: 1 }}>{inspectorTitle}</Typography>
-                <IconButton onClick={() => setSelected(null)}><CloseIcon /></IconButton>
+                <IconButton onClick={() => setSelected(null)} aria-label="Close"><CloseIcon /></IconButton>
               </Stack>
+              <Box sx={{ px: { xs: 2, sm: 2.5 }, py: 2, overflowY: "auto", flex: 1, minHeight: 0 }}>
               {selected.kind === "core_rules" && (
                 <CoreRuleEditor block={selected.data} t={t} flash={flash}
                   onSaved={(b) => { setSelected({ kind: "core_rules", data: b }); replaceChild("core_rules", b.id, b); }}
@@ -1509,9 +1517,10 @@ export default function BrainMapPage() {
                   onDismissed={(id) => { removeChild("knowledge_gaps", id); bumpCount("knowledge_gaps", -1); setSelected(null); }} />
               )}
               {selected.kind === "customer_memory" && <TagView tag={selected.data} t={t} />}
+              </Box>
             </Box>
           )}
-        </Drawer>
+        </Dialog>
       </Box>
     </ThemeProvider>
   );
