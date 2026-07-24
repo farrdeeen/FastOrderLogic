@@ -33,3 +33,17 @@ export async function resetCoreRule(blockId) {
   const res = await api.post(`/knowledge/core-rules/${encodeURIComponent(blockId)}/reset`);
   return res.data;
 }
+
+// Add a brand-new admin-authored rule. It is appended after the built-in blocks,
+// so it becomes the last instruction in Aria's prompt.
+export async function createCoreRule(title, text) {
+  const res = await api.post("/knowledge/core-rules", { title, text });
+  return res.data;
+}
+
+// Delete an admin-authored rule. Built-in blocks can't be deleted (switch them
+// off or reset them instead) — the server rejects those with a 400.
+export async function deleteCoreRule(blockId) {
+  const res = await api.delete(`/knowledge/core-rules/${encodeURIComponent(blockId)}`);
+  return res.data;
+}

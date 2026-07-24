@@ -57,7 +57,10 @@ import {
   getTrainingDoc, saveTrainingDoc, listDocuments, uploadDocument, deleteDocument,
   reseedKnowledge,
 } from "./knowledgeApi";
-import { fetchBrainMap, fetchCoreRules, updateCoreRule, resetCoreRule } from "./brainMapApi";
+import {
+  fetchBrainMap, fetchCoreRules, updateCoreRule, resetCoreRule,
+  createCoreRule, deleteCoreRule,
+} from "./brainMapApi";
 
 // ── Icon per region ───────────────────────────────────────────────────────────
 const REGION_ICON = {
@@ -762,18 +765,22 @@ function Banner({ msg, t }) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Inspector editors (one per node kind) — rendered inside the drawer
 // ─────────────────────────────────────────────────────────────────────────────
-function CoreRuleEditor({ block, t, onSaved, flash }) {
+function CoreRuleEditor({ block, t, onSaved, onDeleted, flash }) {
   const [text, setText] = useState(block.text || "");
   const [enabled, setEnabled] = useState(block.enabled !== false);
   const [busy, setBusy] = useState(false);
   useEffect(() => { setText(block.text || ""); setEnabled(block.enabled !== false); }, [block]);
 
+  const isCustom = block.custom === true;
   const dirty = text !== (block.text || "") || enabled !== (block.enabled !== false);
   const save = async () => {
     setBusy(true);
     try {
       const res = await updateCoreRule(block.id, {
-        text: text === block.default_text ? "" : text, enabled,
+        // Built-in blocks use text="" as "revert to default"; a custom rule has no
+        // default, so its text is always sent verbatim.
+        text: isCustom ? text : (text === block.default_text ? "" : text),
+        enabled,
       });
       flash("Rule updated — live from Aria's next reply.");
       onSaved?.(res.block);
@@ -784,6 +791,13 @@ function CoreRuleEditor({ block, t, onSaved, flash }) {
     setBusy(true);
     try { const res = await resetCoreRule(block.id); setText(res.block.text || ""); setEnabled(true); flash("Reverted to the built-in default."); onSaved?.(res.block); }
     catch { flash("Reset failed.", "error"); }
+    finally { setBusy(false); }
+  };
+  const del = async () => {
+    if (!window.confirm("Delete this custom rule? Aria stops following it immediately.")) return;
+    setBusy(true);
+    try { await deleteCoreRule(block.id); flash("Custom rule deleted."); onDeleted?.(block.id); }
+    catch (e) { flash(e?.response?.data?.detail || "Delete failed.", "error"); }
     finally { setBusy(false); }
   };
 
@@ -801,15 +815,24 @@ function CoreRuleEditor({ block, t, onSaved, flash }) {
       <TextField multiline minRows={8} maxRows={22} value={text} onChange={(e) => setText(e.target.value)}
         label="Rule text (goes straight into Aria's system prompt)" fullWidth
         InputProps={{ sx: { fontSize: 13, fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" } }} />
-      {block.overridden && (
+      {isCustom ? (
+        <Typography sx={{ fontSize: 11.5, color: t.text4 }}>
+          Your own rule — appended after the built-in blocks, so it's the last thing Aria reads.
+        </Typography>
+      ) : block.overridden && (
         <Typography sx={{ fontSize: 11.5, color: t.text4 }}>
           This rule has been customised from its default.
         </Typography>
       )}
       <Stack direction="row" spacing={1} justifyContent="space-between">
-        <Button size="small" startIcon={<ResetIcon />} onClick={reset} disabled={busy}
-          color="inherit" sx={{ color: t.text3 }}>Reset to default</Button>
-        <Button size="small" variant="contained" startIcon={<SaveIcon />} onClick={save} disabled={busy || !dirty}>
+        {isCustom ? (
+          <Button size="small" color="error" startIcon={<DeleteIcon />} onClick={del} disabled={busy}>Delete</Button>
+        ) : (
+          <Button size="small" startIcon={<ResetIcon />} onClick={reset} disabled={busy}
+            color="inherit" sx={{ color: t.text3 }}>Reset to default</Button>
+        )}
+        <Button size="small" variant="contained" startIcon={<SaveIcon />} onClick={save}
+          disabled={busy || !dirty || (isCustom && !text.trim())}>
           {busy ? "Saving…" : "Save rule"}
         </Button>
       </Stack>
@@ -1026,6 +1049,55 @@ function FaqSources({ t, flash, onChanged }) {
   );
 }
 
+// ── Add a core rule (core_rules region) ───────────────────────────────────────
+// Built-in blocks are carved out of the hardcoded prompt; this adds a brand-new
+// one of your own, appended last so it's the final instruction Aria reads.
+function AddCoreRule({ t, flash, onAdded }) {
+  const [title, setTitle] = useState("");
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [open, setOpen] = useState(false);
+  const canSave = text.trim().length >= 3;
+  const add = async () => {
+    if (!canSave) return;
+    setBusy(true);
+    try {
+      const res = await createCoreRule(title.trim(), text.trim());
+      flash("Rule added — live from Aria's next reply.");
+      setTitle(""); setText(""); setOpen(false);
+      onAdded?.(res.block);
+    } catch (e) { flash(e?.response?.data?.detail || "Could not add the rule.", "error"); }
+    finally { setBusy(false); }
+  };
+  return (
+    <Paper sx={{ ...card(t), p: 1.75, mb: 1.5, borderColor: "#fde68a" }}>
+      <Stack direction="row" alignItems="center" spacing={1} sx={{ cursor: "pointer" }} onClick={() => setOpen((o) => !o)}>
+        <BoltIcon sx={{ color: "#f59e0b" }} />
+        <Typography sx={{ fontSize: 13.5, fontWeight: 800, color: t.text, flex: 1 }}>Add a core rule</Typography>
+        <Button size="small" startIcon={<AddIcon />}>{open ? "Close" : "Add"}</Button>
+      </Stack>
+      {open && (
+        <Stack spacing={1.25} mt={1.5}>
+          <Typography sx={{ fontSize: 12, color: t.text3 }}>
+            Goes straight into Aria's system prompt for <b>every</b> conversation — this is
+            behaviour, not knowledge. For facts a customer might ask about, teach a Team
+            Answer or edit the policy doc instead.
+          </Typography>
+          <TextField size="small" label="Short title" value={title} onChange={(e) => setTitle(e.target.value)} fullWidth
+            placeholder="e.g. No same-day delivery promises" />
+          <TextField size="small" label="Rule text" value={text} onChange={(e) => setText(e.target.value)} fullWidth
+            multiline minRows={3}
+            placeholder="e.g. Never promise same-day delivery unless the city is in SAME_DAY_CITIES." />
+          <Box sx={{ textAlign: "right" }}>
+            <Button size="small" variant="contained" startIcon={<BoltIcon />} onClick={add} disabled={!canSave || busy}
+              sx={{ bgcolor: "#d97706", "&:hover": { bgcolor: "#b45309" } }}>{busy ? "Adding…" : "Add rule"}</Button>
+          </Box>
+        </Stack>
+      )}
+    </Paper>
+  );
+}
+
 // ── Teach form (admin_knowledge region) ───────────────────────────────────────
 function TeachInline({ t, flash, onTaught }) {
   const [q, setQ] = useState("");
@@ -1219,6 +1291,21 @@ export default function BrainMapPage() {
         });
       }));
 
+      // Core Rules + Customer Memory aren't retrieved by similarity — every
+      // ENABLED rule and every tag is injected into literally every reply. So
+      // light their leaves up too (a disabled rule stays dark: Aria ignores it),
+      // otherwise expanding them mid-trace showed everything dimmed — the exact
+      // opposite of the truth.
+      const always = ["core_rules", "customer_memory"];
+      setExpanded((prev) => { const n = new Set(prev); always.forEach((id) => n.add(id)); return n; });
+      await Promise.all(always.map(async (rid) => {
+        const rows = childrenRef.current[rid] || await loadRegionChildren(rid);
+        (rows || []).forEach((it) => {
+          if (rid === "core_rules" && it.enabled === false) return;   // switched off
+          leaves.add(leafIdOf(rid, it));
+        });
+      }));
+
       setTrace({ q, fired, leaves, groups });
       bumpFocus("fit");
     } catch (e) { flash(e?.response?.data?.detail || "Trace failed.", "error"); }
@@ -1380,6 +1467,12 @@ export default function BrainMapPage() {
             )}
 
             {/* Region-level tools (no longer behind a list page) */}
+            <AddCoreRule t={t} flash={flash} onAdded={() => {
+              loadMap();
+              loadRegionChildren("core_rules");
+              setExpanded((prev) => new Set(prev).add("core_rules"));
+              bumpFocus("hub", "core_rules");
+            }} />
             <TeachInline t={t} flash={flash} onTaught={() => { loadMap(); if (childrenRef.current.admin_knowledge) loadRegionChildren("admin_knowledge"); }} />
             <FaqSources t={t} flash={flash} onChanged={() => { loadMap(); if (childrenRef.current.faq_policy) loadRegionChildren("faq_policy"); }} />
           </>
@@ -1402,7 +1495,8 @@ export default function BrainMapPage() {
               </Stack>
               {selected.kind === "core_rules" && (
                 <CoreRuleEditor block={selected.data} t={t} flash={flash}
-                  onSaved={(b) => { setSelected({ kind: "core_rules", data: b }); replaceChild("core_rules", b.id, b); }} />
+                  onSaved={(b) => { setSelected({ kind: "core_rules", data: b }); replaceChild("core_rules", b.id, b); }}
+                  onDeleted={(id) => { removeChild("core_rules", id); bumpCount("core_rules", -1); setSelected(null); }} />
               )}
               {(selected.kind === "product_knowledge" || selected.kind === "faq_policy" || selected.kind === "admin_knowledge") && (
                 <ChromaEntryEditor collection={selected.kind} entry={selected.data} t={t} flash={flash}

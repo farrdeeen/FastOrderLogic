@@ -29,6 +29,7 @@ Safety
 from __future__ import annotations
 
 import json
+import uuid
 import logging
 import os
 import threading
@@ -67,6 +68,12 @@ _BLOCK_SPECS: list[dict] = [
 ]
 
 _SPEC_BY_ID = {s["id"]: s for s in _BLOCK_SPECS}
+
+# Admin-authored rules live under a reserved key in the same override store, as an
+# ordered list of {id, title, text, enabled}. They are appended AFTER the built-in
+# blocks, so a custom rule is the last instruction Aria reads.
+_CUSTOM_KEY = "__custom__"
+_CUSTOM_PREFIX = "custom:"
 
 # ── Caches ────────────────────────────────────────────────────────────────────
 _lock = threading.Lock()
@@ -181,6 +188,22 @@ def get_blocks() -> list[dict]:
             "default_text": b["text"],
             "enabled": enabled,
             "overridden": bool(edited or ov.get("enabled") is False),
+            "custom": False,
+        })
+    # Admin-authored rules, appended last (no default text to revert to — they are
+    # deleted rather than reset).
+    for c in (overrides.get(_CUSTOM_KEY) or []):
+        if not isinstance(c, dict) or not c.get("id"):
+            continue
+        out.append({
+            "id": c["id"],
+            "title": (c.get("title") or "Custom rule"),
+            "group": "Custom",
+            "text": c.get("text") or "",
+            "default_text": "",
+            "enabled": bool(c.get("enabled", True)),
+            "overridden": True,
+            "custom": True,
         })
     return out
 
@@ -189,6 +212,8 @@ def set_block(block_id: str, text: Optional[str] = None, enabled: Optional[bool]
     """Create/update the override for a block. `text=""` clears the text override
     (reverts to default text) while keeping any enabled flag. Returns the updated
     block dict, or None if the id is unknown."""
+    if block_id.startswith(_CUSTOM_PREFIX):
+        return _set_custom_block(block_id, text=text, enabled=enabled)
     if block_id not in _SPEC_BY_ID and block_id != "full":
         return None
     with _lock:
@@ -210,6 +235,61 @@ def set_block(block_id: str, text: Optional[str] = None, enabled: Optional[bool]
             overrides.pop(block_id, None)
         _write_overrides(overrides)
     return next((b for b in get_blocks() if b["id"] == block_id), None)
+
+
+def _set_custom_block(block_id: str, text: Optional[str] = None, enabled: Optional[bool] = None) -> Optional[dict]:
+    """Update an admin-authored rule in place. Unlike the built-in blocks an empty
+    `text` is NOT a 'revert to default' signal (there is no default), so it is
+    ignored — clearing a custom rule is done by deleting it."""
+    with _lock:
+        overrides = dict(_read_overrides())
+        customs = [dict(c) for c in (overrides.get(_CUSTOM_KEY) or []) if isinstance(c, dict)]
+        hit = next((c for c in customs if c.get("id") == block_id), None)
+        if hit is None:
+            return None
+        if text is not None and text.strip() != "":
+            hit["text"] = text
+        if enabled is not None:
+            hit["enabled"] = bool(enabled)
+        overrides[_CUSTOM_KEY] = customs
+        _write_overrides(overrides)
+    return next((b for b in get_blocks() if b["id"] == block_id), None)
+
+
+def add_block(title: str, text: str) -> Optional[dict]:
+    """Append a brand-new admin-authored rule to the core prompt. Returns the new
+    block, or None when the text is empty."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    title = (title or "").strip() or "Custom rule"
+    block_id = f"{_CUSTOM_PREFIX}{uuid.uuid4().hex[:12]}"
+    with _lock:
+        overrides = dict(_read_overrides())
+        customs = [dict(c) for c in (overrides.get(_CUSTOM_KEY) or []) if isinstance(c, dict)]
+        customs.append({"id": block_id, "title": title[:80], "text": text, "enabled": True})
+        overrides[_CUSTOM_KEY] = customs
+        _write_overrides(overrides)
+    return next((b for b in get_blocks() if b["id"] == block_id), None)
+
+
+def delete_block(block_id: str) -> bool:
+    """Remove an admin-authored rule. Built-in blocks can't be deleted (use
+    `set_block(enabled=False)` to switch one off, or `reset_block` to revert it)."""
+    if not block_id.startswith(_CUSTOM_PREFIX):
+        return False
+    with _lock:
+        overrides = dict(_read_overrides())
+        customs = [c for c in (overrides.get(_CUSTOM_KEY) or []) if isinstance(c, dict)]
+        kept = [c for c in customs if c.get("id") != block_id]
+        if len(kept) == len(customs):
+            return False
+        if kept:
+            overrides[_CUSTOM_KEY] = kept
+        else:
+            overrides.pop(_CUSTOM_KEY, None)
+        _write_overrides(overrides)
+    return True
 
 
 def reset_block(block_id: str) -> bool:
@@ -245,4 +325,5 @@ def stats() -> dict:
         "count": len(blocks),
         "overridden": sum(1 for b in blocks if b["overridden"]),
         "disabled": sum(1 for b in blocks if not b["enabled"]),
+        "custom": sum(1 for b in blocks if b.get("custom")),
     }

@@ -55,6 +55,12 @@ class CoreRuleUpdate(BaseModel):
     enabled: Optional[bool] = None
 
 
+class CoreRuleCreate(BaseModel):
+    # A brand-new admin-authored rule, appended after the built-in blocks.
+    title: Optional[str] = None
+    text: str
+
+
 class TrainingDocUpdate(BaseModel):
     content: str
 
@@ -265,6 +271,32 @@ def reset_core_rule(block_id: str, _=Depends(require_user)):
     if block is None:
         raise HTTPException(status_code=404, detail=f"Unknown core rule: {block_id}")
     return {"success": True, "block": block, **cr.stats()}
+
+
+# NOTE: both routes below MUST stay above the generic "/{collection}" handlers —
+# otherwise DELETE /core-rules/{id} is swallowed as collection="core-rules".
+
+@router.post("/core-rules")
+def create_core_rule(body: CoreRuleCreate, _=Depends(require_user)):
+    """Add a brand-new core rule. It is appended after the built-in blocks, so it
+    is the last instruction in Aria's prompt — live on the next message."""
+    from services import core_rules as cr
+    if len(body.text or "") > 20000:
+        raise HTTPException(status_code=400, detail="Rule text is too long (max 20,000 chars).")
+    block = cr.add_block(body.title or "", body.text or "")
+    if block is None:
+        raise HTTPException(status_code=400, detail="Rule text cannot be empty.")
+    return {"success": True, "block": block, **cr.stats()}
+
+
+@router.delete("/core-rules/{block_id}")
+def delete_core_rule(block_id: str, _=Depends(require_user)):
+    """Delete an admin-authored core rule. Built-in blocks can't be deleted —
+    switch them off or reset them instead."""
+    from services import core_rules as cr
+    if not cr.delete_block(block_id):
+        raise HTTPException(status_code=400, detail="Only custom rules can be deleted. Switch a built-in rule off instead.")
+    return {"success": True, "id": block_id, **cr.stats()}
 
 
 # ── Training document & labeled documents (GET relocated above the catch-all so
