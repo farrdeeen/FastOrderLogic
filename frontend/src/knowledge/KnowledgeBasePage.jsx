@@ -486,7 +486,10 @@ export default function KnowledgeBasePage({ isSuperAdmin = false }) {
   return (
     <ThemeProvider theme={muiTheme}>
     <Box sx={{
-      maxWidth: 960, width: "100%", mx: "auto", boxSizing: "border-box",
+      // The KB list reads better narrow, but the Brain Map is a canvas — it gets
+      // the full screen (same "fill on big monitors" idea as the dashboard page).
+      maxWidth: mainTab === "brain" ? "none" : 960,
+      width: "100%", mx: "auto", boxSizing: "border-box",
       // Breathing room on phones — the dashboard shell may not pad small screens.
       px: { xs: 1, sm: 0 }, pb: { xs: 3, sm: 0 },
     }}>

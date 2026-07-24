@@ -1341,7 +1341,7 @@ export default function BrainMapPage() {
 
   return (
     <ThemeProvider theme={muiTheme}>
-      <Box sx={{ maxWidth: 1800, width: "100%", mx: "auto", px: { xs: 1, sm: 2, lg: 3 }, pb: { xs: 4, sm: 3 }, boxSizing: "border-box" }}>
+      <Box sx={{ maxWidth: "none", width: "100%", mx: "auto", px: { xs: 1, sm: 2, lg: 3 }, pb: { xs: 4, sm: 3 }, boxSizing: "border-box" }}>
 
         {/* ── Hero ── */}
         <Paper sx={{ ...card(t), p: { xs: 1.75, sm: 2.5 }, mb: 2, color: "#fff", border: "none", background: t.heroGradient }}>
