@@ -16,6 +16,22 @@ export async function fetchSalesOverview(period = "15d") {
   return res.data;
 }
 
+// Drop-off click-throughs — the customers/items behind the two numbers on the
+// Drop-offs KPI card. Both accept the same period ids as the overview.
+export async function fetchAbandonedCarts(period = "15d") {
+  const res = await api.get("/dashboard/dropoffs/abandoned-carts", {
+    params: { period, limit: 500 },
+  });
+  return res.data || {};
+}
+
+export async function fetchPaymentDropouts(period = "15d") {
+  const res = await api.get("/dashboard/dropoffs/payment-dropouts", {
+    params: { period, limit: 500 },
+  });
+  return res.data || {};
+}
+
 export async function fetchChatSummaryLatest() {
   const res = await api.get("/dashboard/chat-summary/latest");
   return res.data;

@@ -4,7 +4,12 @@
 // by 15 days / 3 / 6 / 12 months. Pure inline-SVG, mobile-safe (no chart dep).
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { fetchSalesOverview, fetchChatSummaryLatest } from "./dashboardApi";
+import {
+  fetchSalesOverview,
+  fetchChatSummaryLatest,
+  fetchAbandonedCarts,
+  fetchPaymentDropouts,
+} from "./dashboardApi";
 import { useDashDark, chartTheme } from "./theme";
 import { useFeature } from "../auth/AccessContext";
 import { openChatPeek } from "../chat/chatPeekBus";
@@ -21,6 +26,19 @@ const PERIODS = [
 const inr = (n) =>
   "₹" + Number(n || 0).toLocaleString("en-IN", { maximumFractionDigits: 0 });
 const num = (n) => Number(n || 0).toLocaleString("en-IN");
+// "12 Jul, 18:04" — timestamps in the drop-off lists.
+const fmtWhen = (iso) => {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime())
+    ? "—"
+    : d.toLocaleString([], {
+        day: "numeric",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+};
 
 /* ── CHART TWEAKS (2026-06) — see CHART_CHANGES_NOTES.md to revert ──
    Helpers added for: MMM-DD x-axis labels + numeric "Orders" Y-axis. */
@@ -513,6 +531,470 @@ function ItemsLightbox({
                 >
                   {num(r.qty)}
                 </span>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* Customers — the old "New Customers" + "Repeat Customers" cards merged into one.
+   Each half shows that segment's ORDER count and how many of those were approved,
+   and the freed-up footer carries Total Customers (moved off the AI Wallet card).
+   Same footprint as any other KPI card — the merge fills the box, it doesn't grow it. */
+function CustomersCard({ nc = {}, rc = {}, total = 0, big = false }) {
+  const ct = chartTheme(useDashDark());
+
+  const Half = ({ label, sub, orders, approved, color }) => (
+    <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 2 }}>
+      <span
+        style={{
+          fontSize: big ? 12.5 : 11,
+          fontWeight: 800,
+          color,
+          letterSpacing: 0.2,
+        }}
+      >
+        {label}
+      </span>
+      <span
+        style={{
+          fontSize: big ? 26 : 20,
+          fontWeight: 800,
+          color: ct.kpiValue,
+          lineHeight: 1.05,
+        }}
+      >
+        {num(orders)}
+        <span
+          style={{
+            fontSize: big ? 12 : 10.5,
+            fontWeight: 700,
+            color: ct.labMuted,
+            marginLeft: 4,
+          }}
+        >
+          orders
+        </span>
+      </span>
+      <span style={{ fontSize: big ? 12.5 : 11, fontWeight: 800, color }}>
+        {pctOf(approved, orders)}% approved
+      </span>
+      <span style={{ fontSize: big ? 11.5 : 10, color: ct.labMuted }}>{sub}</span>
+    </div>
+  );
+
+  return (
+    <div
+      style={{
+        ...themedCard(ct),
+        padding: big ? 22 : 16,
+        display: "flex",
+        flexDirection: "column",
+        gap: big ? 11 : 8,
+        minWidth: 0,
+      }}
+    >
+      <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>Customers</span>
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "1fr 1fr",
+          gap: big ? 14 : 10,
+          alignItems: "start",
+        }}
+      >
+        <Half
+          label="New"
+          sub="1 order ever"
+          orders={nc.orders}
+          approved={nc.orders_approved}
+          color="#6366f1"
+        />
+        <Half
+          label="Repeat"
+          sub="2+ orders ever"
+          orders={rc.orders}
+          approved={rc.orders_approved}
+          color="#8b5cf6"
+        />
+      </div>
+      <div
+        style={{
+          marginTop: "auto",
+          paddingTop: big ? 12 : 10,
+          borderTop: ct.cardBorder,
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "baseline",
+        }}
+      >
+        <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>
+          Total Customers
+        </span>
+        <span
+          style={{ fontSize: big ? 22 : 17, fontWeight: 800, color: ct.kpiValue }}
+        >
+          {num(total)}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/* Drop-offs — one KPI card split into two tappable halves: carts abandoned before
+   an order was ever created, and orders that got a Razorpay link but were never
+   paid. Either half opens the customers + items behind the number. */
+function DropoffCard({ dropoffs = {}, period, periodLabel = "", big = false }) {
+  const ct = chartTheme(useDashDark());
+  const [open, setOpen] = useState(null); // "cart" | "payment" | null
+
+  const Half = ({ id, label, hint, value, color }) => (
+    <button
+      type="button"
+      onClick={() => setOpen(id)}
+      title={hint}
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "flex-start",
+        gap: 2,
+        minWidth: 0,
+        // No padding/negative margins: the halves sit flush with the card label,
+        // and the whole block is the tap target (it fills its grid column).
+        padding: 0,
+        border: "none",
+        background: "transparent",
+        cursor: "pointer",
+        fontFamily: "inherit",
+        textAlign: "left",
+        width: "100%",
+      }}
+    >
+      <span
+        style={{
+          fontSize: big ? 12.5 : 11,
+          fontWeight: 800,
+          color,
+          letterSpacing: 0.2,
+        }}
+      >
+        {label}
+      </span>
+      <span
+        style={{
+          fontSize: big ? 28 : 22,
+          fontWeight: 800,
+          color: ct.kpiValue,
+          lineHeight: 1.05,
+        }}
+      >
+        {/* null = source unreachable (Razorpay down / keys missing). Showing "—"
+            beats showing 0, which would read as "nobody dropped out". */}
+        {value == null ? "—" : num(value)}
+      </span>
+      <span
+        style={{
+          fontSize: big ? 11.5 : 10,
+          color: ct.labMuted,
+          overflowWrap: "anywhere",
+        }}
+      >
+        {hint}
+      </span>
+      <span
+        style={{
+          fontSize: big ? 12 : 10.5,
+          fontWeight: 800,
+          color: ct.hover,
+          marginTop: 2,
+        }}
+      >
+        View list →
+      </span>
+    </button>
+  );
+
+  return (
+    <div
+      style={{
+        ...themedCard(ct),
+        padding: big ? 22 : 16,
+        display: "flex",
+        flexDirection: "column",
+        gap: big ? 11 : 8,
+        minWidth: 0,
+      }}
+    >
+      <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>Drop-offs</span>
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "1fr 1fr",
+          gap: big ? 14 : 10,
+          alignItems: "start",
+        }}
+      >
+        <Half
+          id="cart"
+          label="Abandoned carts"
+          hint="Items left in cart, never ordered"
+          value={dropoffs.abandoned_carts}
+          color="#f59e0b"
+        />
+        <Half
+          id="payment"
+          label="Payment dropouts"
+          hint={
+            dropoffs.payment_dropouts == null && dropoffs.payment_dropouts_error
+              ? "Razorpay unreachable"
+              : "Reached payment screen, didn't pay"
+          }
+          value={dropoffs.payment_dropouts}
+          color="#ef4444"
+        />
+      </div>
+      {open && (
+        <DropoffLightbox
+          kind={open}
+          period={period}
+          periodLabel={periodLabel}
+          onClose={() => setOpen(null)}
+          ct={ct}
+          big={big}
+        />
+      )}
+    </div>
+  );
+}
+
+/* The list behind a drop-off number — customers + the items they were buying.
+   Carts come from the store's `carts`/`cart_items` tables; payment dropouts come
+   from the Razorpay API. Either side can be missing customer details, so a row
+   always leads with whatever identifies it and still lists the items. */
+function DropoffLightbox({ kind, period, periodLabel = "", onClose, ct, big = false }) {
+  const isCart = kind === "cart";
+  const [rows, setRows] = useState(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const onKey = (e) => e.key === "Escape" && onClose();
+    document.addEventListener("keydown", onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [onClose]);
+
+  useEffect(() => {
+    let live = true;
+    const load = isCart ? fetchAbandonedCarts : fetchPaymentDropouts;
+    load(period)
+      .then((r) => {
+        if (!live) return;
+        setRows(isCart ? r.carts || [] : r.orders || []);
+        if (r.error) setError(r.error);
+      })
+      .catch(() => live && setError("Could not load this list."));
+    return () => {
+      live = false;
+    };
+  }, [isCart, period]);
+
+  const title = isCart ? "Abandoned carts" : "Razorpay payment dropouts";
+  const blurb = isCart
+    ? "Carts still holding items that never became an order."
+    : "Reached the Razorpay payment screen, never completed.";
+
+  return (
+    <div
+      onClick={onClose}
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 1000,
+        background: "rgba(15,23,42,0.55)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: 16,
+      }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          ...themedCard(ct),
+          width: "min(640px, 100%)",
+          maxHeight: "80vh",
+          display: "flex",
+          flexDirection: "column",
+          padding: 0,
+          overflow: "hidden",
+          boxShadow: "0 24px 60px rgba(0,0,0,0.4)",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "flex-start",
+            justifyContent: "space-between",
+            gap: 12,
+            padding: big ? "18px 20px" : "14px 16px",
+            borderBottom: ct.cardBorder,
+          }}
+        >
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: big ? 17 : 15, fontWeight: 800, color: ct.heading }}>
+              {title}
+            </div>
+            <div style={{ fontSize: big ? 12.5 : 11.5, color: ct.labMuted, marginTop: 2 }}>
+              {periodLabel ? `${periodLabel} · ` : ""}
+              {rows ? `${num(rows.length)} ${rows.length === 1 ? "entry" : "entries"} · ` : ""}
+              {blurb}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            style={{
+              flexShrink: 0,
+              width: 30,
+              height: 30,
+              borderRadius: 8,
+              border: ct.cardBorder,
+              background: "transparent",
+              color: ct.kpiRow,
+              fontSize: 18,
+              lineHeight: 1,
+              cursor: "pointer",
+              fontFamily: "inherit",
+            }}
+          >
+            ×
+          </button>
+        </div>
+        <div style={{ overflowY: "auto", padding: big ? "6px 20px 16px" : "4px 16px 14px" }}>
+          {error ? (
+            <div style={{ padding: 24, textAlign: "center", color: "#ef4444", fontSize: 13 }}>
+              {error}
+            </div>
+          ) : rows === null ? (
+            <div style={{ padding: 24, textAlign: "center", color: ct.labMuted, fontSize: 13 }}>
+              Loading…
+            </div>
+          ) : rows.length === 0 ? (
+            <div style={{ padding: 24, textAlign: "center", color: ct.labMuted, fontSize: 13 }}>
+              Nothing dropped off in this period. 🎉
+            </div>
+          ) : (
+            rows.map((r, i) => (
+              <div
+                key={r.cart_id || r.payment_id || r.order_id || i}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                  padding: big ? "12px 0" : "10px 0",
+                  borderBottom: i < rows.length - 1 ? ct.cardBorder : "none",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "baseline",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: big ? 15 : 13,
+                      fontWeight: 800,
+                      color: ct.kpiValue,
+                      overflowWrap: "anywhere",
+                    }}
+                  >
+                    {/* Guest carts and raw Razorpay attempts often have no name —
+                        fall back to whatever does identify the person. */}
+                    {r.customer_name || r.phone || r.email || "Unknown customer"}
+                  </span>
+                  <span
+                    style={{
+                      fontSize: big ? 13 : 11.5,
+                      fontWeight: 800,
+                      color: isCart ? ct.kpiRow : "#ef4444",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {inr(r.amount)}
+                  </span>
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "baseline",
+                    gap: 10,
+                    flexWrap: "wrap",
+                    fontSize: big ? 12.5 : 11,
+                    color: ct.labMuted,
+                  }}
+                >
+                  {isCart ? (
+                    <>
+                      {r.customer_name && r.phone ? (
+                        <span style={{ fontWeight: 700 }}>{r.phone}</span>
+                      ) : null}
+                      {r.email ? <span>{r.email}</span> : null}
+                      <span>{fmtWhen(r.last_activity)}</span>
+                    </>
+                  ) : (
+                    <>
+                      {r.customer_name && r.phone ? (
+                        <span style={{ fontWeight: 700 }}>{r.phone}</span>
+                      ) : null}
+                      {r.order_id ? <span>{r.order_id}</span> : null}
+                      {r.method ? <span>{r.method}</span> : null}
+                      {r.attempts > 1 ? <span>{r.attempts} attempts</span> : null}
+                      <span>{fmtWhen(r.created_at)}</span>
+                      {r.error ? (
+                        <span style={{ color: "#ef4444" }}>{r.error}</span>
+                      ) : null}
+                    </>
+                  )}
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {(r.items || []).length === 0 ? (
+                    <span style={{ fontSize: big ? 12.5 : 11, color: ct.labMuted }}>
+                      {isCart
+                        ? "No items captured"
+                        : "Items unknown — attempt not linked to an order"}
+                    </span>
+                  ) : (
+                    (r.items || []).map((it, k) => (
+                      <span
+                        key={`${it.sku_id || it.name}-${k}`}
+                        style={{
+                          fontSize: big ? 12.5 : 11,
+                          fontWeight: 700,
+                          color: ct.kpiRow,
+                          background: ct.track,
+                          borderRadius: 6,
+                          padding: "3px 8px",
+                          overflowWrap: "anywhere",
+                        }}
+                      >
+                        {it.qty > 1 ? `${it.qty}× ` : ""}
+                        {it.name}
+                      </span>
+                    ))
+                  )}
+                </div>
               </div>
             ))
           )}
@@ -1099,7 +1581,6 @@ const Empty = () => {
     </div>
   );
 };
-const slash = (a, b) => `${num(a)} / ${num(b)}`;
 const pctOf = (a, b) => {
   const t = Number(b) || 0;
   return t > 0 ? Math.round((Number(a || 0) / t) * 100) : 0;
@@ -1512,31 +1993,7 @@ export default function SalesOverviewSection() {
               c: "#6366f1",
             },
           ]}
-        >
-          <div
-            style={{
-              marginTop: big ? 6 : 4,
-              paddingTop: big ? 12 : 10,
-              borderTop: ct.cardBorder,
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "baseline",
-            }}
-          >
-            <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>
-              Total Customers
-            </span>
-            <span
-              style={{
-                fontSize: big ? 22 : 17,
-                fontWeight: 800,
-                color: ct.kpiValue,
-              }}
-            >
-              {num(cu.total)}
-            </span>
-          </div>
-        </KpiCard>
+        />
         <KpiCard
           big={big}
           title="Total Orders"
@@ -1569,19 +2026,12 @@ export default function SalesOverviewSection() {
             big={big}
           />
         </KpiCard>
-        <KpiCard
+        <CustomersCard big={big} nc={nc} rc={rc} total={cu.total} />
+        <DropoffCard
           big={big}
-          title="New Customers"
-          value={slash(nc.placed, nc.approved)}
-          accent="#6366f1"
-          rows={[{ k: "placed / approved", v: "1 order ever", c: "#94a3b8" }]}
-        />
-        <KpiCard
-          big={big}
-          title="Repeat Customers"
-          value={slash(rc.placed, rc.approved)}
-          accent="#8b5cf6"
-          rows={[{ k: "placed / approved", v: "2+ orders ever", c: "#94a3b8" }]}
+          dropoffs={d?.dropoffs || {}}
+          period={period}
+          periodLabel={PERIODS.find((p) => p.id === period)?.label || ""}
         />
         <KpiCard
           big={big}
@@ -1592,7 +2042,33 @@ export default function SalesOverviewSection() {
             { k: "New", v: num(ld.new), c: "#6366f1" },
             { k: "Repeat", v: num(ld.repeat), c: "#8b5cf6" },
           ]}
-        />
+        >
+          {/* Today's chats — never period-scoped, so the card always answers
+              "how busy are we right now?" whatever filter is selected. */}
+          <div
+            style={{
+              marginTop: "auto",
+              paddingTop: big ? 12 : 10,
+              borderTop: ct.cardBorder,
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "baseline",
+            }}
+          >
+            <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>
+              Chats Today
+            </span>
+            <span
+              style={{
+                fontSize: big ? 22 : 17,
+                fontWeight: 800,
+                color: ct.kpiValue,
+              }}
+            >
+              {num(ld.today)}
+            </span>
+          </div>
+        </KpiCard>
         <ItemsOrderedCard
           big={big}
           items={d?.items_ordered || []}

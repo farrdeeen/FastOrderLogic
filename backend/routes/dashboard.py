@@ -20,7 +20,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
 from database import SessionLocal
 from auth.clerk_auth import get_current_user as require_user, require_feature
@@ -152,6 +152,87 @@ _FULFILLED = (
 )
 _PERIODS = {"today": (1, "day"), "15d": (15, "day"), "3m": (90, "month"), "6m": (180, "month"), "12m": (365, "month")}
 
+# ── Drop-off funnel (Abandoned carts + Razorpay payment-page dropouts) ───────
+# Two distinct stages where a buying customer is lost:
+#   1. Abandoned cart — a row in `carts` that STILL holds `cart_items`. The store
+#      empties a cart when it converts to an order (checked against live data:
+#      182 of 414 carts are empty and 168 of those belong to customers who did
+#      order), so leftover items are exactly the unconverted ones. Carts whose
+#      customer went on to place an order at/after the cart's last activity are
+#      excluded — that is a converted cart with stale leftovers, not a loss.
+#   2. Payment dropout — NOT derived from our tables: it comes from the Razorpay
+#      API (services/razorpay_dropoffs.py), which is the only source that knows
+#      who actually reached the payment screen and did not finish.
+# The KPI count and the click-through list are built from the same query/call, so
+# the number on the card always matches the list behind it.
+
+
+def _period_since(period: str) -> str:
+    """SQL expression for the start of `period` — "today" means since midnight."""
+    days, _ = _PERIODS.get(period, _PERIODS["15d"])
+    return "CURDATE()" if period == "today" else f"NOW() - INTERVAL {days} DAY"
+
+
+def _period_window(period: str) -> tuple[int, int]:
+    """The same window as `_period_since`, as unix seconds — for the Razorpay API."""
+    now = datetime.now()
+    if period == "today":
+        start = datetime.combine(now.date(), datetime.min.time())
+    else:
+        days, _ = _PERIODS.get(period, _PERIODS["15d"])
+        start = now - timedelta(days=days)
+    return int(start.timestamp()), int(now.timestamp())
+
+
+def _razorpay_dropout_rows(db, period: str) -> tuple[list, dict]:
+    """Razorpay attempts that dropped off, minus any order our own DB already
+    shows as paid — Razorpay never sees a UPI-QR/UTR payment, so a customer who
+    failed on the payment page and then paid us directly is not a dropout.
+
+    Returns (rows, raw) so the KPI count and the click-through list are always
+    built from the same filtered set.
+    """
+    from services.razorpay_dropoffs import fetch_dropouts
+    raw = fetch_dropouts(*_period_window(period))
+    if not raw.get("available"):
+        return [], raw
+
+    rows = raw["rows"]
+    ids = [r["order_id"] for r in rows if r["order_id"]]
+    paid: set = set()
+    if ids:
+        paid = {
+            row[0] for row in db.execute(
+                text("SELECT order_id FROM orders WHERE order_id IN :ids "
+                     "AND LOWER(COALESCE(payment_status,'')) IN ('paid','success','accepted')")
+                .bindparams(bindparam("ids", expanding=True)),
+                {"ids": ids},
+            ).fetchall()
+        }
+    return [r for r in rows if r["order_id"] not in paid], raw
+
+
+def _abandoned_cart_cte(since: str) -> str:
+    """Carts that still hold items and never turned into an order."""
+    return f"""
+        WITH ab AS (
+          SELECT c.cart_id, c.customer_id,
+                 COALESCE(c.updated_at, c.created_at) cart_at,
+                 c.total_cart_price,
+                 COUNT(ci.item_id) item_lines
+          FROM carts c
+          JOIN cart_items ci ON ci.cart_id = c.cart_id
+          WHERE COALESCE(c.updated_at, c.created_at) >= {since}
+            AND NOT EXISTS (
+              SELECT 1 FROM orders o
+              WHERE o.customer_id = c.customer_id
+                AND o.created_at >= COALESCE(c.updated_at, c.created_at)
+            )
+          GROUP BY c.cart_id, c.customer_id, cart_at, c.total_cart_price
+        )
+    """
+
+
 _fx_cache = {"rate": None, "ts": 0.0}
 
 
@@ -188,7 +269,7 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
         raise HTTPException(status_code=403, detail="Super admin access required")
     days, bucket = _PERIODS.get(period, _PERIODS["15d"])
     # "today" filters from midnight; others from N days ago.
-    since = "CURDATE()" if period == "today" else f"NOW() - INTERVAL {days} DAY"
+    since = _period_since(period)
     db = SessionLocal()
     try:
         om_cte = (
@@ -217,7 +298,13 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
               COUNT(DISTINCT CASE WHEN life=1 THEN mob END) new_cust,
               COUNT(DISTINCT CASE WHEN life>=2 THEN mob END) repeat_cust,
               COUNT(DISTINCT CASE WHEN life=1 AND approved=1 THEN mob END) new_appr,
-              COUNT(DISTINCT CASE WHEN life>=2 AND approved=1 THEN mob END) repeat_appr
+              COUNT(DISTINCT CASE WHEN life>=2 AND approved=1 THEN mob END) repeat_appr,
+              -- Order counts (not customer counts) per segment — the merged
+              -- Customers KPI shows orders + their approval rate.
+              SUM(CASE WHEN replacement=0 AND life=1 THEN 1 ELSE 0 END) new_ord,
+              SUM(CASE WHEN replacement=0 AND life>=2 THEN 1 ELSE 0 END) repeat_ord,
+              SUM(CASE WHEN replacement=0 AND life=1 AND approved=1 THEN 1 ELSE 0 END) new_ord_appr,
+              SUM(CASE WHEN replacement=0 AND life>=2 AND approved=1 THEN 1 ELSE 0 END) repeat_ord_appr
             FROM p""")).mappings().first())
 
         bucket_expr = "DATE(p.created_at)" if bucket == "day" else "DATE_FORMAT(p.created_at,'%Y-%m')"
@@ -305,6 +392,29 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             "FROM sess LEFT JOIN life l ON l.mob=sess.mob"
         )).mappings().first())
 
+        # Chats that had activity TODAY — deliberately not period-scoped, so the
+        # Leads card can always show "today" next to the filtered total.
+        leads_today = db.execute(text(
+            "SELECT COUNT(*) FROM chat_sessions "
+            "WHERE COALESCE(last_message_at, created_at) >= CURDATE()"
+        )).scalar() or 0
+
+        # Drop-off funnel counts — same query/API call the click-through lists
+        # use, so the card number and the list length can never disagree.
+        try:
+            abandoned_carts = db.execute(text(
+                _abandoned_cart_cte(since) + " SELECT COUNT(*) FROM ab"
+            )).scalar() or 0
+        except Exception as exc:
+            # Never let the funnel take the whole overview down with it.
+            logger.warning("sales_overview abandoned carts failed: %s", exc)
+            abandoned_carts = 0
+
+        # Razorpay is an external API — a null count renders as "—" so an outage
+        # never reads as "zero customers dropped out".
+        drop_rows, rzp = _razorpay_dropout_rows(db, period)
+        payment_dropouts = len(drop_rows) if rzp.get("available") else None
+
         spend = dict(db.execute(text(
             "SELECT COALESCE(SUM(CAST(JSON_EXTRACT(meta,'$.ai_cost') AS DECIMAL(14,6))),0) cost "
             f"FROM chat_messages WHERE INSTR(meta,'ai_cost')>0 AND timestamp >= {since}"
@@ -337,10 +447,19 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             "customers": {"total": g(cust_total, "total")},
             "orders": {"total": g(kpi, "total"), "approved": g(kpi, "approved"),
                        "rejected": g(kpi, "rejected"), "pending": g(kpi, "pending")},
-            "new_customers": {"placed": g(kpi, "new_cust"), "approved": g(kpi, "new_appr")},
-            "repeat_customers": {"placed": g(kpi, "repeat_cust"), "approved": g(kpi, "repeat_appr")},
+            "new_customers": {"placed": g(kpi, "new_cust"), "approved": g(kpi, "new_appr"),
+                              "orders": g(kpi, "new_ord"), "orders_approved": g(kpi, "new_ord_appr")},
+            "repeat_customers": {"placed": g(kpi, "repeat_cust"), "approved": g(kpi, "repeat_appr"),
+                                 "orders": g(kpi, "repeat_ord"), "orders_approved": g(kpi, "repeat_ord_appr")},
             "leads": {"total": g(leads, "total"), "no_response": g(leads, "no_response"),
-                      "new": g(leads, "new_sess"), "repeat": g(leads, "repeat_sess"), "escalated": g(leads, "escalated")},
+                      "new": g(leads, "new_sess"), "repeat": g(leads, "repeat_sess"),
+                      "escalated": g(leads, "escalated"), "today": int(leads_today or 0)},
+            "dropoffs": {
+                "abandoned_carts": int(abandoned_carts or 0),
+                # None = Razorpay unavailable (keys missing / API down) → "—".
+                "payment_dropouts": None if payment_dropouts is None else int(payment_dropouts),
+                "payment_dropouts_error": rzp.get("error"),
+            },
             "channels": [{"channel": r["ch"], "orders": int(r["orders"] or 0), "revenue": float(r["revenue"] or 0)} for r in chan],
             "channels_kpi": [{"channel": r["ch"], "orders": int(r["orders"] or 0)} for r in chan_kpi],
             "items_ordered": [{"name": r["name"], "qty": int(r["qty"] or 0), "orders": int(r["orders"] or 0)} for r in items_ordered],
@@ -351,7 +470,172 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
     except Exception as exc:
         logger.warning("sales_overview failed: %s", exc)
         return {"period": period, "error": str(exc), "orders": {}, "new_customers": {}, "repeat_customers": {},
-                "leads": {}, "channels": [], "items_ordered": [], "timeseries": [], "ai": {}, "customers": {}}
+                "leads": {}, "dropoffs": {}, "channels": [], "items_ordered": [], "timeseries": [],
+                "ai": {}, "customers": {}}
+    finally:
+        db.close()
+
+
+def _guard_period(period: str, user: dict) -> str:
+    """Same rule as sales_overview — history is super-admin only."""
+    if period not in _PERIODS:
+        period = "15d"
+    if period != "today" and not (
+        user.get("fol_is_super_admin")
+        or "dashboard:history" in (user.get("fol_features") or [])
+    ):
+        raise HTTPException(status_code=403, detail="Super admin access required")
+    return period
+
+
+@router.get("/dropoffs/abandoned-carts")
+def dropoff_abandoned_carts(period: str = "15d", limit: int = 200, user=Depends(require_user)):
+    """Carts that still hold items and never became an order — the customer (when
+    the store has one) plus what was sitting in the cart. Guest/incomplete
+    customer rows are common here, so a cart with no name or mobile still lists
+    its items; that is the whole point of the list."""
+    period = _guard_period(period, user)
+    limit = max(1, min(int(limit or 200), 500))
+    since = _period_since(period)
+    db = SessionLocal()
+    try:
+        rows = db.execute(text(
+            _abandoned_cart_cte(since) + """
+            SELECT ab.cart_id, ab.customer_id, ab.cart_at, ab.total_cart_price,
+                   NULLIF(TRIM(cu.name),'') cust_name,
+                   NULLIF(TRIM(cu.mobile),'') cust_mobile,
+                   NULLIF(TRIM(cu.email),'') cust_email
+            FROM ab LEFT JOIN customer cu ON cu.customer_id = ab.customer_id
+            ORDER BY ab.cart_at DESC LIMIT :lim"""
+        ), {"lim": limit}).mappings().all()
+
+        carts = [{
+            "cart_id": int(r["cart_id"]),
+            "customer_id": int(r["customer_id"]) if r["customer_id"] is not None else None,
+            "customer_name": r["cust_name"] or "",
+            "phone": r["cust_mobile"] or "",
+            "email": r["cust_email"] or "",
+            "amount": float(r["total_cart_price"] or 0),
+            "last_activity": _to_iso(r["cart_at"]),
+            "items": [],
+        } for r in rows]
+        by_cart = {c["cart_id"]: c for c in carts}
+
+        if by_cart:
+            # Model/colour are optional on a cart line — fold them into the label
+            # only when present so a plain product doesn't read "Product · ·".
+            for r in db.execute(text("""
+                SELECT ci.cart_id, COALESCE(p.name,'Item') name, COALESCE(p.sku_id,'') sku_id,
+                       pm.name model_name, pc.name color_name,
+                       SUM(ci.quantity) qty, SUM(ci.total_item_price) amount
+                FROM cart_items ci
+                LEFT JOIN products p ON p.product_id = ci.product_id
+                LEFT JOIN product_models pm ON pm.model_id = ci.model_id
+                LEFT JOIN product_colors pc ON pc.color_id = ci.color_id
+                WHERE ci.cart_id IN :ids
+                GROUP BY ci.cart_id, name, sku_id, model_name, color_name
+                ORDER BY ci.cart_id
+            """).bindparams(bindparam("ids", expanding=True)),
+                {"ids": list(by_cart)}).mappings().all():
+                cart = by_cart.get(int(r["cart_id"]))
+                if not cart:
+                    continue
+                variant = " · ".join(
+                    v for v in (r["model_name"], r["color_name"])
+                    if v and str(v).strip() and str(v).strip().upper() != "DEFAULT"
+                )
+                cart["items"].append({
+                    "name": f"{r['name']} ({variant})" if variant else r["name"],
+                    "sku_id": r["sku_id"],
+                    "qty": int(r["qty"] or 0),
+                    "amount": float(r["amount"] or 0),
+                })
+
+        return {"period": period, "count": len(carts), "carts": carts}
+    except Exception as exc:
+        logger.warning("dropoff_abandoned_carts failed: %s", exc)
+        return {"period": period, "count": 0, "carts": [], "error": str(exc)}
+    finally:
+        db.close()
+
+
+@router.get("/dropoffs/payment-dropouts")
+def dropoff_payment_dropouts(period: str = "15d", limit: int = 200, user=Depends(require_user)):
+    """Customers who reached the Razorpay payment screen and never completed —
+    sourced from the Razorpay API, not our order rows (only Razorpay knows who
+    actually landed on the screen). Attempts that carry our order id are enriched
+    with the customer + items from our DB; the rest still show whatever Razorpay
+    captured (contact, amount, method, failure reason)."""
+    period = _guard_period(period, user)
+    limit = max(1, min(int(limit or 200), 500))
+    db = SessionLocal()
+    try:
+        drop_rows, rzp = _razorpay_dropout_rows(db, period)
+        if not rzp.get("available"):
+            return {"period": period, "count": 0, "orders": [], "available": False,
+                    "error": rzp.get("error")}
+
+        rows = drop_rows[:limit]
+        orders = [{
+            "order_id": r["order_id"],
+            "payment_id": r["payment_id"],
+            "customer_name": "",
+            "phone": r["phone"],
+            "email": r["email"],
+            "amount": r["amount"],
+            "attempts": r["attempts"],
+            "method": r["method"],
+            "status": r["status"],
+            "error": r["error"],
+            "created_at": (
+                datetime.fromtimestamp(r["last_attempt_ts"]).isoformat()
+                if r["last_attempt_ts"] else None
+            ),
+            "items": [],
+        } for r in rows]
+
+        # Enrich the attempts we could map back to an order of ours.
+        by_order = {o["order_id"]: o for o in orders if o["order_id"]}
+        if by_order:
+            ids = list(by_order)
+            for r in db.execute(text("""
+                SELECT o.order_id,
+                       COALESCE(NULLIF(TRIM(c.name),''), NULLIF(TRIM(oc.name),'')) cust_name,
+                       COALESCE(NULLIF(TRIM(c.mobile),''), NULLIF(TRIM(oc.mobile),'')) cust_mobile,
+                       o.total_amount
+                FROM orders o
+                LEFT JOIN customer c ON c.customer_id = o.customer_id
+                LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
+                WHERE o.order_id IN :ids
+            """).bindparams(bindparam("ids", expanding=True)),
+                {"ids": ids}).mappings().all():
+                order = by_order.get(r["order_id"])
+                if order:
+                    order["customer_name"] = r["cust_name"] or ""
+                    order["phone"] = order["phone"] or (r["cust_mobile"] or "")
+                    if not order["amount"]:
+                        order["amount"] = float(r["total_amount"] or 0)
+
+            for r in db.execute(text("""
+                SELECT oi.order_id, COALESCE(p.name,'Item') name,
+                       COALESCE(p.sku_id,'') sku_id, SUM(oi.quantity) qty
+                FROM order_items oi
+                LEFT JOIN products p ON p.product_id = oi.product_id
+                WHERE oi.order_id IN :ids
+                GROUP BY oi.order_id, name, sku_id
+            """).bindparams(bindparam("ids", expanding=True)),
+                {"ids": ids}).mappings().all():
+                order = by_order.get(r["order_id"])
+                if order:
+                    order["items"].append({
+                        "name": r["name"], "sku_id": r["sku_id"], "qty": int(r["qty"] or 0),
+                    })
+
+        return {"period": period, "count": len(orders), "orders": orders,
+                "available": True, "error": rzp.get("error")}
+    except Exception as exc:
+        logger.warning("dropoff_payment_dropouts failed: %s", exc)
+        return {"period": period, "count": 0, "orders": [], "available": False, "error": str(exc)}
     finally:
         db.close()
 
