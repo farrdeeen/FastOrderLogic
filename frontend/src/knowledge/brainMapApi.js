@@ -12,6 +12,40 @@ export async function fetchBrainMap() {
   return res.data || {};
 }
 
+// The LIVE system prompt, layer by layer — what the next customer message will
+// actually be answered with (not a reconstruction). Use it to confirm an edit made
+// in this UI really reached the bot.
+export async function fetchEffectivePrompt() {
+  const res = await api.get("/knowledge/brain-map/prompt");
+  return res.data || { layers: [] };
+}
+
+// Run one customer message through the REAL retrieval and get back every memory it
+// considered, which ones reach the prompt, and why the rest were dropped.
+export async function traceQuestion(q, productHint = "") {
+  const res = await api.post("/knowledge/brain-map/trace", { q, product_hint: productHint || null });
+  return res.data || {};
+}
+
+// ── Brain settings (retrieval sizes + customer-tag thresholds) ────────────────
+
+export async function fetchBrainSettings() {
+  const res = await api.get("/knowledge/brain-settings");
+  return res.data || { fields: [], settings: {} };
+}
+
+// Partial patch — only send the keys that changed. `{ reset: true }` restores every
+// knob to its default.
+export async function saveBrainSettings(settings) {
+  const res = await api.put("/knowledge/brain-settings", { settings });
+  return res.data;
+}
+
+export async function resetBrainSettings() {
+  const res = await api.put("/knowledge/brain-settings", { reset: true });
+  return res.data;
+}
+
 // ── Core rules (editable hardcoded Layer-1 blocks) ────────────────────────────
 
 export async function fetchCoreRules() {

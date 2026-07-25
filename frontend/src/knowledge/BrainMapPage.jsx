@@ -59,7 +59,8 @@ import {
 } from "./knowledgeApi";
 import {
   fetchBrainMap, fetchCoreRules, updateCoreRule, resetCoreRule,
-  createCoreRule, deleteCoreRule,
+  createCoreRule, deleteCoreRule, fetchEffectivePrompt, traceQuestion,
+  fetchBrainSettings, saveBrainSettings, resetBrainSettings,
 } from "./brainMapApi";
 
 // ── Icon per region ───────────────────────────────────────────────────────────
@@ -197,6 +198,17 @@ function wrapLabel(text, max = 14, maxLines = 3) {
 
 const shortCount = (n) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : `${n ?? 0}`);
 const matchPct = (dist) => (typeof dist === "number" ? Math.max(0, Math.round((1 - dist) * 100)) : null);
+
+// The searchable regions, in the order the trace results are listed. Colours match
+// each region's hub in the graph.
+const REGION_GROUPS = [
+  { id: "product_knowledge", label: "Products", color: "#2563eb" },
+  { id: "faq_policy", label: "FAQ & Policy", color: "#0d9488" },
+  { id: "admin_knowledge", label: "Team Answers", color: "#7c3aed" },
+];
+// Closest first; a missing distance sorts last (same rule the server ranks by).
+const sortByDistance = (a, b) =>
+  (typeof a.distance === "number" ? a.distance : 1e9) - (typeof b.distance === "number" ? b.distance : 1e9);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // The interactive graph. A live d3-force simulation owns every node's x/y and
@@ -951,11 +963,11 @@ function TagView({ tag, t }) {
       <Typography sx={{ fontSize: 13.5, color: t.text2 }}>
         Aria tags a customer <b>{tag.label}</b> when: {tag.when}
       </Typography>
-      {tag.threshold_env ? (
+      {tag.setting_key ? (
         <Box sx={{ p: 1.25, borderRadius: 2, bgcolor: t.rowBg, border: `1px solid ${t.rowBorder}` }}>
           <Typography sx={{ fontSize: 12, color: t.text3 }}>
-            Threshold: <b style={{ color: t.text }}>{String(tag.value)}</b>. Tune it via the
-            server environment variable <code>{tag.threshold_env}</code> (no code change needed).
+            Threshold: <b style={{ color: t.text }}>{String(tag.value)}</b>. Change it in
+            <b> Brain settings</b> beside the map — it applies from the next customer message.
           </Typography>
         </Box>
       ) : (
@@ -966,6 +978,323 @@ function TagView({ tag, t }) {
         <Typography sx={{ fontSize: 12 }}>Read-only — this is computed live from MySQL for every chat.</Typography>
       </Box>
     </Stack>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Trace results — what the LIVE retrieval did with one customer message.
+// Every row comes from the server having actually run services/customer_rag.py,
+// so "used" means it really is in Aria's prompt and "considered" rows carry the
+// real reason they were dropped (ranked out / duplicate / too weak a match).
+// ─────────────────────────────────────────────────────────────────────────────
+function TraceRow({ item, color, dim, onClick, t }) {
+  const pct = matchPct(item.distance);
+  const body = (item.metadata?.answer && `${item.metadata.question} → ${item.metadata.answer}`) || item.document;
+  return (
+    <Box onClick={onClick} sx={{
+      p: 1, borderRadius: 2, cursor: "pointer",
+      bgcolor: t.rowBg, border: `1px solid ${dim ? t.rowBorder : color}`,
+      opacity: dim ? 0.62 : 1,
+    }}>
+      <Stack direction="row" spacing={1} alignItems="flex-start">
+        {pct != null && (
+          <Chip size="small" label={`${pct}%`} sx={{
+            bgcolor: dim ? t.rowBg : "#eef2ff", color: dim ? t.text4 : "#4338ca",
+            border: dim ? `1px solid ${t.rowBorder}` : "none",
+            height: 20, fontSize: 11, flexShrink: 0,
+          }} />
+        )}
+        <Typography sx={{ fontSize: 12.5, color: t.text2, overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" }}>
+          {body}
+        </Typography>
+      </Stack>
+      {dim && item.reason && (
+        <Typography sx={{ fontSize: 11, color: t.text4, mt: 0.5, pl: pct != null ? 5 : 0 }}>{item.reason}</Typography>
+      )}
+    </Box>
+  );
+}
+
+function TraceResults({ trace, t, expanded, onToggleHub, onSelectLeaf }) {
+  const [showDropped, setShowDropped] = useState(false);
+  const meta = trace.meta || {};
+  const knobs = meta.knobs || {};
+  const usedCount = trace.groups.reduce((n, g) => n + g.items.length, 0);
+  const droppedCount = trace.groups.reduce((n, g) => n + g.dropped.length, 0);
+  const alwaysOn = meta.always_on || {};
+  const offCount = (alwaysOn.core_rules_disabled || []).length;
+
+  return (
+    <Paper sx={{ ...card(t), p: 2, mb: 1.5 }}>
+      <Typography sx={{ fontSize: 13.5, fontWeight: 800, color: t.text, mb: 1 }}>
+        For “{trace.q}”, Aria actually uses:
+      </Typography>
+
+      <Box sx={{ p: 1.25, borderRadius: 2, bgcolor: t.rowBg, border: `1px solid ${t.rowBorder}`, mb: 1.5 }}>
+        <Typography sx={{ fontSize: 12.5, color: t.text2 }}>
+          <b>Always:</b> the customer's own record (Customer Memory) + {(alwaysOn.core_rules || []).length} Core
+          Rules go into every reply{offCount ? `, and ${offCount} switched-off rule${offCount > 1 ? "s are" : " is"} ignored` : ""}.
+        </Typography>
+        <Typography sx={{ fontSize: 11.5, color: t.text4, mt: 0.5 }}>
+          <b>Retrieved:</b> {usedCount} of {usedCount + droppedCount} candidate memories — retrieval merges
+          Products + FAQ, drops duplicates and keeps the {knobs.knowledge_k ?? "top few"} closest.
+          {meta.keyword_fallback && " Vector search returned nothing, so Aria fell back to keyword search."}
+        </Typography>
+      </Box>
+
+      {usedCount === 0 ? (
+        <Typography sx={{ fontSize: 13, color: t.text4, mb: droppedCount ? 1.5 : 0 }}>
+          No product / FAQ / team-answer memory reached the prompt — Aria would rely on her core rules and may
+          log a knowledge gap. Consider teaching an answer.
+        </Typography>
+      ) : trace.groups.filter((g) => g.items.length).map((g) => (
+        <Box key={g.id} mb={1.5}>
+          <Stack direction="row" alignItems="center" spacing={1} mb={0.5}>
+            <Box sx={{ width: 10, height: 10, borderRadius: "50%", bgcolor: g.color }} />
+            <Typography sx={{ fontSize: 12.5, fontWeight: 800, color: t.text }}>{g.label}</Typography>
+            <Button size="small" sx={{ ml: "auto" }} onClick={() => onToggleHub(g.id)}>
+              {expanded.has(g.id) ? "Focus" : "Open"}
+            </Button>
+          </Stack>
+          <Stack spacing={0.75}>
+            {g.items.map((it) => (
+              <TraceRow key={it.id} item={it} color={g.color} t={t} onClick={() => onSelectLeaf(g.id, it)} />
+            ))}
+          </Stack>
+        </Box>
+      ))}
+
+      {/* The near-misses. Seeing WHY the memory you expected didn't fire is the
+          fastest route to fixing it (teach it, or widen the retrieval knobs). */}
+      {droppedCount > 0 && (
+        <>
+          <Divider sx={{ my: 1.25 }} />
+          <Button size="small" onClick={() => setShowDropped((v) => !v)} sx={{ color: t.text3, px: 0 }}>
+            {showDropped ? "Hide" : "Show"} {droppedCount} considered but not used
+          </Button>
+          {showDropped && trace.groups.filter((g) => g.dropped.length).map((g) => (
+            <Box key={g.id} mt={1}>
+              <Typography sx={{ fontSize: 11.5, fontWeight: 800, color: t.text4, mb: 0.5 }}>{g.label}</Typography>
+              <Stack spacing={0.75}>
+                {g.dropped.map((it) => (
+                  <TraceRow key={it.id} item={it} color={g.color} dim t={t} onClick={() => onSelectLeaf(g.id, it)} />
+                ))}
+              </Stack>
+            </Box>
+          ))}
+        </>
+      )}
+    </Paper>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Live system prompt — the exact text the next customer message is answered with,
+// layer by layer. This is how you confirm an edit made here reached the bot: if a
+// rule you changed isn't in this text, it isn't live.
+// ─────────────────────────────────────────────────────────────────────────────
+function LivePrompt({ t, flash }) {
+  const [open, setOpen] = useState(false);
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [openLayer, setOpenLayer] = useState(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try { setData(await fetchEffectivePrompt()); }
+    catch (e) { flash(e?.response?.data?.detail || "Could not read the live prompt.", "error"); }
+    finally { setLoading(false); }
+  }, [flash]);
+
+  useEffect(() => { if (open && !data) load(); }, [open, data, load]);
+
+  return (
+    <Paper sx={{ ...card(t), p: 2, mb: 1.5 }}>
+      <Stack direction="row" alignItems="center" spacing={1}>
+        <DocIcon sx={{ color: "#f59e0b" }} />
+        <Box sx={{ flex: 1, minWidth: 0 }}>
+          <Typography sx={{ fontSize: 14, fontWeight: 800, color: t.text }}>Live system prompt</Typography>
+          <Typography sx={{ fontSize: 12, color: t.text3 }}>
+            Exactly what Aria is instructed with on the next message.
+          </Typography>
+        </Box>
+        <Button size="small" onClick={() => setOpen((v) => !v)}>{open ? "Hide" : "View"}</Button>
+      </Stack>
+
+      {open && (
+        <Box mt={1.5}>
+          {loading && !data ? (
+            <Box sx={{ textAlign: "center", py: 2 }}><CircularProgress size={20} /></Box>
+          ) : !data ? null : (
+            <>
+              <Stack direction="row" spacing={1} alignItems="center" mb={1} flexWrap="wrap" useFlexGap>
+                <Chip size="small" label={`${(data.total_chars || 0).toLocaleString()} chars`}
+                  sx={{ bgcolor: "#fef3c7", color: "#b45309", fontWeight: 700 }} />
+                <Chip size="small" variant="outlined" label={`${data.core_rules?.active?.length || 0} rules on`} />
+                {!!data.core_rules?.disabled?.length && (
+                  <Chip size="small" label={`${data.core_rules.disabled.length} off`}
+                    sx={{ bgcolor: "#fee2e2", color: "#b91c1c", fontWeight: 700 }} />
+                )}
+                <Button size="small" onClick={load} startIcon={<RefreshIcon sx={{ fontSize: 15 }} />}
+                  sx={{ ml: "auto", color: t.text3 }}>Refresh</Button>
+              </Stack>
+
+              {!!(data.links || []).length && (
+                <Box sx={{ p: 1.25, borderRadius: 2, bgcolor: t.rowBg, border: `1px solid ${t.rowBorder}`, mb: 1 }}>
+                  <Typography sx={{ fontSize: 11.5, fontWeight: 800, color: t.text3, mb: 0.5 }}>
+                    Links Aria is allowed to send
+                  </Typography>
+                  <Stack spacing={0.25}>
+                    {data.links.map((u) => (
+                      <Typography key={u} sx={{ fontSize: 11.5, color: t.text2, wordBreak: "break-all" }}>{u}</Typography>
+                    ))}
+                  </Stack>
+                  <Typography sx={{ fontSize: 11, color: t.text4, mt: 0.75 }}>
+                    Collected automatically from your rules and policy document — add a link to a rule and it
+                    appears here, which is what makes Aria willing to send it.
+                  </Typography>
+                </Box>
+              )}
+
+              <Stack spacing={0.75}>
+                {(data.layers || []).map((layer) => (
+                  <Box key={layer.id} sx={{ borderRadius: 2, border: `1px solid ${t.rowBorder}`, overflow: "hidden" }}>
+                    <Stack direction="row" alignItems="center" spacing={1}
+                      onClick={() => setOpenLayer((v) => (v === layer.id ? null : layer.id))}
+                      sx={{ p: 1, cursor: "pointer", bgcolor: t.rowBg }}>
+                      <Box sx={{ minWidth: 0, flex: 1 }}>
+                        <Typography sx={{ fontSize: 12.5, fontWeight: 800, color: t.text }}>{layer.label}</Typography>
+                        <Typography sx={{ fontSize: 11, color: t.text4 }}>{layer.source}</Typography>
+                      </Box>
+                      <Typography sx={{ fontSize: 11, color: t.text4, flexShrink: 0 }}>
+                        {(layer.chars || 0).toLocaleString()}
+                      </Typography>
+                    </Stack>
+                    {openLayer === layer.id && (
+                      <Box sx={{ p: 1.25, maxHeight: 320, overflow: "auto", borderTop: `1px solid ${t.rowBorder}` }}>
+                        <Typography component="pre" sx={{
+                          fontSize: 11, lineHeight: 1.5, color: t.text2, m: 0,
+                          whiteSpace: "pre-wrap", wordBreak: "break-word",
+                          fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                        }}>{layer.text}</Typography>
+                      </Box>
+                    )}
+                  </Box>
+                ))}
+              </Stack>
+            </>
+          )}
+        </Box>
+      )}
+    </Paper>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Brain settings — how much of the brain reaches Aria, and where the customer
+// tags cut over. These are the SAME values the live retrieval reads.
+// ─────────────────────────────────────────────────────────────────────────────
+function BrainSettings({ t, flash, onSaved }) {
+  const [open, setOpen] = useState(false);
+  const [data, setData] = useState(null);
+  const [draft, setDraft] = useState({});
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await fetchBrainSettings();
+      setData(res);
+      setDraft(Object.fromEntries((res.fields || []).map((f) => [f.key, String(f.value)])));
+    } catch (e) { flash(e?.response?.data?.detail || "Could not load brain settings.", "error"); }
+  }, [flash]);
+
+  useEffect(() => { if (open && !data) load(); }, [open, data, load]);
+
+  const dirty = !!data && (data.fields || []).some((f) => String(f.value) !== (draft[f.key] ?? ""));
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      // Only send what changed; the server clamps every value to its safe range.
+      const patch = {};
+      (data.fields || []).forEach((f) => {
+        const next = draft[f.key];
+        if (next !== undefined && String(f.value) !== next && next !== "") patch[f.key] = Number(next);
+      });
+      const res = await saveBrainSettings(patch);
+      setData(res);
+      setDraft(Object.fromEntries((res.fields || []).map((f) => [f.key, String(f.value)])));
+      flash("Brain settings saved — live from Aria's next reply.");
+      onSaved?.();
+    } catch (e) { flash(e?.response?.data?.detail || "Could not save.", "error"); }
+    finally { setBusy(false); }
+  };
+
+  const reset = async () => {
+    setBusy(true);
+    try {
+      const res = await resetBrainSettings();
+      setData(res);
+      setDraft(Object.fromEntries((res.fields || []).map((f) => [f.key, String(f.value)])));
+      flash("Back to the defaults.");
+      onSaved?.();
+    } catch { flash("Reset failed.", "error"); }
+    finally { setBusy(false); }
+  };
+
+  const groups = [...new Set((data?.fields || []).map((f) => f.group))];
+
+  return (
+    <Paper sx={{ ...card(t), p: 2, mb: 1.5 }}>
+      <Stack direction="row" alignItems="center" spacing={1}>
+        <BoltIcon sx={{ color: "#0891b2" }} />
+        <Box sx={{ flex: 1, minWidth: 0 }}>
+          <Typography sx={{ fontSize: 14, fontWeight: 800, color: t.text }}>Brain settings</Typography>
+          <Typography sx={{ fontSize: 12, color: t.text3 }}>
+            How many memories reach Aria, and when a customer earns each tag.
+          </Typography>
+        </Box>
+        {!!data?.overridden && (
+          <Chip size="small" label={`${data.overridden} changed`} sx={{ bgcolor: "#cffafe", color: "#0e7490", fontWeight: 700 }} />
+        )}
+        <Button size="small" onClick={() => setOpen((v) => !v)}>{open ? "Hide" : "Tune"}</Button>
+      </Stack>
+
+      {open && data && (
+        <Box mt={1.5}>
+          {groups.map((group) => (
+            <Box key={group} mb={1.5}>
+              <Typography sx={{ fontSize: 11.5, fontWeight: 800, color: t.text4, mb: 0.75, textTransform: "uppercase", letterSpacing: 0.4 }}>
+                {group}
+              </Typography>
+              <Stack spacing={1.25}>
+                {data.fields.filter((f) => f.group === group).map((f) => (
+                  <Box key={f.key}>
+                    <TextField
+                      size="small" fullWidth type="number" label={f.label}
+                      value={draft[f.key] ?? ""}
+                      onChange={(e) => setDraft((d) => ({ ...d, [f.key]: e.target.value }))}
+                      inputProps={{ min: f.min, max: f.max, step: f.kind === "float" ? 0.05 : 1 }}
+                      InputProps={{ sx: { borderRadius: 2 } }}
+                    />
+                    <Typography sx={{ fontSize: 11, color: t.text4, mt: 0.4 }}>
+                      {f.help} Default {f.default}{f.overridden ? " · changed" : ""}.
+                    </Typography>
+                  </Box>
+                ))}
+              </Stack>
+            </Box>
+          ))}
+          <Stack direction="row" spacing={1} justifyContent="space-between">
+            <Button size="small" startIcon={<ResetIcon />} onClick={reset} disabled={busy || !data.overridden}
+              sx={{ color: t.text3 }}>Reset all</Button>
+            <Button size="small" variant="contained" startIcon={<SaveIcon />} onClick={save} disabled={busy || !dirty}>
+              {busy ? "Saving…" : "Save settings"}
+            </Button>
+          </Stack>
+        </Box>
+      )}
+    </Paper>
   );
 }
 
@@ -1251,43 +1580,46 @@ export default function BrainMapPage() {
   const removeChild = (rid, id) => setChildrenByRegion((prev) => ({ ...prev, [rid]: (prev[rid] || []).filter((x) => x.id !== id) }));
   const bumpCount = (rid, delta) => setMap((m) => (m ? { ...m, regions: m.regions.map((r) => (r.id === rid ? { ...r, count: Math.max(0, (r.count || 0) + delta) } : r)) } : m));
 
-  // ── Trace a question: light up the memories that would fire ─────────────────
+  // ── Trace a question: light up the memories that ACTUALLY fire ──────────────
+  // The server runs the live retrieval (services/customer_rag.py) and tells us,
+  // per candidate, whether it reaches Aria's prompt and why the rest were dropped.
+  // The old version guessed client-side — it asked each collection for its own top
+  // 4 and lit them all, so it showed up to 12 "firing" memories when retrieval
+  // merges the collections, dedupes them and keeps only the closest few. That is
+  // why the highlighted path didn't match the answer Aria actually gave.
   const runTrace = async () => {
     const q = traceQ.trim();
     if (q.length < 2) return;
     setTracing(true);
     try {
-      const cols = [
-        { id: "product_knowledge", label: "Products", color: "#2563eb" },
-        { id: "faq_policy", label: "FAQ & Policy", color: "#0d9488" },
-        { id: "admin_knowledge", label: "Team Answers", color: "#7c3aed" },
-      ];
-      const results = await Promise.all(cols.map((c) =>
-        fetchKnowledgeEntries(c.id, { q, limit: 4 }).then((d) => ({ ...c, items: d.items || [] })).catch(() => ({ ...c, items: [] }))
-      ));
-      // Team Answers only "fire" above the trust threshold the bot uses.
-      const thr = map?.retrieval?.admin_distance_threshold ?? 0.6;
+      const res = await traceQuestion(q);
+      const cands = res.candidates || [];
+
       const fired = new Set(["core_rules", "customer_memory"]);   // always injected
       const leaves = new Set();
-      const toExpand = [];
-      const groups = results.map((r) => {
-        const its = r.id === "admin_knowledge"
-          ? r.items.filter((x) => typeof x.distance !== "number" || x.distance <= thr)
-          : r.items;
-        if (its.length) {
-          fired.add(r.id); toExpand.push(r.id);
-          its.forEach((it) => leaves.add(leafIdOf(r.id, it)));
-        }
-        return { ...r, items: its };
+      const byRegion = {};
+      cands.forEach((c) => {
+        (byRegion[c.region] = byRegion[c.region] || []).push(c);
+        if (c.kept) { fired.add(c.region); leaves.add(leafIdOf(c.region, c)); }
       });
 
-      // Expand the firing hubs and make sure the matched entries are present as
-      // real leaf nodes (prepend any the paged children list is missing).
+      const groups = REGION_GROUPS
+        .map((g) => {
+          const rows = (byRegion[g.id] || []).sort(sortByDistance);
+          return { ...g, items: rows.filter((r) => r.kept), dropped: rows.filter((r) => !r.kept) };
+        })
+        .filter((g) => g.items.length || g.dropped.length);
+
+      // Expand every hub that has something to show (fired OR merely considered —
+      // seeing a near-miss sitting dark next to the winner is the whole point) and
+      // make sure each candidate exists as a real leaf node, since the paged
+      // children list may not contain it.
+      const toExpand = groups.map((g) => g.id);
       setExpanded((prev) => { const n = new Set(prev); toExpand.forEach((id) => n.add(id)); return n; });
       await Promise.all(toExpand.map(async (rid) => {
         let rows = childrenRef.current[rid];
         if (!rows) rows = await loadRegionChildren(rid);
-        const matched = groups.find((g) => g.id === rid).items;
+        const matched = byRegion[rid] || [];
         setChildrenByRegion((prev) => {
           const existing = prev[rid] || rows || [];
           const ids = new Set(existing.map((x) => x.id));
@@ -1296,22 +1628,25 @@ export default function BrainMapPage() {
         });
       }));
 
-      // Core Rules + Customer Memory aren't retrieved by similarity — every
-      // ENABLED rule and every tag is injected into literally every reply. So
-      // light their leaves up too (a disabled rule stays dark: Aria ignores it),
-      // otherwise expanding them mid-trace showed everything dimmed — the exact
-      // opposite of the truth.
-      const always = ["core_rules", "customer_memory"];
-      setExpanded((prev) => { const n = new Set(prev); always.forEach((id) => n.add(id)); return n; });
-      await Promise.all(always.map(async (rid) => {
+      // Core Rules + Customer Memory aren't retrieved by similarity — every ENABLED
+      // rule and every tag is injected into literally every reply. The server sends
+      // the authoritative list; light those leaves too (a disabled rule stays dark:
+      // Aria ignores it), otherwise expanding them mid-trace showed everything
+      // dimmed — the exact opposite of the truth.
+      const always = res.always_on || {};
+      const alwaysIds = {
+        core_rules: new Set((always.core_rules || []).map((b) => b.id)),
+        customer_memory: new Set((always.customer_memory || []).map((b) => b.id)),
+      };
+      setExpanded((prev) => { const n = new Set(prev); Object.keys(alwaysIds).forEach((id) => n.add(id)); return n; });
+      await Promise.all(Object.keys(alwaysIds).map(async (rid) => {
         const rows = childrenRef.current[rid] || await loadRegionChildren(rid);
         (rows || []).forEach((it) => {
-          if (rid === "core_rules" && it.enabled === false) return;   // switched off
-          leaves.add(leafIdOf(rid, it));
+          if (alwaysIds[rid].has(it.id)) leaves.add(leafIdOf(rid, it));
         });
       }));
 
-      setTrace({ q, fired, leaves, groups });
+      setTrace({ q, fired, leaves, groups, meta: res });
       bumpFocus("fit");
     } catch (e) { flash(e?.response?.data?.detail || "Trace failed.", "error"); }
     finally { setTracing(false); }
@@ -1381,7 +1716,7 @@ export default function BrainMapPage() {
                 <TraceIcon sx={{ color: "#8b5cf6" }} />
                 <Box sx={{ flex: 1 }}>
                   <Typography sx={{ fontSize: 14, fontWeight: 800, color: t.text }}>Trace a question</Typography>
-                  <Typography sx={{ fontSize: 12, color: t.text3 }}>Type any customer message — the graph auto-opens the hubs and lights up the exact memories Aria would use.</Typography>
+                  <Typography sx={{ fontSize: 12, color: t.text3 }}>Type any customer message — the server runs your real retrieval and lights up the memories that actually reach Aria's prompt (near-misses stay dim, with the reason).</Typography>
                 </Box>
               </Stack>
               <Stack direction={{ xs: "column", sm: "row" }} spacing={1}>
@@ -1423,7 +1758,7 @@ export default function BrainMapPage() {
                 />
               </Box>
               <Typography sx={{ textAlign: "center", fontSize: 12, color: t.text3, pt: 1, pb: 0.5, flexShrink: 0 }}>
-                {trace ? "Glowing memories are what Aria would draw on — tap any to edit it."
+                {trace ? "Glowing memories are the ones really in Aria's prompt; dim ones were considered and dropped — tap any to edit it."
                   : "Tap a hub to open it · tap a memory to edit · drag to rearrange · scroll to zoom."}
               </Typography>
             </Paper>
@@ -1457,43 +1792,13 @@ export default function BrainMapPage() {
             }}>
 
             {/* Trace results — click a match to jump straight into its editor */}
-            {trace && (
-              <Paper sx={{ ...card(t), p: 2, mb: 1.5 }}>
-                <Typography sx={{ fontSize: 13.5, fontWeight: 800, color: t.text, mb: 1 }}>
-                  For “{trace.q}”, Aria would draw on:
-                </Typography>
-                <Box sx={{ p: 1.25, borderRadius: 2, bgcolor: t.rowBg, border: `1px solid ${t.rowBorder}`, mb: 1.5 }}>
-                  <Typography sx={{ fontSize: 12.5, color: t.text2 }}>
-                    <b>Always:</b> the customer's own record (Customer Memory) + Aria's Core Rules are injected into every reply.
-                  </Typography>
-                </Box>
-                {trace.groups.every((g) => g.items.length === 0) ? (
-                  <Typography sx={{ fontSize: 13, color: t.text4 }}>
-                    No product / FAQ / team-answer memory matched — Aria would rely on her core rules and may log a knowledge gap. Consider teaching an answer.
-                  </Typography>
-                ) : trace.groups.filter((g) => g.items.length).map((g) => (
-                  <Box key={g.id} mb={1.5}>
-                    <Stack direction="row" alignItems="center" spacing={1} mb={0.5}>
-                      <Box sx={{ width: 10, height: 10, borderRadius: "50%", bgcolor: g.color }} />
-                      <Typography sx={{ fontSize: 12.5, fontWeight: 800, color: t.text }}>{g.label}</Typography>
-                      <Button size="small" sx={{ ml: "auto" }} onClick={() => toggleHub(g.id)}>{expanded.has(g.id) ? "Focus" : "Open"}</Button>
-                    </Stack>
-                    <Stack spacing={0.75}>
-                      {g.items.map((it) => (
-                        <Box key={it.id} onClick={() => onSelectLeaf(g.id, it)} sx={{ p: 1, borderRadius: 2, bgcolor: t.rowBg, border: `1px solid ${t.rowBorder}`, cursor: "pointer" }}>
-                          <Stack direction="row" spacing={1} alignItems="flex-start">
-                            {matchPct(it.distance) != null && <Chip size="small" label={`${matchPct(it.distance)}%`} sx={{ bgcolor: "#eef2ff", color: "#4338ca", height: 20, fontSize: 11, flexShrink: 0 }} />}
-                            <Typography sx={{ fontSize: 12.5, color: t.text2, overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" }}>
-                              {(it.metadata?.answer && `${it.metadata.question} → ${it.metadata.answer}`) || it.document}
-                            </Typography>
-                          </Stack>
-                        </Box>
-                      ))}
-                    </Stack>
-                  </Box>
-                ))}
-              </Paper>
-            )}
+            {trace && <TraceResults trace={trace} t={t} expanded={expanded}
+              onToggleHub={toggleHub} onSelectLeaf={onSelectLeaf} />}
+
+            {/* The prompt itself + the knobs that decide how much of the brain
+                reaches it — both read the same stores the live bot reads. */}
+            <LivePrompt t={t} flash={flash} />
+            <BrainSettings t={t} flash={flash} onSaved={loadMap} />
 
             {/* Region-level tools (no longer behind a list page) */}
             <AddCoreRule t={t} flash={flash} onAdded={() => {

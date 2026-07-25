@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from email.mime import base
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import RedirectResponse
@@ -18,6 +19,7 @@ from services.order_notification_poller import notify_order_created_and_mark
 from services.order_preferences import ensure_order_preference_columns, order_allows_whatsapp
 from services.chat_service import normalize_phone
 
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/orders", tags=["Orders"])
 
@@ -1428,8 +1430,32 @@ def update_item_product(order_id: str, payload: ProductUpdate, db: Session = Dep
         raise HTTPException(status_code=500, detail="Failed to update product")
 
 
+def _set_order_whatsapp(db: Session, order_id: str, enabled: bool) -> bool:
+    """Flip this order's WhatsApp notifications. Returns False (without raising) on
+    an older DB that has no send_whatsapp column — rejecting the order must still
+    succeed there; send_order_dispatch_update's own REJECTED check is the backstop."""
+    if not ensure_order_preference_columns(db):
+        return False
+    try:
+        db.execute(
+            text("UPDATE orders SET send_whatsapp = :v WHERE order_id = :oid"),
+            {"v": 1 if enabled else 0, "oid": order_id},
+        )
+        return True
+    except Exception as exc:
+        logger.warning("Could not set send_whatsapp=%s for %s: %s", enabled, order_id, exc)
+        return False
+
+
 @router.put("/{order_id}/reject")
 def reject_order(order_id: str, db: Session = Depends(get_db)):
+    """Reject an order AND stop its WhatsApp notifications.
+
+    Rejecting means the order is not happening, so nothing further should go out
+    about it — no dispatch/tracking message, no payment reminder, no order-created
+    notification (the pollers all filter on send_whatsapp = 1). The customer's chat
+    itself is untouched: the AI keeps answering them normally, and it already
+    ignores rejected orders when building their context."""
     order = db.query(Order).filter(Order.order_id == order_id).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -1437,9 +1463,11 @@ def reject_order(order_id: str, db: Session = Depends(get_db)):
         order.order_status = "REJECTED"
         order.invoice_number = "NA"
         order.updated_at = datetime.now()
+        whatsapp_muted = _set_order_whatsapp(db, order_id, False)
         db.commit()
         notify_order_change(order_id, "updated")
-        return {"success": True, "message": "Order rejected successfully", "order_status": "REJECTED", "invoice_number": "NA"}
+        return {"success": True, "message": "Order rejected successfully", "order_status": "REJECTED",
+                "invoice_number": "NA", "send_whatsapp": False, "whatsapp_muted": whatsapp_muted}
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail="Failed to reject order")
@@ -1447,6 +1475,7 @@ def reject_order(order_id: str, db: Session = Depends(get_db)):
 
 @router.put("/{order_id}/unreject")
 def unreject_order(order_id: str, db: Session = Depends(get_db)):
+    """Restore a rejected order and re-enable its WhatsApp notifications."""
     order = db.query(Order).filter(Order.order_id == order_id).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -1455,9 +1484,11 @@ def unreject_order(order_id: str, db: Session = Depends(get_db)):
     try:
         order.order_status = "APPR" if order.payment_status == "paid" else "PEND"
         order.updated_at = datetime.now()
+        _set_order_whatsapp(db, order_id, True)
         db.commit()
         notify_order_change(order_id, "updated")
-        return {"success": True, "message": "Order restored", "order_status": order.order_status}
+        return {"success": True, "message": "Order restored", "order_status": order.order_status,
+                "send_whatsapp": True}
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail="Failed to unreject order")

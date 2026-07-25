@@ -41,10 +41,38 @@ _PAID_SQL = "('paid','success','accepted')"
 # never trigger payment reminders. (orders.order_status = 'Rejected')
 _NOT_REJECTED = "LOWER(COALESCE(o.order_status,'')) <> 'rejected'"
 
-# Customer-tag thresholds (tunable via env).
+# Customer-tag thresholds and retrieval sizes now come from the Brain-Map settings
+# store, which seeds its own defaults from these same env vars — so an untouched
+# install behaves exactly as before, and an admin can retune from the map without a
+# restart. Read through _knob() (never cached here) so an edit is live on the very
+# next message.
 _HIGH_VALUE_LTV = float(os.getenv("RAG_HIGH_VALUE_LTV", "15000"))
 _WHOLESALE_QTY = int(os.getenv("RAG_WHOLESALE_QTY", "5"))
 _LONG_GAP_DAYS = int(os.getenv("RAG_LONG_GAP_DAYS", "120"))
+
+_ENV_KNOB_FALLBACK = {
+    "high_value_ltv": _HIGH_VALUE_LTV,
+    "wholesale_qty": _WHOLESALE_QTY,
+    "long_gap_days": _LONG_GAP_DAYS,
+    "knowledge_k": 4,
+    "product_k": 3,
+    "faq_k": 3,
+    "admin_k": 3,
+    "admin_distance_threshold": 0.6,
+}
+
+
+def _knob(key: str):
+    """One Brain-Map setting, with the pre-existing hardcoded/env value as the
+    fallback. Never raises — retrieval must survive a missing/corrupt store."""
+    try:
+        from services import brain_settings
+        value = brain_settings.get(key)
+        if value is not None:
+            return value
+    except Exception as exc:
+        logger.debug("brain_settings unavailable for %s (%s) — using fallback", key, exc)
+    return _ENV_KNOB_FALLBACK[key]
 
 # Keyword-fallback knowledge (only used when the vector store is unavailable).
 _KB_DIR = Path(os.getenv("RAG_KB_DIR", "data/kb"))
@@ -358,15 +386,15 @@ def _customer_tags(orders_n: int, paid_n: int, ltv: float, max_qty: int, last_at
     tags: list[str] = ["Existing Customer"]
     if paid_n >= 2 or orders_n >= 2:
         tags.append("Repeat Buyer")
-    if ltv >= _HIGH_VALUE_LTV:
+    if ltv >= _knob("high_value_ltv"):
         tags.append("High-Value Customer")
-    if max_qty >= _WHOLESALE_QTY:
+    if max_qty >= _knob("wholesale_qty"):
         tags.append("Wholesale Buyer")
     if last_at is not None:
         try:
             from datetime import datetime
             gap_days = (datetime.now() - last_at).days
-            if gap_days >= _LONG_GAP_DAYS:
+            if gap_days >= _knob("long_gap_days"):
                 tags.append("Returning After Long Gap")
         except Exception:
             pass
@@ -377,62 +405,171 @@ def _customer_tags(orders_n: int, paid_n: int, ltv: float, max_qty: int, last_at
 # Layer 2 — Product + FAQ knowledge retrieval (ChromaDB, with keyword fallback)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def retrieve_knowledge(query: str, k: int = 4) -> str:
+_KNOWLEDGE_HEADER = "RELEVANT KNOWLEDGE (use for the answer; never invent specs/prices):\n- "
+_ADMIN_HEADER = ("TEAM-CURATED ANSWERS (written by our own team for questions like this — "
+                 "trust these over your own guesses; keep the facts exactly as stated):\n- ")
+
+
+def _rank_knowledge(query: str, k: int) -> list[dict]:
+    """Every Product + FAQ candidate the vector search returned for `query`, in the
+    order retrieval considers them, each marked `kept` (it reaches Aria's prompt)
+    or not, with the reason it was dropped.
+
+    This IS the selection logic — retrieve_knowledge() only formats what comes back
+    — so the Brain-Map trace and the live bot can never disagree about which memory
+    actually fired."""
+    hits: list[dict] = []
+    for collection, region, knob in (
+        (vs.PRODUCT_KNOWLEDGE, "product_knowledge", "product_k"),
+        (vs.FAQ_POLICY, "faq_policy", "faq_k"),
+    ):
+        for hit in vs.query(collection, query, k=max(2, int(_knob(knob)))):
+            hits.append({**hit, "collection": collection, "region": region})
+
+    hits = [h for h in hits if (h.get("document") or "").strip()]
+    # Closest first (lower cosine distance = closer); missing distances sort last.
+    hits.sort(key=lambda h: h.get("distance") if h.get("distance") is not None else 1e9)
+
+    kept, seen = 0, set()
+    for h in hits:
+        sig = h["document"].strip()[:60].lower()
+        if sig in seen:
+            h["kept"], h["reason"] = False, "Duplicate of a closer memory above."
+        elif kept >= k:
+            h["kept"], h["reason"] = False, f"Ranked below the top {k} — didn't fit the context budget."
+        else:
+            seen.add(sig)
+            kept += 1
+            h["kept"], h["reason"], h["rank"] = True, "Injected into the prompt.", kept
+    return hits
+
+
+def _rank_admin_answers(query: str, k: int, threshold: float) -> list[dict]:
+    """Team-Answer candidates with the same kept/dropped annotation as
+    _rank_knowledge(). A curated answer only fires when it is closer than
+    `threshold` AND actually has an answer saved on it."""
+    out: list[dict] = []
+    kept = 0
+    for hit in vs.query(vs.ADMIN_KNOWLEDGE, query, k=k):
+        meta = hit.get("metadata") or {}
+        answer = (meta.get("answer") or "").strip()
+        dist = hit.get("distance")
+        h = {**hit, "collection": vs.ADMIN_KNOWLEDGE, "region": "admin_knowledge"}
+        if dist is not None and dist > threshold:
+            h["kept"], h["reason"] = False, f"Match {dist:.2f} is weaker than the {threshold:.2f} threshold."
+        elif not answer:
+            h["kept"], h["reason"] = False, "No answer saved on this Q→A pair."
+        else:
+            kept += 1
+            h["kept"], h["reason"], h["rank"] = True, "Injected into the prompt.", kept
+        out.append(h)
+    return out
+
+
+def _admin_line(hit: dict) -> str:
+    meta = hit.get("metadata") or {}
+    q = (meta.get("question") or hit.get("document") or "").strip()
+    a = (meta.get("answer") or "").strip()
+    return f'Q: "{q[:160]}" → A: "{a[:400]}"'
+
+
+def retrieve_knowledge(query: str, k: Optional[int] = None) -> str:
     """Top relevant product + FAQ/policy chunks for the message. Vector search via
     ChromaDB; falls back to keyword overlap over the training doc if Chroma is
-    unavailable."""
+    unavailable. `k` defaults to the Brain-Map "knowledge chunks injected" setting."""
     query = (query or "").strip()
     if not query:
         return ""
+    k = int(k if k is not None else _knob("knowledge_k"))
 
     if vs.is_available():
-        hits: list[dict] = []
-        hits += vs.query(vs.PRODUCT_KNOWLEDGE, query, k=max(2, k - 1))
-        hits += vs.query(vs.FAQ_POLICY, query, k=max(2, k - 1))
-        # Sort by distance (lower = closer) and keep the best, deduped.
-        hits = [h for h in hits if (h.get("document") or "").strip()]
-        hits.sort(key=lambda h: h.get("distance") if h.get("distance") is not None else 1e9)
-        lines, seen = [], set()
-        for h in hits:
-            doc = h["document"].strip()
-            sig = doc[:60].lower()
-            if sig in seen:
-                continue
-            seen.add(sig)
-            lines.append(doc)
-            if len(lines) >= k:
-                break
+        lines = [h["document"].strip() for h in _rank_knowledge(query, k) if h["kept"]]
         if lines:
-            return "RELEVANT KNOWLEDGE (use for the answer; never invent specs/prices):\n- " + "\n- ".join(lines)
+            return _KNOWLEDGE_HEADER + "\n- ".join(lines)
         # Chroma up but empty (not yet seeded) → fall through to keyword fallback.
 
     return _keyword_knowledge(query, k)
 
 
-def retrieve_admin_answers(query: str, k: int = 3) -> str:
+def retrieve_admin_answers(query: str, k: Optional[int] = None) -> str:
     """Closest admin-curated Q→A answers (Layer 3). These are written by the team
     when resolving knowledge gaps on the dashboard — the most trusted source after
     the live catalogue, live from the moment the admin saves them."""
     query = (query or "").strip()
     if not query or not vs.is_available():
         return ""
-    hits = vs.query(vs.ADMIN_KNOWLEDGE, query, k=k)
-    lines = []
-    for h in hits:
-        meta = h.get("metadata") or {}
-        q = (meta.get("question") or h.get("document") or "").strip()
-        a = (meta.get("answer") or "").strip()
-        # Skip weak matches (cosine distance ~>0.6 means low similarity).
-        dist = h.get("distance")
-        if dist is not None and dist > 0.6:
-            continue
-        if a:
-            lines.append(f'Q: "{q[:160]}" → A: "{a[:400]}"')
-    if not lines:
-        return ""
-    return ("TEAM-CURATED ANSWERS (written by our own team for questions like this — "
-            "trust these over your own guesses; keep the facts exactly as stated):\n- "
-            + "\n- ".join(lines))
+    k = int(k if k is not None else _knob("admin_k"))
+    lines = [_admin_line(h) for h in _rank_admin_answers(query, k, float(_knob("admin_distance_threshold")))
+             if h["kept"]]
+    return (_ADMIN_HEADER + "\n- ".join(lines)) if lines else ""
+
+
+# ── Trace: what a given customer message would actually retrieve ──────────────
+
+def _trace_row(hit: dict) -> dict:
+    """One candidate, flattened for the Brain-Map (ids match the graph's leaves)."""
+    meta = hit.get("metadata") or {}
+    return {
+        "id": hit.get("id"),
+        "region": hit.get("region"),
+        "document": (hit.get("document") or "")[:600],
+        "metadata": meta,
+        "distance": hit.get("distance"),
+        "kept": bool(hit.get("kept")),
+        "rank": hit.get("rank"),
+        "reason": hit.get("reason") or "",
+    }
+
+
+def trace_retrieval(query: str, product_hint: str = "") -> dict:
+    """Exactly what this customer message would pull out of the brain — run through
+    the same ranking the live reply uses, so the map highlights the real path.
+
+    `product_hint` mirrors chat_service._assemble_rag_context(): when the chat
+    already has a product in focus, its name is prefixed onto the KNOWLEDGE query
+    (so "iski warranty kitni hai?" can still reach that product's chunks) while the
+    Team-Answer search stays on the raw message."""
+    query = (query or "").strip()
+    product_hint = (product_hint or "").strip()
+    knowledge_query = f"{product_hint} {query}".strip() if product_hint else query
+
+    knowledge_k = int(_knob("knowledge_k"))
+    admin_k = int(_knob("admin_k"))
+    threshold = float(_knob("admin_distance_threshold"))
+    available = vs.is_available()
+
+    knowledge_hits = _rank_knowledge(knowledge_query, knowledge_k) if (available and knowledge_query) else []
+    admin_hits = _rank_admin_answers(query, admin_k, threshold) if (available and query) else []
+
+    # Mirror retrieve_knowledge()'s own branch off the already-ranked hits rather
+    # than calling it (a second identical vector query would only cost latency).
+    kept_docs = [h["document"].strip() for h in knowledge_hits if h["kept"]]
+    keyword_fallback = False
+    if kept_docs:
+        knowledge_text = _KNOWLEDGE_HEADER + "\n- ".join(kept_docs)
+    elif knowledge_query:
+        knowledge_text = _keyword_knowledge(knowledge_query, knowledge_k)
+        keyword_fallback = bool(knowledge_text)
+    else:
+        knowledge_text = ""
+
+    admin_lines = [_admin_line(h) for h in admin_hits if h["kept"]]
+
+    return {
+        "query": query,
+        "knowledge_query": knowledge_query,
+        "product_hint": product_hint,
+        "available": available,
+        "keyword_fallback": keyword_fallback,
+        "knobs": {"knowledge_k": knowledge_k, "admin_k": admin_k,
+                  "admin_distance_threshold": threshold,
+                  "product_k": int(_knob("product_k")), "faq_k": int(_knob("faq_k"))},
+        "candidates": [_trace_row(h) for h in knowledge_hits] + [_trace_row(h) for h in admin_hits],
+        "injected": {
+            "knowledge": knowledge_text,
+            "admin": (_ADMIN_HEADER + "\n- ".join(admin_lines)) if admin_lines else "",
+        },
+    }
 
 
 # ── Keyword fallback (only when Chroma is unavailable) ────────────────────────

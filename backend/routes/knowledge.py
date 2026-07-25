@@ -61,6 +61,21 @@ class CoreRuleCreate(BaseModel):
     text: str
 
 
+class TraceQuery(BaseModel):
+    # A customer message to run through the live retrieval. `product_hint` mirrors
+    # the chat pipeline: when a product is already in focus its name is prefixed
+    # onto the knowledge query, so "iski warranty?" still reaches that product.
+    q: str
+    product_hint: Optional[str] = None
+
+
+class BrainSettingsUpdate(BaseModel):
+    # Partial patch of the retrieval / customer-tag knobs; `reset` drops them all
+    # back to their defaults.
+    settings: Optional[dict] = None
+    reset: bool = False
+
+
 class TrainingDocUpdate(BaseModel):
     content: str
 
@@ -106,36 +121,42 @@ def knowledge_stats(_=Depends(require_user)):
 # catch-all shadows them and they 404 as an "unknown collection".
 # ══════════════════════════════════════════════════════════════════════════════
 
-# Retrieval config — mirrors services/customer_rag.py so the map documents exactly
-# how a customer message is matched to knowledge (kept here as the single place the
-# UI reads it from).
-_RETRIEVAL = {
-    "product_k": 4,
-    "faq_k": 4,
-    "admin_distance_threshold": 0.6,
-    "embed_window_tokens": 512,
-}
+# Retrieval config — read from the Brain-Map settings store, which is the SAME
+# store services/customer_rag.py reads on every customer message. (It used to be a
+# hand-copied literal here, which silently drifted from the real values.)
+def _retrieval_config() -> dict:
+    from services import brain_settings
+    s = brain_settings.get_settings()
+    return {
+        "knowledge_k": s["knowledge_k"],
+        "product_k": s["product_k"],
+        "faq_k": s["faq_k"],
+        "admin_k": s["admin_k"],
+        "admin_distance_threshold": s["admin_distance_threshold"],
+        "embed_window_tokens": 512,
+    }
 
 
 def _customer_tag_rules() -> list[dict]:
     """The five relationship tags Aria infers from MySQL order history, with their
-    live (env-tunable) thresholds — read straight from customer_rag so the map can
-    never drift from the code."""
-    from services import customer_rag as cr
+    live thresholds — read from the same Brain-Map settings store the tagging code
+    reads, so the map can never drift from the behaviour."""
+    from services import brain_settings
+    s = brain_settings.get_settings()
     return [
         {"id": "existing", "label": "Existing Customer",
-         "when": "Has at least 1 non-rejected order.", "threshold_env": None, "value": None},
+         "when": "Has at least 1 non-rejected order.", "setting_key": None, "value": None},
         {"id": "repeat", "label": "Repeat Buyer",
-         "when": "2+ paid orders (or 2+ orders total).", "threshold_env": None, "value": None},
+         "when": "2+ paid orders (or 2+ orders total).", "setting_key": None, "value": None},
         {"id": "high_value", "label": "High-Value Customer",
-         "when": f"Lifetime value ≥ ₹{int(cr._HIGH_VALUE_LTV):,}.",
-         "threshold_env": "RAG_HIGH_VALUE_LTV", "value": cr._HIGH_VALUE_LTV},
+         "when": f"Lifetime value ≥ ₹{int(s['high_value_ltv']):,}.",
+         "setting_key": "high_value_ltv", "value": s["high_value_ltv"]},
         {"id": "wholesale", "label": "Wholesale Buyer",
-         "when": f"Any single order line quantity ≥ {cr._WHOLESALE_QTY}.",
-         "threshold_env": "RAG_WHOLESALE_QTY", "value": cr._WHOLESALE_QTY},
+         "when": f"Any single order line quantity ≥ {int(s['wholesale_qty'])}.",
+         "setting_key": "wholesale_qty", "value": s["wholesale_qty"]},
         {"id": "long_gap", "label": "Returning After Long Gap",
-         "when": f"Idle ≥ {cr._LONG_GAP_DAYS} days since last order.",
-         "threshold_env": "RAG_LONG_GAP_DAYS", "value": cr._LONG_GAP_DAYS},
+         "when": f"Idle ≥ {int(s['long_gap_days'])} days since last order.",
+         "setting_key": "long_gap_days", "value": s["long_gap_days"]},
     ]
 
 
@@ -230,13 +251,95 @@ def brain_map(_=Depends(require_user)):
         "regions": regions,
         "relations": relations,
         "retrieval": {
-            **_RETRIEVAL,
+            **_retrieval_config(),
             "order": ["Customer Memory (MySQL)", "Products + FAQ (vector search)", "Team Answers (vector search)"],
             "note": "Every customer message is embedded and matched against Products, FAQ and Team Answers; "
                     "the closest chunks plus the customer's own record are injected into Aria's prompt before she replies.",
         },
         "customer_rules": {"tags": tag_rules},
     }
+
+
+@router.get("/brain-map/prompt")
+async def brain_map_prompt(_=Depends(require_user)):
+    """The LIVE system prompt, layer by layer — literally what the next customer
+    message will be answered with.
+
+    This is the answer to "I edited a rule in the Brain Map, did it actually take
+    effect?": the layers come from ai_service.build_prompt_layers(), which
+    build_system_prompt() does nothing but join, so an edit that isn't visible here
+    is not in the live prompt either."""
+    from services.ai_service import build_prompt_layers
+    from services import core_rules as cr
+
+    layers = await build_prompt_layers()
+    blocks = cr.get_blocks()
+    return {
+        "layers": [{**layer, "chars": len(layer.get("text") or "")} for layer in layers],
+        "total_chars": sum(len(layer.get("text") or "") for layer in layers),
+        "links": next((layer.get("links") for layer in layers if layer["id"] == "shareable_links"), []),
+        "core_rules": {
+            # NOTE: keep cr.stats() nested — it has its own int "disabled"/"count"
+            # keys that would shadow these lists if spread in alongside them.
+            "active": [{"id": b["id"], "title": b["title"], "overridden": b["overridden"], "custom": b.get("custom", False)}
+                       for b in blocks if b["enabled"]],
+            "disabled": [{"id": b["id"], "title": b["title"]} for b in blocks if not b["enabled"]],
+            "stats": cr.stats(),
+        },
+        "overrides_path": str(cr._OVERRIDES_PATH),
+    }
+
+
+@router.post("/brain-map/trace")
+def brain_map_trace(body: TraceQuery, _=Depends(require_user)):
+    """Trace one customer message through the brain: every memory the retrieval
+    considered, which ones actually reach Aria's prompt, and why each of the rest
+    was dropped (ranked out, duplicate, weaker than the match threshold).
+
+    Runs the live ranking in services/customer_rag.py — not an approximation of it
+    — so the graph lights up the real path to the answer."""
+    _require_available()
+    from services import customer_rag as cr
+    from services import core_rules as core
+
+    query = (body.q or "").strip()
+    if len(query) < 2:
+        raise HTTPException(status_code=400, detail="Type at least 2 characters to trace.")
+
+    result = cr.trace_retrieval(query, product_hint=(body.product_hint or "").strip())
+
+    # Core Rules and Customer Memory are not retrieved by similarity — every ENABLED
+    # rule and every tag is injected into literally every reply. The map needs them
+    # marked as firing, or a trace would show them dark and imply the opposite.
+    result["always_on"] = {
+        "core_rules": [{"id": b["id"], "title": b["title"]} for b in core.get_blocks() if b["enabled"]],
+        "core_rules_disabled": [{"id": b["id"], "title": b["title"]} for b in core.get_blocks() if not b["enabled"]],
+        "customer_memory": [{"id": t["id"], "label": t["label"]} for t in _customer_tag_rules()],
+    }
+    return result
+
+
+# ── Brain settings (retrieval sizes + customer-tag thresholds) ────────────────
+
+@router.get("/brain-settings")
+def get_brain_settings(_=Depends(require_user)):
+    """Every tunable knob with its value, default, range and plain-English help."""
+    from services import brain_settings
+    return brain_settings.describe()
+
+
+@router.put("/brain-settings")
+def put_brain_settings(body: BrainSettingsUpdate, _=Depends(require_user)):
+    """Retune retrieval / customer tagging. Live on the next customer message —
+    no restart, no reseed. Values are clamped to their safe range server-side."""
+    from services import brain_settings
+    if body.reset:
+        brain_settings.reset_settings()
+    elif body.settings:
+        brain_settings.update_settings(body.settings)
+    else:
+        raise HTTPException(status_code=400, detail="Nothing to update.")
+    return {"success": True, **brain_settings.describe()}
 
 
 # ── Core rules (editable Layer-1 blocks) ──────────────────────────────────────

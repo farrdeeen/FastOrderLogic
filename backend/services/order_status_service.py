@@ -6,6 +6,8 @@ from typing import Optional
 import httpx
 from sqlalchemy import text
 
+from services.courier_tracking import resolve as resolve_courier, tracking_for
+
 logger = logging.getLogger(__name__)
 
 DELHIVERY_TOKEN = os.getenv("DELHIVERY_TOKEN", "")
@@ -38,6 +40,7 @@ def _order_select_sql(where_clause: str) -> str:
             o.delivery_status,
             o.order_status,
             o.awb_number,
+            o.courier_partner,
             o.total_amount,
             o.created_at,
             COALESCE(c.name, oc.name) AS customer_name,
@@ -125,6 +128,42 @@ async def fetch_delhivery_status(awb_number: str) -> Optional[dict]:
         return None
 
 
+async def fetch_ekart_status(tracking_id: str) -> Optional[dict]:
+    """Ekart tracking, flattened into the same keys fetch_delhivery_status returns
+    so _order_facts_block doesn't care who shipped it."""
+    tid = str(tracking_id or "").strip()
+    if not tid or tid.lower() == "to be assigned":
+        return None
+    try:
+        from routes.ekart import track_shipment
+        data = await track_shipment(tid)
+    except Exception as exc:
+        logger.warning("Ekart tracking failed for %s: %s", tid, exc)
+        return None
+
+    latest = next(iter(data.get("timeline") or []), {})
+    return {
+        "status": data.get("status") or "",
+        "expected_date": data.get("expected_date") or "",
+        "destination": data.get("destination") or "",
+        "latest_scan": latest.get("status") or "",
+        "latest_location": latest.get("location") or "",
+        "latest_remark": latest.get("remark") or "",
+    }
+
+
+async def fetch_tracking_status(order: dict) -> Optional[dict]:
+    """Carrier status for an order, routed by orders.courier_partner. NULL means the
+    order shipped before Ekart existed → Delhivery. Previously every order was sent
+    to Delhivery's API, so an Ekart AWB (which is an Ekart tracking_id and unknown
+    to Delhivery) always came back empty and the AI told the customer tracking was
+    unavailable."""
+    awb = order.get("awb_number") or ""
+    if resolve_courier(order.get("courier_partner")) == "ekart":
+        return await fetch_ekart_status(awb)
+    return await fetch_delhivery_status(awb)
+
+
 def _money(value) -> str:
     try:
         return f"₹{float(value):,.0f}"
@@ -151,6 +190,14 @@ def _order_facts_block(order: dict, tracking: Optional[dict], index: int, total:
     lines.append(f"- Order ID: {oid}")
     lines.append(f"- Payment status: {pay_status} ({amount})")
     lines.append(f"- Delivery status: {delivery_status}" + (f", AWB {awb}" if awb else " (not dispatched yet)"))
+    # Courier + its own tracking link, so the AI quotes the right carrier and can
+    # share a link that actually resolves (an Ekart AWB on Delhivery's site is a
+    # dead page).
+    if awb:
+        carrier = tracking_for(order)
+        lines.append(f"- Courier: {carrier['label']}")
+        if carrier["link"]:
+            lines.append(f"- Tracking link (share this exact URL if asked): {carrier['link']}")
     if tracking and tracking.get("status"):
         lines.append(f"- Carrier tracking status: {tracking['status']}")
         if tracking.get("expected_date"):
@@ -179,7 +226,7 @@ async def build_order_facts_for_phone(db, phone: str) -> str:
         )
     parts = []
     for i, order in enumerate(orders, start=1):
-        tracking = await fetch_delhivery_status(order.get("awb_number") or "")
+        tracking = await fetch_tracking_status(order)
         parts.append(_order_facts_block(order, tracking, index=i, total=len(orders)))
     return "\n\n".join(parts)
 
@@ -193,5 +240,5 @@ async def build_order_facts_for_id(db, order_id: str) -> str:
             f"ORDER FACTS: No order found matching Order ID '{order_id}'. "
             "Ask the customer to double-check the Order ID, or share the phone number the order was placed under."
         )
-    tracking = await fetch_delhivery_status(order.get("awb_number") or "")
+    tracking = await fetch_tracking_status(order)
     return _order_facts_block(order, tracking, index=1, total=1)

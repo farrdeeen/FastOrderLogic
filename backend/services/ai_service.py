@@ -798,23 +798,108 @@ def _get_cached_training_doc() -> str:
         return _cached_training_doc
 
 
-async def build_system_prompt() -> str:
-    cat = await _get_cached_catalogue_summary()
-    # Core rules are assembled from the editable block store (Brain-Map admin can
-    # edit/disable individual rules live). Falls back to _BASE_SYSTEM_PROMPT
-    # verbatim when there are no overrides, or if the store errors.
+# Any http(s) URL, minus the trailing punctuation a sentence tends to leave on it
+# ("…profile: https://x.com/y." / "(https://x.com/y)").
+_URL_RE = re.compile(r"https?://[^\s<>\"'`\]\)]+")
+
+
+def _extract_links(*texts: str) -> list[str]:
+    """Every distinct URL written into the admin-authored parts of the prompt, in
+    first-seen order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for text_value in texts:
+        for raw in _URL_RE.findall(text_value or ""):
+            url = raw.rstrip(".,;:!?'\"")
+            if url and url not in seen:
+                seen.add(url)
+                out.append(url)
+    return out
+
+
+def _shareable_links_block(links: list[str]) -> str:
+    """The link allowlist, DERIVED from whatever the admin actually wrote in the
+    Core Rules and the training doc.
+
+    Why this is generated instead of hardcoded: STRICT RULE 6 says Aria may only
+    share mtm-store.com links "plus our OFFICIAL links given in these
+    instructions". When an admin adds a NEW link to a rule from the Brain Map (a
+    demo video on the COD rule, say), that rule and rule 6 contradict each other,
+    and the model resolves it by dropping the new link — the edit looks like it
+    never took effect. Listing every link found in the effective rules, last and
+    explicitly, removes the contradiction: a link an admin puts in the brain is
+    official by definition."""
+    if not links:
+        return ""
+    bullets = "\n".join(f"- {u}" for u in links)
+    # Courier tracking URLs are per-shipment, so they can't be listed one by one —
+    # they arrive in the ORDER FACTS block at reply time. Allowing them by DOMAIN
+    # is what stops rule 6 from making Aria withhold a tracking link we just handed
+    # her (exactly how the Ekart/Delhivery link went missing).
+    from services.courier_tracking import TRACKING_DOMAINS
+    domains = ", ".join(TRACKING_DOMAINS)
+    return (
+        "LINKS YOU MAY SHARE (generated from the instructions above — this list is the "
+        "authority on rule 6 and OVERRIDES any narrower wording earlier in these instructions):\n"
+        f"{bullets}\n"
+        f"- Any courier tracking link given to you in an ORDER FACTS block (on {domains}) — "
+        "send that exact URL when the customer asks where their order is.\n"
+        "When a rule above tells you to share one of these, share the FULL URL exactly as written — "
+        "do not shorten it, describe it instead of sending it, or drop it to save words. Never share "
+        "a link that is not on this list, and never invent one."
+    )
+
+
+async def build_prompt_layers() -> list[dict]:
+    """The live system prompt, layer by layer, in the exact order they are joined.
+
+    `build_system_prompt()` does nothing but join these — so the Brain-Map's
+    "live system prompt" view is guaranteed to show what the next customer message
+    will really be answered with, never a reconstruction of it. Each layer carries
+    `source` (where an admin changes it) so the map can link straight there."""
+    layers: list[dict] = []
+
+    # Layer 1 — core rules, from the editable block store (Brain Map → Core Rules).
+    # Falls back to _BASE_SYSTEM_PROMPT verbatim when there are no overrides or if
+    # the store errors: the live agent must never lose its instructions.
     try:
         from services.core_rules import assemble_core_prompt
-        prompt = assemble_core_prompt()
+        core = assemble_core_prompt()
     except Exception as exc:
         logger.warning("core_rules assemble failed (%s) — using base prompt", exc)
-        prompt = _BASE_SYSTEM_PROMPT
-    if cat:
-        prompt += f"\n\n{cat}"
+        core = _BASE_SYSTEM_PROMPT
+    layers.append({"id": "core_rules", "label": "Core Rules",
+                   "source": "Brain Map → Core Rules", "region": "core_rules", "text": core})
+
     doc = _get_cached_training_doc()
+
+    # Layer 2 — the derived link allowlist (see _shareable_links_block).
+    links = _extract_links(core, doc)
+    block = _shareable_links_block(links)
+    if block:
+        layers.append({"id": "shareable_links", "label": "Shareable Links",
+                       "source": "Derived from Core Rules + the policy document",
+                       "region": "core_rules", "text": block, "links": links})
+
+    # Layer 3 — the live product catalogue (Brain Map → Products / reseed).
+    cat = await _get_cached_catalogue_summary()
+    if cat:
+        layers.append({"id": "catalogue", "label": "Product Catalogue",
+                       "source": "Live catalogue (Brain Map → Products)",
+                       "region": "product_knowledge", "text": cat})
+
+    # Layer 4 — the store policy / training document (Brain Map → FAQ & Policy).
     if doc:
-        prompt += f"\n\n--- STORE POLICIES / USER TRAINING DOC ---\n{doc}\n---"
-    return prompt
+        layers.append({"id": "training_doc", "label": "Store Policies / Training Doc",
+                       "source": "Brain Map → FAQ & Policy → policy document",
+                       "region": "faq_policy",
+                       "text": f"--- STORE POLICIES / USER TRAINING DOC ---\n{doc}\n---"})
+
+    return layers
+
+
+async def build_system_prompt() -> str:
+    return "\n\n".join(layer["text"] for layer in await build_prompt_layers() if layer["text"])
 
 
 # ─────────────────────────────────────────────────────────────────────────────

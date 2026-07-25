@@ -174,6 +174,20 @@ export async function saveChatContact(sessionId, { name, phone, category }) {
   return res.data;
 }
 
+// PUT /orders/{id}/reject — marks the order REJECTED and stops its WhatsApp
+// notifications (dispatch/tracking, payment reminders, order-created). The
+// customer's chat is unaffected; the AI keeps answering them.
+export async function rejectOrder(orderId) {
+  const res = await api.put(`/orders/${encodeURIComponent(orderId)}/reject`);
+  return res.data;
+}
+
+// PUT /orders/{id}/unreject — restores the order and re-enables its notifications.
+export async function unrejectOrder(orderId) {
+  const res = await api.put(`/orders/${encodeURIComponent(orderId)}/unreject`);
+  return res.data;
+}
+
 // GET /chat/sessions/{id}/last-order
 export async function fetchChatLastOrder(sessionId) {
   const res = await api.get(`/chat/sessions/${sessionId}/last-order`);

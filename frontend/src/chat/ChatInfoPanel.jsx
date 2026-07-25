@@ -5,14 +5,16 @@
 
 import { useEffect, useState } from "react";
 import { Box, Typography } from "@mui/material";
-import { X, ChevronRight, Package, Flag, Truck, Save, ReceiptText } from "lucide-react";
+import { X, ChevronRight, Package, Flag, Truck, Save, ReceiptText, Ban, RotateCcw } from "lucide-react";
 import {
   fetchChatLastOrder,
   fetchSessionAiCost,
+  rejectOrder,
   resolveSession,
   saveChatContact,
   sendDispatchSlip,
   sendOrderConfirmation,
+  unrejectOrder,
   updateSessionFlag,
 } from "./chatApi";
 import { chatStyles, FLAG_ACTIONS, avatarColor, WA } from "./styles";
@@ -165,7 +167,81 @@ function MiniDetail({ label, value }) {
   );
 }
 
-function LastOrderCard({ order, loading, error }) {
+// Reject / Restore for the order shown in the panel. Rejecting also silences that
+// order's WhatsApp notifications server-side — the copy says so, because an
+// operator clicking this needs to know the customer stops hearing about it.
+function RejectOrderControl({ order, onChanged }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const rejected = String(order.order_status || "").toUpperCase() === "REJECTED";
+
+  const run = async () => {
+    const confirmText = rejected
+      ? `Restore order ${order.order_id}? Its WhatsApp notifications resume.`
+      : `Reject order ${order.order_id}? No further WhatsApp updates will be sent for it.`;
+    if (!window.confirm(confirmText)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = rejected
+        ? await unrejectOrder(order.order_id)
+        : await rejectOrder(order.order_id);
+      onChanged?.(result?.order_status || (rejected ? "PEND" : "REJECTED"));
+    } catch (err) {
+      setError(
+        err?.response?.data?.detail ||
+          (rejected ? "Could not restore the order." : "Could not reject the order."),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Box sx={{ borderTop: `1px solid ${WA.border}`, paddingTop: "9px" }}>
+      <button
+        onClick={run}
+        disabled={busy}
+        style={{
+          width: "100%",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: "6px",
+          fontSize: 13,
+          fontWeight: 700,
+          padding: "9px 12px",
+          borderRadius: "8px",
+          border: `1px solid ${rejected ? WA.borderMid : "#F3B8B8"}`,
+          background: rejected ? WA.bgHeader : "#FEECEC",
+          color: rejected ? WA.textSub : "#B42318",
+          cursor: busy ? "wait" : "pointer",
+          fontFamily: "inherit",
+          opacity: busy ? 0.65 : 1,
+        }}
+      >
+        {rejected ? <RotateCcw size={15} /> : <Ban size={15} />}
+        {busy
+          ? rejected
+            ? "Restoring…"
+            : "Rejecting…"
+          : rejected
+            ? "Restore order"
+            : "Reject order"}
+      </button>
+      <Typography sx={{ fontSize: 11, color: WA.textSub, marginTop: "6px", lineHeight: 1.45 }}>
+        {rejected
+          ? "Rejected — no WhatsApp updates are sent for this order. Restoring turns them back on."
+          : "Rejecting stops every WhatsApp update for this order (dispatch, tracking, payment reminders). The chat itself stays open."}
+      </Typography>
+      {error && (
+        <Typography sx={{ fontSize: 12, color: "#E53935", marginTop: "4px" }}>{error}</Typography>
+      )}
+    </Box>
+  );
+}
+
+function LastOrderCard({ order, loading, error, onStatusChange }) {
   if (loading) {
     return (
       <Box sx={chatStyles.orderCard}>
@@ -346,6 +422,8 @@ function LastOrderCard({ order, loading, error }) {
           )}
         </Box>
       )}
+
+      <RejectOrderControl order={order} onChanged={onStatusChange} />
     </Box>
   );
 }
@@ -1136,6 +1214,12 @@ export default function ChatInfoPanel({
           order={lastOrder}
           loading={lastOrderLoading}
           error={lastOrderError}
+          // Reflect the new status in the card right away. The dashboard's order
+          // views refresh on their own: the endpoint calls notify_order_change(),
+          // which the order websocket re-broadcasts as `order:changed`.
+          onStatusChange={(nextStatus) =>
+            setLastOrder((prev) => (prev ? { ...prev, order_status: nextStatus } : prev))
+          }
         />
       </Box>
 

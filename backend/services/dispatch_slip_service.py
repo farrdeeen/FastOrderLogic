@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw, ImageFont
 from sqlalchemy import text
 
 from services.chat_media_service import is_public_http_url, media_download_url, media_public_url, save_media_bytes
+from services.courier_tracking import tracking_for
 from services.chat_service import (
     _wa_message_id,
     get_or_create_session,
@@ -28,7 +29,6 @@ DISPATCH_SELLER_ADDRESS = os.getenv("DELHIVERY_SELLER_ADDRESS") or (
     "722B, 7th Floor, Hemkunt Chambers Nehru Place South Delhi Delhi 110019 India"
 )
 DISPATCH_LOGO_PATH = Path(__file__).resolve().parents[2] / "frontend/src/assets/logo.png"
-
 
 def _font(size: int, bold: bool = False):
     candidates = [
@@ -111,6 +111,8 @@ def get_dispatch_pod_data(db, order_id: str) -> Optional[dict]:
                 o.payment_status,
                 o.total_amount,
                 o.awb_number,
+                o.courier_partner,
+                o.order_status,
                 o.channel,
                 o.address_id,
                 {send_whatsapp_expr} AS send_whatsapp,
@@ -164,7 +166,8 @@ def build_dispatch_slip_pdf(db, order_id: str) -> Optional[dict]:
     address = data["address"]
     items = data["items"]
     awb = order.get("awb_number") or "To be assigned"
-    tracking_link = f"https://www.delhivery.com/track-v2/package/{awb}" if awb and awb != "To be assigned" else ""
+    tracking = tracking_for(order)
+    tracking_link = tracking["link"]
 
     image = Image.new("RGB", (1240, 1754), "white")
     draw = ImageDraw.Draw(image)
@@ -190,6 +193,7 @@ def build_dispatch_slip_pdf(db, order_id: str) -> Optional[dict]:
         y += 42
 
     line("AWB", awb)
+    line("Courier", tracking["label"])
     line("Amount", _money(order.get("total_amount")))
     line("Payment", order.get("payment_status"))
     if tracking_link:
@@ -275,6 +279,17 @@ async def send_order_dispatch_update(db, order_id: str, session_id: Optional[int
             "reason": "whatsapp_disabled_for_order",
             "errors": [],
         }
+    # A rejected order must never message the customer, even if send_whatsapp was
+    # never cleared (an order rejected before that flag existed, or set directly in
+    # the DB). Rejecting is the operator saying "this order is not happening".
+    if str(order.get("order_status") or "").strip().upper() == "REJECTED":
+        return {
+            "success": True,
+            "order_id": order_id,
+            "skipped": True,
+            "reason": "order_rejected",
+            "errors": [],
+        }
 
     awb = order.get("awb_number") or ""
     if not awb or awb == "To be assigned":
@@ -295,14 +310,16 @@ async def send_order_dispatch_update(db, order_id: str, session_id: Optional[int
 
     chat_session = get_or_create_session(db, phone, order.get("customer_name") or "")
     session_id = session_id or chat_session["id"]
-    tracking_link = f"https://www.delhivery.com/track-v2/package/{awb}"
+    tracking = tracking_for(order)
+    tracking_link = tracking["link"]
     msg = (
-        f"Your order {order_id} has been dispatched.\n"
+        f"Your order {order_id} has been dispatched via {tracking['label']}.\n"
         f"AWB: {awb}\n"
         f"Track here: {tracking_link}"
     )
 
-    result = {"success": True, "order_id": order_id, "tracking_link": tracking_link, "errors": []}
+    result = {"success": True, "order_id": order_id, "tracking_link": tracking_link,
+              "courier": tracking["courier"], "courier_label": tracking["label"], "errors": []}
     try:
         wa_resp = await send_text_message(phone, msg, preview_url=True)
         save_message(
