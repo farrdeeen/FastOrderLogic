@@ -92,6 +92,14 @@ _FIELDS: list[dict] = [
                 "further than this is ignored, so Aria never reuses a loosely-related answer.",
     },
     {
+        "key": "knowledge_distance_threshold", "kind": "float", "default": 0.60, "min": 0.05, "max": 1.5,
+        "group": "Retrieval", "label": "Product / FAQ match threshold",
+        "help": "Cosine distance cut-off for a Product or FAQ memory (lower = stricter). Without "
+                "one, the closest few were injected however weak the match — a customer typing "
+                "their pincode got 4,000 characters about cash-counting machines pasted in as "
+                "\"RELEVANT KNOWLEDGE\". Raise it if Aria starts missing real answers.",
+    },
+    {
         "key": "high_value_ltv", "kind": "float", "default": _env_float("RAG_HIGH_VALUE_LTV", 15000.0),
         "min": 0.0, "max": 10_000_000.0,
         "group": "Customer tags", "label": "High-Value Customer (₹ lifetime)",

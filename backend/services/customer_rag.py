@@ -59,6 +59,7 @@ _ENV_KNOB_FALLBACK = {
     "faq_k": 3,
     "admin_k": 3,
     "admin_distance_threshold": 0.6,
+    "knowledge_distance_threshold": 0.60,
 }
 
 
@@ -430,10 +431,20 @@ def _rank_knowledge(query: str, k: int) -> list[dict]:
     # Closest first (lower cosine distance = closer); missing distances sort last.
     hits.sort(key=lambda h: h.get("distance") if h.get("distance") is not None else 1e9)
 
+    # Weak matches are DROPPED, not merely ranked lower. Without this floor the
+    # closest few were injected no matter how unrelated, under a header that tells
+    # the model they are relevant — a customer answering "201301" to "aapka pincode
+    # kya hai?" had 4kB about cash-counting machines pasted into the prompt as
+    # RELEVANT KNOWLEDGE, mid order-collection. Team Answers already worked this way.
+    threshold = float(_knob("knowledge_distance_threshold"))
+
     kept, seen = 0, set()
     for h in hits:
         sig = h["document"].strip()[:60].lower()
-        if sig in seen:
+        dist = h.get("distance")
+        if dist is not None and dist > threshold:
+            h["kept"], h["reason"] = False, f"Match {dist:.2f} is weaker than the {threshold:.2f} threshold."
+        elif sig in seen:
             h["kept"], h["reason"] = False, "Duplicate of a closer memory above."
         elif kept >= k:
             h["kept"], h["reason"] = False, f"Ranked below the top {k} — didn't fit the context budget."

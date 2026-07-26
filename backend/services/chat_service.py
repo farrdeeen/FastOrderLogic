@@ -758,6 +758,46 @@ def _awaiting_personal_field(history: list[dict]) -> bool:
     return False
 
 
+# Interrogatives across the languages customers actually write in (Hinglish first,
+# since that's the bulk of it). Used to make sure a QUESTION never gets treated as
+# a plain order-field answer.
+_QUESTION_MARKERS = (
+    "kya", "kyu", "kyun", "kaise", "kese", "kaisa", "kaisi", "kitna", "kitni", "kitne",
+    "kaun", "kon", "konsa", "kaunsa", "kab", "kahan", "kahaan",
+    "sakta", "sakti", "sakte", "hai kya", "ya nahi", "ya nhi",
+    "what", "which", "when", "where", "why", "how", "does", "do you", "can it",
+    "can i", "is it", "are they", "will it", "compatible", "support",
+)
+
+# Hinglish asks a yes/no question by ending on a future-tense verb, usually with no
+# question mark at all: "Union bank me kaam karega", "ye Bihar me chalega",
+# "kitne din lagega", "warranty milegi". A word list can't keep up with the verbs,
+# so match the -ega/-egi/-enge/-oga ending itself. Written as its own rule because
+# it is the single most common question form in these chats.
+_HINGLISH_Q_VERB_RE = re.compile(r"\b[a-z]{2,}(ega|egi|enge|ogi|oge)\b")
+
+
+def _looks_like_question(message: str) -> bool:
+    """Is the customer ASKING something (as opposed to just answering a field)?
+
+    A message can do both — "Noida 201301, aur iski warranty kitni hai?" answers
+    the pincode AND asks about warranty. Treating that as a pure field answer would
+    drop the knowledge layer and leave the question unanswered, so anything that
+    looks like a question keeps its retrieval."""
+    text_value = (message or "").strip().lower()
+    if not text_value:
+        return False
+    if "?" in text_value or "？" in text_value:
+        return True
+    if _HINGLISH_Q_VERB_RE.search(text_value):
+        return True
+    words = set(re.sub(r"[^0-9a-zऀ-ॿ ]+", " ", text_value).split())
+    return any(
+        (marker in words) if " " not in marker else (marker in text_value)
+        for marker in _QUESTION_MARKERS
+    )
+
+
 def _extract_order_id_candidate(message: str, history: list[dict]) -> Optional[str]:
     match = re.search(
         r"\b(\d{5}#\d{5}|WIX#\d+|ORD-\d+|AI-\d{5})\b",
@@ -942,26 +982,75 @@ def _order_attempt_fact(db: Session, session_id: int) -> str:
     )
 
 
-def _missing_field_ask(error_message: str, order_data: dict) -> str:
-    """Turn "Missing required order fields: city, state" into something a customer
-    can act on.
+# How many times we'll ask the customer to fix the same order before handing over.
+# Asking is always tried first, but an unanswerable loop is worse than a handover.
+_MAX_ORDER_ASKS = 2
 
-    The raw validator message went straight to WhatsApp — English field names, no
-    request, and it read like the order had died. The customer's next message was
-    "Kya hua sir". Ask for exactly what's missing instead."""
-    raw = (error_message or "").split(":", 1)[-1]
-    missing = {f.strip().lower() for f in raw.split(",") if f.strip()}
-    labels = [label for field, label in _ORDER_FIELD_PROMPTS if field in missing]
-    if not labels:
-        return ""
+
+def _recent_order_asks(db: Session, session_id: int) -> int:
+    """How many recoverable order-failure asks this chat has already sent."""
+    try:
+        return int(db.execute(
+            text("""
+                SELECT COUNT(*) FROM chat_messages
+                WHERE session_id = :sid
+                  AND JSON_EXTRACT(meta, '$.recoverable') = true
+                  AND timestamp >= NOW() - INTERVAL :mins MINUTE
+            """),
+            {"sid": session_id, "mins": _ORDER_DRAFT_MAX_AGE_MIN},
+        ).scalar() or 0)
+    except Exception as exc:
+        logger.debug("order-ask count failed for session %s: %s", session_id, exc)
+        return 0
+
+
+def _recoverable_order_ask(error_message: str, order_data: dict) -> str:
+    """A question the CUSTOMER can answer to rescue a failed order, or "" when the
+    failure is ours to fix.
+
+    Escalating to a human is the last resort, not the first: most order failures
+    are one detail the customer can supply in five seconds. The raw validator
+    message used to go straight to WhatsApp — English field names, no request, and
+    it read like the order had died ("Kya hua sir" was the customer's next line).
+    Only a failure the customer genuinely cannot resolve (misconfigured price, a
+    half-written order row) returns "" and hands over."""
+    msg = (error_message or "").strip()
+    low = msg.lower()
     name = str(order_data.get("name") or "").strip().split(" ")[0]
     greeting = f"{name}, b" if name else "B"
-    if len(labels) == 1:
-        return (f"{greeting}as ek cheez reh gayi — aapka {labels[0]} bata dijiye, "
+
+    if low.startswith("missing required order fields"):
+        missing = {f.strip().lower() for f in msg.split(":", 1)[-1].split(",") if f.strip()}
+        labels = [label for field, label in _ORDER_FIELD_PROMPTS if field in missing]
+        if not labels:
+            return ""
+        if len(labels) == 1:
+            return (f"{greeting}as ek cheez reh gayi — aapka {labels[0]} bata dijiye, "
+                    f"main order turant place kar deta hoon 🙏")
+        listed = ", ".join(labels[:-1]) + f" aur {labels[-1]}"
+        return (f"{greeting}as {listed} reh gaya hai — ye bata dijiye, "
                 f"main order turant place kar deta hoon 🙏")
-    listed = ", ".join(labels[:-1]) + f" aur {labels[-1]}"
-    return (f"{greeting}as {listed} reh gaya hai — ye bata dijiye, "
-            f"main order turant place kar deta hoon 🙏")
+
+    if low.startswith("invalid mobile number"):
+        return (f"{greeting}as mobile number confirm kar dijiye — 10 digit ka number bhej dein, "
+                f"main order place kar deta hoon 🙏")
+
+    if low.startswith("invalid pincode"):
+        return (f"{greeting}as pincode confirm kar dijiye — 6 digit ka pincode bhej dein, "
+                f"main order turant place kar deta hoon 🙏")
+
+    # The SKU is ours, never the customer's — but the MODEL name is something they
+    # can confirm, and that re-resolves the product. Worth one ask before a human.
+    if "not found" in low and "sku" in low:
+        return ("Ek baar model ka naam confirm kar dijiye (jaise Mantra MFS110) — "
+                "main wahi item order me laga deta hoon 🙏")
+
+    return ""     # price misconfigured / DB write failed — not the customer's to fix
+
+
+def _missing_field_ask(error_message: str, order_data: dict) -> str:
+    """Back-compat alias for _recoverable_order_ask()."""
+    return _recoverable_order_ask(error_message, order_data)
 
 
 def _run_policy_check_bg(session_id: int, reply_text: str, reason: str) -> None:
@@ -1296,7 +1385,8 @@ def _resolve_quoted_message(
     return None
 
 
-def _assemble_rag_context(cust_ctx: str, text_body: str, extra: str = "", product_hint: str = "") -> str:
+def _assemble_rag_context(cust_ctx: str, text_body: str, extra: str = "", product_hint: str = "",
+                          skip_knowledge: bool = False) -> str:
     """Layer customer context (Layer 4) + product/FAQ knowledge (Layer 2) +
     sales-learning examples (Layer 3) — the full RAG stack from customer_rag.py —
     into one extra_context block for generate_reply(). `extra` (e.g. an ORDER FACTS
@@ -1310,6 +1400,9 @@ def _assemble_rag_context(cust_ctx: str, text_body: str, extra: str = "", produc
     the right product/FAQ chunks. Admin-answer retrieval stays on the raw message
     (curated answers are matched by question phrasing, not product)."""
     from services.customer_rag import retrieve_knowledge, retrieve_admin_answers
+    if skip_knowledge:
+        # Mid order-collection: keep who the customer is, drop the lookup layers.
+        return "\n\n".join(p for p in [cust_ctx, extra] if p)
     knowledge_query = f"{product_hint} {text_body}".strip() if product_hint else text_body
     knowledge = retrieve_knowledge(knowledge_query)
     admin_ans = retrieve_admin_answers(text_body)
@@ -2162,10 +2255,31 @@ async def handle_inbound_message(
 
     # ── Route: everything else → full AI reply (with customer + knowledge RAG) ──
     _product_hint = (current_product or {}).get("name") or ""
+    # While we're collecting order details the customer's reply IS a form field —
+    # a name, an address, a pincode, an email, a bare "ok". There is nothing to
+    # look up, but the vector search always returned its closest few anyway and
+    # pasted them in under "RELEVANT KNOWLEDGE (use for the answer)". Live traces:
+    # "Ji" pulled 4kB about wireless keyboards, "201301" pulled cash-counting
+    # machines, the customer's own address pulled GNSS receivers. That is noise
+    # competing with the fields the model is supposed to be holding on to, so skip
+    # the knowledge layer here and keep only who the customer is.
+    #
+    # A QUESTION is never skipped, even mid-collection: customers routinely ask
+    # "aur iski warranty kitni hai?" while giving their address, and that has to be
+    # answered, not swallowed. (The current product's full specs are injected
+    # separately below either way — this only governs the similarity-search layer.)
+    _skip_knowledge = (
+        bool(awaiting_field)
+        and not _asks_for_media(text_body)
+        and not _looks_like_question(text_body)
+    )
     try:
         if _early_cust_ctx:
             # Reuse the customer context already fetched above; only retrieve the knowledge/sales layers.
-            rag_context = _assemble_rag_context(_early_cust_ctx, text_body, product_hint=_product_hint)
+            rag_context = _assemble_rag_context(_early_cust_ctx, text_body, product_hint=_product_hint,
+                                                skip_knowledge=_skip_knowledge)
+        elif _skip_knowledge:
+            rag_context = ""
         else:
             from services.customer_rag import build_rag_context
             rag_context = build_rag_context(db, phone, text_body)
@@ -2435,16 +2549,28 @@ async def handle_inbound_message(
                     "error_response": result.get("message") or "AI order placement failed",
                     "order_data": order_data,
                 }
-                # A field the CUSTOMER can still supply isn't a dead end: ask for
-                # exactly that field and keep the chat with the AI. Only a failure
-                # they can't fix themselves (unknown SKU, bad price, DB error)
-                # goes to a human — escalating a missing pincode left customers
-                # waiting on a message that never came.
-                ask = _missing_field_ask(result.get("message") or "", order_data)
-                if ask:
+                # ASK FIRST, ESCALATE LAST. Anything the customer can answer in one
+                # line (a missing field, a bad pincode, which model they meant) is
+                # asked for and the chat stays with the AI — escalating a missing
+                # pincode left customers waiting on a message that never came.
+                # A human takes over only when the failure isn't theirs to fix, or
+                # when asking has already been tried _MAX_ORDER_ASKS times and the
+                # order still won't go through (an unanswerable loop is worse than
+                # a handover).
+                ask = _recoverable_order_ask(result.get("message") or "", order_data)
+                asks_so_far = _recent_order_asks(db, session_id) if ask else 0
+                if ask and asks_so_far < _MAX_ORDER_ASKS:
                     confirm_msg = ask
                     confirm_meta["recoverable"] = True
+                    confirm_meta["order_ask_attempt"] = asks_so_far + 1
                 else:
+                    if ask:
+                        logger.info("AI order: asked %s times without success for session %s — handing over",
+                                    asks_so_far, session_id)
+                        confirm_msg = (
+                            "Aapki details mil gayi hain 🙏 Order place karne me ek choti si dikkat aa rahi hai — "
+                            "hamari team turant aapse yahin connect karegi."
+                        )
                     _mark_session_urgent_for_human(db, session_id)
             confirm_wa_id = None
             try:
