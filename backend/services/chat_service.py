@@ -38,6 +38,7 @@ from services.whatsapp_service import (
 )
 from services.order_preferences import order_allows_whatsapp
 from services.chat_media_service import save_media_bytes
+from services.pincode_lookup import backfill_location
 from services.payment_service import (
     PaymentLinkError,
     build_payment_qr_url,
@@ -838,6 +839,129 @@ def _flag_session_for_review(db: Session, session_id: int, reply_text: str, reas
         f"Policy compliance check flagged a reply for review ({reason})",
         extra={"policy_check": True, "flagged_reply": reply_text[:500]},
     )
+
+
+# Order fields the customer can actually answer, in the order we'd ask for them,
+# with the plain wording used when we have to ask again.
+_ORDER_FIELD_PROMPTS = [
+    ("name", "poora naam"),
+    ("mobile", "mobile number"),
+    ("address", "poora address (ghar/flat, street)"),
+    ("city", "city"),
+    ("state", "state"),
+    ("pincode", "pincode"),
+]
+_ORDER_DRAFT_MAX_AGE_MIN = 90
+
+
+def _merge_order_draft(db: Session, session_id: int, order_data: dict) -> list[str]:
+    """Fill blanks in a fresh order JSON from the last FAILED attempt in this chat.
+
+    The LLM regenerates the whole JSON every turn from the conversation, so a
+    rejected attempt often comes back missing fields it previously had right — the
+    customer then gets asked for the same thing twice and the order stalls. The
+    last attempt's values are ground truth for anything the new JSON left blank;
+    non-empty new values always win (the customer may be correcting something).
+
+    Only merges recent drafts, so a chat that moves on to a different order days
+    later can't inherit stale details. Returns the field names it restored."""
+    import json as _json
+    try:
+        row = db.execute(
+            text("""
+                SELECT meta FROM chat_messages
+                WHERE session_id = :sid
+                  AND JSON_UNQUOTE(JSON_EXTRACT(meta, '$.flow')) = 'ai_order_json'
+                  AND JSON_EXTRACT(meta, '$.order_success') = false
+                  AND timestamp >= NOW() - INTERVAL :mins MINUTE
+                ORDER BY timestamp DESC
+                LIMIT 1
+            """),
+            {"sid": session_id, "mins": _ORDER_DRAFT_MAX_AGE_MIN},
+        ).scalar()
+        draft = (_json.loads(row) if isinstance(row, str) else (row or {})).get("order_data") or {}
+    except Exception as exc:
+        logger.debug("order draft merge skipped for session %s: %s", session_id, exc)
+        return []
+
+    if not isinstance(draft, dict):
+        return []
+    # Same product only — a draft for a different SKU is a different order.
+    if draft.get("sku") and order_data.get("sku") and draft["sku"] != order_data["sku"]:
+        return []
+
+    restored = []
+    for field, _label in _ORDER_FIELD_PROMPTS + [("email", "email")]:
+        if str(order_data.get(field) or "").strip():
+            continue
+        value = str(draft.get(field) or "").strip()
+        if value:
+            order_data[field] = value
+            restored.append(field)
+    if restored:
+        logger.info("AI order: restored %s from the previous attempt (session %s)",
+                    ", ".join(restored), session_id)
+    return restored
+
+
+def _order_attempt_fact(db: Session, session_id: int) -> str:
+    """Ground truth about whether this chat has actually produced an order.
+
+    Only emitted once an attempt has been made, so ordinary browsing chats carry
+    no extra context. Reading the last attempt (not just any success) is what
+    matters: after a rejection the model must not keep the earlier optimism."""
+    try:
+        row = db.execute(
+            text("""
+                SELECT JSON_EXTRACT(meta, '$.order_success') AS ok,
+                       JSON_UNQUOTE(JSON_EXTRACT(meta, '$.created_order_id')) AS oid
+                FROM chat_messages
+                WHERE session_id = :sid
+                  AND JSON_UNQUOTE(JSON_EXTRACT(meta, '$.flow')) = 'ai_order_json'
+                ORDER BY timestamp DESC
+                LIMIT 1
+            """),
+            {"sid": session_id},
+        ).mappings().first()
+    except Exception as exc:
+        logger.debug("order attempt fact skipped for session %s: %s", session_id, exc)
+        return ""
+    if not row:
+        return ""
+
+    succeeded = str(row["ok"]).strip().lower() in ("true", "1")
+    order_id = (row["oid"] or "").strip()
+    if succeeded and order_id and order_id.lower() != "null":
+        return (f"ORDER ATTEMPT (ground truth): order {order_id} WAS created in this chat. "
+                "Refer to it by that ID; do not offer to place it again.")
+    return (
+        "ORDER ATTEMPT (ground truth): the last attempt to place this order FAILED and NO order "
+        "exists yet. You must NOT say the order is placed, confirmed, or done, and must not "
+        "promise delivery timelines for it. Collect whatever detail is still missing and let the "
+        "system place it — only the JSON block creates an order."
+    )
+
+
+def _missing_field_ask(error_message: str, order_data: dict) -> str:
+    """Turn "Missing required order fields: city, state" into something a customer
+    can act on.
+
+    The raw validator message went straight to WhatsApp — English field names, no
+    request, and it read like the order had died. The customer's next message was
+    "Kya hua sir". Ask for exactly what's missing instead."""
+    raw = (error_message or "").split(":", 1)[-1]
+    missing = {f.strip().lower() for f in raw.split(",") if f.strip()}
+    labels = [label for field, label in _ORDER_FIELD_PROMPTS if field in missing]
+    if not labels:
+        return ""
+    name = str(order_data.get("name") or "").strip().split(" ")[0]
+    greeting = f"{name}, b" if name else "B"
+    if len(labels) == 1:
+        return (f"{greeting}as ek cheez reh gayi — aapka {labels[0]} bata dijiye, "
+                f"main order turant place kar deta hoon 🙏")
+    listed = ", ".join(labels[:-1]) + f" aur {labels[-1]}"
+    return (f"{greeting}as {listed} reh gaya hai — ye bata dijiye, "
+            f"main order turant place kar deta hoon 🙏")
 
 
 def _run_policy_check_bg(session_id: int, reply_text: str, reason: str) -> None:
@@ -2059,6 +2183,14 @@ async def handle_inbound_message(
     if _order_facts_context:
         rag_context = (rag_context + "\n\n" + _order_facts_context).strip() if rag_context else _order_facts_context
 
+    # Whether an order actually got CREATED in this chat. The model was reading the
+    # summary + the customer's "haan" out of the history and announcing "Aapka
+    # order place ho gaya hai" when placement had in fact been rejected — the
+    # policy checker flagged it twice on one live chat. This states it outright.
+    _attempt_fact = _order_attempt_fact(db, session_id)
+    if _attempt_fact:
+        rag_context = (rag_context + "\n\n" + _attempt_fact).strip() if rag_context else _attempt_fact
+
     # ORDER STAGE — tell the model where this order actually stands, from session
     # state rather than leaving it to re-read 40 turns of history. Without it the
     # model kept re-summarising and re-asking "Confirm karen?" after the customer
@@ -2240,6 +2372,23 @@ async def handle_inbound_message(
                 )
             order_data["mobile"] = wa_digits
 
+        # Carry forward anything a PREVIOUS failed attempt in this chat already
+        # collected. The LLM rebuilds the JSON from scratch each turn, so after one
+        # rejection it would silently drop fields it had gotten right — one live
+        # order went name+city+pincode → then no city, state OR pincode at all on
+        # the retry, and was rejected twice for fields the customer had answered.
+        _merge_order_draft(db, session_id, order_data)
+
+        # City/state are decided by the pincode — never bounce an order the
+        # customer already confirmed just because the model left one of them blank.
+        try:
+            _filled = await backfill_location(db, order_data)
+            if _filled:
+                logger.info("AI order: filled %s from pincode %s for session %s",
+                            ", ".join(_filled), order_data.get("pincode"), session_id)
+        except Exception as exc:
+            logger.warning("AI order: pincode backfill failed for session %s: %s", session_id, exc)
+
         # Wrap the whole placement so a failure NEVER leaves the customer with no
         # reply — they always get a confirmation or a graceful fallback message.
         try:
@@ -2279,15 +2428,24 @@ async def handle_inbound_message(
             if result.get("success"):
                 confirm_meta = {"order_id": result.get("order_id"), "flow": "ai_order_placed"}
             else:
-                # Failed placement (e.g. product not found) — surface on the
-                # dashboard AI-failure log and hand off to a human.
+                # Failed placement — surface on the dashboard AI-failure log.
                 confirm_meta = {
                     "flow": "ai_failure",
                     "ai_failure": True,
                     "error_response": result.get("message") or "AI order placement failed",
                     "order_data": order_data,
                 }
-                _mark_session_urgent_for_human(db, session_id)
+                # A field the CUSTOMER can still supply isn't a dead end: ask for
+                # exactly that field and keep the chat with the AI. Only a failure
+                # they can't fix themselves (unknown SKU, bad price, DB error)
+                # goes to a human — escalating a missing pincode left customers
+                # waiting on a message that never came.
+                ask = _missing_field_ask(result.get("message") or "", order_data)
+                if ask:
+                    confirm_msg = ask
+                    confirm_meta["recoverable"] = True
+                else:
+                    _mark_session_urgent_for_human(db, session_id)
             confirm_wa_id = None
             try:
                 confirm_wa_resp = await send_text_message(phone, confirm_msg)
