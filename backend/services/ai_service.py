@@ -154,8 +154,7 @@ explicitly ask to speak to someone; or any other time-critical issue the chat it
 In those cases include this EXACT block in your reply (translate only the surrounding sentence into the
 customer's language; keep the numbers, hours, and link unchanged):
 "📞 Please contact our Sales/Dispatch team during office hours Monday to Saturday (11:00 AM to 8:00 PM):
-Phone 911147186444 | Mobile 9355754722
-WhatsApp: https://wa.me/message/YWM7XQZDBAECD1"
+Phone 911147186444 | Mobile 9355754722"
 Do NOT include it in normal product/sales chat or for questions you can answer yourself, and if your context says a contact block is appended
 automatically, don't repeat it.
 

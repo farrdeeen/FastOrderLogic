@@ -128,7 +128,10 @@ def _collect_unanswered_user_text(db: Session, session_id: int) -> str:
 # Official support contacts — ALWAYS appended (deterministically, not left to
 # the LLM) on every human-handover message: Support menu pick, service
 # escalation, and cancel escalation.
-_SUPPORT_WA_LINK = os.getenv("SUPPORT_WA_LINK", "https://wa.me/message/YWM7XQZDBAECD1")
+# No hardcoded default: the WhatsApp support link is only ever sent when
+# SUPPORT_WA_LINK is set in the environment. Unset (the default) means the
+# handover footer carries the phone numbers and nothing else.
+_SUPPORT_WA_LINK = os.getenv("SUPPORT_WA_LINK", "").strip()
 _SUPPORT_PHONE = os.getenv("SUPPORT_PHONE", "9355754722")
 _SUPPORT_LANDLINE = os.getenv("SUPPORT_LANDLINE", "911147186444")
 
@@ -169,9 +172,9 @@ def _has_purchase_history(db: Session, phone: str) -> bool:
 def _support_footer(language: str, include_wa_link: bool = False) -> str:
     """The fixed contact block every handover message must carry: call number
     and office hours (Mon–Sat, 11:00 AM – 8:00 PM). The WhatsApp support link is
-    ONLY included when the caller has verified (via _has_purchase_history) that
-    this is a real customer being handed off for support — never sent as a
-    blanket default to a fresh browsing conversation."""
+    included only when BOTH SUPPORT_WA_LINK is configured in the environment and
+    the caller has verified (via _has_purchase_history) that this is a real
+    customer being handed off — never a blanket default to a browsing chat."""
     hi = (language or "en").lower() != "en"
     lines = [
         ("📞 Sales/Dispatch team se office hours me baat karein — Monday se Saturday (11:00 AM to 8:00 PM):" if hi
