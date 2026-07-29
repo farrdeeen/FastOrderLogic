@@ -84,12 +84,16 @@ FACTS: list[dict] = [
                 "never a flat or guessed number.",
     },
     {
+        # The document's original wording ("more than 8 → hand to the sales team")
+        # is now WRONG: the Wholesale Agent branch negotiates those orders itself
+        # from the wholesale price book. Left as a fact about who to involve when
+        # the branch runs out of room, not as a handover threshold.
         "id": "bulk",
-        "label": "Bulk / reseller: collect product + quantity; qty over 8 → sales team",
-        "patterns": [r"\bbulk\b", r"\breseller\b", r"more than 8"],
-        "line": "- Bulk / reseller enquiries: collect the product and the quantity — the sales team "
-                "quotes the best bulk price. If the quantity is more than 8, share the Sales/Dispatch "
-                "contact details and let the team take over.",
+        "label": "Bulk / reseller enquiries",
+        "patterns": [r"\bbulk\b", r"\breseller\b"],
+        "line": "- Bulk / reseller enquiries: collect the product and the quantity. Bulk pricing is "
+                "quoted from our own price book; involve the Sales team only for terms you cannot "
+                "decide (credit, contracts, quantities beyond the price book).",
     },
     {
         "id": "emails",

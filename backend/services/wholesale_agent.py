@@ -1,0 +1,300 @@
+"""
+services/wholesale_agent.py
+───────────────────────────
+The Wholesale Agent — Aria's negotiating branch for bulk buyers.
+
+When a customer asks for more than the wholesale threshold (default 10 pieces) of
+a product that has a price slab in `wholesale_price`, the reply is composed by
+this branch instead of the normal retail flow: the customer is tagged a
+Wholesaler, and Aria negotiates down a fixed ladder.
+
+The ladder (one rung per push-back, never skipping)
+  Stage 0 — the MAX price per unit, plus the real delivery charge.
+  Stage 1 — the same MAX price, but delivery free. Give the cheap thing away first.
+  Stage 2+ — real price concessions, walking from MAX toward the floor in
+             `_CONCESSION_STEPS` steps. The last rung IS the floor, and the ladder
+             stops there for good.
+
+Why the floor never enters the prompt
+  `min_price` is the number that decides whether the deal makes money. A prompt
+  cannot keep a secret: any instruction of the form "the minimum is X, never quote
+  below it" puts X one clever question away from the customer, and models leak
+  exactly this kind of anchor under pressure ("what's the best you can do?").
+  So the model is never told the band at all. This module computes the ONE price
+  Aria is allowed to say next, and the prompt carries only that number. The floor
+  stays server-side, which also means a jailbreak cannot move it.
+
+State
+  Three columns on `chat_sessions` (self-provisioning, same pattern as the rest of
+  that table): which SKU is being negotiated, for what quantity, and which rung we
+  are on. Keeping it on the session — rather than inferring it from the transcript
+  — means a reworded haggle ("aur kam karo", "bhai last price") advances the rung
+  exactly once, and a new product resets it.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Optional
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+logger = logging.getLogger(__name__)
+
+# How many real price concessions there are between the max and the floor. The
+# final one lands exactly on the floor.
+_CONCESSION_STEPS = 3
+
+# Stage numbers, for readability at the call sites.
+STAGE_OPENING = 0        # max price + real delivery
+STAGE_FREE_DELIVERY = 1  # max price, delivery waived
+STAGE_FIRST_CUT = 2      # first actual price concession
+
+_COLUMNS_READY = False
+
+
+# ── Schema (self-provisioning; scripts/migrate_wholesale_agent.py does it too) ─
+
+def ensure_columns(db: Session) -> None:
+    """Add the wholesale negotiation columns to chat_sessions if missing."""
+    global _COLUMNS_READY
+    if _COLUMNS_READY:
+        return
+    columns = {
+        "wholesale_sku": "VARCHAR(120) NULL",
+        "wholesale_qty": "INT NULL",
+        "wholesale_stage": "INT NOT NULL DEFAULT 0",
+    }
+    try:
+        existing = {r[0] for r in db.execute(text("SHOW COLUMNS FROM chat_sessions")).fetchall()}
+        for name, ddl in columns.items():
+            if name not in existing:
+                db.execute(text(f"ALTER TABLE chat_sessions ADD COLUMN {name} {ddl}"))
+                logger.info("wholesale_agent: added chat_sessions.%s", name)
+        db.commit()
+    except Exception as exc:
+        logger.warning("wholesale_agent: column provisioning failed: %s", exc)
+        db.rollback()
+    _COLUMNS_READY = True
+
+
+# ── Settings ──────────────────────────────────────────────────────────────────
+
+def qty_threshold() -> int:
+    """Pieces at which a buyer becomes a wholesale negotiation. Tunable from the
+    Brain Map (Brain settings → Wholesale Agent)."""
+    try:
+        from services import brain_settings
+        value = brain_settings.get("wholesale_agent_qty")
+        if value:
+            return int(value)
+    except Exception as exc:
+        logger.debug("wholesale_agent: threshold lookup failed (%s)", exc)
+    return 10
+
+
+# ── Price book ────────────────────────────────────────────────────────────────
+
+def price_band(db: Session, sku: str, qty: int) -> Optional[dict]:
+    """The applicable slab for `qty` of `sku`: the highest MOQ at or below the
+    quantity. None when the product has no wholesale pricing — in which case there
+    is nothing to negotiate with and the caller must stay on the retail flow."""
+    sku = (sku or "").strip()
+    if not sku or qty < 1:
+        return None
+    try:
+        row = db.execute(
+            text("""
+                SELECT w.moq, w.min_price, w.max_price, w.product_id,
+                       COALESCE(p.delivery_cost, 0) AS delivery_cost,
+                       p.name AS product_name
+                FROM wholesale_price w
+                LEFT JOIN products p ON p.product_id = w.product_id
+                WHERE w.sku_id = :sku AND w.moq <= :qty
+                ORDER BY w.moq DESC
+                LIMIT 1
+            """),
+            {"sku": sku, "qty": qty},
+        ).mappings().first()
+    except Exception as exc:
+        logger.warning("wholesale_agent: price_band lookup failed for %s: %s", sku, exc)
+        return None
+    if not row:
+        return None
+    try:
+        min_price = float(row["min_price"] or 0)
+        max_price = float(row["max_price"] or 0)
+    except (TypeError, ValueError):
+        return None
+    if max_price <= 0 or min_price <= 0 or min_price > max_price:
+        logger.warning("wholesale_agent: nonsensical band for %s (min=%s max=%s) — skipping",
+                       sku, min_price, max_price)
+        return None
+    return {
+        "moq": int(row["moq"] or 1),
+        "min_price": min_price,
+        "max_price": max_price,
+        "product_id": row["product_id"],
+        "product_name": (row["product_name"] or "").strip(),
+        "delivery_cost": float(row["delivery_cost"] or 0),
+    }
+
+
+def has_wholesale_pricing(db: Session, sku: str) -> bool:
+    try:
+        return bool(db.execute(
+            text("SELECT 1 FROM wholesale_price WHERE sku_id = :sku LIMIT 1"), {"sku": sku},
+        ).first())
+    except Exception:
+        return False
+
+
+# ── The ladder ────────────────────────────────────────────────────────────────
+
+def offer_for_stage(band: dict, stage: int) -> dict:
+    """The single price Aria may quote at this rung.
+
+    Never returns anything below `min_price`, whatever the stage — the floor is
+    enforced here, not asked of the model."""
+    max_price = band["max_price"]
+    min_price = band["min_price"]
+    stage = max(0, int(stage))
+
+    if stage <= STAGE_OPENING:
+        unit = max_price
+        free_delivery = False
+    elif stage == STAGE_FREE_DELIVERY:
+        unit = max_price
+        free_delivery = True
+    else:
+        step = min(stage - STAGE_FIRST_CUT + 1, _CONCESSION_STEPS)
+        spread = max_price - min_price
+        unit = max_price - (spread * step / _CONCESSION_STEPS)
+        unit = round(unit)
+        free_delivery = True
+
+    unit = max(float(min_price), float(unit))
+    at_floor = unit <= min_price + 0.5
+    return {
+        "stage": stage,
+        "unit_price": round(unit, 2),
+        "free_delivery": free_delivery,
+        "delivery_cost": 0.0 if free_delivery else band["delivery_cost"],
+        "is_final": at_floor,
+    }
+
+
+# ── Session state ─────────────────────────────────────────────────────────────
+
+def get_state(db: Session, session_id: int) -> dict:
+    ensure_columns(db)
+    try:
+        row = db.execute(
+            text("SELECT wholesale_sku, wholesale_qty, wholesale_stage "
+                 "FROM chat_sessions WHERE id = :sid"),
+            {"sid": session_id},
+        ).mappings().first()
+    except Exception as exc:
+        logger.debug("wholesale_agent: state read failed: %s", exc)
+        return {"sku": "", "qty": 0, "stage": 0}
+    if not row:
+        return {"sku": "", "qty": 0, "stage": 0}
+    return {
+        "sku": (row["wholesale_sku"] or "").strip(),
+        "qty": int(row["wholesale_qty"] or 0),
+        "stage": int(row["wholesale_stage"] or 0),
+    }
+
+
+def set_state(db: Session, session_id: int, sku: str, qty: int, stage: int) -> None:
+    ensure_columns(db)
+    try:
+        db.execute(
+            text("UPDATE chat_sessions SET wholesale_sku = :sku, wholesale_qty = :qty, "
+                 "wholesale_stage = :stage WHERE id = :sid"),
+            {"sku": (sku or "")[:120], "qty": int(qty or 0), "stage": int(stage), "sid": session_id},
+        )
+        db.commit()
+    except Exception as exc:
+        logger.debug("wholesale_agent: state write failed: %s", exc)
+        db.rollback()
+
+
+def reset(db: Session, session_id: int) -> None:
+    """Drop the negotiation (product changed, or the order was placed)."""
+    set_state(db, session_id, "", 0, 0)
+
+
+# ── The context block handed to the model ─────────────────────────────────────
+
+def build_context(db: Session, session_id: int, sku: str, qty: int,
+                  product_name: str = "") -> Optional[str]:
+    """The WHOLESALE NEGOTIATION block for generate_reply(extra_context=...), and
+    the rung advance that goes with it.
+
+    Returns None when this product has no wholesale slab for that quantity, which
+    is the caller's signal to stay on the retail flow.
+
+    Advancing here (rather than after the send) is deliberate: if the customer
+    pushes back and the reply fails, the next attempt still moves the price. A
+    repeated identical quote reads as a broken bot and kills the negotiation."""
+    band = price_band(db, sku, qty)
+    if not band:
+        return None
+
+    state = get_state(db, session_id)
+    same_deal = state["sku"] == sku and state["qty"] == qty
+    stage = state["stage"] if same_deal else STAGE_OPENING
+    offer = offer_for_stage(band, stage)
+
+    # Next push-back gets the next rung; once at the floor we stay there.
+    set_state(db, session_id, sku, qty, stage if offer["is_final"] else stage + 1)
+
+    name = product_name or band["product_name"] or "this product"
+    unit = offer["unit_price"]
+    total = unit * qty
+    lines = [
+        "WHOLESALE NEGOTIATION — this customer is a bulk buyer and you are the wholesale agent.",
+        # Deliberately avoids the word "slab": the instruction below forbids
+        # mentioning one, and models parrot vocabulary they are handed.
+        f"Product: {name} | Quantity: {qty} pieces (bulk pricing applies from {band['moq']} up).",
+        "",
+        "QUOTE EXACTLY THIS, and nothing else:",
+        f"- Price: ₹{unit:,.0f} per piece.",
+        f"- Order value: ₹{total:,.0f} for {qty} pieces.",
+    ]
+    if offer["free_delivery"]:
+        lines.append("- Delivery: FREE (you are including it in this offer).")
+    else:
+        dc = offer["delivery_cost"]
+        lines.append(f"- Delivery: {'free' if dc == 0 else f'₹{dc:,.0f} extra, charged at actual'}.")
+
+    lines += [
+        "",
+        "HOW TO NEGOTIATE:",
+        "- Quote the price above as YOUR price. Never mention slabs, margins, a price range, "
+        "a minimum, a maximum, or that a system calculated it.",
+        "- NEVER offer a lower price than the one above, and never invite the customer to name "
+        "their own price. If they push, hold this number and sell the value — warranty, "
+        "genuine stock, GST invoice, after-sales support.",
+    ]
+    if offer["stage"] == STAGE_OPENING:
+        lines.append("- This is your opening quote. Delivery is charged at actual for now — "
+                     "keep it in reserve as your first concession.")
+    elif offer["stage"] == STAGE_FREE_DELIVERY:
+        lines.append("- You have just given FREE DELIVERY as a concession. Say so clearly, "
+                     "as a favour you are doing for a bulk order. The per-piece price has NOT changed.")
+    elif offer["is_final"]:
+        lines.append("- This is your FINAL price. Say plainly and warmly that this is the best "
+                     "you can do for this quantity. Do not move again, no matter how they ask. "
+                     "If they still refuse, offer to connect them to the sales team.")
+    else:
+        lines.append("- This is a genuine price cut. Present it as a one-time concession for "
+                     "this quantity, and ask them to confirm the order.")
+
+    return "\n".join(lines)
+
+
+def is_wholesale_session(db: Session, session_id: int) -> bool:
+    return bool(get_state(db, session_id)["sku"])

@@ -249,7 +249,8 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
     remarks = " | ".join(remark_parts) or None
 
     # ── 2. Offline customer (name + mobile + email) ────────────────────────────
-    offline_customer_id = _get_or_create_offline_customer(name=name, mobile=mobile, email=email, db=db)
+    offline_customer_id = _get_or_create_offline_customer(
+        name=name, mobile=mobile, email=email, db=db, gst_number=v.get("gst_number", ""))
 
     # ── Dedup: don't re-place an order the customer already has ─────────────────
     # If an unpaid AI order for this customer + product was created in the last
@@ -587,6 +588,15 @@ def get_product_addons(sku: str, db: Session) -> Dict:
 
 # ─── Internal helpers ─────────────────────────────────────────────────────────
 
+def _clean_gstin(value) -> str:
+    """A GSTIN as 15 uppercase alphanumerics, or "" if it clearly isn't one.
+
+    Deliberately lenient about what it REJECTS: a wrong-looking number is dropped
+    rather than raising, because a bad GST string must never cost us the order."""
+    gstin = re.sub(r"[^0-9A-Za-z]", "", str(value or "")).upper()
+    return gstin if len(gstin) == 15 else ""
+
+
 def _validate_order_data(data: dict) -> dict:
     required = ["name", "mobile", "address", "city", "state", "pincode", "sku"]
     missing = [f for f in required if not str(data.get(f, "")).strip()]
@@ -619,6 +629,9 @@ def _validate_order_data(data: dict) -> dict:
         "sku":          str(data["sku"]).strip(),
         "quantity":     quantity,
         "product_name": str(data.get("product_name") or "").strip(),
+        # Wholesale buyers are invoiced against their GSTIN. Optional: a wholesaler
+        # without one still gets an order, just without GST on the invoice.
+        "gst_number":   _clean_gstin(data.get("gst_number")),
     }
 
 
@@ -692,28 +705,38 @@ def _fetch_product_by_name(name: str, db: Session) -> Optional[Dict]:
     }
 
 
-def _get_or_create_offline_customer(name: str, mobile: str, db: Session, email: str = "") -> int:
+def _get_or_create_offline_customer(name: str, mobile: str, db: Session, email: str = "",
+                                    gst_number: str = "") -> int:
     """
     Mirrors wix_sync create_or_get_offline_customer.
-    offline_customer schema: customer_id, name, mobile, email — no address cols.
+    offline_customer schema: customer_id, name, mobile, email, gst_number.
     """
     row = db.execute(
-        text("SELECT customer_id, email FROM offline_customer WHERE mobile = :mobile LIMIT 1"),
+        text("SELECT customer_id, email, gst_number FROM offline_customer "
+             "WHERE mobile = :mobile LIMIT 1"),
         {"mobile": mobile},
     ).fetchone()
 
     if row:
-        # Backfill email if we now have one and the record was missing it.
+        # Backfill email / GSTIN if we now have one and the record was missing it.
+        # Only ever fills a blank — an existing GSTIN is never overwritten by a
+        # value the model extracted from chat.
         if email and not (row.email or "").strip():
             db.execute(
                 text("UPDATE offline_customer SET email = :email WHERE customer_id = :cid"),
                 {"email": email, "cid": row.customer_id},
             )
+        if gst_number and not (row.gst_number or "").strip():
+            db.execute(
+                text("UPDATE offline_customer SET gst_number = :g WHERE customer_id = :cid"),
+                {"g": gst_number, "cid": row.customer_id},
+            )
         return row.customer_id
 
     db.execute(
-        text("INSERT INTO offline_customer (name, mobile, email) VALUES (:name, :mobile, :email)"),
-        {"name": name, "mobile": mobile, "email": email or None},
+        text("INSERT INTO offline_customer (name, mobile, email, gst_number) "
+             "VALUES (:name, :mobile, :email, :gst)"),
+        {"name": name, "mobile": mobile, "email": email or None, "gst": gst_number or None},
     )
     db.flush()
     return db.execute(text("SELECT LAST_INSERT_ID()")).scalar()

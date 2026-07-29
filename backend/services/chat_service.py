@@ -2339,6 +2339,50 @@ async def handle_inbound_message(
         )
         rag_context = (rag_context + "\n\n" + product_lock).strip() if rag_context else product_lock
 
+    # ── Wholesale Agent branch ────────────────────────────────────────────────
+    # Ask for enough pieces of a product that HAS a wholesale slab and the
+    # negotiating branch answers instead of the retail flow: the customer is
+    # tagged a Wholesaler, and Aria walks a fixed concession ladder computed in
+    # services/wholesale_agent.py. The price never comes from the model — only the
+    # one number it is allowed to say next, so the floor cannot be talked out of it.
+    #
+    # Two ways in, because a haggle rarely repeats the quantity:
+    #   • this message states a qty at or above the threshold, or
+    #   • this session is already negotiating THIS product ("aur kam karo").
+    try:
+        from services import wholesale_agent as wsa
+        _ws_sku = (current_product or {}).get("sku") or ""
+        _ws_state = wsa.get_state(db, session_id) if _ws_sku else {"sku": "", "qty": 0}
+        _msg_qty = (understanding or {}).get("quantity")
+        _ws_qty = 0
+        if _ws_sku and _msg_qty and int(_msg_qty) >= wsa.qty_threshold():
+            _ws_qty = int(_msg_qty)
+        elif _ws_sku and _ws_state["sku"] == _ws_sku and _ws_state["qty"]:
+            _ws_qty = _ws_state["qty"]        # mid-negotiation follow-up
+
+        if _ws_qty:
+            _ws_block = wsa.build_context(db, session_id, _ws_sku, _ws_qty,
+                                          (current_product or {}).get("name", ""))
+            if _ws_block:
+                from services.customer_category import WHOLESALER, update_customer_category
+                update_customer_category(db, phone, WHOLESALER)
+                _ws_parts = [
+                    core_rules.text_for("ws_negotiation"),
+                    _ws_block,
+                    core_rules.text_for("ws_order_collection"),
+                    core_rules.text_for("ws_escalation"),
+                ]
+                _ws_text = "\n\n".join(p for p in _ws_parts if p)
+                rag_context = (rag_context + "\n\n" + _ws_text).strip() if rag_context else _ws_text
+                logger.info("wholesale branch: session=%s sku=%s qty=%s stage=%s",
+                            session_id, _ws_sku, _ws_qty, _ws_state.get("stage"))
+        elif _ws_state.get("sku") and _ws_state["sku"] != _ws_sku:
+            wsa.reset(db, session_id)         # moved to another product
+    except Exception as _ws_exc:
+        # A negotiation that can't be priced must never break the reply — fall
+        # through to the normal retail answer.
+        logger.warning("wholesale branch skipped: %s", _ws_exc)
+
         # Inject the current product's FULL knowledge (specs, FAQ, delivery charge,
         # warranty, description) DETERMINISTICALLY — not via similarity search.
         # Spec questions arrive as "iski RAM kitni hai?" / "iska display size?" with
@@ -2508,6 +2552,13 @@ async def handle_inbound_message(
             amount_str    = f"₹{float(raw_total):,.0f}" if raw_total else "—"
 
             if result.get("success") and order_id:
+                # Deal closed — clear the negotiation so a later enquiry starts
+                # again at the opening quote instead of the floor we ended on.
+                try:
+                    from services import wholesale_agent as wsa
+                    wsa.reset(db, session_id)
+                except Exception:
+                    logger.debug("wholesale reset after order failed", exc_info=True)
                 try:
                     from routes.orders import notify_order_change
                     notify_order_change(order_id, "created")

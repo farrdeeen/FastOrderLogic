@@ -109,6 +109,15 @@ _FIELDS: list[dict] = [
         "help": "Any single order line at or above this quantity tags the customer Wholesale.",
     },
     {
+        "key": "wholesale_agent_qty", "kind": "int", "default": _env_int("WHOLESALE_AGENT_QTY", 10),
+        "min": 2, "max": 10_000,
+        "group": "Wholesale Agent", "label": "Wholesale negotiation starts at (pieces)",
+        "help": "Ask for this many pieces or more of a product that has a wholesale price slab and "
+                "the Wholesale Agent takes over: the customer is tagged a Wholesaler, Aria "
+                "negotiates down the price ladder, and the order also collects a GST number. "
+                "Below this, the normal retail flow answers.",
+    },
+    {
         "key": "long_gap_days", "kind": "int", "default": _env_int("RAG_LONG_GAP_DAYS", 120),
         "min": 1, "max": 3650,
         "group": "Customer tags", "label": "Returning After Long Gap (days idle)",

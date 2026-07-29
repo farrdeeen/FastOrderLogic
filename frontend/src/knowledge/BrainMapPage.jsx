@@ -164,7 +164,7 @@ const firstWords = (s, n = 6) => {
   return w.slice(0, n).join(" ") + (w.length > n ? "…" : "");
 };
 function leafLabel(rid, item) {
-  if (rid === "core_rules") return item.title || item.text || "Rule";
+  if (rid === "core_rules" || rid === "wholesale_agent") return item.title || item.text || "Rule";
   if (rid === "customer_memory") return item.label || "Tag";
   if (rid === "knowledge_gaps") return item.question || item.document || "Gap";
   const m = item.metadata || {};
@@ -785,6 +785,12 @@ function Banner({ msg, t }) {
 // ─────────────────────────────────────────────────────────────────────────────
 // What each block kind means, in the admin's words. Every instruction that
 // reaches a language model is one of these — nothing is hardcoded out of view.
+// Block groups the map draws as their OWN hub instead of as rows under Core
+// Rules — they fire only in their own situation, so listing them beside the
+// always-on rules would misrepresent when they apply. Mirrors
+// core_rules.BRANCH_GROUPS on the server.
+const BRANCH_GROUPS = ["Wholesale Agent"];
+
 const KIND_META = {
   prompt:    { label: "System prompt",  color: "#f59e0b", note: "Injected into every single reply." },
   directive: { label: "Situational",    color: "#0ea5e9", note: "Added only in the situation below — and it is read AFTER the whole brain, so it wins any contradiction." },
@@ -1486,7 +1492,11 @@ export default function BrainMapPage() {
     try {
       let rows = [];
       if (rid === "core_rules") {
-        const res = await fetchCoreRules(); rows = res.blocks || [];
+        const res = await fetchCoreRules();
+        rows = (res.blocks || []).filter((b) => !BRANCH_GROUPS.includes(b.group));
+      } else if (rid === "wholesale_agent") {
+        const res = await fetchCoreRules();
+        rows = (res.blocks || []).filter((b) => b.group === "Wholesale Agent");
       } else if (rid === "customer_memory") {
         rows = map?.customer_rules?.tags || [];
       } else if (rid === "knowledge_gaps") {
@@ -1628,7 +1638,8 @@ export default function BrainMapPage() {
 
   // ── Inspector title + region (for the drawer chrome) ────────────────────────
   const selectedRegion = useMemo(() => (map?.regions || []).find((r) => r.id === selected?.kind) || null, [map, selected]);
-  const inspectorTitle = selected?.kind === "core_rules" ? (selected.data.title || "Core rule")
+  const inspectorTitle = (selected?.kind === "core_rules" || selected?.kind === "wholesale_agent")
+    ? (selected.data.title || "Core rule")
     : selected?.kind === "customer_memory" ? selected.data.label
     : selected?.kind === "knowledge_gaps" ? "Unanswered question"
     : selected?.kind === "admin_knowledge" ? "Team answer"
@@ -1798,7 +1809,7 @@ export default function BrainMapPage() {
                 <IconButton onClick={() => setSelected(null)} aria-label="Close"><CloseIcon /></IconButton>
               </Stack>
               <Box sx={{ px: { xs: 2, sm: 2.5 }, py: 2, overflowY: "auto", flex: 1, minHeight: 0 }}>
-              {selected.kind === "core_rules" && (
+              {(selected.kind === "core_rules" || selected.kind === "wholesale_agent") && (
                 <CoreRuleEditor block={selected.data} t={t} flash={flash}
                   onSaved={(b) => { setSelected({ kind: "core_rules", data: b }); replaceChild("core_rules", b.id, b); }}
                   onDeleted={(id) => { removeChild("core_rules", id); bumpCount("core_rules", -1); setSelected(null); }} />

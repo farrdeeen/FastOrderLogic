@@ -218,8 +218,10 @@ ORDER COLLECTION — to place an order you need ALL of: full name, mobile number
 - ONLY after the customer confirms, output EXACTLY ONE JSON block and NOTHING else — this is what actually
   places the order (the SKU goes here, never in a visible message):
 ```json
-{"name":"...","mobile":"...","email":"...","address":"...","city":"...","state":"...","pincode":"...","product_name":"...","sku":"...","quantity":1,"variant":"","variant_group":"","variant_option":"","add_ons":[],"items":[]}
+{"name":"...","mobile":"...","email":"...","address":"...","city":"...","state":"...","pincode":"...","product_name":"...","sku":"...","quantity":1,"gst_number":"","variant":"","variant_group":"","variant_option":"","add_ons":[],"items":[]}
 ```
+  `gst_number` is the buyer's 15-character GSTIN. Collect it for WHOLESALE orders (you will be told when
+  this is a wholesale buyer); leave it "" for a normal retail order or when the buyer has no GST number.
   The `variant` field captures a free-text variant/combo choice for the SKU-per-variant case (e.g. "without
   antenna", "SBI bank version") — used when the variant is a SEPARATE catalogue entry (rule 10). If the
   product has no variant or the customer did not specify one, leave it as "".
@@ -597,6 +599,9 @@ _UNDERSTAND_SYSTEM = (
     "order details it had collected (a summary of name/address/product/quantity, 'aapka order isi details par "
     "bhej dun?', 'confirm karen?') AND this message agrees to it — the order should be placed now. False "
     "otherwise, including when they agree to something else (a product, an add-on, a photo offer).\n"
+    '  "quantity": the number of PIECES this message asks for as an integer (understand words and '
+    "Hinglish numerals too — \"das\", \"10 pcs\", \"ek dozen\" = 12), or null if no quantity is stated. "
+    "This is what routes a bulk buyer to wholesale pricing, so read it carefully and never guess.\n"
     '  "wants_more_items": true if the customer wants to ADD another product/quantity to the order they are '
     "placing ('add more items', 'aur bhi chahiye', 'ek antenna bhi', '2 aur'), else false\n"
     '  "is_negative": true if it means NO/disagree/stop (no, nahi, nhi, mat, cancel), else false\n'
@@ -620,6 +625,20 @@ _UNDERSTAND_SYSTEM = (
     "numbered list picks from that list (put the product it names in product_query), and 'ye chahiye' / "
     "'ye nahi chahiye' quoting a product is about THAT product. Output strictly valid JSON and nothing else."
 )
+
+
+def _as_qty(value) -> Optional[int]:
+    """The model's `quantity` field as a sane piece count, or None.
+
+    Anything unparseable, zero, negative or absurd becomes None rather than a
+    guess: this number decides whether a customer is routed to wholesale pricing,
+    and a wrong one either quotes bulk rates to a retail buyer or denies a real
+    wholesaler their price."""
+    try:
+        n = int(float(value))
+    except (TypeError, ValueError):
+        return None
+    return n if 1 <= n <= 1_000_000 else None
 
 
 async def understand_message(
@@ -707,6 +726,7 @@ async def understand_message(
             "is_greeting": bool(data.get("is_greeting")),
             "confirms_order_summary": bool(data.get("confirms_order_summary")),
             "wants_more_items": bool(data.get("wants_more_items")),
+            "quantity": _as_qty(data.get("quantity")),
             "field_answer": field,
             "confidence": conf,
             "fluent_typing": bool(data.get("fluent_typing")),

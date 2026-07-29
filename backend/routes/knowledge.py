@@ -187,6 +187,20 @@ def brain_map(_=Depends(require_user)):
             "source": "Prompt blocks (editable per rule)",
         },
         {
+            # A BRANCH of the core rules, not a separate store: these blocks live in
+            # the same block registry but fire only inside a wholesale negotiation,
+            # so a retail buyer is never told about slabs or bulk concessions.
+            "id": "wholesale_agent", "kind": "core", "label": "Wholesale Agent",
+            "icon": "rules", "color": "#059669",
+            "count": core_stats.get("by_group", {}).get(cr.GROUP_WHOLESALE, 0),
+            "editable": True, "children_kind": "rule",
+            "description": "Aria's negotiating branch for bulk buyers — how she works down the price "
+                           "ladder, collects a GST number, and when she hands over to the sales team. "
+                           "The PRICE itself is never here: it is computed per step from the wholesale "
+                           "price book so the floor can't be talked out of her.",
+            "source": "Prompt blocks (Wholesale Agent)",
+        },
+        {
             "id": "product_knowledge", "kind": "memory", "label": "Products",
             "icon": "product", "color": "#2563eb",
             "count": counts.get(vs.PRODUCT_KNOWLEDGE, 0), "editable": True,
@@ -234,6 +248,8 @@ def brain_map(_=Depends(require_user)):
         {"from": "knowledge_gaps", "to": "admin_knowledge", "label": "resolve → teach", "kind": "feeds"},
         {"from": "faq_policy", "to": "core_rules", "label": "policy facts", "kind": "supports"},
         {"from": "product_knowledge", "to": "admin_knowledge", "label": "specs backstop", "kind": "supports"},
+        {"from": "core_rules", "to": "wholesale_agent", "label": "bulk buyer → branch", "kind": "feeds"},
+        {"from": "customer_memory", "to": "wholesale_agent", "label": "Wholesale tag", "kind": "supports"},
     ]
 
     return {
@@ -315,9 +331,15 @@ def brain_map_trace(body: TraceQuery, _=Depends(require_user)):
     # Core Rules and Customer Memory are not retrieved by similarity — every ENABLED
     # rule and every tag is injected into literally every reply. The map needs them
     # marked as firing, or a trace would show them dark and imply the opposite.
+    # "Always on" means exactly that: the Layer-1 prompt blocks joined into EVERY
+    # reply. Situational directives, helper-LLM prompts, fixed messages and branch
+    # blocks (Wholesale Agent) fire only in their own situation, so listing them
+    # here would light up leaves that had nothing to do with this message.
+    _always = [b for b in core.get_blocks()
+               if b["kind"] == core.KIND_PROMPT and b["group"] not in core.BRANCH_GROUPS]
     result["always_on"] = {
-        "core_rules": [{"id": b["id"], "title": b["title"]} for b in core.get_blocks() if b["enabled"]],
-        "core_rules_disabled": [{"id": b["id"], "title": b["title"]} for b in core.get_blocks() if not b["enabled"]],
+        "core_rules": [{"id": b["id"], "title": b["title"]} for b in _always if b["enabled"]],
+        "core_rules_disabled": [{"id": b["id"], "title": b["title"]} for b in _always if not b["enabled"]],
         "customer_memory": [{"id": t["id"], "label": t["label"]} for t in _customer_tag_rules()],
     }
     return result

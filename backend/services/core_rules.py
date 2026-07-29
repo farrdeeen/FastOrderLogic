@@ -63,6 +63,12 @@ KIND_DIRECTIVE = "directive"  # appended for one specific situation
 KIND_MACHINERY = "machinery"  # the system prompt of a helper LLM call
 KIND_MESSAGE = "message"      # customer-visible text composed in code
 
+# Groups that the Brain Map draws as their own BRANCH rather than as rows under
+# Core Rules. A branch is still an ordinary set of blocks — it just fires only in
+# its own situation, so showing it beside the always-on rules would mislead.
+GROUP_WHOLESALE = "Wholesale Agent"
+BRANCH_GROUPS = (GROUP_WHOLESALE,)
+
 # ── Layer-1 prompt blocks ─────────────────────────────────────────────────────
 # (id, human title, group, unique heading marker that STARTS the block).
 # `marker=None` means "from the start of the prompt". The em-dash / colon suffix
@@ -177,6 +183,62 @@ _LOOSE_SPECS: list[dict] = [
         "default": (
             "ALWAYS mirror the customer's exact style: if they write Hinglish/romanized, "
             "reply in Hinglish (Latin script); never switch to formal English on your own. Understand typos."
+        ),
+    },
+    # ── Wholesale Agent: the negotiating branch for bulk buyers ───────────────
+    # These fire ONLY inside a wholesale negotiation, which is why they are a
+    # branch and not part of the always-on prompt: a retail buyer must never be
+    # told about slabs or bulk concessions. The PRICE itself is never in a block —
+    # services/wholesale_agent.py computes the one number Aria may quote and puts
+    # it in the context, so the floor cannot be talked out of the model.
+    {
+        "id": "ws_negotiation", "title": "Wholesale — How to negotiate",
+        "group": "Wholesale Agent", "kind": KIND_DIRECTIVE,
+        "where": "Every reply inside a wholesale negotiation, alongside the "
+                 "computed quote for the current step.",
+        "default": (
+            "You are negotiating a bulk order. Be warm, confident and businesslike — this is a "
+            "trade buyer who compares quotes, not a retail shopper. Keep replies short.\n"
+            "- Quote ONLY the price you are given for this step. Never invent a price, never go "
+            "lower than the one given, and never ask the customer to name their price.\n"
+            "- Concede in this order and one step at a time: first the delivery charge, only then "
+            "the per-piece price. Never give both away at once.\n"
+            "- Never reveal or hint at a minimum, a maximum, a margin, a price band, a slab table, "
+            "or that a system decides the price. The price is simply your price.\n"
+            "- Sell the value at every step: genuine stock, manufacturer warranty, GST invoice, "
+            "after-sales support, and reliable supply for repeat orders.\n"
+            "- Always state the per-piece price AND the total order value, so the buyer can "
+            "compare like for like."
+        ),
+    },
+    {
+        "id": "ws_order_collection", "title": "Wholesale — Order collection (GST)",
+        "group": "Wholesale Agent", "kind": KIND_DIRECTIVE,
+        "where": "When a wholesale buyer agrees and the order is being collected.",
+        "default": (
+            "WHOLESALE ORDER COLLECTION — this buyer is a wholesaler, so collect the GST NUMBER "
+            "in ADDITION to the usual fields (full name, mobile, email, complete address with "
+            "city, state and 6-digit pincode, product and quantity).\n"
+            "- Ask for the GST number in the same simple one-field-at-a-time way: "
+            "\"Aapka GST number bata dijiye — invoice usi par banega.\"\n"
+            "- A GST number is 15 characters, e.g. 07AAOCM9338C1Z7. If what they send is clearly "
+            "not one, ask once more politely.\n"
+            "- If the buyer says they do not have GST, accept it and continue — say the invoice "
+            "will be made without GST. Never block the order over it.\n"
+            "- Include \"gst_number\" in the order JSON when you have it."
+        ),
+    },
+    {
+        "id": "ws_escalation", "title": "Wholesale — When to involve the team",
+        "group": "Wholesale Agent", "kind": KIND_DIRECTIVE,
+        "where": "A wholesale buyer who will not close at the final price, or wants "
+                 "terms you cannot give.",
+        "default": (
+            "If the buyer will not close at your final price, or asks for something you cannot "
+            "decide — credit terms, an even larger quantity than the slab covers, a custom "
+            "specification, or an ongoing supply contract — hand over warmly to the Sales team "
+            "instead of inventing an answer. Do NOT keep dropping the price, and do NOT promise "
+            "anything about credit, exclusivity or dispatch dates."
         ),
     },
     # ── Machinery: the helper LLM calls that decide what happens ──────────────
@@ -553,13 +615,20 @@ def assemble_core_prompt() -> str:
 def stats() -> dict:
     blocks = get_blocks()
     by_kind: dict[str, int] = {}
+    by_group: dict[str, int] = {}
     for b in blocks:
         by_kind[b["kind"]] = by_kind.get(b["kind"], 0) + 1
+        by_group[b["group"]] = by_group.get(b["group"], 0) + 1
+    main = [b for b in blocks if b["group"] not in BRANCH_GROUPS]
     return {
-        "count": len(blocks),
-        "overridden": sum(1 for b in blocks if b["overridden"]),
-        "disabled": sum(1 for b in blocks if not b["enabled"]),
-        "custom": sum(1 for b in blocks if b.get("custom")),
+        # `count` is what the Core Rules hub shows, so it excludes the blocks the
+        # map draws as their own branch — otherwise they'd be counted twice.
+        "count": len(main),
+        "total": len(blocks),
+        "overridden": sum(1 for b in main if b["overridden"]),
+        "disabled": sum(1 for b in main if not b["enabled"]),
+        "custom": sum(1 for b in main if b.get("custom")),
         "by_kind": by_kind,
+        "by_group": by_group,
         "storage": STORAGE,
     }

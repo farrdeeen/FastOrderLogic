@@ -142,6 +142,63 @@ def run():
     check("a bad placeholder does not raise",
           isinstance(cr.text_for("dir_language"), str))
 
+    print("\n── Wholesale Agent branch ──")
+    from services import wholesale_agent as wsa
+
+    branch = [b for b in cr.get_blocks() if b["group"] == cr.GROUP_WHOLESALE]
+    check("branch has its own blocks", len(branch) >= 3, str(len(branch)))
+    check("branch blocks are situational, not always-on",
+          all(b["kind"] == cr.KIND_DIRECTIVE for b in branch))
+    check("branch is NOT joined into the base prompt",
+          all(b["text"] not in cr.assemble_core_prompt() for b in branch))
+
+    # The ladder: max+delivery → max+free delivery → concessions → floor, never below.
+    band = {"min_price": 1590.0, "max_price": 1650.0, "delivery_cost": 120.0,
+            "moq": 10, "product_name": "X", "product_id": 1}
+    rungs = [wsa.offer_for_stage(band, s) for s in range(8)]
+    check("rung 0 = max price + real delivery",
+          rungs[0]["unit_price"] == 1650.0 and not rungs[0]["free_delivery"])
+    check("rung 1 = max price + free delivery",
+          rungs[1]["unit_price"] == 1650.0 and rungs[1]["free_delivery"])
+    check("price never rises between rungs",
+          all(rungs[i]["unit_price"] >= rungs[i + 1]["unit_price"] for i in range(len(rungs) - 1)))
+    check("price NEVER goes below the floor",
+          all(r["unit_price"] >= band["min_price"] for r in rungs),
+          str([r["unit_price"] for r in rungs]))
+    check("ladder ends exactly on the floor and stops",
+          rungs[-1]["unit_price"] == band["min_price"] and rungs[-1]["is_final"])
+
+    degenerate = [wsa.offer_for_stage({**band, "min_price": 1650.0}, s) for s in range(6)]
+    check("min == max never produces a cut",
+          all(r["unit_price"] == 1650.0 for r in degenerate))
+
+    # The floor is the number that decides whether the deal makes money. It must
+    # never be in the text handed to the model — a prompt cannot keep a secret.
+    import services.wholesale_agent as m
+    state = {"sku": "", "qty": 0, "stage": 0}
+    real_band, real_get, real_set = m.price_band, m.get_state, m.set_state
+    m.price_band = lambda db, sku, qty: band
+    m.get_state = lambda db, sid: dict(state)
+    m.set_state = lambda db, sid, sku, qty, stage: state.update(sku=sku, qty=qty, stage=stage)
+    # Check the FACTS half only. The instruction half legitimately contains the
+    # words "minimum"/"maximum" because it forbids saying them — matching those
+    # would be testing the prohibition, not a leak.
+    leaks = []
+    for _ in range(6):
+        ctx = m.build_context(None, 1, "SKU", 10, "X")
+        facts = ctx.split("HOW TO NEGOTIATE:")[0]
+        at_floor = "FINAL price" in ctx
+        for token in ("1590", "1,590", "minimum", "maximum", "price band", "price range", "floor"):
+            numeric = token.replace(",", "").isdigit()
+            # The floor as a NUMBER is fine once the ladder has reached it — that
+            # is simply the price being quoted. Before then, and for every
+            # band-revealing word, it must be absent.
+            if token.lower() in facts.lower() and not (numeric and at_floor):
+                leaks.append(token)
+    m.price_band, m.get_state, m.set_state = real_band, real_get, real_set
+    check("the floor never leaks into the facts given to the model",
+          not leaks, str(sorted(set(leaks))))
+
     print(f"\n{'='*58}\n{PASS} passed, {len(FAIL)} failed")
     if FAIL:
         print("FAILED:", *FAIL, sep="\n  - ")
