@@ -143,6 +143,25 @@ FACTS: list[dict] = [
 ]
 
 
+def read_retired_doc() -> str:
+    """The old policy document, straight from its storage.
+
+    Read here rather than through knowledge_ingest: the application no longer has
+    a reader for it — that is the entire point of this migration. This script is
+    the last thing that looks at it."""
+    from services import brain_db
+    doc = brain_db.get_config(brain_db.TRAINING_DOC_KEY, "")
+    if doc:
+        return doc
+    import os
+    legacy = Path(os.getenv("TRAINING_DOC_PATH", "data/training_doc.txt"))
+    try:
+        return legacy.read_text(encoding="utf-8", errors="ignore") if legacy.exists() else ""
+    except Exception as exc:
+        print(f"WARNING: could not read {legacy}: {exc}", file=sys.stderr)
+        return ""
+
+
 def compare(core_prompt: str) -> tuple[list[dict], list[dict]]:
     """Split the checklist into (already covered, missing)."""
     covered, missing = [], []
@@ -177,10 +196,10 @@ def main() -> None:
     ap.add_argument("--show-doc", action="store_true", help="print the document and exit")
     args = ap.parse_args()
 
+    from services import brain_db
     from services import core_rules as cr
-    from services.knowledge_ingest import read_training_doc
 
-    doc = read_training_doc()
+    doc = read_retired_doc()
     if args.show_doc:
         print(doc or "(the training document is empty)")
         return
