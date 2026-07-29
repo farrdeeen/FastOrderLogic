@@ -11,17 +11,29 @@
 // Layout: a dense table on desktop, stacked cards on mobile. Editing always
 // happens in the same lightbox so the small-screen experience is the primary
 // one rather than a shrunken table.
+//
+// Staying live: a stale price is a quote given away below cost, so the table
+// never waits for a reload. The editor's own rows repaint from the save
+// response itself (no refetch in the way), and every other open dashboard is
+// rung by /wholesale-pricing/ws — falling back to polling the version number
+// whenever that socket is down, so a missed edit self-heals instead of sitting
+// there. The lightbox deliberately keeps its own draft through a live refresh:
+// nothing rewrites a price someone is halfway through typing.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   fetchWholesalePrices,
+  fetchWholesalePriceVersion,
   createWholesalePrice,
   updateWholesalePrice,
   deleteWholesalePrice,
+  getWholesalePricingWsUrl,
 } from "./dashboardApi";
 import { useFeature } from "../auth/AccessContext";
 
 const PAGE_SIZE = 50;
+const MAX_LIMIT = 200; // server caps a page at 200
+const POLL_FALLBACK_MS = 3000; // only used while the websocket is down
 
 const STATUS_FILTERS = [
   { id: "all", label: "All" },
@@ -160,8 +172,18 @@ function PriceLightbox({ product, canEdit, onClose, onSaved }) {
     setSaving(true);
     setError(null);
     try {
+      // Each call returns the saved row, so the new slab list is assembled from
+      // the server's own values — the table can repaint the moment this resolves,
+      // with no extra round trip to wait on.
+      const saved = [];
+      let version = 0;
+      const track = (res) => {
+        if (res?.version) version = Math.max(version, Number(res.version));
+        return res;
+      };
+
       for (const row of rows.filter((r) => r.removed && r.id)) {
-        await deleteWholesalePrice(row.id);
+        track(await deleteWholesalePrice(row.id));
       }
       for (const row of visibleRows.filter((r) => r.id)) {
         const original = (product.slabs || []).find((s) => s.id === row.id);
@@ -170,23 +192,35 @@ function PriceLightbox({ product, canEdit, onClose, onSaved }) {
           Number(original.moq) === Number(row.moq) &&
           Number(original.min_price) === Number(row.min_price) &&
           Number(original.max_price) === Number(row.max_price);
-        if (unchanged) continue;
-        await updateWholesalePrice(row.id, {
-          moq: Number(row.moq),
-          min_price: Number(row.min_price),
-          max_price: Number(row.max_price),
-        });
+        if (unchanged) {
+          saved.push(original);
+          continue;
+        }
+        saved.push(
+          track(
+            await updateWholesalePrice(row.id, {
+              moq: Number(row.moq),
+              min_price: Number(row.min_price),
+              max_price: Number(row.max_price),
+            }),
+          ),
+        );
       }
       for (const row of visibleRows.filter((r) => !r.id)) {
-        await createWholesalePrice({
-          product_id: product.product_id,
-          sku_id: product.sku_id || null,
-          moq: Number(row.moq),
-          min_price: Number(row.min_price),
-          max_price: Number(row.max_price),
-        });
+        saved.push(
+          track(
+            await createWholesalePrice({
+              product_id: product.product_id,
+              sku_id: product.sku_id || null,
+              moq: Number(row.moq),
+              min_price: Number(row.min_price),
+              max_price: Number(row.max_price),
+            }),
+          ),
+        );
       }
-      onSaved?.();
+      saved.sort((a, b) => Number(a.moq) - Number(b.moq));
+      onSaved?.(product.product_id, saved, version);
     } catch (err) {
       console.error("Wholesale price save error:", err);
       setError(errorText(err, "Could not save the prices. Please try again."));
@@ -354,6 +388,13 @@ export default function WholesalePricingSection({ isMobile = false }) {
   const [error, setError] = useState(null);
   const [active, setActive] = useState(null); // product open in the lightbox
 
+  // Highest price-book version this client has already applied. Guards against
+  // refetching on a bell we've already acted on (our own save rings it too).
+  const versionRef = useRef(0);
+  const itemsRef = useRef(items);
+  const refreshRef = useRef(null);
+  itemsRef.current = items;
+
   // Debounce so typing a SKU doesn't fire a request per keystroke.
   useEffect(() => {
     const t = setTimeout(() => setTerm(query.trim()), 300);
@@ -374,6 +415,7 @@ export default function WholesalePricingSection({ isMobile = false }) {
         const rows = data.items || [];
         setItems((prev) => (append ? [...prev, ...rows] : rows));
         setTotal(Number(data.total || 0));
+        versionRef.current = Math.max(versionRef.current, Number(data.version || 0));
         setError(null);
       } catch (err) {
         console.error("Wholesale pricing load error:", err);
@@ -391,22 +433,150 @@ export default function WholesalePricingSection({ isMobile = false }) {
     load();
   }, [load]);
 
+  // Silently re-pull every page the user currently has open — a live refresh must
+  // never yank them back to page 1 or flash a spinner over a price they're reading.
+  const refreshLoaded = useCallback(async () => {
+    const loaded = Math.max(itemsRef.current.length, PAGE_SIZE);
+    try {
+      const requests = [];
+      for (let offset = 0; offset < loaded; offset += MAX_LIMIT) {
+        requests.push(
+          fetchWholesalePrices({
+            q: term,
+            status,
+            limit: Math.min(MAX_LIMIT, loaded - offset),
+            offset,
+          }),
+        );
+      }
+      const pages = await Promise.all(requests);
+      setItems(pages.flatMap((page) => page.items || []));
+      setTotal(Number(pages[0]?.total || 0));
+      versionRef.current = Math.max(
+        versionRef.current,
+        ...pages.map((page) => Number(page.version || 0)),
+      );
+      setError(null);
+    } catch (err) {
+      console.error("Wholesale pricing live refresh error:", err);
+    }
+  }, [term, status]);
+
+  // The websocket effect must not tear down its connection every time the search
+  // term changes, so it reaches the refresher through a ref.
+  useEffect(() => {
+    refreshRef.current = refreshLoaded;
+  }, [refreshLoaded]);
+
+  // ── Live channel ──
+  // The server rings a bell carrying only a version number; we refetch on any
+  // number we haven't already seen. Falls back to polling that same version if
+  // the socket can't be established (proxy, locked-down network), so the table
+  // still self-heals rather than sitting on a stale price.
+  useEffect(() => {
+    let ws = null;
+    let retry = null;
+    let poll = null;
+    let stopped = false;
+
+    const applyVersion = (version) => {
+      const next = Number(version || 0);
+      if (!next || next <= versionRef.current) return;
+      versionRef.current = next;
+      refreshRef.current?.();
+    };
+
+    const startPolling = () => {
+      if (poll || stopped) return;
+      poll = setInterval(async () => {
+        try {
+          applyVersion(await fetchWholesalePriceVersion());
+        } catch {
+          /* offline — the next tick retries */
+        }
+      }, POLL_FALLBACK_MS);
+    };
+
+    const stopPolling = () => {
+      if (poll) clearInterval(poll);
+      poll = null;
+    };
+
+    const connect = () => {
+      if (stopped || typeof WebSocket === "undefined") {
+        startPolling();
+        return;
+      }
+      try {
+        ws = new WebSocket(getWholesalePricingWsUrl());
+      } catch {
+        startPolling();
+        return;
+      }
+      ws.onopen = () => stopPolling();
+      ws.onmessage = (event) => {
+        let payload;
+        try {
+          payload = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        if (payload.type === "wholesale_price_changed") applyVersion(payload.version);
+      };
+      ws.onerror = () => {
+        try {
+          ws.close();
+        } catch {
+          /* noop */
+        }
+      };
+      ws.onclose = () => {
+        if (stopped) return;
+        // Poll while the socket is down so a price edit is never missed.
+        startPolling();
+        retry = setTimeout(connect, 3000);
+      };
+    };
+
+    connect();
+
+    // Coming back to the tab is the other moment staleness shows up.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refreshRef.current?.();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+
+    return () => {
+      stopped = true;
+      stopPolling();
+      if (retry) clearTimeout(retry);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+      try {
+        ws?.close();
+      } catch {
+        /* noop */
+      }
+    };
+  }, []);
+
   const pricedCount = useMemo(
     () => items.filter((p) => (p.slabs || []).length > 0).length,
     [items],
   );
 
-  // Keep the open lightbox pointed at the freshly loaded copy of its product so
-  // a save leaves the dialog showing what the server now holds.
-  useEffect(() => {
-    if (!active) return;
-    const fresh = items.find((p) => p.product_id === active.product_id);
-    if (fresh && fresh !== active) setActive(fresh);
-  }, [items, active]);
-
-  const handleSaved = async () => {
+  // Repaint from the values the save call already returned — no refetch to wait
+  // on, so the editor's own table is correct the instant the dialog closes. The
+  // background refresh that follows only reconciles (and covers the case where
+  // the new MOQ moved the product between the Priced / Not set filters).
+  const handleSaved = (productId, slabs, version) => {
+    setItems((prev) =>
+      prev.map((p) => (p.product_id === productId ? { ...p, slabs: slabs || [] } : p)),
+    );
+    if (version) versionRef.current = Math.max(versionRef.current, Number(version));
     setActive(null);
-    await load({ offset: 0 });
+    refreshLoaded();
   };
 
   const openRow = (product) => setActive(product);

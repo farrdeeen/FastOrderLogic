@@ -10,20 +10,44 @@ Write access is super admin only — gated server-side by `wholesale-pricing:edi
 because hiding the edit button is not access control.
 
 GET    /wholesale-pricing/products      — product list + their price slabs (paged)
+GET    /wholesale-pricing/version       — current price-book version (cheap poll)
+WS     /wholesale-pricing/ws            — "prices changed" bell
 POST   /wholesale-pricing/entries       — add a slab            (super admin)
 PUT    /wholesale-pricing/entries/{id}  — update a slab         (super admin)
 DELETE /wholesale-pricing/entries/{id}  — remove a slab         (super admin)
 
-The `wholesale_price` table self-provisions on first use (same pattern as
-services/reels/store.py), so a fresh deploy needs no manual migration step.
+Staying live
+────────────
+A staffer quoting a stale price is a real loss, so a price edit must reach every
+open dashboard, not just the editor's. The backend runs several gunicorn workers,
+each with its own memory — the trap already documented for the brain (chromadb was
+removed for exactly this reason) — so an in-process broadcast alone would only
+reach the clients that happen to share a worker with the writer.
+
+The fix is a single monotonic version counter in MySQL, which every worker can see:
+
+  1. every write bumps `wholesale_price_meta.version` in the same transaction;
+  2. the writing worker broadcasts to its own websocket clients immediately (0 ms);
+  3. a watcher task on every *other* worker probes that counter and broadcasts to
+     its clients as soon as it moves (see WATCH_INTERVAL_SECONDS);
+  4. clients that cannot hold a websocket fall back to polling /version.
+
+The websocket payload deliberately carries no prices — only a version number — so
+the unauthenticated socket (same as the orders hub) leaks nothing. Clients refetch
+through the authenticated REST endpoint.
+
+Both tables self-provision on first use (same pattern as services/reels/store.py),
+so a fresh deploy needs no manual migration step.
 """
 
+import asyncio
 import logging
+import os
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from typing import Optional
+from typing import Optional, Set
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 from sqlalchemy import bindparam, text
 
@@ -40,23 +64,39 @@ router = APIRouter(prefix="/wholesale-pricing", tags=["Wholesale Pricing"])
 
 _PROVISIONED = False
 
-_DDL = """
-CREATE TABLE IF NOT EXISTS wholesale_price (
-    id          INT AUTO_INCREMENT PRIMARY KEY,
-    product_id  INT NOT NULL,
-    sku_id      VARCHAR(100) NULL,
-    moq         INT NOT NULL DEFAULT 1,
-    min_price   DECIMAL(12,2) NOT NULL DEFAULT 0,
-    max_price   DECIMAL(12,2) NOT NULL DEFAULT 0,
-    updated_by  VARCHAR(64) NULL,
-    created_at  DATETIME NOT NULL,
-    updated_at  DATETIME NOT NULL,
-    UNIQUE KEY uq_wholesale_product_moq (product_id, moq),
-    INDEX idx_wholesale_sku (sku_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-"""
+_DDL = [
+    """
+    CREATE TABLE IF NOT EXISTS wholesale_price (
+        id          INT AUTO_INCREMENT PRIMARY KEY,
+        product_id  INT NOT NULL,
+        sku_id      VARCHAR(100) NULL,
+        moq         INT NOT NULL DEFAULT 1,
+        min_price   DECIMAL(12,2) NOT NULL DEFAULT 0,
+        max_price   DECIMAL(12,2) NOT NULL DEFAULT 0,
+        updated_by  VARCHAR(64) NULL,
+        created_at  DATETIME NOT NULL,
+        updated_at  DATETIME NOT NULL,
+        UNIQUE KEY uq_wholesale_product_moq (product_id, moq),
+        INDEX idx_wholesale_sku (sku_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """,
+    # One row (id=1) holding a monotonic counter — the cross-worker change signal.
+    """
+    CREATE TABLE IF NOT EXISTS wholesale_price_meta (
+        id          INT PRIMARY KEY,
+        version     BIGINT NOT NULL DEFAULT 0,
+        updated_at  DATETIME NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """,
+]
 
 _MAX_PRICE = Decimal("9999999999.99")
+
+# How often a worker with live clients re-reads the version counter to notice a
+# price edit made on a *different* worker. One trivial primary-key read.
+WATCH_INTERVAL_SECONDS = max(
+    0.2, float(os.getenv("WHOLESALE_PRICE_WATCH_SECONDS", "1") or 1)
+)
 
 
 def _now():
@@ -64,17 +104,166 @@ def _now():
 
 
 def _ensure_table(db) -> None:
-    """Create wholesale_price if missing. Idempotent + cheap (once per process)."""
+    """Create both tables + seed the meta row. Idempotent + cheap (once/process)."""
     global _PROVISIONED
     if _PROVISIONED:
         return
     try:
-        db.execute(text(_DDL))
+        for ddl in _DDL:
+            db.execute(text(ddl))
+        db.execute(
+            text(
+                "INSERT INTO wholesale_price_meta (id, version, updated_at) "
+                "SELECT 1, 0, :now FROM DUAL "
+                "WHERE NOT EXISTS (SELECT 1 FROM wholesale_price_meta WHERE id = 1)"
+            ),
+            {"now": _now()},
+        )
         db.commit()
         _PROVISIONED = True
     except Exception as exc:  # pragma: no cover - provisioning is best-effort
         db.rollback()
         logger.warning("wholesale_price: table provisioning failed: %s", exc)
+
+
+# ─── Version stamp ────────────────────────────────────────────────────────────
+def _read_version(db) -> int:
+    row = db.execute(text("SELECT version FROM wholesale_price_meta WHERE id = 1")).scalar()
+    return int(row or 0)
+
+
+def _bump_version(db) -> int:
+    """Advance the counter. Call inside the write's transaction, before commit."""
+    db.execute(
+        text(
+            "UPDATE wholesale_price_meta SET version = version + 1, updated_at = :now "
+            "WHERE id = 1"
+        ),
+        {"now": _now()},
+    )
+    return _read_version(db)
+
+
+# ─── Live change bell ─────────────────────────────────────────────────────────
+class PriceChangeHub:
+    """Websocket fan-out for this worker's clients (mirrors OrderChangeHub)."""
+
+    def __init__(self):
+        self.clients: Set[WebSocket] = set()
+        self.loop = None
+        # Highest version this worker has already announced — keeps the watcher
+        # from re-broadcasting a change its own request path just pushed.
+        self.last_seen: int = 0
+
+    async def connect(self, websocket: WebSocket):
+        await websocket.accept()
+        self.loop = asyncio.get_running_loop()
+        self.clients.add(websocket)
+        await websocket.send_json(
+            {"type": "wholesale_price_connected", "version": self.last_seen}
+        )
+
+    def disconnect(self, websocket: WebSocket):
+        self.clients.discard(websocket)
+
+    async def broadcast(self, payload: dict):
+        dead = []
+        for websocket in list(self.clients):
+            try:
+                await websocket.send_json(payload)
+            except Exception:
+                dead.append(websocket)
+        for websocket in dead:
+            self.disconnect(websocket)
+
+
+price_change_hub = PriceChangeHub()
+
+
+def notify_price_change(version: int) -> None:
+    """Push to this worker's clients right away. Other workers pick it up from
+    the version counter via _watch_versions()."""
+    if version > price_change_hub.last_seen:
+        price_change_hub.last_seen = version
+    if not price_change_hub.clients:
+        return
+    payload = {
+        "type": "wholesale_price_changed",
+        "version": version,
+        "updated_at": _now().isoformat(),
+    }
+    loop = price_change_hub.loop
+    if loop and loop.is_running():
+        asyncio.run_coroutine_threadsafe(price_change_hub.broadcast(payload), loop)
+
+
+async def _watch_versions() -> None:
+    """Notice edits made on other workers and ring this worker's clients.
+
+    Only probes while someone is actually connected, so idle workers cost nothing.
+    """
+    while True:
+        try:
+            await asyncio.sleep(WATCH_INTERVAL_SECONDS)
+            if not price_change_hub.clients:
+                continue
+            db = SessionLocal()
+            try:
+                version = _read_version(db)
+            finally:
+                db.close()
+            if version > price_change_hub.last_seen:
+                price_change_hub.last_seen = version
+                await price_change_hub.broadcast(
+                    {
+                        "type": "wholesale_price_changed",
+                        "version": version,
+                        "updated_at": _now().isoformat(),
+                    }
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # pragma: no cover - watcher must never die
+            logger.warning("wholesale_price: version watcher error: %s", exc)
+
+
+_WATCHER: Optional[asyncio.Task] = None
+
+
+def start_price_change_watcher() -> None:
+    """Called once per worker from the app startup hook."""
+    global _WATCHER
+    if _WATCHER and not _WATCHER.done():
+        return
+    try:
+        _WATCHER = asyncio.get_event_loop().create_task(_watch_versions())
+    except Exception as exc:  # pragma: no cover
+        logger.warning("wholesale_price: could not start version watcher: %s", exc)
+
+
+@router.websocket("/ws")
+async def wholesale_price_ws(websocket: WebSocket):
+    """A bell, not a data feed — carries only a version number, so it needs no
+    auth and leaks no prices. Clients refetch over the authenticated REST API."""
+    await price_change_hub.connect(websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        price_change_hub.disconnect(websocket)
+    except Exception:
+        price_change_hub.disconnect(websocket)
+
+
+@router.get("/version")
+def price_version(_=Depends(require_user)):
+    """Fallback for clients whose websocket cannot connect (proxy, captive wifi)."""
+    db = SessionLocal()
+    try:
+        _ensure_table(db)
+        return {"version": _read_version(db)}
+    finally:
+        db.close()
 
 
 def _money(value) -> float:
@@ -235,6 +424,9 @@ def list_products(
             "total": int(total),
             "limit": limit,
             "offset": offset,
+            # Lets the client tell "my data is current" from "I missed an edit"
+            # without a second round trip.
+            "version": _read_version(db),
             "items": items,
         }
     finally:
@@ -316,8 +508,10 @@ def create_entry(body: EntryBody, user=Depends(require_pricing_edit)):
             },
         )
         entry_id = db.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+        version = _bump_version(db)
         db.commit()
-        return _slab_payload(_fetch_slab(db, entry_id))
+        notify_price_change(version)
+        return {**_slab_payload(_fetch_slab(db, entry_id)), "version": version}
     except HTTPException:
         db.rollback()
         raise
@@ -377,8 +571,10 @@ def update_entry(entry_id: int, body: EntryPatch, user=Depends(require_pricing_e
                 "id": entry_id,
             },
         )
+        version = _bump_version(db)
         db.commit()
-        return _slab_payload(_fetch_slab(db, entry_id))
+        notify_price_change(version)
+        return {**_slab_payload(_fetch_slab(db, entry_id)), "version": version}
     except HTTPException:
         db.rollback()
         raise
@@ -398,10 +594,13 @@ def delete_entry(entry_id: int, _=Depends(require_pricing_edit)):
         result = db.execute(
             text("DELETE FROM wholesale_price WHERE id = :id"), {"id": entry_id}
         )
-        db.commit()
         if result.rowcount == 0:
+            db.rollback()
             raise HTTPException(status_code=404, detail="Price entry not found")
-        return {"ok": True, "id": entry_id}
+        version = _bump_version(db)
+        db.commit()
+        notify_price_change(version)
+        return {"ok": True, "id": entry_id, "version": version}
     except HTTPException:
         db.rollback()
         raise

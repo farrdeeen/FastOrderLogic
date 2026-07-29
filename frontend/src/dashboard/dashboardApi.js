@@ -114,6 +114,24 @@ export async function deleteWholesalePrice(entryId) {
   return res.data;
 }
 
+// The price book's change bell — pushes a version number (never prices), so the
+// table can refresh the instant a super admin saves, on any device.
+export function getWholesalePricingWsUrl() {
+  const base = api.defaults.baseURL || window.location.origin;
+  const url = new URL(base, window.location.origin);
+  const rootPath = url.pathname.replace(/\/$/, "");
+  url.pathname = `${rootPath}/wholesale-pricing/ws`;
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.search = "";
+  return url.toString();
+}
+
+// Fallback for clients whose websocket cannot connect.
+export async function fetchWholesalePriceVersion() {
+  const res = await api.get("/wholesale-pricing/version");
+  return Number(res.data?.version || 0);
+}
+
 export async function fetchStockReconStatus() {
   const res = await api.get("/dashboard/stock-recon/status");
   return res.data;

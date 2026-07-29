@@ -91,6 +91,15 @@ async def on_startup():
         import logging
         logging.getLogger(__name__).warning("Brain schema provisioning failed: %s", exc)
 
+    # Watches the wholesale price version counter so an edit on another gunicorn
+    # worker still reaches this worker's dashboards.
+    try:
+        from routes.wholesale_pricing import start_price_change_watcher
+        start_price_change_watcher()
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Wholesale price watcher failed to start: %s", exc)
+
     start_wix_auto_sync()
     start_order_notify_poller()
     start_chat_followup_poller()
