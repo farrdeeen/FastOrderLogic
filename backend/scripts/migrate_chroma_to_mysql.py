@@ -38,7 +38,22 @@ from pathlib import Path
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
-CHROMA_DIR = Path(os.getenv("RAG_CHROMA_DIR", "data/chroma"))
+# Load backend/.env BEFORE reading any path from the environment. Without this the
+# script silently falls back to the repo-local "data/chroma" — which on the live
+# server is a stale leftover directory, not the real store at RAG_CHROMA_DIR.
+try:
+    from dotenv import load_dotenv
+    load_dotenv(dotenv_path=BACKEND_DIR / ".env")
+except Exception as exc:  # pragma: no cover - dotenv is a hard dependency here
+    print(f"WARNING: could not load {BACKEND_DIR / '.env'}: {exc}", file=sys.stderr)
+
+CHROMA_DIR = Path(os.getenv("RAG_CHROMA_DIR", "data/chroma")).expanduser()
+if not (CHROMA_DIR / "chroma.sqlite3").exists():
+    raise SystemExit(
+        f"No chroma.sqlite3 under {CHROMA_DIR}. Set RAG_CHROMA_DIR to the real store "
+        "before running — migrating the wrong directory would silently import an "
+        "empty or stale brain."
+    )
 COLLECTIONS = ("product_knowledge", "faq_policy", "admin_knowledge", "knowledge_gaps")
 
 
