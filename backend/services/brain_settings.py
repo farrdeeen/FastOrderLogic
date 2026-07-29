@@ -119,7 +119,9 @@ _FIELDS: list[dict] = [
 _FIELD_BY_KEY = {f["key"]: f for f in _FIELDS}
 
 # ── Cache ─────────────────────────────────────────────────────────────────────
-_lock = threading.Lock()
+# REENTRANT: update_settings holds this across a read-modify-write and _read_raw
+# takes it again to publish the refreshed cache. See services/core_rules.py.
+_lock = threading.RLock()
 _cache: dict = {}
 _cache_version: int = -1
 

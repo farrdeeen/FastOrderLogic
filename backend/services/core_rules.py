@@ -234,7 +234,12 @@ _CUSTOM_KEY = "__custom__"
 _CUSTOM_PREFIX = "custom:"
 
 # ── Caches ────────────────────────────────────────────────────────────────────
-_lock = threading.Lock()
+# REENTRANT on purpose: every writer holds this across a read-modify-write, and
+# the read half (_read_overrides) takes it again to publish the refreshed cache.
+# A plain Lock deadlocks there — and only on the cache-miss path, i.e. exactly
+# when another worker has changed the brain, which is the normal case with more
+# than one worker.
+_lock = threading.RLock()
 _default_blocks_cache: Optional[list[dict]] = None   # [{id,title,group,text}]
 _overrides_cache: dict = {}
 _overrides_version: int = -1
