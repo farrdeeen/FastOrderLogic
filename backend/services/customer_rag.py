@@ -9,8 +9,8 @@ Assembles the RAG context injected into the sales agent's system prompt:
             and any PENDING order (so we never re-place a paid-pending order).
 
   Layer 2 — PRODUCT + FAQ KNOWLEDGE (MySQL vectors): the most relevant product and
-            policy chunks for this message (multilingual vector search; degrades
-            to keyword search over the training doc if the embedder is unavailable).
+            product chunks for this message (multilingual vector search; degrades
+            to keyword search over the same memories if the embedder is unavailable).
 
   Layer 3 — ADMIN KNOWLEDGE (MySQL vectors): admin-curated Q→A answers, added by
             resolving "knowledge gaps" on the dashboard. Never wiped by reseed;
@@ -24,7 +24,6 @@ import hashlib
 import logging
 import os
 import re
-from pathlib import Path
 from typing import Optional
 
 from sqlalchemy import text
@@ -75,8 +74,8 @@ def _knob(key: str):
         logger.debug("brain_settings unavailable for %s (%s) — using fallback", key, exc)
     return _ENV_KNOB_FALLBACK[key]
 
-# Keyword-fallback knowledge (only used when semantic search is unavailable).
-_KB_DIR = Path(os.getenv("RAG_KB_DIR", "data/kb"))
+# Keyword-fallback knowledge (only used when semantic search is unavailable) —
+# built from the stored memories themselves, see _load_chunks().
 _chunks: list[str] = []
 _chunks_sig: tuple = ()
 
@@ -486,7 +485,7 @@ def _admin_line(hit: dict) -> str:
 def retrieve_knowledge(query: str, k: Optional[int] = None) -> str:
     """Top relevant product + FAQ/policy chunks for the message. Vector search via
     exact cosine search over the stored vectors; falls back to keyword overlap over
-    the training doc when the embedder is unavailable. `k` defaults to the Brain-Map "knowledge chunks injected" setting."""
+    the same memories when the embedder is unavailable. `k` defaults to the Brain-Map "knowledge chunks injected" setting."""
     query = (query or "").strip()
     if not query:
         return ""
@@ -608,47 +607,35 @@ def _keyword_knowledge(query: str, k: int) -> str:
 
 
 def _load_chunks() -> list[str]:
-    """Plain-text chunks for the keyword fallback: the training document (MySQL)
-    plus any files in RAG_KB_DIR. Re-read when the brain version moves or a file's
-    mtime changes."""
+    """Plain-text chunks for the keyword fallback — the stored Product and FAQ
+    memories themselves.
+
+    This used to read the training document and any files in RAG_KB_DIR. Those are
+    gone: policy lives in Core Rules (always injected, so the fallback does not
+    need to carry it) and product facts live in the brain. Reading the stored
+    documents means the fallback covers exactly what semantic search covers, minus
+    the ranking — which is the right degradation when the embedder is down.
+    Re-read whenever the brain version moves."""
     global _chunks, _chunks_sig
     from services import brain_db
-    from services.knowledge_ingest import read_training_doc
 
-    files = sorted(_KB_DIR.glob("*.pdf")) + sorted(_KB_DIR.glob("*.txt")) if _KB_DIR.exists() else []
-    sig = (brain_db.current_version(),) + tuple((str(f), f.stat().st_mtime) for f in files)
+    sig = (brain_db.current_version(),)
     if sig == _chunks_sig and _chunks:
         return _chunks
 
-    texts: list[str] = []
-    doc = read_training_doc()
-    if doc:
-        texts.append(doc)
-    for f in files:
-        try:
-            texts.append(_pdf_text(f) if f.suffix.lower() == ".pdf"
-                         else f.read_text(encoding="utf-8", errors="ignore"))
-        except Exception as exc:
-            logger.warning("RAG keyword fallback load failed for %s: %s", f, exc)
-
     chunks: list[str] = []
-    for txt in texts:
-        for para in re.split(r"\n\s*\n", txt):
-            para = re.sub(r"\s+", " ", para).strip()
-            if len(para) > 40 and len(re.sub(r"[^a-zA-Z]", "", para)) > 25:
-                chunks.append(para[:600])
+    try:
+        for collection in (vs.PRODUCT_KNOWLEDGE, vs.FAQ_POLICY):
+            for entry in vs.list_entries(collection, limit=1000):
+                value = re.sub(r"\s+", " ", entry.get("document") or "").strip()
+                if len(value) > 40:
+                    chunks.append(value[:600])
+    except Exception as exc:
+        logger.warning("RAG keyword fallback load failed: %s", exc)
+        return _chunks
+
     _chunks, _chunks_sig = chunks, sig
     return chunks
-
-
-def _pdf_text(path: Path) -> str:
-    try:
-        import pdfplumber
-        with pdfplumber.open(str(path)) as pdf:
-            return "\n".join(p.extract_text() or "" for p in pdf.pages[:30])
-    except Exception as exc:
-        logger.warning("PDF read failed %s: %s", path, exc)
-        return ""
 
 
 # ─────────────────────────────────────────────────────────────────────────────

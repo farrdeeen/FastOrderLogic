@@ -4,8 +4,9 @@ services/knowledge_ingest.py
 Seeds the MySQL-backed brain collections used by the sales agent's RAG:
 
   • product_knowledge — one rich doc per catalogue product (Layer 2)
-  • faq_policy        — chunked FAQ / shipping / returns / warranty / policy text
-                        from the training document + data/kb/* + uploads (Layer 2)
+  • faq_policy        — one chunk per catalogue product FAQ (Layer 2). Store
+                        POLICY is NOT here: it lives in Core Rules, where it is
+                        always injected and editable from the Brain Map.
 
 admin_knowledge (Layer 3 — team-curated Q→A) and knowledge_gaps are written
 incrementally via the Knowledge page (services/knowledge_gaps.py); reseeds
@@ -19,96 +20,14 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
-import re
 import threading
-from pathlib import Path
 from typing import Optional
 
-from services import brain_db
 from services import brain_store as vs
 
 logger = logging.getLogger(__name__)
 
-# The training doc now lives in MySQL (brain_config). The legacy file is still
-# READ once, as a fallback, so a deploy that lands before the migration script
-# runs doesn't blank the policy text.
-_LEGACY_TRAINING_DOC = Path(os.getenv("TRAINING_DOC_PATH", "data/training_doc.txt"))
-_KB_DIR = Path(os.getenv("RAG_KB_DIR", "data/kb"))
-# Uploaded source documents stay on disk — they are the INPUT to chunking, not
-# brain content (their chunks live in brain_entries). RAG_CHROMA_DIR is honoured
-# as a legacy fallback so nothing has to move on the live server.
-_DOCS_DIR = Path(
-    os.getenv("RAG_DOCS_DIR")
-    or str(Path(os.getenv("RAG_BRAIN_DIR") or os.getenv("RAG_CHROMA_DIR", "data")) / "kb_docs")
-)
-_DOC_EXTS = (".txt", ".md", ".pdf")
 
-
-def _split_label(stored_name: str) -> tuple[str, str]:
-    label, sep, orig = stored_name.partition("__")
-    if not sep:
-        return "document", stored_name
-    return (label or "document"), (orig or stored_name)
-
-
-# ── Training doc read/write (for the dashboard editor) ────────────────────────
-
-def read_training_doc() -> str:
-    """The store policy / training document, from MySQL.
-
-    Falls back to the legacy on-disk file when the row is missing, so the code can
-    be deployed before the one-shot migration has run."""
-    doc = brain_db.get_config(brain_db.TRAINING_DOC_KEY, "")
-    if doc:
-        return doc
-    try:
-        if _LEGACY_TRAINING_DOC.exists():
-            return _LEGACY_TRAINING_DOC.read_text(encoding="utf-8", errors="ignore")
-    except Exception as exc:
-        logger.warning("read_training_doc: legacy file read failed: %s", exc)
-    return ""
-
-
-def write_training_doc(content: str) -> None:
-    """Save the training document and bump the brain version — live everywhere on
-    the next customer message."""
-    brain_db.set_config(brain_db.TRAINING_DOC_KEY, content or "")
-
-
-# ── Labeled document management (for the dashboard uploader) ──────────────────
-
-def list_documents() -> list[dict]:
-    if not _DOCS_DIR.exists():
-        return []
-    out: list[dict] = []
-    for f in sorted(_DOCS_DIR.glob("*")):
-        if f.suffix.lower() not in _DOC_EXTS:
-            continue
-        label, orig = _split_label(f.name)
-        out.append({"name": f.name, "label": label, "filename": orig, "size": f.stat().st_size})
-    return out
-
-
-def save_document(label: str, filename: str, data: bytes) -> dict:
-    _DOCS_DIR.mkdir(parents=True, exist_ok=True)
-    safe_label = re.sub(r"[^a-z0-9_-]+", "-", (label or "document").lower()).strip("-") or "document"
-    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename or "doc.txt")
-    if Path(safe_name).suffix.lower() not in _DOC_EXTS:
-        safe_name += ".txt"
-    stored = f"{safe_label}__{safe_name}"
-    (_DOCS_DIR / stored).write_bytes(data)
-    return {"name": stored, "label": safe_label, "filename": safe_name}
-
-
-def delete_document(name: str) -> bool:
-    if "/" in name or "\\" in name or ".." in name:
-        return False
-    f = _DOCS_DIR / name
-    if not f.exists():
-        return False
-    f.unlink()
-    return True
 
 # Extra retrieval hints per catalogue category — so a Hinglish browse term like
 # "fingerprint" / "anguthha" / "aeps" still pulls the right product docs even when
@@ -385,39 +304,6 @@ def _hash8(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()[:8]
 
 
-def _pdf_text(path: Path) -> str:
-    try:
-        import pdfplumber
-        with pdfplumber.open(str(path)) as pdf:
-            return "\n".join(pg.extract_text() or "" for pg in pdf.pages[:30])
-    except Exception as exc:
-        logger.warning("knowledge_ingest: PDF read failed %s: %s", path, exc)
-        return ""
-
-
-def _chunk_text(text: str) -> list[str]:
-    """Split policy/FAQ text into reasonably-sized chunks on blank lines and the
-    `=====` section separators used in training_doc.txt."""
-    text = re.sub(r"=+", "\n\n", text or "")
-    chunks: list[str] = []
-    for para in re.split(r"\n\s*\n", text):
-        para = re.sub(r"[ \t]+", " ", para).strip()
-        if not para:
-            continue
-        # Drop the leading "# FILENAME:" marker line if present.
-        para = re.sub(r"^#\s*FILENAME:[^\n]*\n?", "", para).strip()
-        if len(para) < 25 or len(re.sub(r"[^a-zA-Z]", "", para)) < 15:
-            continue
-        # Keep chunks readable; break very long paragraphs at ~700 chars.
-        while len(para) > 800:
-            cut = para.rfind(". ", 0, 800)
-            cut = cut + 1 if cut > 200 else 800
-            chunks.append(para[:cut].strip())
-            para = para[cut:].strip()
-        chunks.append(para)
-    return chunks
-
-
 def _product_faq_rows() -> list[tuple]:
     """Pull per-product FAQs (question, answer, product name) from products.faqs JSON."""
     rows: list[tuple] = []
@@ -459,44 +345,17 @@ def _product_faq_rows() -> list[tuple]:
 
 
 def seed_faq_policy() -> int:
-    """Rebuild faq_policy from the training document + data/kb/* + uploaded docs + product FAQs."""
+    """Rebuild faq_policy from the per-product FAQs in the catalogue.
+
+    Documents are no longer a knowledge source. Store POLICY belongs in Core Rules
+    (always injected, visible and editable in the Brain Map); this collection now
+    holds only product facts, which is what similarity search is actually good at.
+    """
     if not vs.is_available():
         return 0
 
-    sources: list[tuple[str, str, str]] = []  # (source_name, raw_text, label)
-    doc = read_training_doc()
-    if doc:
-        sources.append(("training_doc", doc, "store_policy"))
-
-    def _add_dir(d: Path, label_from_name: bool):
-        if not d.exists():
-            return
-        for f in sorted(d.glob("*")):
-            if f.suffix.lower() not in _DOC_EXTS:
-                continue
-            label = _split_label(f.name)[0] if label_from_name else "kb"
-            try:
-                raw = _pdf_text(f) if f.suffix.lower() == ".pdf" else f.read_text(encoding="utf-8", errors="ignore")
-            except Exception as exc:
-                logger.warning("seed_faq_policy: %s read failed: %s", f, exc)
-                continue
-            if raw:
-                sources.append((f.name, raw, label))
-
-    _add_dir(_KB_DIR, label_from_name=False)
-    _add_dir(_DOCS_DIR, label_from_name=True)   # labeled dashboard uploads
-
     ids, docs, metas = [], [], []
     seen: set[str] = set()
-    for source_name, raw, label in sources:
-        for chunk in _chunk_text(raw):
-            cid = f"faq::{_hash8(chunk)}"
-            if cid in seen:
-                continue
-            seen.add(cid)
-            ids.append(cid)
-            docs.append(chunk)
-            metas.append({"source": source_name, "label": label})
 
     # Per-product FAQs from products.faqs JSON.
     faq_n = 0
@@ -512,8 +371,7 @@ def seed_faq_policy() -> int:
         faq_n += 1
 
     n = vs.replace_all(vs.FAQ_POLICY, ids=ids, documents=docs, metadatas=metas)
-    logger.info("seed_faq_policy: seeded %d chunks (%d product FAQs) from %d source(s)",
-                n, faq_n, len(sources))
+    logger.info("seed_faq_policy: seeded %d product FAQ chunks", n)
     return n
 
 

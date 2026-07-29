@@ -1,7 +1,7 @@
 // src/knowledge/KnowledgeBasePage.jsx
 // Admin panel for the sales agent's RAG knowledge base (MySQL brain store):
 // inspect, search, edit and prune what the bot knows + has learned, edit the
-// training doc, upload labeled documents, and reseed from the live catalogue.
+// and reseed from the live catalogue. Store policy lives in Brain Map -> Core Rules.
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -18,7 +18,7 @@ import {
 } from "@mui/icons-material";
 import {
   fetchKnowledgeStats, fetchKnowledgeEntries, updateKnowledgeEntry, deleteKnowledgeEntry,
-  reseedKnowledge, getTrainingDoc, saveTrainingDoc, listDocuments, uploadDocument, deleteDocument,
+  reseedKnowledge,
   teachAnswer, fetchKnowledgeGaps, resolveKnowledgeGap, dismissKnowledgeGap,
 } from "./knowledgeApi";
 import { useThemeController } from "../dashboard/theme";
@@ -257,7 +257,7 @@ function TeachPanel({ onTaught }) {
           <Typography sx={{ fontSize: 14.5, fontWeight: 800, color: t.text }}>Teach the AI a Q&amp;A</Typography>
           <Typography sx={{ fontSize: 12, color: t.text3 }}>
             Write a customer question and the ideal reply. The bot reuses it for similar questions —
-            Hinglish is fine. For facts (warranty, RD service, prices) prefer the training document below.
+            Hinglish is fine. Store policy belongs in Brain Map → Core Rules, not here.
           </Typography>
         </Box>
       </Stack>
@@ -277,126 +277,6 @@ function TeachPanel({ onTaught }) {
           </Button>
         </Box>
       </Stack>
-    </Paper>
-  );
-}
-
-function DocsAndTrainingPanel({ onChanged }) {
-  const t = useT();
-  const [doc, setDoc] = useState("");
-  const [docLoaded, setDocLoaded] = useState(false);
-  const [savingDoc, setSavingDoc] = useState(false);
-  const [docs, setDocs] = useState([]);
-  const [label, setLabel] = useState("");
-  const [file, setFile] = useState(null);
-  const [uploading, setUploading] = useState(false);
-  const [msg, setMsg] = useState(null);
-  const [open, setOpen] = useState(false);
-
-  const flash = (text, type = "success") => { setMsg({ text, type }); setTimeout(() => setMsg(null), 3500); };
-
-  useEffect(() => {
-    getTrainingDoc().then((c) => { setDoc(c); setDocLoaded(true); }).catch(() => setDocLoaded(true));
-    listDocuments().then(setDocs).catch(() => {});
-  }, []);
-
-  const handleUpload = async () => {
-    if (!file) return flash("Choose a file first.", "error");
-    setUploading(true);
-    try { await uploadDocument(file, label || "document"); flash("Document uploaded & indexed."); setFile(null); setLabel(""); setDocs(await listDocuments()); onChanged?.(); }
-    catch (e) { flash(e?.response?.data?.detail || "Upload failed.", "error"); }
-    finally { setUploading(false); }
-  };
-  const handleDeleteDoc = async (name) => {
-    if (!window.confirm("Remove this document from the knowledge base?")) return;
-    try { await deleteDocument(name); setDocs(await listDocuments()); onChanged?.(); flash("Document removed."); }
-    catch { flash("Delete failed.", "error"); }
-  };
-
-  return (
-    <Paper sx={{ ...kbCard(t), p: 2, mb: 2.5 }}>
-      <Stack direction="row" alignItems="center" spacing={1} sx={{ cursor: "pointer" }} onClick={() => setOpen((o) => !o)}>
-        <DocIcon sx={{ color: "#6366f1" }} />
-        <Typography sx={{ fontSize: 14.5, fontWeight: 800, color: t.text, flex: 1 }}>
-          Training Document & Knowledge Files
-        </Typography>
-        <Chip size="small" label={`${docs.length} doc${docs.length === 1 ? "" : "s"}`} sx={{ bgcolor: "#eef2ff", color: "#4338ca", fontWeight: 700 }} />
-        <Button size="small">{open ? "Hide" : "Manage"}</Button>
-      </Stack>
-
-      {open && (
-        <Box sx={{ mt: 2 }}>
-          {msg && <Box mb={1.5}><Banner msg={msg} /></Box>}
-          <Typography sx={{ fontSize: 12.5, fontWeight: 800, mb: 0.5, color: t.text2, textTransform: "uppercase", letterSpacing: 0.4 }}>
-            Top-level policy document (training doc)
-          </Typography>
-          <Typography sx={{ fontSize: 12, color: t.text3, mb: 1.25 }}>
-            The store's core policy facts (payment, warranty, delivery, contacts). Download it,
-            edit in any text editor, then re-upload — the bot re-indexes it instantly.
-            {docLoaded ? ` Current size: ${(doc || "").length.toLocaleString()} characters.` : " Loading…"}
-          </Typography>
-          <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
-            <Button variant="outlined" size="small" startIcon={<DocIcon />} disabled={!docLoaded || !doc}
-              onClick={() => {
-                const blob = new Blob([doc || ""], { type: "text/plain;charset=utf-8" });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = "training_doc.txt";
-                a.click();
-                URL.revokeObjectURL(url);
-              }}>
-              Download for editing
-            </Button>
-            <Button variant="contained" size="small" component="label" startIcon={<UploadIcon />} disabled={savingDoc}>
-              {savingDoc ? "Uploading…" : "Re-upload edited file"}
-              <input hidden type="file" accept=".txt,.md" onChange={async (e) => {
-                const f = e.target.files?.[0];
-                e.target.value = "";
-                if (!f) return;
-                try {
-                  const content = await f.text();
-                  if (!content.trim()) return flash("The file is empty.", "error");
-                  setDoc(content);
-                  setSavingDoc(true);
-                  await saveTrainingDoc(content);
-                  flash("Policy document replaced & re-indexed — live now.");
-                  onChanged?.();
-                } catch (err) {
-                  flash(err?.response?.data?.detail || "Upload failed.", "error");
-                } finally { setSavingDoc(false); }
-              }} />
-            </Button>
-          </Stack>
-
-          <Typography sx={{ fontSize: 12.5, fontWeight: 800, mt: 3, mb: 0.5, color: t.text2, textTransform: "uppercase", letterSpacing: 0.4 }}>
-            Labeled documents
-          </Typography>
-          <Typography sx={{ fontSize: 12, color: t.text3, mb: 1.25 }}>
-            Upload a .txt / .md / .pdf with a purpose label — the bot pulls from it when relevant
-            (e.g. <b>company_details</b> → questions about your address/company).
-          </Typography>
-          <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-            <TextField size="small" placeholder="label e.g. company_details" value={label} onChange={(e) => setLabel(e.target.value)} sx={{ minWidth: 220 }} />
-            <Button variant="outlined" component="label" size="small" startIcon={<UploadIcon />}>
-              {file ? file.name.slice(0, 20) : "Choose file"}
-              <input hidden type="file" accept=".txt,.md,.pdf" onChange={(e) => setFile(e.target.files?.[0] || null)} />
-            </Button>
-            <Button variant="contained" size="small" onClick={handleUpload} disabled={uploading || !file}>{uploading ? "Uploading…" : "Upload"}</Button>
-          </Stack>
-          {docs.length > 0 && (
-            <Stack spacing={0.75} mt={1.75}>
-              {docs.map((d) => (
-                <Stack key={d.name} direction="row" alignItems="center" spacing={1} sx={{ p: 1, borderRadius: 2, bgcolor: t.docRowBg, border: `1px solid ${t.docRowBorder}` }}>
-                  <Chip size="small" label={d.label} sx={{ bgcolor: "#fef3c7", color: "#b45309", fontWeight: 700 }} />
-                  <Typography sx={{ fontSize: 12.5, flex: 1, color: t.text2, overflow: "hidden", textOverflow: "ellipsis" }}>{d.filename}</Typography>
-                  <IconButton size="small" color="error" onClick={() => handleDeleteDoc(d.name)}><DeleteIcon fontSize="small" /></IconButton>
-                </Stack>
-              ))}
-            </Stack>
-          )}
-        </Box>
-      )}
     </Paper>
   );
 }
@@ -576,8 +456,6 @@ export default function KnowledgeBasePage({ isSuperAdmin = false }) {
       {!unavailable && (
         <TeachPanel onTaught={() => { loadStats(); setCollection("admin_knowledge"); loadItems("admin_knowledge", ""); }} />
       )}
-
-      {!unavailable && <DocsAndTrainingPanel onChanged={() => { loadStats(); loadItems(collection, query); }} />}
 
       {/* ── Collection pills ── */}
       <Stack direction="row" spacing={1} mb={2} flexWrap="wrap" useFlexGap>

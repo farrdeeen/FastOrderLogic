@@ -98,10 +98,22 @@ FACTS: list[dict] = [
         "line": "- Email us: sales@mtm-store.com for sales, orders@mtm-store.com for orders.",
     },
     {
-        "id": "store_urls",
-        "label": "Store and catalogue URLs",
-        "patterns": [r"mtm-store\.com/shop", r"https://mtm-store\.com"],
-        "line": "- Store: https://mtm-store.com   Catalogue: https://mtm-store.com/shop",
+        "id": "catalogue_url",
+        "label": "Catalogue URL",
+        "patterns": [r"https://mtm-store\.com/shop"],
+        "line": "- Catalogue: https://mtm-store.com/shop",
+    },
+    {
+        # Deliberately scheme-aware, and NOT satisfied by a bare "mtm-store.com"
+        # mention. _shareable_links_block builds Aria's link allowlist by pulling
+        # full URLs out of the Core Rules, and the allowlist then tells her never
+        # to send a link that isn't on it. A URL that exists only as unlinked text
+        # would therefore go from allowed to forbidden when the document is
+        # dropped — so "mentioned somewhere" is not the same as "still sendable".
+        "id": "store_home_url",
+        "label": "Store homepage URL (must stay in the link allowlist)",
+        "patterns": [r"https://mtm-store\.com(?![\w/#?.\-])"],
+        "line": "- Store: https://mtm-store.com",
     },
     {
         "id": "phone",
@@ -144,6 +156,19 @@ def build_block_text(missing: list[dict]) -> str:
     return "\n".join([HEADER] + [f["line"] for f in missing])
 
 
+def link_allowlist_check(doc: str, core_prompt: str, proposed: str) -> list[str]:
+    """URLs Aria can currently send that she would LOSE when the document goes.
+
+    Her allowlist is derived from full URLs found in the prompt, and it ends with
+    "never share a link that is not on this list" — so a URL that lives only in
+    the document silently flips from allowed to forbidden. Returns the URLs still
+    unaccounted for after the proposed block is added."""
+    from services.ai_service import _extract_links
+    before = set(_extract_links(core_prompt, doc))
+    after = set(_extract_links(core_prompt, proposed))
+    return sorted(before - after)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -176,14 +201,24 @@ def main() -> None:
     for f in missing:
         print(f"  + {f['label']}")
 
+    text = build_block_text(missing) if missing else ""
+    if missing:
+        print("\n" + "─" * 70)
+        print(text)
+        print("─" * 70)
+
+    lost = link_allowlist_check(doc, core_prompt, text)
+    print("\nLink allowlist after the document is removed:",
+          "unchanged ✓" if not lost else "LINKS WOULD BE LOST ✗")
+    for url in lost:
+        print(f"  ! {url} is only in the document — Aria would stop sending it. "
+              "Add it to a Core Rule first.")
+    if lost:
+        raise SystemExit("Aborting: fix the link allowlist before retiring the document.")
+
     if not missing:
         print("\nSafe to retire the document as-is.")
         return
-
-    text = build_block_text(missing)
-    print("\n" + "─" * 70)
-    print(text)
-    print("─" * 70)
 
     if not args.apply:
         print(f"\nDRY RUN — nothing written. Re-run with --apply to save this as "

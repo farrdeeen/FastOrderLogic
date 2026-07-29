@@ -56,7 +56,6 @@ import { useThemeController } from "../dashboard/theme";
 import {
   fetchKnowledgeEntries, updateKnowledgeEntry, deleteKnowledgeEntry,
   teachAnswer, fetchKnowledgeGaps, resolveKnowledgeGap, dismissKnowledgeGap,
-  getTrainingDoc, saveTrainingDoc, listDocuments, uploadDocument, deleteDocument,
   reseedKnowledge,
 } from "./knowledgeApi";
 import {
@@ -1345,91 +1344,6 @@ function BrainSettings({ t, flash, onSaved }) {
   );
 }
 
-// ── FAQ region extras: training doc + labeled docs (folded into the region) ────
-function FaqSources({ t, flash, onChanged }) {
-  const [open, setOpen] = useState(false);
-  const [doc, setDoc] = useState("");
-  const [loaded, setLoaded] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [docs, setDocs] = useState([]);
-  const [label, setLabel] = useState("");
-  const [file, setFile] = useState(null);
-  const [uploading, setUploading] = useState(false);
-
-  useEffect(() => {
-    getTrainingDoc().then((c) => { setDoc(c); setLoaded(true); }).catch(() => setLoaded(true));
-    listDocuments().then(setDocs).catch(() => {});
-  }, []);
-
-  const saveDoc = async () => {
-    setSaving(true);
-    try { await saveTrainingDoc(doc); flash("Policy document saved & re-indexed — live now."); onChanged?.(); }
-    catch (e) { flash(e?.response?.data?.detail || "Save failed.", "error"); }
-    finally { setSaving(false); }
-  };
-  const upload = async () => {
-    if (!file) return flash("Choose a file first.", "error");
-    setUploading(true);
-    try { await uploadDocument(file, label || "document"); flash("Document uploaded & indexed."); setFile(null); setLabel(""); setDocs(await listDocuments()); onChanged?.(); }
-    catch (e) { flash(e?.response?.data?.detail || "Upload failed.", "error"); }
-    finally { setUploading(false); }
-  };
-  const removeDoc = async (name) => {
-    if (!window.confirm("Remove this document from the knowledge base?")) return;
-    try { await deleteDocument(name); setDocs(await listDocuments()); onChanged?.(); flash("Document removed."); }
-    catch { flash("Delete failed.", "error"); }
-  };
-
-  return (
-    <Paper sx={{ ...card(t), p: 1.75, mb: 1.5 }}>
-      <Stack direction="row" alignItems="center" spacing={1} sx={{ cursor: "pointer" }} onClick={() => setOpen((o) => !o)}>
-        <DocIcon sx={{ color: "#6366f1" }} />
-        <Typography sx={{ fontSize: 13.5, fontWeight: 800, color: t.text, flex: 1 }}>Sources that feed FAQ &amp; Policy</Typography>
-        <Chip size="small" label={`${docs.length} doc${docs.length === 1 ? "" : "s"}`} sx={{ bgcolor: t.chipBg, color: t.text2, fontWeight: 700 }} />
-        <Button size="small">{open ? "Hide" : "Manage"}</Button>
-      </Stack>
-      {open && (
-        <Box mt={2}>
-          <Typography sx={{ fontSize: 12, fontWeight: 800, color: t.text3, textTransform: "uppercase", letterSpacing: 0.4, mb: 0.75 }}>
-            Store policy / training document
-          </Typography>
-          <TextField value={doc} onChange={(e) => setDoc(e.target.value)} fullWidth multiline minRows={6} maxRows={16}
-            disabled={!loaded} placeholder={loaded ? "Core policy facts (payment, warranty, delivery, contacts)…" : "Loading…"}
-            InputProps={{ sx: { fontSize: 12.5, fontFamily: "ui-monospace, monospace" } }} />
-          <Box sx={{ textAlign: "right", mt: 1 }}>
-            <Button size="small" variant="contained" startIcon={<SaveIcon />} onClick={saveDoc} disabled={saving || !loaded}>
-              {saving ? "Saving…" : "Save policy doc"}
-            </Button>
-          </Box>
-          <Divider sx={{ my: 2 }} />
-          <Typography sx={{ fontSize: 12, fontWeight: 800, color: t.text3, textTransform: "uppercase", letterSpacing: 0.4, mb: 0.75 }}>
-            Labeled documents
-          </Typography>
-          <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-            <TextField size="small" placeholder="label e.g. company_details" value={label} onChange={(e) => setLabel(e.target.value)} sx={{ minWidth: 200 }} />
-            <Button variant="outlined" component="label" size="small" startIcon={<UploadIcon />}>
-              {file ? file.name.slice(0, 18) : "Choose file"}
-              <input hidden type="file" accept=".txt,.md,.pdf" onChange={(e) => setFile(e.target.files?.[0] || null)} />
-            </Button>
-            <Button variant="contained" size="small" onClick={upload} disabled={uploading || !file}>{uploading ? "Uploading…" : "Upload"}</Button>
-          </Stack>
-          {docs.length > 0 && (
-            <Stack spacing={0.75} mt={1.5}>
-              {docs.map((d) => (
-                <Stack key={d.name} direction="row" alignItems="center" spacing={1} sx={{ p: 1, borderRadius: 2, bgcolor: t.rowBg, border: `1px solid ${t.rowBorder}` }}>
-                  <Chip size="small" label={d.label} sx={{ bgcolor: "#fef3c7", color: "#b45309", fontWeight: 700 }} />
-                  <Typography sx={{ fontSize: 12.5, flex: 1, color: t.text2, overflow: "hidden", textOverflow: "ellipsis" }}>{d.filename}</Typography>
-                  <IconButton size="small" color="error" onClick={() => removeDoc(d.name)}><DeleteIcon fontSize="small" /></IconButton>
-                </Stack>
-              ))}
-            </Stack>
-          )}
-        </Box>
-      )}
-    </Paper>
-  );
-}
-
 // ── Add a core rule (core_rules region) ───────────────────────────────────────
 // Built-in blocks are carved out of the hardcoded prompt; this adds a brand-new
 // one of your own, appended last so it's the final instruction Aria reads.
@@ -1855,7 +1769,6 @@ export default function BrainMapPage() {
               bumpFocus("hub", "core_rules");
             }} />
             <TeachInline t={t} flash={flash} onTaught={() => { loadMap(); if (childrenRef.current.admin_knowledge) loadRegionChildren("admin_knowledge"); }} />
-            <FaqSources t={t} flash={flash} onChanged={() => { loadMap(); if (childrenRef.current.faq_policy) loadRegionChildren("faq_policy"); }} />
             </Box>
 
             </Box>

@@ -36,8 +36,6 @@ _cached_catalogue_summary: str = ""
 _catalogue_cache_ts: float = 0.0
 _catalogue_cache_version: int = -1
 _CATALOGUE_CACHE_TTL = 300  # seconds
-_cached_training_doc: str = ""
-_training_doc_version: int = -1
 
 _STORE_BASE_URL = (os.getenv("MTM_STORE_URL") or os.getenv("STORE_BASE_URL") or "https://mtm-store.com").rstrip("/")
 
@@ -795,40 +793,13 @@ async def _get_cached_catalogue_summary() -> str:
     return _cached_catalogue_summary
 
 
-def _get_cached_training_doc() -> str:
-    """The store policy / training document, cached until the brain version moves.
-
-    Never raises: on a database hiccup it reuses whatever it last read, so a reply
-    is never blocked on the policy text."""
-    global _cached_training_doc, _training_doc_version
-    from services import brain_db
-    version = brain_db.current_version()
-    if version == _training_doc_version:
-        return _cached_training_doc
-    try:
-        from services.knowledge_ingest import read_training_doc
-        doc = (read_training_doc() or "").strip()
-        if doc:
-            lines = doc.splitlines()
-            if lines and lines[0].startswith("# FILENAME:"):
-                doc = "\n".join(lines[1:]).strip()
-        _cached_training_doc = doc[:16000]
-        _training_doc_version = version
-        logger.info("Training doc loaded into AI prompt cache; brain version=%s", version)
-        return _cached_training_doc
-    except Exception as exc:
-        logger.warning("Training doc read error: %s", exc)
-        return _cached_training_doc
-
-
 # Any http(s) URL, minus the trailing punctuation a sentence tends to leave on it
 # ("…profile: https://x.com/y." / "(https://x.com/y)").
 _URL_RE = re.compile(r"https?://[^\s<>\"'`\]\)]+")
 
 
 def _extract_links(*texts: str) -> list[str]:
-    """Every distinct URL written into the admin-authored parts of the prompt, in
-    first-seen order."""
+    """Every distinct URL written into the Core Rules, in first-seen order."""
     out: list[str] = []
     seen: set[str] = set()
     for text_value in texts:
@@ -842,7 +813,7 @@ def _extract_links(*texts: str) -> list[str]:
 
 def _shareable_links_block(links: list[str]) -> str:
     """The link allowlist, DERIVED from whatever the admin actually wrote in the
-    Core Rules and the training doc.
+    Core Rules.
 
     Why this is generated instead of hardcoded: STRICT RULE 6 says Aria may only
     share mtm-store.com links "plus our OFFICIAL links given in these
@@ -900,14 +871,12 @@ async def build_prompt_layers(language: Optional[str] = None) -> list[dict]:
     layers.append({"id": "core_rules", "label": "Core Rules",
                    "source": "Brain Map → Core Rules", "region": "core_rules", "text": core})
 
-    doc = _get_cached_training_doc()
-
     # Layer 2 — the derived link allowlist (see _shareable_links_block).
-    links = _extract_links(core, doc)
+    links = _extract_links(core)
     block = _shareable_links_block(links)
     if block:
         layers.append({"id": "shareable_links", "label": "Shareable Links",
-                       "source": "Derived from Core Rules + the policy document",
+                       "source": "Derived from the Core Rules",
                        "region": "core_rules", "text": block, "links": links})
 
     # Layer 3 — the live product catalogue (Brain Map → Products / reseed).
@@ -917,12 +886,10 @@ async def build_prompt_layers(language: Optional[str] = None) -> list[dict]:
                        "source": "Live catalogue (Brain Map → Products)",
                        "region": "product_knowledge", "text": cat})
 
-    # Layer 4 — the store policy / training document (Brain Map → FAQ & Policy).
-    if doc:
-        layers.append({"id": "training_doc", "label": "Store Policies / Training Doc",
-                       "source": "Brain Map → FAQ & Policy → policy document",
-                       "region": "faq_policy",
-                       "text": f"--- STORE POLICIES / USER TRAINING DOC ---\n{doc}\n---"})
+    # (There is no policy-document layer any more. Store policy used to be pasted
+    # in here AND chunked into FAQ retrieval, so the same fact could reach Aria
+    # twice in two wordings with no way to tell from the Brain Map which one she
+    # used. Policy now lives in Core Rules; product facts live in Products / FAQ.)
 
     for layer in layers:
         layer.setdefault("after_context", False)

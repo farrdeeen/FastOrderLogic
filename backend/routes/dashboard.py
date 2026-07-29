@@ -1,13 +1,10 @@
 """
 routes/dashboard.py
 ───────────────────
-Dashboard API — metrics for the AI sales agent + training doc management.
+Dashboard API — metrics for the AI sales agent.
 
 GET  /dashboard/stats          — all KPI metrics in one call
 GET  /dashboard/ai-failures    — recent messages where AI failed or got no reply
-GET  /dashboard/training-doc   — current training doc info
-POST /dashboard/training-doc   — upload a new .txt / .docx training document
-DELETE /dashboard/training-doc — remove the current training doc
 """
 
 import os
@@ -34,8 +31,6 @@ require_stock_recon = require_feature("stock-recon")
 
 router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
 
-_TRAINING_DOC_PATH = Path(os.getenv("TRAINING_DOC_PATH", "data/training_doc.txt"))
-_TRAINING_DOC_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 _PAID_SQL = "('paid','success','accepted')"
 _CHANNEL_CASE = (
@@ -1827,75 +1822,6 @@ def complete_stock_recon(
     return run_payload
 
 
-# ─── Training doc endpoints ───────────────────────────────────────────────────
-
-@router.get("/training-doc")
-def get_training_doc_info(_=Depends(require_user)):
-    """Returns metadata about the current training document."""
-    if not _TRAINING_DOC_PATH.exists():
-        return {"exists": False, "filename": None, "size_bytes": 0, "updated_at": None}
-
-    stat = _TRAINING_DOC_PATH.stat()
-    # Read the first line to get the stored original filename
-    lines = _TRAINING_DOC_PATH.read_text(encoding="utf-8").splitlines()
-    filename = lines[0].replace("# FILENAME: ", "") if lines and lines[0].startswith("# FILENAME:") else "training_doc.txt"
-
-    return {
-        "exists":      True,
-        "filename":    filename,
-        "size_bytes":  stat.st_size,
-        "updated_at":  datetime.fromtimestamp(stat.st_mtime).isoformat(),
-    }
-
-
-@router.post("/training-doc")
-async def upload_training_doc(
-    _=Depends(require_user),
-    file: UploadFile = File(...),
-):
-    """
-    Upload a training document (.txt or .docx).
-    Content is extracted and stored as plain text for the AI to use.
-    """
-    filename = file.filename or "upload"
-    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "txt"
-
-    if ext not in ("txt", "docx", "doc"):
-        raise HTTPException(status_code=400, detail="Only .txt and .docx files are supported.")
-
-    content = await file.read()
-
-    if ext == "txt":
-        text_content = content.decode("utf-8", errors="replace")
-    elif ext in ("docx", "doc"):
-        text_content = _extract_docx_text(content, filename)
-    else:
-        text_content = content.decode("utf-8", errors="replace")
-
-    # Store with original filename as first line comment for retrieval
-    _TRAINING_DOC_PATH.write_text(
-        f"# FILENAME: {filename}\n{text_content}",
-        encoding="utf-8",
-    )
-    logger.info("Training doc updated: %s (%d chars)", filename, len(text_content))
-
-    return {
-        "success":    True,
-        "filename":   filename,
-        "size_bytes": len(text_content.encode("utf-8")),
-        "message":    f"Training document '{filename}' uploaded successfully.",
-    }
-
-
-@router.delete("/training-doc")
-def delete_training_doc(_=Depends(require_user)):
-    """Remove the current training document."""
-    if _TRAINING_DOC_PATH.exists():
-        _TRAINING_DOC_PATH.unlink()
-        return {"success": True, "message": "Training document removed."}
-    return {"success": False, "message": "No training document found."}
-
-
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
 def _fill_week_gaps(rows) -> list[dict]:
@@ -1955,20 +1881,6 @@ def _extract_failure_response(meta: dict, fallback: str) -> str:
     return fallback
 
 
-def _extract_docx_text(content: bytes, filename: str) -> str:
-    """Extract plain text from a .docx file using python-docx if available."""
-    try:
-        import docx
-        import io
-        doc = docx.Document(io.BytesIO(content))
-        return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
-    except ImportError:
-        logger.warning("python-docx not installed — storing raw bytes as text fallback")
-        return content.decode("utf-8", errors="replace")
-    except Exception as exc:
-        logger.error("docx extraction failed for %s: %s", filename, exc)
-        return content.decode("utf-8", errors="replace")
-    
 @router.get("/catalogue")
 async def get_catalogue_status(_=Depends(require_user)):
     """Returns in-memory catalogue info and first 20 products."""

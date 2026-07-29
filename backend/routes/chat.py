@@ -1556,24 +1556,3 @@ def count_conversations(
     return {"count": count}
 
 
-# ── Training document download / upload ──────────────────────────────────────
-@router.get("/training-doc/download")
-def download_training_doc(_=Depends(require_user)):
-    import os
-    from pathlib import Path
-    from fastapi.responses import FileResponse
-    p = Path(os.getenv("TRAINING_DOC_PATH", "data/training_doc.txt"))
-    if not p.exists():
-        raise HTTPException(status_code=404, detail="Training document not found")
-    return FileResponse(str(p), filename="training_doc.txt", media_type="text/plain")
-
-
-@router.post("/training-doc/upload")
-async def upload_training_doc(file: UploadFile = File(...), _=Depends(require_user)):
-    import os
-    from pathlib import Path
-    p = Path(os.getenv("TRAINING_DOC_PATH", "data/training_doc.txt"))
-    p.parent.mkdir(parents=True, exist_ok=True)
-    data = await file.read()
-    p.write_bytes(data)
-    return {"success": True, "bytes": len(data), "path": str(p)}

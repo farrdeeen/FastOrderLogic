@@ -17,7 +17,7 @@ import asyncio
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from auth.clerk_auth import get_current_user as require_user, require_page
@@ -76,18 +76,9 @@ class BrainSettingsUpdate(BaseModel):
     reset: bool = False
 
 
-class TrainingDocUpdate(BaseModel):
-    content: str
-
-
 class TeachQA(BaseModel):
     question: str
     answer: str
-
-
-async def _reseed_faq_only():
-    """Rebuild just the FAQ/policy collection (training doc + labeled docs) off the loop."""
-    await asyncio.to_thread(ki.seed_faq_policy)
 
 
 def _require_collection(collection: str) -> str:
@@ -208,8 +199,9 @@ def brain_map(_=Depends(require_user)):
             "icon": "faq", "color": "#0d9488",
             "count": counts.get(vs.FAQ_POLICY, 0), "editable": True,
             "children_kind": "chunk",
-            "description": "Store policies, warranty, delivery, payment — chunked from the training doc, uploaded docs and product FAQs.",
-            "source": "Training doc + uploaded documents + product FAQs",
+            "description": "One memory per product FAQ from the live catalogue. Store POLICY is not here — "
+                           "it lives in Core Rules, where it reaches every reply and is editable above.",
+            "source": "Product FAQs (live catalogue)",
         },
         {
             "id": "admin_knowledge", "kind": "memory", "label": "Team Answers",
@@ -414,19 +406,6 @@ def delete_core_rule(block_id: str, _=Depends(require_user)):
     return {"success": True, "id": block_id, **cr.stats()}
 
 
-# ── Training document & labeled documents (GET relocated above the catch-all so
-#    the generic "/{collection}" route doesn't shadow them). ───────────────────
-
-@router.get("/training-doc")
-def get_training_doc(_=Depends(require_user)):
-    return {"content": ki.read_training_doc()}
-
-
-@router.get("/documents")
-def list_documents(_=Depends(require_user)):
-    return {"documents": ki.list_documents()}
-
-
 @router.get("/{collection}")
 def list_or_search(
     collection: str,
@@ -569,41 +548,6 @@ def dismiss_knowledge_gap(gap_id: str, _=Depends(require_user)):
     if not kg.dismiss_gap(gap_id):
         raise HTTPException(status_code=404, detail="Gap not found")
     return {"success": True, "gap_id": gap_id}
-
-
-# ── Training document editor (GET is registered above the catch-all) ──────────
-
-@router.put("/training-doc")
-async def put_training_doc(body: TrainingDocUpdate, _=Depends(require_user)):
-    ki.write_training_doc(body.content)
-    await _reseed_faq_only()
-    return {"success": True, "length": len(body.content or ""), "faq_count": vs.count(vs.FAQ_POLICY)}
-
-
-# ── Labeled document upload (company details, policies, etc.) ──────────────────
-
-@router.post("/documents")
-async def upload_document(
-    file: UploadFile = File(...),
-    label: str = Form("document"),
-    _=Depends(require_user),
-):
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="File is empty")
-    if len(data) > 8 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File too large (max 8 MB)")
-    saved = ki.save_document(label, file.filename or "doc.txt", data)
-    await _reseed_faq_only()
-    return {"success": True, **saved, "faq_count": vs.count(vs.FAQ_POLICY)}
-
-
-@router.delete("/documents/{name}")
-async def delete_document(name: str, _=Depends(require_user)):
-    if not ki.delete_document(name):
-        raise HTTPException(status_code=404, detail="Document not found")
-    await _reseed_faq_only()
-    return {"success": True, "name": name}
 
 
 @router.post("/reseed")
