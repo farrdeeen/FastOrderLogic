@@ -14,33 +14,30 @@ Why this exists
     Aria sees no longer needs a deploy or an env change + restart.
 
 Persistence & safety — same contract as services/core_rules.py:
-  • Stored as a small JSON file OUTSIDE the repo (default:
-    <RAG_CHROMA_DIR>/brain_settings.json), so a `git clean`/`reset` on deploy
-    never wipes admin edits.
+  • Stored in MySQL (`brain_config` key `brain_settings`), so a deploy never wipes
+    admin edits AND every gunicorn worker sees a change on the next customer
+    message rather than after a restart.
   • Every value is clamped to a sane range on both write and read, and any
     IO/parse error degrades to the defaults — retrieval must never break because
-    an admin typed something odd or the file went missing.
+    an admin typed something odd or the row went missing.
   • Defaults come from the environment first (the vars that already tuned these),
     so an untouched install behaves exactly as it did before this module existed.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import threading
-import time
-from pathlib import Path
 from typing import Optional
+
+from services import brain_db
 
 logger = logging.getLogger(__name__)
 
-# Lives next to the Chroma data and core_rules.json (survives deploys).
-_SETTINGS_PATH = Path(
-    os.getenv("RAG_BRAIN_SETTINGS_PATH")
-    or str(Path(os.getenv("RAG_CHROMA_DIR", "data/chroma")) / "brain_settings.json")
-)
+# Where the knobs live (a JSON blob in the brain_config table).
+CONFIG_KEY = "brain_settings"
+STORAGE = f"mysql:brain_config/{CONFIG_KEY}"
 
 
 def _env_float(name: str, fallback: float) -> float:
@@ -123,8 +120,8 @@ _FIELD_BY_KEY = {f["key"]: f for f in _FIELDS}
 
 # ── Cache ─────────────────────────────────────────────────────────────────────
 _lock = threading.Lock()
-_cache: Optional[dict] = None
-_cache_mtime: float = -1.0
+_cache: dict = {}
+_cache_version: int = -1
 
 
 def defaults() -> dict:
@@ -144,33 +141,25 @@ def _coerce(field: dict, value) -> Optional[float | int]:
 
 
 def _read_raw() -> dict:
-    """The stored overrides only ({} when the file is missing), mtime-cached."""
-    global _cache, _cache_mtime
-    try:
-        if not _SETTINGS_PATH.exists():
-            _cache, _cache_mtime = {}, -1.0
-            return {}
-        mtime = _SETTINGS_PATH.stat().st_mtime
-        if mtime == _cache_mtime and _cache is not None:
-            return _cache
-        data = json.loads(_SETTINGS_PATH.read_text(encoding="utf-8") or "{}")
-        _cache = data if isinstance(data, dict) else {}
-        _cache_mtime = mtime
+    """The stored overrides only ({} when nothing has been tuned), re-read whenever
+    the brain version moves so an edit on ANY worker is live on the next message."""
+    global _cache, _cache_version
+    version = brain_db.current_version()
+    if version == _cache_version:
         return _cache
-    except Exception as exc:
-        logger.warning("brain_settings: read failed (%s) — using defaults", exc)
-        return _cache or {}
+    data = brain_db.get_json(CONFIG_KEY, default={})
+    if not isinstance(data, dict):
+        data = {}
+    with _lock:
+        _cache, _cache_version = data, version
+    return data
 
 
 def _write_raw(data: dict) -> None:
-    global _cache, _cache_mtime
-    _SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    _SETTINGS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    global _cache, _cache_version
+    brain_db.set_json(CONFIG_KEY, data)
     _cache = data
-    try:
-        _cache_mtime = _SETTINGS_PATH.stat().st_mtime
-    except Exception:
-        _cache_mtime = time.time()
+    _cache_version = brain_db.current_version()
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -241,5 +230,5 @@ def describe() -> dict:
         "settings": effective,
         "fields": fields,
         "overridden": sum(1 for f in fields if f["overridden"]),
-        "path": str(_SETTINGS_PATH),
+        "path": STORAGE,
     }

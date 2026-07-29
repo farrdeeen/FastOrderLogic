@@ -3,11 +3,13 @@
 // The AI BRAIN MAP — a graphical, click-to-edit view of everything the sales
 // agent (Aria) knows and where each answer comes from. It surfaces the whole
 // "brain":
-//   • Core Rules      — Aria's hardcoded persona/selling rules (editable live)
-//   • Products        — ChromaDB product_knowledge (from the live catalogue)
-//   • FAQ & Policy    — ChromaDB faq_policy (training doc + docs + product FAQs)
-//   • Team Answers    — ChromaDB admin_knowledge (curated Q→A)
-//   • Gaps            — ChromaDB knowledge_gaps (unanswered questions)
+//   • Core Rules      — every instruction that reaches a model: persona/selling
+//                      rules, situational directives, helper-AI prompts and the
+//                      fixed messages (all editable live)
+//   • Products        — product_knowledge memories (from the live catalogue)
+//   • FAQ & Policy    — faq_policy chunks (training doc + docs + product FAQs)
+//   • Team Answers    — admin_knowledge memories (curated Q→A)
+//   • Gaps            — knowledge_gaps memories (unanswered questions)
 //   • Customer Memory — MySQL relationship tags + thresholds
 //
 // The graph is a real, multi-depth neural map: the central "Aria" core wires out
@@ -31,7 +33,7 @@
 // mobile-first: phones start collapsed; desktop auto-expands the 3 busy regions.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   forceSimulation, forceManyBody, forceCollide, forceLink, forceX, forceY,
 } from "d3-force";
@@ -782,6 +784,15 @@ function Banner({ msg, t }) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Inspector editors (one per node kind) — rendered inside the drawer
 // ─────────────────────────────────────────────────────────────────────────────
+// What each block kind means, in the admin's words. Every instruction that
+// reaches a language model is one of these — nothing is hardcoded out of view.
+const KIND_META = {
+  prompt:    { label: "System prompt",  color: "#f59e0b", note: "Injected into every single reply." },
+  directive: { label: "Situational",    color: "#0ea5e9", note: "Added only in the situation below — and it is read AFTER the whole brain, so it wins any contradiction." },
+  machinery: { label: "AI machinery",   color: "#7c3aed", note: "The system prompt of a helper AI call. It decides what happens next, so it can't be switched off — only edited." },
+  message:   { label: "Fixed message",  color: "#0d9488", note: "Sent to the customer word for word — not an instruction to the AI." },
+};
+
 function CoreRuleEditor({ block, t, onSaved, onDeleted, flash }) {
   const [text, setText] = useState(block.text || "");
   const [enabled, setEnabled] = useState(block.enabled !== false);
@@ -789,7 +800,10 @@ function CoreRuleEditor({ block, t, onSaved, onDeleted, flash }) {
   useEffect(() => { setText(block.text || ""); setEnabled(block.enabled !== false); }, [block]);
 
   const isCustom = block.custom === true;
-  const dirty = text !== (block.text || "") || enabled !== (block.enabled !== false);
+  const kind = block.kind || "prompt";
+  const meta = KIND_META[kind] || KIND_META.prompt;
+  const required = block.required === true;
+  const dirty = text !== (block.text || "") || (!required && enabled !== (block.enabled !== false));
   const save = async () => {
     setBusy(true);
     try {
@@ -797,7 +811,7 @@ function CoreRuleEditor({ block, t, onSaved, onDeleted, flash }) {
         // Built-in blocks use text="" as "revert to default"; a custom rule has no
         // default, so its text is always sent verbatim.
         text: isCustom ? text : (text === block.default_text ? "" : text),
-        enabled,
+        ...(required ? {} : { enabled }),
       });
       flash("Rule updated — live from Aria's next reply.");
       onSaved?.(res.block);
@@ -822,15 +836,33 @@ function CoreRuleEditor({ block, t, onSaved, onDeleted, flash }) {
     <Stack spacing={1.5}>
       <Box sx={{ p: 1.25, borderRadius: 2, bgcolor: t.rowBg, border: `1px solid ${t.rowBorder}` }}>
         <Stack direction="row" alignItems="center" spacing={1}>
-          <BoltIcon sx={{ fontSize: 18, color: enabled ? "#f59e0b" : t.text4 }} />
+          <BoltIcon sx={{ fontSize: 18, color: enabled ? meta.color : t.text4 }} />
+          <Chip size="small" label={meta.label}
+            sx={{ bgcolor: `${meta.color}1a`, color: meta.color, fontWeight: 800, fontSize: 11 }} />
           <Typography sx={{ fontSize: 12.5, color: t.text2, flex: 1 }}>
-            {enabled ? "This rule is ACTIVE in every reply." : "This rule is switched OFF — Aria ignores it."}
+            {!enabled ? "Switched OFF — Aria ignores it." : meta.note}
           </Typography>
-          <Switch checked={enabled} onChange={(e) => setEnabled(e.target.checked)} size="small" />
+          {!required && (
+            <Switch checked={enabled} onChange={(e) => setEnabled(e.target.checked)} size="small" />
+          )}
         </Stack>
+        {!!block.where && (
+          <Typography sx={{ fontSize: 11.5, color: t.text3, mt: 0.75, pl: 0.25 }}>
+            <b>Fires when:</b> {block.where}
+          </Typography>
+        )}
+        {!!(block.placeholders || []).length && (
+          <Typography sx={{ fontSize: 11.5, color: t.text3, mt: 0.5, pl: 0.25 }}>
+            <b>Keep these placeholders:</b> {block.placeholders.join(", ")}
+          </Typography>
+        )}
       </Box>
       <TextField multiline minRows={8} maxRows={22} value={text} onChange={(e) => setText(e.target.value)}
-        label="Rule text (goes straight into Aria's system prompt)" fullWidth
+        label={kind === "message" ? "Message text (sent to the customer as written)"
+             : kind === "machinery" ? "Helper-AI system prompt"
+             : kind === "directive" ? "Directive text (appended after the brain, in this situation only)"
+             : "Rule text (goes straight into Aria's system prompt)"}
+        fullWidth
         InputProps={{ sx: { fontSize: 13, fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" } }} />
       {isCustom ? (
         <Typography sx={{ fontSize: 11.5, color: t.text4 }}>
@@ -857,7 +889,7 @@ function CoreRuleEditor({ block, t, onSaved, onDeleted, flash }) {
   );
 }
 
-function ChromaEntryEditor({ collection, entry, onDeleted, onSaved, flash }) {
+function MemoryEntryEditor({ collection, entry, onDeleted, onSaved, flash }) {
   const meta = entry.metadata || {};
   const isQA = collection === "admin_knowledge";
   const [document, setDocument] = useState(entry.document || "");
@@ -1157,8 +1189,19 @@ function LivePrompt({ t, flash }) {
               )}
 
               <Stack spacing={0.75}>
-                {(data.layers || []).map((layer) => (
-                  <Box key={layer.id} sx={{ borderRadius: 2, border: `1px solid ${t.rowBorder}`, overflow: "hidden" }}>
+                {(data.layers || []).map((layer, i, all) => (
+                  <Fragment key={layer.id}>
+                    {/* The retrieved context is injected HERE, between the base
+                        layers and the trailing ones. Everything below this marker
+                        is read last, so it outranks anything above it. */}
+                    {layer.after_context && !all[i - 1]?.after_context && (
+                      <Box sx={{ px: 1.25, py: 0.75, borderRadius: 2, border: `1px dashed ${t.rowBorder}` }}>
+                        <Typography sx={{ fontSize: 11, color: t.text4 }}>
+                          ↓ this message's customer record + retrieved memories go in here, then:
+                        </Typography>
+                      </Box>
+                    )}
+                  <Box sx={{ borderRadius: 2, border: `1px solid ${t.rowBorder}`, overflow: "hidden" }}>
                     <Stack direction="row" alignItems="center" spacing={1}
                       onClick={() => setOpenLayer((v) => (v === layer.id ? null : layer.id))}
                       sx={{ p: 1, cursor: "pointer", bgcolor: t.rowBg }}>
@@ -1166,6 +1209,9 @@ function LivePrompt({ t, flash }) {
                         <Typography sx={{ fontSize: 12.5, fontWeight: 800, color: t.text }}>{layer.label}</Typography>
                         <Typography sx={{ fontSize: 11, color: t.text4 }}>{layer.source}</Typography>
                       </Box>
+                      {layer.after_context && (
+                        <Chip size="small" label="read last" sx={{ bgcolor: "#e0f2fe", color: "#0369a1", fontWeight: 700, fontSize: 10.5 }} />
+                      )}
                       <Typography sx={{ fontSize: 11, color: t.text4, flexShrink: 0 }}>
                         {(layer.chars || 0).toLocaleString()}
                       </Typography>
@@ -1180,6 +1226,7 @@ function LivePrompt({ t, flash }) {
                       </Box>
                     )}
                   </Box>
+                  </Fragment>
                 ))}
               </Stack>
             </>
@@ -1703,7 +1750,7 @@ export default function BrainMapPage() {
 
         {banner && <Box mb={1.5}><Banner msg={banner} t={t} /></Box>}
         {unavailable && (
-          <Box mb={2}><Banner t={t} msg={{ type: "error", text: "Vector store unavailable on the server (chromadb/fastembed not installed). Aria is on keyword fallback — Products / FAQ / Team Answers / Gaps are read-only until it's restored." }} /></Box>
+          <Box mb={2}><Banner t={t} msg={{ type: "error", text: "Brain store unavailable — the brain tables could not be reached in MySQL. Aria is on keyword fallback; Products / FAQ / Team Answers / Gaps are read-only until it's restored." }} /></Box>
         )}
 
         {loadingMap ? (
@@ -1844,7 +1891,7 @@ export default function BrainMapPage() {
                   onDeleted={(id) => { removeChild("core_rules", id); bumpCount("core_rules", -1); setSelected(null); }} />
               )}
               {(selected.kind === "product_knowledge" || selected.kind === "faq_policy" || selected.kind === "admin_knowledge") && (
-                <ChromaEntryEditor collection={selected.kind} entry={selected.data} t={t} flash={flash}
+                <MemoryEntryEditor collection={selected.kind} entry={selected.data} t={t} flash={flash}
                   onSaved={(e) => { if (e) { setSelected({ kind: selected.kind, data: e }); replaceChild(selected.kind, e.id, e); } }}
                   onDeleted={(id) => { removeChild(selected.kind, id); bumpCount(selected.kind, -1); setSelected(null); }} />
               )}

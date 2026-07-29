@@ -1,7 +1,7 @@
 """
 routes/knowledge.py
 ───────────────────
-Admin API for the sales agent's RAG knowledge base (ChromaDB).
+Admin API for the sales agent's RAG knowledge base (MySQL-backed brain store).
 
 Lets operators/admins inspect what the bot has learned and curate it:
   • GET    /knowledge/stats                 — counts per collection + status
@@ -21,7 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, 
 from pydantic import BaseModel
 
 from auth.clerk_auth import get_current_user as require_user, require_page
-from services import vector_store as vs
+from services import brain_store as vs
 from services import knowledge_ingest as ki
 
 logger = logging.getLogger(__name__)
@@ -100,8 +100,8 @@ def _require_available() -> None:
     if not vs.is_available():
         raise HTTPException(
             status_code=503,
-            detail="Knowledge base (vector store) is unavailable on the server. "
-                   "Check that chromadb + fastembed are installed.",
+            detail="Knowledge base is unavailable on the server — the brain tables "
+                   "(brain_entries / brain_config) could not be reached in MySQL.",
         )
 
 
@@ -165,6 +165,7 @@ def brain_map(_=Depends(require_user)):
     """One-shot topology for the Brain-Map graph: every knowledge region with its
     live entry count, how the regions feed each other, the retrieval mechanics, and
     the customer-relationship rules. Read-only aggregation — safe & cheap."""
+    from services import brain_db
     from services import core_rules as cr
 
     s = vs.stats()
@@ -189,11 +190,13 @@ def brain_map(_=Depends(require_user)):
             "count": core_stats["count"], "editable": True,
             "children_kind": "rule",
             "overridden": core_stats["overridden"], "disabled": core_stats["disabled"],
-            "description": "Aria's hardcoded persona and selling instincts — the rules baked into every reply.",
-            "source": "System prompt (editable per rule)",
+            "description": "Every instruction that reaches a language model: Aria's persona and selling "
+                           "rules, the per-situation handoff directives, the helper prompts that pick the "
+                           "code path, and the fixed messages. Nothing is hardcoded out of view.",
+            "source": "Prompt blocks (editable per rule)",
         },
         {
-            "id": "product_knowledge", "kind": "chroma", "label": "Products",
+            "id": "product_knowledge", "kind": "memory", "label": "Products",
             "icon": "product", "color": "#2563eb",
             "count": counts.get(vs.PRODUCT_KNOWLEDGE, 0), "editable": True,
             "children_kind": "product",
@@ -201,7 +204,7 @@ def brain_map(_=Depends(require_user)):
             "source": "Live catalogue (auto-seeded / reseed)",
         },
         {
-            "id": "faq_policy", "kind": "chroma", "label": "FAQ & Policy",
+            "id": "faq_policy", "kind": "memory", "label": "FAQ & Policy",
             "icon": "faq", "color": "#0d9488",
             "count": counts.get(vs.FAQ_POLICY, 0), "editable": True,
             "children_kind": "chunk",
@@ -209,7 +212,7 @@ def brain_map(_=Depends(require_user)):
             "source": "Training doc + uploaded documents + product FAQs",
         },
         {
-            "id": "admin_knowledge", "kind": "chroma", "label": "Team Answers",
+            "id": "admin_knowledge", "kind": "memory", "label": "Team Answers",
             "icon": "learn", "color": "#7c3aed",
             "count": counts.get(vs.ADMIN_KNOWLEDGE, 0), "editable": True,
             "children_kind": "qa",
@@ -217,7 +220,7 @@ def brain_map(_=Depends(require_user)):
             "source": "Taught by admin / resolved gaps",
         },
         {
-            "id": "knowledge_gaps", "kind": "chroma", "label": "Gaps",
+            "id": "knowledge_gaps", "kind": "memory", "label": "Gaps",
             "icon": "gap", "color": "#dc2626",
             "count": open_gaps, "editable": True,
             "children_kind": "gap",
@@ -234,8 +237,7 @@ def brain_map(_=Depends(require_user)):
         },
     ]
 
-    # Directed relations between regions (the "chroma DB relations" the graph draws
-    # as edges between hubs).
+    # Directed relations between regions — the edges the graph draws between hubs.
     relations = [
         {"from": "knowledge_gaps", "to": "admin_knowledge", "label": "resolve → teach", "kind": "feeds"},
         {"from": "faq_policy", "to": "core_rules", "label": "policy facts", "kind": "supports"},
@@ -244,6 +246,7 @@ def brain_map(_=Depends(require_user)):
 
     return {
         "available": available,
+        "brain_version": brain_db.current_version(),
         "embedder": s.get("embedder"),
         "embed_model": s.get("embed_model"),
         "path": s.get("path"),
@@ -253,8 +256,10 @@ def brain_map(_=Depends(require_user)):
         "retrieval": {
             **_retrieval_config(),
             "order": ["Customer Memory (MySQL)", "Products + FAQ (vector search)", "Team Answers (vector search)"],
-            "note": "Every customer message is embedded and matched against Products, FAQ and Team Answers; "
-                    "the closest chunks plus the customer's own record are injected into Aria's prompt before she replies.",
+            "note": "Every customer message is embedded and matched against Products, FAQ and Team Answers "
+                    "(exact cosine search over the vectors stored in MySQL); the closest chunks plus the "
+                    "customer's own record are injected into Aria's prompt before she replies. Any edit is "
+                    "live on the next message, on every worker.",
         },
         "customer_rules": {"tags": tag_rules},
     }
@@ -267,12 +272,18 @@ async def brain_map_prompt(_=Depends(require_user)):
 
     This is the answer to "I edited a rule in the Brain Map, did it actually take
     effect?": the layers come from ai_service.build_prompt_layers(), which
-    build_system_prompt() does nothing but join, so an edit that isn't visible here
-    is not in the live prompt either."""
+    generate_reply() does nothing but join around the per-message context, so an
+    edit that isn't visible here is not in the live prompt either.
+
+    `after_context` marks the layers appended AFTER the retrieved knowledge — the
+    last thing the model reads, and therefore the ones that win a contradiction."""
     from services.ai_service import build_prompt_layers
+    from services import brain_db
     from services import core_rules as cr
 
-    layers = await build_prompt_layers()
+    # A language is passed so the trailing language directive is rendered too; the
+    # live prompt uses whatever the customer's detected language is.
+    layers = await build_prompt_layers(language="hi")
     blocks = cr.get_blocks()
     return {
         "layers": [{**layer, "chars": len(layer.get("text") or "")} for layer in layers],
@@ -286,7 +297,8 @@ async def brain_map_prompt(_=Depends(require_user)):
             "disabled": [{"id": b["id"], "title": b["title"]} for b in blocks if not b["enabled"]],
             "stats": cr.stats(),
         },
-        "overrides_path": str(cr._OVERRIDES_PATH),
+        "storage": cr.STORAGE,
+        "brain_version": brain_db.current_version(),
     }
 
 

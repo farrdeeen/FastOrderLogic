@@ -1,51 +1,69 @@
 """
 services/core_rules.py
 ──────────────────────
-Turns the sales agent's hardcoded core system prompt (Layer 1 — Aria's persona
-and selling rules, defined verbatim as `_BASE_SYSTEM_PROMPT` in ai_service.py)
-into a set of NAMED, EDITABLE blocks that power the Brain-Map admin interface.
+THE register of every instruction that reaches a language model, as NAMED,
+EDITABLE blocks powering the Brain-Map admin interface.
 
-Why this exists
-  • The Brain-Map page needs to show every core rule as its own node ("where did
-    the AI get X?") and let a super-admin edit or switch one off — live, without a
-    code deploy or restart.
-  • The default text is NOT duplicated here: the blocks are derived by splitting
-    the real `_BASE_SYSTEM_PROMPT` on its section headings (lazy import to avoid a
-    circular import). So the defaults can never drift out of sync with the code.
+What lives here
+  • Layer-1 prompt blocks — Aria's persona and selling rules, derived by splitting
+    the real `_BASE_SYSTEM_PROMPT` in ai_service.py on its section headings.
+  • Situational directives — the per-situation instructions that used to be
+    hardcoded string literals inside services/chat_service.py, appended AFTER the
+    whole brain and therefore silently outranking it.
+  • Machinery prompts — the system prompts of the helper LLM calls (intent
+    classifier, message understander, policy checker). These decide WHICH code
+    path runs, so a rule edit that never fires was often really one of these.
+  • Customer-visible messages composed in code (the AI-handoff fallback, the
+    support contact footer).
 
-Persistence
-  • Admin edits/toggles are stored as a small JSON override file OUTSIDE the repo
-    (default: <RAG_CHROMA_DIR>/core_rules.json) so a `git clean`/`reset` on deploy
-    never wipes them — same rule as the Chroma data and labeled docs.
+Why all four kinds are here
+  The Brain Map used to show ~14 blocks and call itself the whole brain, while a
+  dozen more instructions lived as literals scattered across two service modules.
+  An admin editing "Payment Policy" could not see that a separate hardcoded policy
+  checker still judged replies against the ORIGINAL wording, or that a handoff
+  directive appended after their edit contradicted it. Every one of those strings
+  is now a block with the same edit/disable/reset contract.
+
+Defaults vs. overrides
+  • The default text is NEVER duplicated: prompt blocks are split out of the live
+    `_BASE_SYSTEM_PROMPT`, and machinery blocks are read from the constant they
+    belong to (lazy import, to avoid a circular import). Defaults therefore cannot
+    drift out of sync with the code, and a deploy can still improve them.
+  • Only admin EDITS are stored, in MySQL (`brain_config` key `core_rules`), so
+    a deploy never wipes them and every gunicorn worker sees a change on the next
+    message — see services/brain_db.py for the version stamp that makes that work.
 
 Safety
   • assemble_core_prompt() returns the DEFAULT prompt verbatim whenever there are
-    no overrides at all — so until an admin actually changes something, the live
-    agent behaves byte-for-byte as before.
-  • Any parsing/IO error degrades to a single "Full System Prompt" block and the
-    verbatim default prompt — the live agent must never break because of this.
+    no overrides at all — until an admin edits, the live agent is byte-identical.
+  • Any parse/IO error degrades to a single "Full System Prompt" block and the
+    verbatim default — the live agent must never break because of this module.
+  • Machinery blocks are `required`: they can be edited but not switched off, so
+    an empty classifier prompt can never take the bot down.
 """
 
 from __future__ import annotations
 
-import json
-import uuid
 import logging
-import os
 import threading
-import time
-from pathlib import Path
+import uuid
 from typing import Optional
+
+from services import brain_db
 
 logger = logging.getLogger(__name__)
 
-# Override store lives next to the Chroma data (survives deploys).
-_OVERRIDES_PATH = Path(
-    os.getenv("RAG_CORE_RULES_PATH")
-    or str(Path(os.getenv("RAG_CHROMA_DIR", "data/chroma")) / "core_rules.json")
-)
+# Where admin edits are stored (a JSON blob in the brain_config table).
+CONFIG_KEY = "core_rules"
+STORAGE = f"mysql:brain_config/{CONFIG_KEY}"
 
-# ── Block specification ───────────────────────────────────────────────────────
+# Block kinds — where a block fires.
+KIND_PROMPT = "prompt"        # joined into Aria's system prompt on every message
+KIND_DIRECTIVE = "directive"  # appended for one specific situation
+KIND_MACHINERY = "machinery"  # the system prompt of a helper LLM call
+KIND_MESSAGE = "message"      # customer-visible text composed in code
+
+# ── Layer-1 prompt blocks ─────────────────────────────────────────────────────
 # (id, human title, group, unique heading marker that STARTS the block).
 # `marker=None` means "from the start of the prompt". The em-dash / colon suffix
 # on each marker keeps it unique against in-text mentions ("see ORDER COLLECTION").
@@ -67,7 +85,147 @@ _BLOCK_SPECS: list[dict] = [
     {"id": "cod_handling",      "title": "COD Objection Handling",    "group": "Payment",       "marker": "COD OBJECTION HANDLING"},
 ]
 
+# ── Everything that used to be an invisible literal ───────────────────────────
+# `default` is either the verbatim text, or a ("module", "attribute") pair read
+# lazily from the constant it belongs to (so the code stays the single source).
+# `where` tells the admin exactly when the block fires.
+_LOOSE_SPECS: list[dict] = [
+    # ── Situational directives (services/chat_service.py) ─────────────────────
+    {
+        "id": "dir_support_handoff", "title": "Handoff — Support menu",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The customer picks 'Support / Help' from the menu.",
+        "default": (
+            "The customer selected 'Support / Help' from the menu. You are handing this off to a human "
+            "teammate — acknowledge warmly in the customer's language and ask them to briefly describe "
+            "their issue here in the meantime (any words/photos are fine). Do NOT try to solve it "
+            "yourself, and do NOT mention office hours, phone numbers, or links — the official contact "
+            "block is appended automatically."
+        ),
+    },
+    {
+        "id": "dir_cancel_handoff", "title": "Handoff — Cancellation",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The customer asks to cancel or stop an order.",
+        "default": (
+            "The customer wants to cancel/stop their order or purchase. You are handing this off to a "
+            "human teammate who will confirm and process it — acknowledge warmly, in the customer's own "
+            "language and style, and reassure them the team will follow up here. Do NOT ask further "
+            "questions, do NOT continue selling, do NOT claim the cancellation is already done, and do "
+            "NOT mention office hours, phone numbers, or links — the contact block is appended automatically."
+        ),
+    },
+    {
+        "id": "dir_service_handoff", "title": "Handoff — Service / complaint",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "A device fault, repair, replacement or after-sales complaint.",
+        "default": (
+            "The customer has a service issue, complaint, or repair/replacement request that needs a "
+            "human agent. You are handing this off to a human teammate — acknowledge warmly, in the "
+            "customer's own language and style, and reassure them someone will help. Do NOT try to "
+            "diagnose or solve the technical issue yourself, do NOT continue selling, and do NOT mention "
+            "office hours, phone numbers, or links — the official contact block is appended automatically."
+        ),
+    },
+    {
+        "id": "dir_order_start", "title": "Order — Start collection",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The customer picks 'Place order' for the product in focus.",
+        "default": (
+            "The customer selected 'Place order' for the CURRENT PRODUCT from a menu. Begin ORDER "
+            "COLLECTION now: check the CUSTOMER CONTEXT for saved details first (returning-customer "
+            "shortcut), then ask for exactly ONE missing field in the simplest words."
+        ),
+    },
+    {
+        "id": "dir_dispatch_ack", "title": "Order — Confirmed / dispatching",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The customer says yes when their order is already confirmed and dispatching.",
+        "default": (
+            "The customer's order is already placed and confirmed. Reassure them warmly, in their own "
+            "language and style, that their order is CONFIRMED and DISPATCH IS UNDER PROCESS — tracking "
+            "details will follow here. Do NOT ask for payment, do NOT try to place or collect a new "
+            "order, do NOT ask further questions, and do NOT suggest new products."
+        ),
+    },
+    {
+        "id": "dir_payment_nudge", "title": "Order — Payment still pending",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The customer says yes when their order is placed but unpaid.",
+        "default": (
+            "The customer's order is already placed but payment is still pending. Gently remind them, "
+            "warmly and in their own language and style, to complete the payment via the secure pay "
+            "link so the order can be dispatched. Do NOT ask any further questions or suggest new products."
+        ),
+    },
+    # ── Style, appended to EVERY reply (services/ai_service.py) ───────────────
+    {
+        "id": "dir_language", "title": "Reply language",
+        "group": "Style", "kind": KIND_DIRECTIVE,
+        "where": "Every reply, when the customer is not writing in English. "
+                 "Use {language} where the detected language name should go.",
+        "placeholders": ["{language}"],
+        "default": (
+            "The customer's language is {language}. Reply in {language} "
+            "(keep product names, model numbers and links in English)."
+        ),
+    },
+    {
+        "id": "dir_style_mirroring", "title": "Mirror the customer's style",
+        "group": "Style", "kind": KIND_DIRECTIVE,
+        "where": "Appended to EVERY reply — the last thing the model reads.",
+        "default": (
+            "ALWAYS mirror the customer's exact style: if they write Hinglish/romanized, "
+            "reply in Hinglish (Latin script); never switch to formal English on your own. Understand typos."
+        ),
+    },
+    # ── Machinery: the helper LLM calls that decide what happens ──────────────
+    {
+        "id": "sys_classifier", "title": "Intent classifier",
+        "group": "AI machinery", "kind": KIND_MACHINERY, "required": True,
+        "where": "Runs before every reply and picks the code path (order / service / "
+                 "product / general). A rule that 'never fires' is often decided here.",
+        "default": ("services.ai_service", "_CLASSIFIER_SYSTEM"),
+    },
+    {
+        "id": "sys_understand", "title": "Message understanding",
+        "group": "AI machinery", "kind": KIND_MACHINERY, "required": True,
+        "where": "Extracts intent, the product meant, yes/no, and which order field "
+                 "the customer just answered.",
+        "default": ("services.ai_service", "_UNDERSTAND_SYSTEM"),
+    },
+    {
+        "id": "sys_policy_check", "title": "Policy compliance check",
+        "group": "AI machinery", "kind": KIND_MACHINERY, "required": True,
+        "where": "Reviews a composed reply and flags it for human review. Keep this in "
+                 "step with the Payment Policy block — it is a SECOND statement of the "
+                 "same policy, and it only flags, it never blocks or rewrites a reply.",
+        "default": ("services.ai_service", "_POLICY_CHECK_PROMPT"),
+    },
+    # ── Customer-visible text composed in code ────────────────────────────────
+    {
+        "id": "msg_ai_handoff", "title": "Message — AI unavailable",
+        "group": "Fixed messages", "kind": KIND_MESSAGE,
+        "where": "Sent verbatim when the AI provider fails, so the chat is never silent.",
+        "default": ("services.ai_service", "_AI_HANDOFF_MESSAGE"),
+    },
+    {
+        "id": "msg_support_footer_en", "title": "Message — Contact block (English)",
+        "group": "Fixed messages", "kind": KIND_MESSAGE,
+        "where": "Appended in code to every handoff reply. The phone numbers come from "
+                 "the server environment and are added on the line below this one.",
+        "default": "📞 Please contact our Sales/Dispatch team during office hours, Monday to Saturday (11:00 AM to 8:00 PM):",
+    },
+    {
+        "id": "msg_support_footer_hi", "title": "Message — Contact block (Hinglish)",
+        "group": "Fixed messages", "kind": KIND_MESSAGE,
+        "where": "The same contact block for non-English chats.",
+        "default": "📞 Sales/Dispatch team se office hours me baat karein — Monday se Saturday (11:00 AM to 8:00 PM):",
+    },
+]
+
 _SPEC_BY_ID = {s["id"]: s for s in _BLOCK_SPECS}
+_LOOSE_BY_ID = {s["id"]: s for s in _LOOSE_SPECS}
 
 # Admin-authored rules live under a reserved key in the same override store, as an
 # ordered list of {id, title, text, enabled}. They are appended AFTER the built-in
@@ -79,13 +237,28 @@ _CUSTOM_PREFIX = "custom:"
 _lock = threading.Lock()
 _default_blocks_cache: Optional[list[dict]] = None   # [{id,title,group,text}]
 _overrides_cache: dict = {}
-_overrides_mtime: float = -1.0
+_overrides_version: int = -1
 
 
 def _load_default_prompt() -> str:
     """Lazy import of the verbatim default prompt (avoids a circular import)."""
     from services.ai_service import _BASE_SYSTEM_PROMPT
     return _BASE_SYSTEM_PROMPT
+
+
+def _loose_default(spec: dict) -> str:
+    """The default text of a non-split block: either a literal, or the constant it
+    belongs to, read lazily from its home module."""
+    default = spec.get("default") or ""
+    if isinstance(default, tuple):
+        module_name, attr = default
+        try:
+            import importlib
+            return str(getattr(importlib.import_module(module_name), attr) or "")
+        except Exception as exc:
+            logger.warning("core_rules: default for %s unreadable (%s)", spec["id"], exc)
+            return ""
+    return str(default)
 
 
 def _split_default_blocks() -> list[dict]:
@@ -134,62 +307,69 @@ def _split_default_blocks() -> list[dict]:
         return _default_blocks_cache
 
 
-# ── Override IO ───────────────────────────────────────────────────────────────
+# ── Override IO (MySQL, version-cached) ───────────────────────────────────────
 
 def _read_overrides() -> dict:
-    """Overrides JSON, mtime-cached. Shape: {block_id: {text?, enabled?}}."""
-    global _overrides_cache, _overrides_mtime
-    try:
-        if not _OVERRIDES_PATH.exists():
-            _overrides_cache, _overrides_mtime = {}, -1.0
-            return {}
-        mtime = _OVERRIDES_PATH.stat().st_mtime
-        if mtime == _overrides_mtime and _overrides_cache is not None:
-            return _overrides_cache
-        data = json.loads(_OVERRIDES_PATH.read_text(encoding="utf-8") or "{}")
-        _overrides_cache = data if isinstance(data, dict) else {}
-        _overrides_mtime = mtime
+    """Admin edits only. Shape: {block_id: {text?, enabled?}, __custom__: [...]}.
+
+    Re-read whenever the brain version moves, so an edit made on ANY worker is
+    live here on the next customer message."""
+    global _overrides_cache, _overrides_version
+    version = brain_db.current_version()
+    if version == _overrides_version:
         return _overrides_cache
-    except Exception as exc:
-        logger.warning("core_rules: override read failed: %s", exc)
-        return _overrides_cache or {}
+    data = brain_db.get_json(CONFIG_KEY, default={})
+    if not isinstance(data, dict):
+        data = {}
+    with _lock:
+        _overrides_cache, _overrides_version = data, version
+    return data
 
 
 def _write_overrides(data: dict) -> None:
-    global _overrides_cache, _overrides_mtime
-    _OVERRIDES_PATH.parent.mkdir(parents=True, exist_ok=True)
-    _OVERRIDES_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    global _overrides_cache, _overrides_version
+    brain_db.set_json(CONFIG_KEY, data)
     _overrides_cache = data
-    try:
-        _overrides_mtime = _OVERRIDES_PATH.stat().st_mtime
-    except Exception:
-        _overrides_mtime = time.time()
+    _overrides_version = brain_db.current_version()
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
-def get_blocks() -> list[dict]:
-    """Every core-rule block with its effective + default text and override state.
+def _block_from_spec(spec: dict, default_text: str, overrides: dict, kind: str) -> dict:
+    ov = overrides.get(spec["id"]) or {}
+    edited = isinstance(ov.get("text"), str) and ov["text"].strip() != ""
+    required = bool(spec.get("required"))
+    enabled = True if required else bool(ov.get("enabled", True))
+    return {
+        "id": spec["id"],
+        "title": spec["title"],
+        "group": spec["group"],
+        "kind": kind,
+        "where": spec.get("where", ""),
+        "placeholders": spec.get("placeholders", []),
+        "required": required,
+        "text": ov["text"] if edited else default_text,
+        "default_text": default_text,
+        "enabled": enabled,
+        "overridden": bool(edited or (not required and ov.get("enabled") is False)),
+        "custom": False,
+    }
 
-    Each item: {id, title, group, text (effective), default_text, enabled,
-    overridden}. `text` is what actually goes into the live prompt."""
+
+def get_blocks() -> list[dict]:
+    """Every block with its effective + default text and override state.
+
+    Each item: {id, title, group, kind, where, required, text (effective),
+    default_text, enabled, overridden, custom}. `text` is what actually reaches
+    the model."""
     overrides = _read_overrides()
     out: list[dict] = []
+
     for b in _split_default_blocks():
-        ov = overrides.get(b["id"]) or {}
-        edited = isinstance(ov.get("text"), str) and ov["text"].strip() != ""
-        enabled = bool(ov.get("enabled", True))
-        text = ov["text"] if edited else b["text"]
-        out.append({
-            "id": b["id"],
-            "title": b["title"],
-            "group": b["group"],
-            "text": text,
-            "default_text": b["text"],
-            "enabled": enabled,
-            "overridden": bool(edited or ov.get("enabled") is False),
-            "custom": False,
-        })
+        spec = _SPEC_BY_ID.get(b["id"], b)
+        out.append(_block_from_spec({**spec, "title": b["title"], "group": b["group"]},
+                                    b["text"], overrides, KIND_PROMPT))
+
     # Admin-authored rules, appended last (no default text to revert to — they are
     # deleted rather than reset).
     for c in (overrides.get(_CUSTOM_KEY) or []):
@@ -199,13 +379,51 @@ def get_blocks() -> list[dict]:
             "id": c["id"],
             "title": (c.get("title") or "Custom rule"),
             "group": "Custom",
+            "kind": KIND_PROMPT,
+            "where": "Appended after the built-in rules — the last thing Aria reads.",
+            "placeholders": [],
+            "required": False,
             "text": c.get("text") or "",
             "default_text": "",
             "enabled": bool(c.get("enabled", True)),
             "overridden": True,
             "custom": True,
         })
+
+    for spec in _LOOSE_SPECS:
+        out.append(_block_from_spec(spec, _loose_default(spec), overrides,
+                                    spec.get("kind", KIND_DIRECTIVE)))
     return out
+
+
+def get_block(block_id: str) -> Optional[dict]:
+    return next((b for b in get_blocks() if b["id"] == block_id), None)
+
+
+def text_for(block_id: str, **substitutions) -> str:
+    """The EFFECTIVE text of one block — what the call site should actually use.
+
+    Returns "" when the block is switched off, so a disabled directive simply
+    isn't appended. Never raises: on any failure it falls back to the block's
+    default text, because a chat reply must not depend on this store."""
+    try:
+        block = get_block(block_id)
+        if block is None:
+            logger.warning("core_rules.text_for: unknown block %r", block_id)
+            return ""
+        if not block["enabled"]:
+            return ""
+        value = block["text"] or ""
+    except Exception as exc:
+        spec = _LOOSE_BY_ID.get(block_id)
+        logger.warning("core_rules.text_for(%s) failed (%s) — using default", block_id, exc)
+        value = _loose_default(spec) if spec else ""
+    if substitutions:
+        try:
+            return value.format(**substitutions)
+        except Exception:
+            return value            # an admin typo in a placeholder must not crash
+    return value
 
 
 def set_block(block_id: str, text: Optional[str] = None, enabled: Optional[bool] = None) -> Optional[dict]:
@@ -214,8 +432,12 @@ def set_block(block_id: str, text: Optional[str] = None, enabled: Optional[bool]
     block dict, or None if the id is unknown."""
     if block_id.startswith(_CUSTOM_PREFIX):
         return _set_custom_block(block_id, text=text, enabled=enabled)
-    if block_id not in _SPEC_BY_ID and block_id != "full":
+    known = block_id in _SPEC_BY_ID or block_id in _LOOSE_BY_ID or block_id == "full"
+    if not known:
         return None
+    # Required blocks (the helper-LLM prompts) can be edited but never switched off.
+    if enabled is False and bool((_LOOSE_BY_ID.get(block_id) or {}).get("required")):
+        enabled = None
     with _lock:
         overrides = dict(_read_overrides())
         entry = dict(overrides.get(block_id) or {})
@@ -234,7 +456,7 @@ def set_block(block_id: str, text: Optional[str] = None, enabled: Optional[bool]
         else:
             overrides.pop(block_id, None)
         _write_overrides(overrides)
-    return next((b for b in get_blocks() if b["id"] == block_id), None)
+    return get_block(block_id)
 
 
 def _set_custom_block(block_id: str, text: Optional[str] = None, enabled: Optional[bool] = None) -> Optional[dict]:
@@ -253,7 +475,7 @@ def _set_custom_block(block_id: str, text: Optional[str] = None, enabled: Option
             hit["enabled"] = bool(enabled)
         overrides[_CUSTOM_KEY] = customs
         _write_overrides(overrides)
-    return next((b for b in get_blocks() if b["id"] == block_id), None)
+    return get_block(block_id)
 
 
 def add_block(title: str, text: str) -> Optional[dict]:
@@ -270,7 +492,7 @@ def add_block(title: str, text: str) -> Optional[dict]:
         customs.append({"id": block_id, "title": title[:80], "text": text, "enabled": True})
         overrides[_CUSTOM_KEY] = customs
         _write_overrides(overrides)
-    return next((b for b in get_blocks() if b["id"] == block_id), None)
+    return get_block(block_id)
 
 
 def delete_block(block_id: str) -> bool:
@@ -309,21 +531,30 @@ def reset_all() -> None:
 
 
 def assemble_core_prompt() -> str:
-    """The effective core prompt = enabled blocks (with overrides applied), joined
-    like the original. Returns the DEFAULT prompt verbatim when there are no
-    overrides at all — so the live agent is unchanged until an admin edits."""
+    """The effective core prompt = enabled Layer-1 blocks (with overrides applied),
+    joined like the original. Returns the DEFAULT prompt verbatim when there are no
+    overrides at all — so the live agent is unchanged until an admin edits.
+
+    Directives, machinery and message blocks are deliberately NOT joined here:
+    each fires at its own call site."""
     overrides = _read_overrides()
     if not overrides:
         return _load_default_prompt()
-    parts = [b["text"] for b in get_blocks() if b["enabled"] and (b["text"] or "").strip()]
+    parts = [b["text"] for b in get_blocks()
+             if b["kind"] == KIND_PROMPT and b["enabled"] and (b["text"] or "").strip()]
     return "\n\n".join(parts) if parts else _load_default_prompt()
 
 
 def stats() -> dict:
     blocks = get_blocks()
+    by_kind: dict[str, int] = {}
+    for b in blocks:
+        by_kind[b["kind"]] = by_kind.get(b["kind"], 0) + 1
     return {
         "count": len(blocks),
         "overridden": sum(1 for b in blocks if b["overridden"]),
         "disabled": sum(1 for b in blocks if not b["enabled"]),
         "custom": sum(1 for b in blocks if b.get("custom")),
+        "by_kind": by_kind,
+        "storage": STORAGE,
     }

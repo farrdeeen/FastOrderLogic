@@ -41,8 +41,13 @@ PyYAML==6.0.3
 Pillow==10.4.0
 pywebpush==1.14.1
 
-# --- RAG: embedded vector store + multilingual embeddings (Hindi/Hinglish) ---
-# chromadb runs in-process (no server). fastembed provides the multilingual
-# ONNX embedder (paraphrase-multilingual-MiniLM-L12-v2) — no torch required.
-chromadb==0.5.23
+# --- RAG: multilingual embeddings (Hindi/Hinglish) ---
+# fastembed provides the multilingual ONNX embedder
+# (paraphrase-multilingual-MiniLM-L12-v2) — no torch required.
+# The vectors themselves live in MySQL (services/brain_store.py) and are searched
+# with an exact numpy dot product; chromadb was removed because its index lived in
+# each gunicorn worker's own memory, so edits reached only one worker.
 fastembed==0.4.2
+# numpy arrives with fastembed; named explicitly because brain_store now uses it
+# directly. Left as a floor, not a pin, so it can't fight fastembed/onnxruntime.
+numpy>=1.26

@@ -17,6 +17,11 @@ import os
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
+# Every per-situation instruction this module used to hold as a string literal is
+# now an editable block in the Brain Map — see services/core_rules.py. They are
+# appended AFTER the whole brain, so hardcoding them meant they quietly outranked
+# any rule an admin edited.
+from services import core_rules
 from services.ai_service import (
     classify_intent,
     is_order_management_intent,
@@ -174,11 +179,14 @@ def _support_footer(language: str, include_wa_link: bool = False) -> str:
     and office hours (Mon–Sat, 11:00 AM – 8:00 PM). The WhatsApp support link is
     included only when BOTH SUPPORT_WA_LINK is configured in the environment and
     the caller has verified (via _has_purchase_history) that this is a real
-    customer being handed off — never a blanket default to a browsing chat."""
+    customer being handed off — never a blanket default to a browsing chat.
+
+    The wording of the opening line is a Brain-Map block (Fixed messages), so the
+    hours and phrasing can be changed without a deploy; the numbers stay in the
+    server environment."""
     hi = (language or "en").lower() != "en"
     lines = [
-        ("📞 Sales/Dispatch team se office hours me baat karein — Monday se Saturday (11:00 AM to 8:00 PM):" if hi
-         else "📞 Please contact our Sales/Dispatch team during office hours, Monday to Saturday (11:00 AM to 8:00 PM):"),
+        core_rules.text_for("msg_support_footer_hi" if hi else "msg_support_footer_en"),
         f"Phone: {_SUPPORT_LANDLINE} | Mobile: {_SUPPORT_PHONE}",
     ]
     if include_wa_link and _SUPPORT_WA_LINK:
@@ -186,7 +194,9 @@ def _support_footer(language: str, include_wa_link: bool = False) -> str:
             ("WhatsApp par message karein: " if hi else "Message our support team: ")
             + _SUPPORT_WA_LINK
         )
-    return "\n".join(lines)
+    # Drop empties so a switched-off message block can't leave a blank first line —
+    # the phone numbers must survive whatever the admin does to the wording.
+    return "\n".join(line for line in lines if line)
 _CHAT_SESSION_COLUMNS_READY = False
 
 
@@ -1494,13 +1504,8 @@ async def _handle_menu_choice(
         reply = await generate_reply(
             history, "Mujhe support chahiye" if (language or "en") != "en" else "I need support",
             language=language,
-            extra_context=_assemble_rag_context(cust_ctx, "support request", extra=(
-                "The customer selected 'Support / Help' from the menu. You are handing this off to a human "
-                "teammate — acknowledge warmly in the customer's language and ask them to briefly describe "
-                "their issue here in the meantime (any words/photos are fine). Do NOT try to solve it "
-                "yourself, and do NOT mention office hours, phone numbers, or links — the official contact "
-                "block is appended automatically."
-            )),
+            extra_context=_assemble_rag_context(cust_ctx, "support request",
+                                                extra=core_rules.text_for("dir_support_handoff")),
         )
         # Contact block appended in CODE, not left to the LLM — option 3 must
         # ALWAYS carry the call number, Mon–Sat 11–8 hours, and the wa.me line.
@@ -1535,11 +1540,8 @@ async def _handle_menu_choice(
         reply = await generate_reply(
             history, "Order place karna hai" if (language or "en") != "en" else "I want to place the order",
             language=language,
-            extra_context=_assemble_rag_context(cust_ctx, "place order", extra=(
-                "The customer selected 'Place order' for the CURRENT PRODUCT from a menu. Begin ORDER "
-                "COLLECTION now: check the CUSTOMER CONTEXT for saved details first (returning-customer "
-                "shortcut), then ask for exactly ONE missing field in the simplest words."
-            )),
+            extra_context=_assemble_rag_context(cust_ctx, "place order",
+                                                extra=core_rules.text_for("dir_order_start")),
         )
         await _send_text_and_save_ai(db, session_id, phone, reply,
                                      meta={"flow": "order_collection_start"}, log_label="order start (menu)")
@@ -1820,13 +1822,8 @@ async def handle_inbound_message(
         _mark_session_urgent_for_human(db, session_id)
         reply = await generate_reply(
             history_for_context, text_body, language=language,
-            extra_context=_assemble_rag_context(_early_cust_ctx, text_body, extra=(
-                "The customer wants to cancel/stop their order or purchase. You are handing this off to a "
-                "human teammate who will confirm and process it — acknowledge warmly, in the customer's own "
-                "language and style, and reassure them the team will follow up here. Do NOT ask further "
-                "questions, do NOT continue selling, do NOT claim the cancellation is already done, and do "
-                "NOT mention office hours, phone numbers, or links — the contact block is appended automatically."
-            )),
+            extra_context=_assemble_rag_context(_early_cust_ctx, text_body,
+                                                extra=core_rules.text_for("dir_cancel_handoff")),
         )
         # Cancellations are a human handover too — same deterministic contact block.
         reply = f"{reply}\n\n{_support_footer(language)}"
@@ -1858,13 +1855,8 @@ async def handle_inbound_message(
         _mark_session_urgent_for_human(db, session_id)
         reply = await generate_reply(
             history_for_context, text_body, language=language,
-            extra_context=_assemble_rag_context(_early_cust_ctx, text_body, extra=(
-                "The customer has a service issue, complaint, or repair/replacement request that needs a "
-                "human agent. You are handing this off to a human teammate — acknowledge warmly, in the "
-                "customer's own language and style, and reassure them someone will help. Do NOT try to "
-                "diagnose or solve the technical issue yourself, do NOT continue selling, and do NOT mention "
-                "office hours, phone numbers, or links — the official contact block is appended automatically."
-            )),
+            extra_context=_assemble_rag_context(_early_cust_ctx, text_body,
+                                                extra=core_rules.text_for("dir_service_handoff")),
         )
         # Deterministic: every service escalation carries the official contact
         # block. The LLM intent classifier already decided this is a service
@@ -1975,12 +1967,8 @@ async def handle_inbound_message(
         if tctx == "confirmed_dispatch":
             reply = await generate_reply(
                 history_for_context, text_body, language=language,
-                extra_context=_assemble_rag_context(_early_cust_ctx, text_body, extra=(
-                    "The customer's order is already placed and confirmed. Reassure them warmly, in their own "
-                    "language and style, that their order is CONFIRMED and DISPATCH IS UNDER PROCESS — tracking "
-                    "details will follow here. Do NOT ask for payment, do NOT try to place or collect a new "
-                    "order, do NOT ask further questions, and do NOT suggest new products."
-                )),
+                extra_context=_assemble_rag_context(_early_cust_ctx, text_body,
+                                                    extra=core_rules.text_for("dir_dispatch_ack")),
             )
             await _send_text_and_save_ai(
                 db,
@@ -1994,11 +1982,8 @@ async def handle_inbound_message(
         if tctx == "payment_pending":
             reply = await generate_reply(
                 history_for_context, text_body, language=language,
-                extra_context=_assemble_rag_context(_early_cust_ctx, text_body, extra=(
-                    "The customer's order is already placed but payment is still pending. Gently remind them, "
-                    "warmly and in their own language and style, to complete the payment via the secure pay "
-                    "link so the order can be dispatched. Do NOT ask any further questions or suggest new products."
-                )),
+                extra_context=_assemble_rag_context(_early_cust_ctx, text_body,
+                                                    extra=core_rules.text_for("dir_payment_nudge")),
             )
             _run_policy_check_bg(session_id, reply, reason="payment_pending_nudge")
             await _send_text_and_save_ai(

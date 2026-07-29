@@ -80,6 +80,15 @@ def home():
 
 @app.on_event("startup")
 async def on_startup():
+    # The brain's two MySQL tables provision themselves (idempotent). Doing it
+    # here as well as lazily keeps the first customer message off the DDL path.
+    try:
+        from services import brain_db
+        brain_db.ensure_schema()
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Brain schema provisioning failed: %s", exc)
+
     start_wix_auto_sync()
     start_order_notify_poller()
     start_chat_followup_poller()
@@ -94,9 +103,9 @@ async def on_startup():
         import logging
         logging.getLogger(__name__).warning("Catalogue pre-warm failed: %s", exc)
 
-    # Warm the RAG knowledge base (ChromaDB) on a daemon thread — non-blocking so a
+    # Warm the RAG knowledge base on a daemon thread — non-blocking so a
     # first-run embedding-model download never delays startup. Degrades silently
-    # to keyword search if chromadb/fastembed isn't installed.
+    # to keyword search if fastembed isn't installed.
     try:
         from services.knowledge_ingest import start_warm_seed
         start_warm_seed()

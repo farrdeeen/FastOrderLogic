@@ -8,11 +8,11 @@ Assembles the RAG context injected into the sales agent's system prompt:
             Returning-After-Gap), order count, lifetime value, products bought,
             and any PENDING order (so we never re-place a paid-pending order).
 
-  Layer 2 — PRODUCT + FAQ KNOWLEDGE (ChromaDB): the most relevant product and
+  Layer 2 — PRODUCT + FAQ KNOWLEDGE (MySQL vectors): the most relevant product and
             policy chunks for this message (multilingual vector search; degrades
-            to keyword search over the training doc if Chroma is unavailable).
+            to keyword search over the training doc if the embedder is unavailable).
 
-  Layer 3 — ADMIN KNOWLEDGE (ChromaDB): admin-curated Q→A answers, added by
+  Layer 3 — ADMIN KNOWLEDGE (MySQL vectors): admin-curated Q→A answers, added by
             resolving "knowledge gaps" on the dashboard. Never wiped by reseed;
             takes effect on the very next customer message.
 
@@ -30,7 +30,7 @@ from typing import Optional
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from services import vector_store as vs
+from services import brain_store as vs
 
 logger = logging.getLogger(__name__)
 
@@ -75,9 +75,8 @@ def _knob(key: str):
         logger.debug("brain_settings unavailable for %s (%s) — using fallback", key, exc)
     return _ENV_KNOB_FALLBACK[key]
 
-# Keyword-fallback knowledge (only used when the vector store is unavailable).
+# Keyword-fallback knowledge (only used when semantic search is unavailable).
 _KB_DIR = Path(os.getenv("RAG_KB_DIR", "data/kb"))
-_TRAINING_DOC = Path(os.getenv("TRAINING_DOC_PATH", "data/training_doc.txt"))
 _chunks: list[str] = []
 _chunks_sig: tuple = ()
 
@@ -403,7 +402,7 @@ def _customer_tags(orders_n: int, paid_n: int, ltv: float, max_qty: int, last_at
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Layer 2 — Product + FAQ knowledge retrieval (ChromaDB, with keyword fallback)
+# Layer 2 — Product + FAQ knowledge retrieval (MySQL vectors, keyword fallback)
 # ─────────────────────────────────────────────────────────────────────────────
 
 _KNOWLEDGE_HEADER = "RELEVANT KNOWLEDGE (use for the answer; never invent specs/prices):\n- "
@@ -486,8 +485,8 @@ def _admin_line(hit: dict) -> str:
 
 def retrieve_knowledge(query: str, k: Optional[int] = None) -> str:
     """Top relevant product + FAQ/policy chunks for the message. Vector search via
-    ChromaDB; falls back to keyword overlap over the training doc if Chroma is
-    unavailable. `k` defaults to the Brain-Map "knowledge chunks injected" setting."""
+    exact cosine search over the stored vectors; falls back to keyword overlap over
+    the training doc when the embedder is unavailable. `k` defaults to the Brain-Map "knowledge chunks injected" setting."""
     query = (query or "").strip()
     if not query:
         return ""
@@ -497,7 +496,7 @@ def retrieve_knowledge(query: str, k: Optional[int] = None) -> str:
         lines = [h["document"].strip() for h in _rank_knowledge(query, k) if h["kept"]]
         if lines:
             return _KNOWLEDGE_HEADER + "\n- ".join(lines)
-        # Chroma up but empty (not yet seeded) → fall through to keyword fallback.
+        # Store up but empty (not yet seeded) → fall through to keyword fallback.
 
     return _keyword_knowledge(query, k)
 
@@ -583,7 +582,7 @@ def trace_retrieval(query: str, product_hint: str = "") -> dict:
     }
 
 
-# ── Keyword fallback (only when Chroma is unavailable) ────────────────────────
+# ── Keyword fallback (only when semantic search is unavailable) ───────────────
 
 _STOP = {"the", "and", "for", "you", "your", "are", "with", "what", "kya", "hai",
          "ka", "ki", "ke", "me", "is", "of", "to", "a"}
@@ -609,22 +608,31 @@ def _keyword_knowledge(query: str, k: int) -> str:
 
 
 def _load_chunks() -> list[str]:
+    """Plain-text chunks for the keyword fallback: the training document (MySQL)
+    plus any files in RAG_KB_DIR. Re-read when the brain version moves or a file's
+    mtime changes."""
     global _chunks, _chunks_sig
-    files = []
-    if _TRAINING_DOC.exists():
-        files.append(_TRAINING_DOC)
-    if _KB_DIR.exists():
-        files += sorted(_KB_DIR.glob("*.pdf")) + sorted(_KB_DIR.glob("*.txt"))
-    sig = tuple((str(f), f.stat().st_mtime) for f in files)
+    from services import brain_db
+    from services.knowledge_ingest import read_training_doc
+
+    files = sorted(_KB_DIR.glob("*.pdf")) + sorted(_KB_DIR.glob("*.txt")) if _KB_DIR.exists() else []
+    sig = (brain_db.current_version(),) + tuple((str(f), f.stat().st_mtime) for f in files)
     if sig == _chunks_sig and _chunks:
         return _chunks
-    chunks: list[str] = []
+
+    texts: list[str] = []
+    doc = read_training_doc()
+    if doc:
+        texts.append(doc)
     for f in files:
         try:
-            txt = _pdf_text(f) if f.suffix.lower() == ".pdf" else f.read_text(encoding="utf-8", errors="ignore")
+            texts.append(_pdf_text(f) if f.suffix.lower() == ".pdf"
+                         else f.read_text(encoding="utf-8", errors="ignore"))
         except Exception as exc:
             logger.warning("RAG keyword fallback load failed for %s: %s", f, exc)
-            continue
+
+    chunks: list[str] = []
+    for txt in texts:
         for para in re.split(r"\n\s*\n", txt):
             para = re.sub(r"\s+", " ", para).strip()
             if len(para) > 40 and len(re.sub(r"[^a-zA-Z]", "", para)) > 25:

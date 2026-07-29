@@ -1,17 +1,17 @@
 """
 services/knowledge_ingest.py
 ────────────────────────────
-Seeds the ChromaDB collections used by the sales agent's RAG:
+Seeds the MySQL-backed brain collections used by the sales agent's RAG:
 
   • product_knowledge — one rich doc per catalogue product (Layer 2)
   • faq_policy        — chunked FAQ / shipping / returns / warranty / policy text
-                        from training_doc.txt + data/kb/* (Layer 2)
+                        from the training document + data/kb/* + uploads (Layer 2)
 
 admin_knowledge (Layer 3 — team-curated Q→A) and knowledge_gaps are written
 incrementally via the Knowledge page (services/knowledge_gaps.py); reseeds
 never touch them.
 
-All functions are defensive: if the vector store is unavailable they log and
+All functions are defensive: if the brain store is unavailable they log and
 return 0 — seeding must never crash startup or a catalogue refresh.
 """
 
@@ -25,17 +25,22 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from services import vector_store as vs
+from services import brain_db
+from services import brain_store as vs
 
 logger = logging.getLogger(__name__)
 
-_TRAINING_DOC = Path(os.getenv("TRAINING_DOC_PATH", "data/training_doc.txt"))
+# The training doc now lives in MySQL (brain_config). The legacy file is still
+# READ once, as a fallback, so a deploy that lands before the migration script
+# runs doesn't blank the policy text.
+_LEGACY_TRAINING_DOC = Path(os.getenv("TRAINING_DOC_PATH", "data/training_doc.txt"))
 _KB_DIR = Path(os.getenv("RAG_KB_DIR", "data/kb"))
-# Persistent labeled-document store (lives next to the Chroma data so it survives
-# deploys). Each file is named "<label>__<original-filename>".
+# Uploaded source documents stay on disk — they are the INPUT to chunking, not
+# brain content (their chunks live in brain_entries). RAG_CHROMA_DIR is honoured
+# as a legacy fallback so nothing has to move on the live server.
 _DOCS_DIR = Path(
     os.getenv("RAG_DOCS_DIR")
-    or str(Path(os.getenv("RAG_CHROMA_DIR", "data/chroma")) / "kb_docs")
+    or str(Path(os.getenv("RAG_BRAIN_DIR") or os.getenv("RAG_CHROMA_DIR", "data")) / "kb_docs")
 )
 _DOC_EXTS = (".txt", ".md", ".pdf")
 
@@ -50,16 +55,25 @@ def _split_label(stored_name: str) -> tuple[str, str]:
 # ── Training doc read/write (for the dashboard editor) ────────────────────────
 
 def read_training_doc() -> str:
+    """The store policy / training document, from MySQL.
+
+    Falls back to the legacy on-disk file when the row is missing, so the code can
+    be deployed before the one-shot migration has run."""
+    doc = brain_db.get_config(brain_db.TRAINING_DOC_KEY, "")
+    if doc:
+        return doc
     try:
-        return _TRAINING_DOC.read_text(encoding="utf-8", errors="ignore") if _TRAINING_DOC.exists() else ""
+        if _LEGACY_TRAINING_DOC.exists():
+            return _LEGACY_TRAINING_DOC.read_text(encoding="utf-8", errors="ignore")
     except Exception as exc:
-        logger.warning("read_training_doc failed: %s", exc)
-        return ""
+        logger.warning("read_training_doc: legacy file read failed: %s", exc)
+    return ""
 
 
 def write_training_doc(content: str) -> None:
-    _TRAINING_DOC.parent.mkdir(parents=True, exist_ok=True)
-    _TRAINING_DOC.write_text(content or "", encoding="utf-8")
+    """Save the training document and bump the brain version — live everywhere on
+    the next customer message."""
+    brain_db.set_config(brain_db.TRAINING_DOC_KEY, content or "")
 
 
 # ── Labeled document management (for the dashboard uploader) ──────────────────
@@ -445,16 +459,14 @@ def _product_faq_rows() -> list[tuple]:
 
 
 def seed_faq_policy() -> int:
-    """Rebuild faq_policy from training_doc.txt + data/kb/* (txt + pdf) + product FAQs."""
+    """Rebuild faq_policy from the training document + data/kb/* + uploaded docs + product FAQs."""
     if not vs.is_available():
         return 0
 
     sources: list[tuple[str, str, str]] = []  # (source_name, raw_text, label)
-    if _TRAINING_DOC.exists():
-        try:
-            sources.append((_TRAINING_DOC.name, _TRAINING_DOC.read_text(encoding="utf-8", errors="ignore"), "store_policy"))
-        except Exception as exc:
-            logger.warning("seed_faq_policy: training doc read failed: %s", exc)
+    doc = read_training_doc()
+    if doc:
+        sources.append(("training_doc", doc, "store_policy"))
 
     def _add_dir(d: Path, label_from_name: bool):
         if not d.exists():
@@ -524,14 +536,8 @@ def warm_seed_blocking() -> None:
     products only if the collection is empty (the catalogue pre-warm hook normally
     seeds products, so this just covers the case where that hasn't run)."""
     if not vs.is_available():
-        logger.info("warm_seed: vector store unavailable — RAG will use keyword fallback")
+        logger.info("warm_seed: brain store unavailable — RAG will use keyword fallback")
         return
-    # One-time purge of retired collections (sales_learning → replaced by the
-    # admin-curated knowledge-gap flow; decision: delete outright, no archive).
-    try:
-        vs.purge_retired_collections()
-    except Exception as exc:
-        logger.debug("warm_seed: retired-collection purge skipped: %s", exc)
     try:
         seed_faq_policy()
     except Exception as exc:

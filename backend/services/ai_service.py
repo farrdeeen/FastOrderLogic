@@ -8,7 +8,6 @@ import json
 import httpx
 import logging
 from typing import Optional, Literal
-from pathlib import Path
 from contextvars import ContextVar
 
 _OPENROUTER_KEY     = os.getenv("OPENROUTER_API_KEY", "")
@@ -29,14 +28,36 @@ def get_last_ai_usage() -> Optional[dict]:
     """{prompt_tokens, completion_tokens, ai_cost} for the most recent LLM call."""
     return _LAST_AI_USAGE.get()
 
+# Prompt-fragment caches. Both are keyed on the BRAIN VERSION (see brain_db), so
+# an admin edit on any worker is picked up on the next message. The catalogue also
+# keeps a time-based expiry because it mirrors the live store, which changes
+# outside the brain entirely.
 _cached_catalogue_summary: str = ""
 _catalogue_cache_ts: float = 0.0
+_catalogue_cache_version: int = -1
 _CATALOGUE_CACHE_TTL = 300  # seconds
 _cached_training_doc: str = ""
-_training_doc_mtime: float = 0.0
+_training_doc_version: int = -1
 
-_TRAINING_DOC_PATH = Path(os.getenv("TRAINING_DOC_PATH", "data/training_doc.txt"))
 _STORE_BASE_URL = (os.getenv("MTM_STORE_URL") or os.getenv("STORE_BASE_URL") or "https://mtm-store.com").rstrip("/")
+
+
+def _block(block_id: str, fallback: str) -> str:
+    """The admin-editable version of one hardcoded prompt/message.
+
+    Every helper-LLM system prompt and every fixed customer message in this module
+    is registered in services/core_rules.py, so it shows up in the Brain Map and
+    can be edited without a deploy. `fallback` is the constant defined below — it
+    stays the source of the DEFAULT text and the safety net if the store is
+    unreachable, so this can never make the bot lose its instructions."""
+    try:
+        from services import core_rules
+        return core_rules.text_for(block_id) or fallback
+    except Exception as exc:
+        logger.warning("ai_service: block %s unavailable (%s) — using default", block_id, exc)
+        return fallback
+
+
 _AI_HANDOFF_MESSAGE = (
     "Please wait, our sales agent will connect with you here.\n"
     "🕚 Office hours: Monday to Saturday, 11:00 AM – 8:00 PM.\n"
@@ -394,7 +415,7 @@ _INTERNAL_OUTPUT_MARKERS = (
 
 
 def ai_handoff_message() -> str:
-    return _AI_HANDOFF_MESSAGE
+    return _block("msg_ai_handoff", _AI_HANDOFF_MESSAGE)
 
 
 def _normalise_english_tokens(value: str) -> str:
@@ -500,7 +521,7 @@ async def classify_intent(message: str, recent_history: list[dict]) -> IntentLab
                     json={
                         "model": _OPENROUTER_MODEL,
                         "messages": [
-                            {"role": "system", "content": _CLASSIFIER_SYSTEM},
+                            {"role": "system", "content": _block("sys_classifier", _CLASSIFIER_SYSTEM)},
                             {"role": "user",   "content": user_content},
                         ],
                         "max_tokens":  8,
@@ -646,7 +667,7 @@ async def understand_message(
                 json={
                     "model": _OPENROUTER_MODEL,
                     "messages": [
-                        {"role": "system", "content": _UNDERSTAND_SYSTEM},
+                        {"role": "system", "content": _block("sys_understand", _UNDERSTAND_SYSTEM)},
                         {"role": "user", "content": user_content},
                     ],
                     # Headroom for the full key set — a truncated JSON fails to parse
@@ -704,14 +725,14 @@ async def understand_message(
 
 async def resolve_product_semantic(query: str, max_distance: float = 0.58) -> Optional[dict]:
     """Resolve a free-text product query to a catalogue product using the live
-    ChromaDB product_knowledge vectors (reflects any KB edits/reseeds instantly).
+    product_knowledge vectors (reflects any KB edits/reseeds instantly).
     Returns the full catalogue product dict for the best confident match, or None
     (caller falls back to keyword search). Confidence gate avoids random matches."""
     query = (query or "").strip()
     if not query:
         return None
     try:
-        from services import vector_store as vs
+        from services import brain_store as vs
         if not vs.is_available():
             return None
         hits = vs.query(vs.PRODUCT_KNOWLEDGE, query, k=3) or []
@@ -758,39 +779,42 @@ def is_product_intent(intent: IntentLabel) -> bool:
 # ─────────────────────────────────────────────────────────────────────────────
 
 async def _get_cached_catalogue_summary() -> str:
-    global _cached_catalogue_summary, _catalogue_cache_ts
+    """The live catalogue block. Refetched when the brain version moves (a reseed)
+    or when the time-based window expires (the store changed on its own)."""
+    global _cached_catalogue_summary, _catalogue_cache_ts, _catalogue_cache_version
     import time
-    if time.time() - _catalogue_cache_ts < _CATALOGUE_CACHE_TTL and _cached_catalogue_summary:
+    from services import brain_db
+    version = brain_db.current_version()
+    fresh = (time.time() - _catalogue_cache_ts) < _CATALOGUE_CACHE_TTL
+    if fresh and version == _catalogue_cache_version and _cached_catalogue_summary:
         return _cached_catalogue_summary
     from services.product_catalogue import get_catalogue_summary_for_prompt
     _cached_catalogue_summary = get_catalogue_summary_for_prompt()
     _catalogue_cache_ts = time.time()
+    _catalogue_cache_version = version
     return _cached_catalogue_summary
 
 
 def _get_cached_training_doc() -> str:
-    global _cached_training_doc, _training_doc_mtime
+    """The store policy / training document, cached until the brain version moves.
 
-    if not _TRAINING_DOC_PATH.exists():
-        if _cached_training_doc:
-            logger.info("Training doc removed; clearing AI policy cache.")
-        _cached_training_doc = ""
-        _training_doc_mtime = 0.0
-        return ""
-
+    Never raises: on a database hiccup it reuses whatever it last read, so a reply
+    is never blocked on the policy text."""
+    global _cached_training_doc, _training_doc_version
+    from services import brain_db
+    version = brain_db.current_version()
+    if version == _training_doc_version:
+        return _cached_training_doc
     try:
-        mtime = _TRAINING_DOC_PATH.stat().st_mtime
-        if _cached_training_doc and mtime == _training_doc_mtime:
-            return _cached_training_doc
-
-        doc = _TRAINING_DOC_PATH.read_text(encoding="utf-8").strip()
+        from services.knowledge_ingest import read_training_doc
+        doc = (read_training_doc() or "").strip()
         if doc:
             lines = doc.splitlines()
             if lines and lines[0].startswith("# FILENAME:"):
                 doc = "\n".join(lines[1:]).strip()
         _cached_training_doc = doc[:16000]
-        _training_doc_mtime = mtime
-        logger.info("Training doc loaded into AI prompt cache; updated_at=%s", mtime)
+        _training_doc_version = version
+        logger.info("Training doc loaded into AI prompt cache; brain version=%s", version)
         return _cached_training_doc
     except Exception as exc:
         logger.warning("Training doc read error: %s", exc)
@@ -849,13 +873,19 @@ def _shareable_links_block(links: list[str]) -> str:
     )
 
 
-async def build_prompt_layers() -> list[dict]:
+async def build_prompt_layers(language: Optional[str] = None) -> list[dict]:
     """The live system prompt, layer by layer, in the exact order they are joined.
 
-    `build_system_prompt()` does nothing but join these — so the Brain-Map's
-    "live system prompt" view is guaranteed to show what the next customer message
-    will really be answered with, never a reconstruction of it. Each layer carries
-    `source` (where an admin changes it) so the map can link straight there."""
+    `generate_reply()` does nothing but join these around the per-message RAG
+    context — so the Brain-Map's "live system prompt" view is guaranteed to show
+    what the next customer message will really be answered with, never a
+    reconstruction of it. Each layer carries `source` (where an admin changes it)
+    so the map can link straight there.
+
+    `after_context=True` marks the layers that are appended AFTER the retrieved
+    context, i.e. the LAST thing the model reads. They used to be hardcoded string
+    literals here, which is precisely why they quietly outranked every edited rule
+    in the Brain Map."""
     layers: list[dict] = []
 
     # Layer 1 — core rules, from the editable block store (Brain Map → Core Rules).
@@ -894,11 +924,46 @@ async def build_prompt_layers() -> list[dict]:
                        "region": "faq_policy",
                        "text": f"--- STORE POLICIES / USER TRAINING DOC ---\n{doc}\n---"})
 
+    for layer in layers:
+        layer.setdefault("after_context", False)
+
+    # ── Trailing layers: appended AFTER the retrieved context, so they are the
+    # last instructions the model reads. Both are editable blocks now.
+    from services import core_rules
+    lang_name = _LANGUAGE_NAMES.get((language or "").lower())
+    if lang_name and lang_name != "English":
+        lang_text = core_rules.text_for("dir_language", language=lang_name)
+        if lang_text:
+            layers.append({"id": "dir_language", "label": "Reply Language",
+                           "source": "Brain Map → Core Rules → Reply language",
+                           "region": "core_rules", "text": lang_text, "after_context": True})
+
+    style_text = core_rules.text_for("dir_style_mirroring")
+    if style_text:
+        layers.append({"id": "dir_style_mirroring", "label": "Mirror the Customer's Style",
+                       "source": "Brain Map → Core Rules → Mirror the customer's style",
+                       "region": "core_rules", "text": style_text, "after_context": True})
+
     return layers
 
 
+def join_layers(layers: list[dict], extra_context: Optional[str] = None) -> str:
+    """Join prompt layers around the per-message RAG context, preserving the exact
+    order the model sees: base layers → retrieved context → trailing layers."""
+    parts = [layer["text"] for layer in layers
+             if layer["text"] and not layer.get("after_context")]
+    if extra_context:
+        parts.append(extra_context)
+    parts += [layer["text"] for layer in layers
+              if layer["text"] and layer.get("after_context")]
+    return "\n\n".join(parts)
+
+
 async def build_system_prompt() -> str:
-    return "\n\n".join(layer["text"] for layer in await build_prompt_layers() if layer["text"])
+    """The base prompt only (no language/style trailer, no RAG context) — used by
+    the non-chat callers such as media analysis."""
+    return "\n\n".join(layer["text"] for layer in await build_prompt_layers()
+                       if layer["text"] and not layer.get("after_context"))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1077,18 +1142,10 @@ _LANGUAGE_NAMES = {
 async def generate_reply(conversation_history: list[dict], user_message: str, language: Optional[str] = None, extra_context: Optional[str] = None) -> str:
     _LAST_AI_FAILURE.set(None)
     provider_errors: list[dict] = []
-    system = await build_system_prompt()
-    if extra_context:
-        system += f"\n\n{extra_context}"
-    # Mirror the customer's language/script INCLUDING Hinglish/romanized and typos.
-    lang_name = _LANGUAGE_NAMES.get((language or "").lower())
-    if lang_name and lang_name != "English":
-        system += (
-            f"\n\nThe customer's language is {lang_name}. Reply in {lang_name} "
-            f"(keep product names, model numbers and links in English)."
-        )
-    system += ("\n\nALWAYS mirror the customer's exact style: if they write Hinglish/romanized, "
-               "reply in Hinglish (Latin script); never switch to formal English on your own. Understand typos.")
+    # base layers → this message's RAG context → the language/style trailer.
+    # Both trailing directives are Brain-Map blocks (see core_rules), so what the
+    # model reads last is visible and editable instead of hardcoded here.
+    system = join_layers(await build_prompt_layers(language=language), extra_context)
 
     if _OPENROUTER_ENABLED:
         if not _OPENROUTER_KEY:
@@ -1138,7 +1195,7 @@ async def generate_reply(conversation_history: list[dict], user_message: str, la
         _add_provider_error(provider_errors, "openrouter", "configuration", "OPENROUTER_ENABLED=false")
 
     logger.error("generate_reply: OpenRouter unavailable/failed for msg=%r", user_message[:60])
-    fallback = _AI_HANDOFF_MESSAGE
+    fallback = _block("msg_ai_handoff", _AI_HANDOFF_MESSAGE)
     _LAST_AI_FAILURE.set({
         "ai_failure": True,
         "flow": "ai_failure",
@@ -1275,7 +1332,7 @@ async def check_policy_compliance(reply_text: str) -> dict:
                 json={
                     "model": _OPENROUTER_MODEL,
                     "messages": [
-                        {"role": "user", "content": _POLICY_CHECK_PROMPT + text_value[:1000]},
+                        {"role": "user", "content": _block("sys_policy_check", _POLICY_CHECK_PROMPT) + text_value[:1000]},
                     ],
                     "max_tokens": 5,
                     "temperature": 0.0,
@@ -1338,7 +1395,7 @@ async def analyze_media(file_url: str, file_type: str) -> str:
             except Exception as exc:
                 logger.warning("analyze_media: OpenRouter failed: %s — using sales-agent handoff", exc)
 
-    return _AI_HANDOFF_MESSAGE
+    return _block("msg_ai_handoff", _AI_HANDOFF_MESSAGE)
 
 
 async def refine_operator_message(message: str) -> str:
@@ -1527,7 +1584,7 @@ async def generate_product_reply(user_query: str, explicit_query: Optional[str] 
     # like "tatvik gps", "morpho l1"), then SEMANTIC vectors as a fallback for
     # fuzzy/descriptive queries keyword missed. The term is now a clean product
     # name from the LLM understanding layer, so keyword no longer mis-fires on
-    # filler words. Semantic reflects live ChromaDB edits instantly.
+    # filler words. Semantic reflects live knowledge-base edits instantly.
     products = await search_products(term, limit=3)
     if not products and " " in term:
         broad_term = " ".join(term.split()[:2])

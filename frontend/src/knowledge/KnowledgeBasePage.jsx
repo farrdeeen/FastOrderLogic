@@ -1,5 +1,5 @@
 // src/knowledge/KnowledgeBasePage.jsx
-// Admin panel for the sales agent's RAG knowledge base (ChromaDB):
+// Admin panel for the sales agent's RAG knowledge base (MySQL brain store):
 // inspect, search, edit and prune what the bot knows + has learned, edit the
 // training doc, upload labeled documents, and reseed from the live catalogue.
 
@@ -570,7 +570,7 @@ export default function KnowledgeBasePage({ isSuperAdmin = false }) {
 
       {banner && <Box mb={1.5}><Banner msg={banner} /></Box>}
       {unavailable && (
-        <Box mb={2}><Banner msg={{ type: "error", text: "Knowledge base is unavailable on the server (chromadb/fastembed not installed). The bot is using keyword fallback." }} /></Box>
+        <Box mb={2}><Banner msg={{ type: "error", text: "Knowledge base is unavailable on the server — the brain tables could not be reached in MySQL. The bot is using keyword fallback." }} /></Box>
       )}
 
       {!unavailable && (

@@ -6,14 +6,14 @@ them on the dashboard Knowledge page — replacing the retired sales_learning
 auto-learn flow with an explicit, curated loop:
 
   1. Bot misses (product not in catalogue / spec not in knowledge) → gap logged
-     into the `knowledge_gaps` Chroma collection (deduped by normalised question,
+     into the `knowledge_gaps` collection (deduped by normalised question,
      repeat askers bump a `count` so the admin sees what hurts most).
   2. Admin answers the gap on the Knowledge page → the Q→A pair is upserted into
      `admin_knowledge` (embedded on the QUESTION) and the gap is marked resolved.
   3. `customer_rag.retrieve_admin_answers` retrieves it on the VERY NEXT customer
      message — no reseed, no restart. Reseeds never touch either collection.
 
-All functions are defensive no-ops when the vector store is unavailable.
+All functions are defensive no-ops when the brain store is unavailable.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import re
 import time
 from typing import Optional
 
-from services import vector_store as vs
+from services import brain_store as vs
 
 logger = logging.getLogger(__name__)
 
