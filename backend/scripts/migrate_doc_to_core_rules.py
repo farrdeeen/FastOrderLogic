@@ -162,6 +162,22 @@ def read_retired_doc() -> str:
         return ""
 
 
+def reference_prompt() -> str:
+    """The effective core prompt WITHOUT this script's own Store Facts block.
+
+    Coverage has to be judged against everything else, not against our own output.
+    Otherwise the second run sees the facts it added last time as "already
+    covered", finds nothing missing, and rewrites the block with an empty set —
+    quietly deleting the migration. Excluding it makes the script idempotent: the
+    block always ends up holding exactly the facts nothing else states."""
+    from services import core_rules as cr
+    parts = [b["text"] for b in cr.get_blocks()
+             if b["kind"] == cr.KIND_PROMPT and b["enabled"]
+             and (b["text"] or "").strip()
+             and b.get("title") != BLOCK_TITLE]
+    return "\n\n".join(parts)
+
+
 def compare(core_prompt: str) -> tuple[list[dict], list[dict]]:
     """Split the checklist into (already covered, missing)."""
     covered, missing = [], []
@@ -207,7 +223,8 @@ def main() -> None:
     if not doc.strip():
         print("The training document is already empty — nothing to fold in.")
 
-    core_prompt = cr.assemble_core_prompt()
+    # Judged against everything EXCEPT our own block — see reference_prompt().
+    core_prompt = reference_prompt()
     covered, missing = compare(core_prompt)
 
     print(f"Document: {len(doc)} chars    Core Rules: {len(core_prompt)} chars\n")
