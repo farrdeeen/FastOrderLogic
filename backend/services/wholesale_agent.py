@@ -207,18 +207,30 @@ def get_state(db: Session, session_id: int) -> dict:
     }
 
 
-def set_state(db: Session, session_id: int, sku: str, qty: int, stage: int) -> None:
+def set_state(db: Session, session_id: int, sku: str, qty: int, stage: int) -> bool:
+    """Persist the rung. Returns False when nothing was written.
+
+    An UPDATE that matches no row is the dangerous case: the ladder would silently
+    never advance, so the customer haggles and the price never moves — which reads
+    as a broken bot and kills the deal. It is logged as a warning rather than
+    swallowed, because it can only mean the session row vanished."""
     ensure_columns(db)
     try:
-        db.execute(
+        result = db.execute(
             text("UPDATE chat_sessions SET wholesale_sku = :sku, wholesale_qty = :qty, "
                  "wholesale_stage = :stage WHERE id = :sid"),
             {"sku": (sku or "")[:120], "qty": int(qty or 0), "stage": int(stage), "sid": session_id},
         )
         db.commit()
+        if not result.rowcount:
+            logger.warning("wholesale_agent: no chat_sessions row %s — negotiation state "
+                           "cannot advance for this session", session_id)
+            return False
+        return True
     except Exception as exc:
-        logger.debug("wholesale_agent: state write failed: %s", exc)
+        logger.warning("wholesale_agent: state write failed for session %s: %s", session_id, exc)
         db.rollback()
+        return False
 
 
 def reset(db: Session, session_id: int) -> None:
