@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""
+scripts/migrate_doc_to_core_rules.py
+────────────────────────────────────
+Retires the store policy / training document by folding whatever it says that the
+Core Rules DON'T already say into an editable Core-Rules block.
+
+Why
+  The document was a second, invisible home for store policy. It reached Aria two
+  ways at once — pasted into every prompt as a whole layer, AND chunked into the
+  FAQ collection to be retrieved by similarity — so the same fact could be stated
+  twice, in two different wordings, with no way to tell from the Brain Map which
+  one the bot actually used. After this, every instruction lives in Core Rules and
+  every product fact lives in Products / FAQ.
+
+What it does
+  Walks a fact-by-fact checklist of the document. For each fact it searches the
+  EFFECTIVE core prompt (defaults + admin overrides, live from MySQL). Anything
+  already stated there is left alone — the Core Rules wording wins, because it is
+  the one an admin can see and edit. Only genuinely missing facts are written, as
+  a single "Store Facts" block.
+
+Safety
+  • --dry-run (the default) writes nothing and prints the full comparison.
+  • Idempotent: re-running updates the same block instead of adding a second one.
+  • Never edits a built-in rule — it only adds/updates one admin block, which the
+    Brain Map can edit or delete like any other.
+
+Usage (backend directory, in the venv):
+    venv/bin/python3 scripts/migrate_doc_to_core_rules.py            # compare only
+    venv/bin/python3 scripts/migrate_doc_to_core_rules.py --apply
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(BACKEND_DIR))
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(dotenv_path=BACKEND_DIR / ".env")
+except Exception as exc:  # pragma: no cover
+    print(f"WARNING: could not load {BACKEND_DIR / '.env'}: {exc}", file=sys.stderr)
+
+# The block this script owns. Matched by title so re-runs update it in place.
+BLOCK_TITLE = "Store Facts (from the retired policy document)"
+
+HEADER = "STORE FACTS — reference details about us. State them only when the customer asks."
+
+# One entry per statement in the training document.
+#   patterns — if ANY matches the effective core prompt, the fact is already
+#              stated there and is NOT copied (the Core Rules wording wins).
+#   line     — what to add to the Store Facts block when it is missing.
+FACTS: list[dict] = [
+    {
+        "id": "audience",
+        "label": "Who we serve (CSP operators, Aadhaar centres, resellers, wholesalers…)",
+        "patterns": [r"CSP operators", r"district coordinator"],
+        "line": "- Who we serve: CSP operators, Aadhaar centres, retailers, resellers, "
+                "district coordinators and wholesalers.",
+    },
+    {
+        "id": "prepaid",
+        "label": "Payment is PREPAID only — no COD / pay-later",
+        "patterns": [r"PREPAID only", r"\bno COD\b"],
+        "line": "- Payment is PREPAID only — no COD or pay-later.",
+    },
+    {
+        "id": "delivery_days",
+        "label": "Delivery usually 4–5 days after dispatch",
+        "patterns": [r"4\s*[-–]\s*5\s*days", r"4 to 5 days"],
+        "line": "- Delivery usually takes 4-5 days after dispatch.",
+    },
+    {
+        "id": "delivery_charge",
+        "label": "Quote the product's own delivery charge, never a flat/guessed number",
+        "patterns": [r"delivery charge", r"delivery charges from the PRODUCT CATALOGUE"],
+        "line": "- Always quote the specific product's delivery charge from the catalogue — "
+                "never a flat or guessed number.",
+    },
+    {
+        "id": "bulk",
+        "label": "Bulk / reseller: collect product + quantity; qty over 8 → sales team",
+        "patterns": [r"\bbulk\b", r"\breseller\b", r"more than 8"],
+        "line": "- Bulk / reseller enquiries: collect the product and the quantity — the sales team "
+                "quotes the best bulk price. If the quantity is more than 8, share the Sales/Dispatch "
+                "contact details and let the team take over.",
+    },
+    {
+        "id": "emails",
+        "label": "Contact emails (sales@ / orders@mtm-store.com)",
+        "patterns": [r"sales@mtm-store\.com", r"orders@mtm-store\.com"],
+        "line": "- Email us: sales@mtm-store.com for sales, orders@mtm-store.com for orders.",
+    },
+    {
+        "id": "store_urls",
+        "label": "Store and catalogue URLs",
+        "patterns": [r"mtm-store\.com/shop", r"https://mtm-store\.com"],
+        "line": "- Store: https://mtm-store.com   Catalogue: https://mtm-store.com/shop",
+    },
+    {
+        "id": "phone",
+        "label": "Public phone number",
+        "patterns": [r"9355754722"],
+        "line": "- Phone: +91-9355754722",
+    },
+    {
+        "id": "address",
+        "label": "Full registered address (street, floor, PIN)",
+        "patterns": [r"Hemkunt Chambers", r"110019"],
+        "line": "- Registered office: Maseehum Task Manager Pvt. Ltd., 722B, 7th Floor, "
+                "Hemkunt Chambers, Nehru Place, New Delhi 110019.",
+    },
+    {
+        "id": "google_loc",
+        "label": "Google location link",
+        "patterns": [r"share\.google/s5OCScRh0DNe9trUm"],
+        "line": "- Google location: https://share.google/s5OCScRh0DNe9trUm",
+    },
+    {
+        "id": "metro",
+        "label": "Nearest metro station",
+        "patterns": [r"Nehru Enclave", r"Gate No\.?\s*2"],
+        "line": "- Nearest metro: Nehru Enclave — exit from Gate No. 2.",
+    },
+]
+
+
+def compare(core_prompt: str) -> tuple[list[dict], list[dict]]:
+    """Split the checklist into (already covered, missing)."""
+    covered, missing = [], []
+    for fact in FACTS:
+        hit = next((p for p in fact["patterns"] if re.search(p, core_prompt, re.I)), None)
+        (covered if hit else missing).append({**fact, "matched": hit})
+    return covered, missing
+
+
+def build_block_text(missing: list[dict]) -> str:
+    return "\n".join([HEADER] + [f["line"] for f in missing])
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--apply", action="store_true",
+                    help="write the Store Facts block (default is compare-only)")
+    ap.add_argument("--show-doc", action="store_true", help="print the document and exit")
+    args = ap.parse_args()
+
+    from services import core_rules as cr
+    from services.knowledge_ingest import read_training_doc
+
+    doc = read_training_doc()
+    if args.show_doc:
+        print(doc or "(the training document is empty)")
+        return
+
+    if not doc.strip():
+        print("The training document is already empty — nothing to fold in.")
+
+    core_prompt = cr.assemble_core_prompt()
+    covered, missing = compare(core_prompt)
+
+    print(f"Document: {len(doc)} chars    Core Rules: {len(core_prompt)} chars\n")
+    print("Already stated in Core Rules (left alone — that wording wins):")
+    for f in covered:
+        print(f"  ✓ {f['label']}")
+        print(f"      matched /{f['matched']}/")
+    print("\nNot in Core Rules (will be added):" if missing
+          else "\nNothing missing — the document adds nothing the Core Rules don't already say.")
+    for f in missing:
+        print(f"  + {f['label']}")
+
+    if not missing:
+        print("\nSafe to retire the document as-is.")
+        return
+
+    text = build_block_text(missing)
+    print("\n" + "─" * 70)
+    print(text)
+    print("─" * 70)
+
+    if not args.apply:
+        print(f"\nDRY RUN — nothing written. Re-run with --apply to save this as "
+              f"the Core-Rules block {BLOCK_TITLE!r}.")
+        return
+
+    existing = next((b for b in cr.get_blocks()
+                     if b.get("custom") and b.get("title") == BLOCK_TITLE), None)
+    if existing:
+        block = cr.set_block(existing["id"], text=text)
+        print(f"\nUpdated existing block {existing['id']} ({len(block['text'])} chars).")
+    else:
+        block = cr.add_block(BLOCK_TITLE, text)
+        if not block:
+            raise SystemExit("Failed to create the Store Facts block.")
+        print(f"\nCreated block {block['id']} ({len(block['text'])} chars).")
+
+    from services import brain_db
+    print(f"Brain version is now {brain_db.current_version()} — live on the next message.")
+    print("The block is editable in Brain Map → Core Rules → "
+          f"{BLOCK_TITLE!r}.")
+
+
+if __name__ == "__main__":
+    main()
