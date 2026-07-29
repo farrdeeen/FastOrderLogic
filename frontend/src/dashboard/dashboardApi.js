@@ -85,6 +85,35 @@ export async function updateInvoiceNumberForOrders(orderIds = [], invoiceNumber 
   return res.data;
 }
 
+// ── Wholesale price book ──
+// Reads are open to every dashboard user; the write calls 403 for non-super-admins.
+export async function fetchWholesalePrices({
+  q = "",
+  status = "all",
+  limit = 50,
+  offset = 0,
+} = {}) {
+  const res = await api.get("/wholesale-pricing/products", {
+    params: { q, status, limit, offset },
+  });
+  return res.data || { items: [], total: 0 };
+}
+
+export async function createWholesalePrice(payload) {
+  const res = await api.post("/wholesale-pricing/entries", payload);
+  return res.data;
+}
+
+export async function updateWholesalePrice(entryId, payload) {
+  const res = await api.put(`/wholesale-pricing/entries/${entryId}`, payload);
+  return res.data;
+}
+
+export async function deleteWholesalePrice(entryId) {
+  const res = await api.delete(`/wholesale-pricing/entries/${entryId}`);
+  return res.data;
+}
+
 export async function fetchStockReconStatus() {
   const res = await api.get("/dashboard/stock-recon/status");
   return res.data;

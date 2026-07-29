@@ -16,6 +16,7 @@ export const ALL_FEATURE_IDS = [
   "ai-failures",
   "invoice-pending",
   "stock-recon",
+  "wholesale-pricing:edit", // viewing the price book is open to admins; editing is not
 ];
 
 const FEATURE_ALIASES = {
@@ -34,6 +35,15 @@ const FEATURE_ALIASES = {
     "invoice",
   ],
   "stock-recon": ["stock-recon", "stock_recon", "stockRecon", "recon"],
+  "wholesale-pricing:edit": [
+    "wholesale-pricing:edit",
+    "wholesale_pricing_edit",
+    "wholesalePricingEdit",
+    "wholesale-pricing",
+    "wholesale_pricing",
+    "wholesalePricing",
+    "wholesale",
+  ],
 };
 
 const ALIAS_TO_FEATURE = Object.entries(FEATURE_ALIASES).reduce(

@@ -38,6 +38,7 @@ ALL_FEATURE_IDS = [
     "ai-failures",
     "invoice-pending",
     "stock-recon",
+    "wholesale-pricing:edit",  # view is open to every dashboard user; editing is not
 ]
 
 FEATURE_ALIASES = {
@@ -45,6 +46,15 @@ FEATURE_ALIASES = {
     "ai-failures": {"ai-failures", "ai_failures", "aifailures", "failures"},
     "invoice-pending": {"invoice-pending", "invoice_pending", "invoicepending", "invoice"},
     "stock-recon": {"stock-recon", "stock_recon", "stockrecon", "recon"},
+    "wholesale-pricing:edit": {
+        "wholesale-pricing:edit",
+        "wholesale_pricing_edit",
+        "wholesalepricing:edit",
+        "wholesale-pricing",
+        "wholesale_pricing",
+        "wholesalepricing",
+        "wholesale",
+    },
 }
 
 ALIAS_TO_FEATURE = {

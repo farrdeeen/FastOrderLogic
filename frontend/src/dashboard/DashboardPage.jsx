@@ -2,6 +2,7 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { UserButton } from "@clerk/clerk-react";
 import SalesOverviewSection from "./SalesOverviewSection";
+import WholesalePricingSection from "./WholesalePricingSection";
 import TodaysOrders from "./TodaysOrders";
 import {
   useThemeController,
@@ -942,6 +943,8 @@ export default function DashboardPage({ onOpenNav }) {
     () =>
       [
         { id: "overview", label: "Sales Overview", show: true },
+        // Admins see the tab too — they get a read-only, searchable price book.
+        { id: "wholesale_pricing", label: "Wholesale Pricing", show: true },
         {
           id: "failures",
           label: `AI Failures${failures.length ? ` (${failures.length})` : ""}`,
@@ -1055,6 +1058,11 @@ export default function DashboardPage({ onOpenNav }) {
           <div style={{ height: 22 }} />
           <TodaysOrders />
         </div>
+      )}
+
+      {/* ══════════ WHOLESALE PRICING TAB ══════════ */}
+      {activeTab === "wholesale_pricing" && (
+        <WholesalePricingSection isMobile={isMobile} />
       )}
 
       {/* Old overview body retired — Sales Overview only shows the merged KPIs,

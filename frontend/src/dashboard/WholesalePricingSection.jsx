@@ -1,0 +1,1086 @@
+// src/dashboard/WholesalePricingSection.jsx
+//
+// Wholesale Pricing — the price book staff quote from when a wholesale buyer
+// asks "what's your rate at 50 pieces?". One row per (product, MOQ) slab with a
+// min…max band, so a staffer can negotiate inside a range instead of guessing.
+//
+// Access: every dashboard user can search and read. Only super admins (or an
+// admin granted `wholesale-pricing:edit`) see the edit controls — the backend
+// enforces the same rule, so hiding the buttons is convenience, not security.
+//
+// Layout: a dense table on desktop, stacked cards on mobile. Editing always
+// happens in the same lightbox so the small-screen experience is the primary
+// one rather than a shrunken table.
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import {
+  fetchWholesalePrices,
+  createWholesalePrice,
+  updateWholesalePrice,
+  deleteWholesalePrice,
+} from "./dashboardApi";
+import { useFeature } from "../auth/AccessContext";
+
+const PAGE_SIZE = 50;
+
+const STATUS_FILTERS = [
+  { id: "all", label: "All" },
+  { id: "priced", label: "Priced" },
+  { id: "unpriced", label: "Not set" },
+];
+
+function formatMoney(value) {
+  const amount = Number(value || 0);
+  return amount.toLocaleString("en-IN", {
+    style: "currency",
+    currency: "INR",
+    minimumFractionDigits: amount % 1 === 0 ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function formatBand(slab) {
+  if (!slab) return "—";
+  const lo = Number(slab.min_price || 0);
+  const hi = Number(slab.max_price || 0);
+  if (lo === hi) return formatMoney(lo);
+  return `${formatMoney(lo)} – ${formatMoney(hi)}`;
+}
+
+function formatUpdated(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleDateString("en-IN", {
+    day: "2-digit",
+    month: "short",
+    year: "2-digit",
+  });
+}
+
+function errorText(err, fallback) {
+  const detail = err?.response?.data?.detail;
+  if (typeof detail === "string") return detail;
+  if (detail?.message) return detail.message;
+  if (err?.response?.status === 403) return "You do not have permission to change prices.";
+  return fallback;
+}
+
+let draftSeq = 0;
+function newDraftRow(defaults = {}) {
+  draftSeq += 1;
+  return {
+    key: `new-${draftSeq}`,
+    id: null,
+    moq: defaults.moq ?? "",
+    min_price: defaults.min_price ?? "",
+    max_price: defaults.max_price ?? "",
+    removed: false,
+  };
+}
+
+function slabToDraft(slab) {
+  return {
+    key: `slab-${slab.id}`,
+    id: slab.id,
+    moq: String(slab.moq ?? ""),
+    min_price: String(slab.min_price ?? ""),
+    max_price: String(slab.max_price ?? ""),
+    removed: false,
+  };
+}
+
+// ─── Lightbox editor ──────────────────────────────────────────────────────────
+// Same dialog on every screen size: read-only for admins, editable for super
+// admins. Saves the whole draft in one action (deletes, then updates, then
+// inserts) so a slab list is never left half-applied in the user's head.
+function PriceLightbox({ product, canEdit, onClose, onSaved }) {
+  const [rows, setRows] = useState(() => (product.slabs || []).map(slabToDraft));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+  const closeRef = useRef(null);
+
+  useEffect(() => {
+    setRows((product.slabs || []).map(slabToDraft));
+    setError(null);
+  }, [product]);
+
+  // Escape closes; the page behind must not scroll under the sheet on mobile.
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === "Escape") onClose?.();
+    };
+    document.addEventListener("keydown", onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    closeRef.current?.focus();
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [onClose]);
+
+  const visibleRows = rows.filter((r) => !r.removed);
+
+  const patchRow = (key, field, value) =>
+    setRows((prev) => prev.map((r) => (r.key === key ? { ...r, [field]: value } : r)));
+
+  const removeRow = (key) =>
+    setRows((prev) =>
+      prev
+        // A saved slab is tombstoned so Save knows to DELETE it; an unsaved
+        // draft row can just disappear.
+        .map((r) => (r.key === key && r.id ? { ...r, removed: true } : r))
+        .filter((r) => !(r.key === key && !r.id)),
+    );
+
+  const validate = () => {
+    const seen = new Set();
+    for (const row of visibleRows) {
+      const moq = Number(row.moq);
+      const lo = Number(row.min_price);
+      const hi = Number(row.max_price);
+      if (!Number.isFinite(moq) || moq < 1 || !Number.isInteger(moq))
+        return "MOQ must be a whole number of 1 or more.";
+      if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo < 0 || hi < 0)
+        return "Prices must be zero or more.";
+      if (hi < lo) return "Max price cannot be lower than min price.";
+      if (seen.has(moq)) return `Two rows use MOQ ${moq} — each MOQ can appear once.`;
+      seen.add(moq);
+    }
+    return null;
+  };
+
+  const handleSave = async () => {
+    const problem = validate();
+    if (problem) {
+      setError(problem);
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      for (const row of rows.filter((r) => r.removed && r.id)) {
+        await deleteWholesalePrice(row.id);
+      }
+      for (const row of visibleRows.filter((r) => r.id)) {
+        const original = (product.slabs || []).find((s) => s.id === row.id);
+        const unchanged =
+          original &&
+          Number(original.moq) === Number(row.moq) &&
+          Number(original.min_price) === Number(row.min_price) &&
+          Number(original.max_price) === Number(row.max_price);
+        if (unchanged) continue;
+        await updateWholesalePrice(row.id, {
+          moq: Number(row.moq),
+          min_price: Number(row.min_price),
+          max_price: Number(row.max_price),
+        });
+      }
+      for (const row of visibleRows.filter((r) => !r.id)) {
+        await createWholesalePrice({
+          product_id: product.product_id,
+          sku_id: product.sku_id || null,
+          moq: Number(row.moq),
+          min_price: Number(row.min_price),
+          max_price: Number(row.max_price),
+        });
+      }
+      onSaved?.();
+    } catch (err) {
+      console.error("Wholesale price save error:", err);
+      setError(errorText(err, "Could not save the prices. Please try again."));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      style={S.overlay}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose?.();
+      }}
+    >
+      <div
+        style={S.sheet}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Wholesale price for ${product.name}`}
+      >
+        <div style={S.sheetHead}>
+          <div style={{ minWidth: 0 }}>
+            <div style={S.sheetTitle}>{product.name}</div>
+            <div style={S.sheetSub}>
+              {product.sku_id ? <span style={S.skuChip}>{product.sku_id}</span> : null}
+              <span>Product #{product.product_id}</span>
+            </div>
+          </div>
+          <button
+            ref={closeRef}
+            type="button"
+            onClick={onClose}
+            style={S.closeBtn}
+            aria-label="Close"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div style={S.sheetBody}>
+          {visibleRows.length === 0 ? (
+            <div style={S.emptyState}>
+              {canEdit
+                ? "No wholesale price set. Add a slab below."
+                : "No wholesale price set for this product yet."}
+            </div>
+          ) : (
+            <div style={S.editList}>
+              <div style={S.editHeadRow}>
+                <span>MOQ</span>
+                <span>Min price</span>
+                <span>Max price</span>
+                {canEdit ? <span /> : null}
+              </div>
+              {visibleRows.map((row) => (
+                <div
+                  key={row.key}
+                  style={canEdit ? S.editRow : { ...S.editRow, ...S.editRowReadOnly }}
+                >
+                  {canEdit ? (
+                    <>
+                      <input
+                        style={S.input}
+                        type="number"
+                        inputMode="numeric"
+                        min="1"
+                        step="1"
+                        placeholder="e.g. 50"
+                        value={row.moq}
+                        onChange={(e) => patchRow(row.key, "moq", e.target.value)}
+                      />
+                      <input
+                        style={S.input}
+                        type="number"
+                        inputMode="decimal"
+                        min="0"
+                        step="0.01"
+                        placeholder="Min"
+                        value={row.min_price}
+                        onChange={(e) => patchRow(row.key, "min_price", e.target.value)}
+                      />
+                      <input
+                        style={S.input}
+                        type="number"
+                        inputMode="decimal"
+                        min="0"
+                        step="0.01"
+                        placeholder="Max"
+                        value={row.max_price}
+                        onChange={(e) => patchRow(row.key, "max_price", e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => removeRow(row.key)}
+                        style={S.rowDeleteBtn}
+                        aria-label={`Remove MOQ ${row.moq || ""} row`}
+                        title="Remove this slab"
+                      >
+                        ✕
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <span style={S.readCell}>{row.moq}+ pcs</span>
+                      <span style={S.readCell}>{formatMoney(row.min_price)}</span>
+                      <span style={S.readCell}>{formatMoney(row.max_price)}</span>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {canEdit && (
+            <button
+              type="button"
+              onClick={() => setRows((prev) => [...prev, newDraftRow()])}
+              style={S.addBtn}
+            >
+              + Add MOQ slab
+            </button>
+          )}
+
+          {error && <div style={S.errorBox}>{error}</div>}
+
+          {!canEdit && (
+            <div style={S.viewOnlyNote}>
+              View only — contact a super admin to change wholesale prices.
+            </div>
+          )}
+        </div>
+
+        <div style={S.sheetFoot}>
+          <button type="button" onClick={onClose} style={S.secondaryBtn} disabled={saving}>
+            {canEdit ? "Cancel" : "Close"}
+          </button>
+          {canEdit && (
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={saving}
+              style={{ ...S.primaryBtn, ...(saving ? S.btnDisabled : {}) }}
+            >
+              {saving ? "Saving…" : "Save prices"}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Section ──────────────────────────────────────────────────────────────────
+export default function WholesalePricingSection({ isMobile = false }) {
+  const canEdit = useFeature("wholesale-pricing:edit");
+
+  const [query, setQuery] = useState("");
+  const [term, setTerm] = useState("");
+  const [status, setStatus] = useState("all");
+  const [items, setItems] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState(null);
+  const [active, setActive] = useState(null); // product open in the lightbox
+
+  // Debounce so typing a SKU doesn't fire a request per keystroke.
+  useEffect(() => {
+    const t = setTimeout(() => setTerm(query.trim()), 300);
+    return () => clearTimeout(t);
+  }, [query]);
+
+  const load = useCallback(
+    async ({ append = false, offset = 0 } = {}) => {
+      if (append) setLoadingMore(true);
+      else setLoading(true);
+      try {
+        const data = await fetchWholesalePrices({
+          q: term,
+          status,
+          limit: PAGE_SIZE,
+          offset,
+        });
+        const rows = data.items || [];
+        setItems((prev) => (append ? [...prev, ...rows] : rows));
+        setTotal(Number(data.total || 0));
+        setError(null);
+      } catch (err) {
+        console.error("Wholesale pricing load error:", err);
+        if (!append) setItems([]);
+        setError(errorText(err, "Could not load the wholesale price list."));
+      } finally {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+    },
+    [term, status],
+  );
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const pricedCount = useMemo(
+    () => items.filter((p) => (p.slabs || []).length > 0).length,
+    [items],
+  );
+
+  // Keep the open lightbox pointed at the freshly loaded copy of its product so
+  // a save leaves the dialog showing what the server now holds.
+  useEffect(() => {
+    if (!active) return;
+    const fresh = items.find((p) => p.product_id === active.product_id);
+    if (fresh && fresh !== active) setActive(fresh);
+  }, [items, active]);
+
+  const handleSaved = async () => {
+    setActive(null);
+    await load({ offset: 0 });
+  };
+
+  const openRow = (product) => setActive(product);
+
+  const rowsToRender = items;
+  const hasMore = items.length < total;
+
+  const toolbar = (
+    <div style={isMobile ? { ...S.toolbar, ...S.toolbarMobile } : S.toolbar}>
+      <div style={S.searchWrap}>
+        <span style={S.searchIcon} aria-hidden="true">
+          ⌕
+        </span>
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Search product name or SKU…"
+          style={S.searchInput}
+          aria-label="Search wholesale prices"
+        />
+        {query && (
+          <button
+            type="button"
+            onClick={() => setQuery("")}
+            style={S.searchClear}
+            aria-label="Clear search"
+          >
+            ✕
+          </button>
+        )}
+      </div>
+      <div style={S.filterRow}>
+        {STATUS_FILTERS.map((f) => (
+          <button
+            key={f.id}
+            type="button"
+            onClick={() => setStatus(f.id)}
+            style={{ ...S.filterPill, ...(status === f.id ? S.filterPillOn : {}) }}
+          >
+            {f.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
+  return (
+    <div style={isMobile ? { ...S.card, ...S.cardMobile } : S.card}>
+      <div style={S.sectionHeader}>
+        <span style={S.sectionTitle}>Wholesale Pricing</span>
+        <span style={S.sectionMeta}>
+          {loading
+            ? "Loading…"
+            : `${total} product${total === 1 ? "" : "s"} · ${pricedCount} priced on this page`}
+        </span>
+      </div>
+
+      <p style={S.blurb}>
+        Minimum order quantity and the price band staff may quote to a wholesale
+        buyer.{" "}
+        {canEdit
+          ? "Tap any product to set or change its slabs."
+          : "Tap any product to see its full slab list."}
+      </p>
+
+      {toolbar}
+
+      {error && <div style={S.errorBox}>{error}</div>}
+
+      {loading ? (
+        <div style={S.emptyState}>Loading price book…</div>
+      ) : rowsToRender.length === 0 ? (
+        <div style={S.emptyState}>
+          {term ? `No product matches “${term}”.` : "No products found."}
+        </div>
+      ) : isMobile ? (
+        // ── Mobile: stacked cards, tap to open the lightbox ──
+        <div style={S.mobileList}>
+          {rowsToRender.map((p) => {
+            const slabs = p.slabs || [];
+            return (
+              <button
+                key={p.product_id}
+                type="button"
+                onClick={() => openRow(p)}
+                style={S.mobileCard}
+              >
+                <div style={S.mobileCardTop}>
+                  <span style={S.mobileName}>{p.name}</span>
+                  {p.sku_id ? <span style={S.skuChip}>{p.sku_id}</span> : null}
+                </div>
+                {slabs.length === 0 ? (
+                  <span style={S.notSet}>Price not set</span>
+                ) : (
+                  <div style={S.slabChips}>
+                    {slabs.map((s) => (
+                      <span key={s.id} style={S.slabChip}>
+                        <strong style={S.slabChipMoq}>{s.moq}+</strong>
+                        <span>{formatBand(s)}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <span style={S.mobileHint}>{canEdit ? "Tap to edit" : "Tap to view"}</span>
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        // ── Desktop: one row per slab, grouped under the product ──
+        <div style={S.tableWrap}>
+          <table style={S.table}>
+            <thead>
+              <tr>
+                <th style={{ ...S.th, ...S.thProduct }}>Product</th>
+                <th style={S.th}>SKU</th>
+                <th style={{ ...S.th, ...S.thNum }}>MOQ</th>
+                <th style={{ ...S.th, ...S.thNum }}>Min price</th>
+                <th style={{ ...S.th, ...S.thNum }}>Max price</th>
+                <th style={S.th}>Updated</th>
+                <th style={{ ...S.th, ...S.thAction }} />
+              </tr>
+            </thead>
+            <tbody>
+              {rowsToRender.map((p) => {
+                const slabs = p.slabs || [];
+                const rowCount = Math.max(slabs.length, 1);
+                return (slabs.length ? slabs : [null]).map((s, i) => (
+                  <tr key={s ? `s-${s.id}` : `p-${p.product_id}`} style={S.tr}>
+                    {i === 0 && (
+                      <td style={{ ...S.td, ...S.tdProduct }} rowSpan={rowCount}>
+                        <span style={S.productName}>{p.name}</span>
+                      </td>
+                    )}
+                    {i === 0 && (
+                      <td style={S.td} rowSpan={rowCount}>
+                        {p.sku_id ? (
+                          <span style={S.skuChip}>{p.sku_id}</span>
+                        ) : (
+                          <span style={S.muted}>—</span>
+                        )}
+                      </td>
+                    )}
+                    <td style={{ ...S.td, ...S.tdNum }}>
+                      {s ? `${s.moq}+` : <span style={S.muted}>—</span>}
+                    </td>
+                    <td style={{ ...S.td, ...S.tdNum, ...S.tdPrice }}>
+                      {s ? formatMoney(s.min_price) : <span style={S.muted}>—</span>}
+                    </td>
+                    <td style={{ ...S.td, ...S.tdNum, ...S.tdPrice }}>
+                      {s ? formatMoney(s.max_price) : <span style={S.muted}>—</span>}
+                    </td>
+                    <td style={{ ...S.td, ...S.tdMuted }}>
+                      {s ? formatUpdated(s.updated_at) : <span style={S.notSetInline}>Not set</span>}
+                    </td>
+                    {i === 0 && (
+                      <td style={{ ...S.td, ...S.tdAction }} rowSpan={rowCount}>
+                        <button
+                          type="button"
+                          onClick={() => openRow(p)}
+                          style={canEdit ? S.rowBtn : S.rowBtnGhost}
+                        >
+                          {canEdit ? (slabs.length ? "Edit" : "Set price") : "View"}
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                ));
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {!loading && hasMore && (
+        <div style={S.moreWrap}>
+          <button
+            type="button"
+            onClick={() => load({ append: true, offset: items.length })}
+            disabled={loadingMore}
+            style={{ ...S.secondaryBtn, ...(loadingMore ? S.btnDisabled : {}) }}
+          >
+            {loadingMore ? "Loading…" : `Load more (${total - items.length} left)`}
+          </button>
+        </div>
+      )}
+
+      {active && (
+        <PriceLightbox
+          product={active}
+          canEdit={canEdit}
+          onClose={() => setActive(null)}
+          onSaved={handleSaved}
+        />
+      )}
+    </div>
+  );
+}
+
+// ─── Styles ───────────────────────────────────────────────────────────────────
+// Same CSS-variable palette as the rest of the dashboard, so this tab follows
+// the light/dark toggle without any extra wiring.
+const S = {
+  card: {
+    background: "var(--dt-surface)",
+    border: "1px solid var(--dt-border)",
+    borderRadius: 16,
+    padding: "22px 24px",
+    marginBottom: 18,
+    boxShadow: "0 1px 2px rgba(16,24,40,0.04), 0 8px 24px -14px rgba(16,24,40,0.12)",
+  },
+  cardMobile: {
+    padding: "14px 12px",
+    borderRadius: 10,
+    marginBottom: 12,
+    overflow: "hidden",
+  },
+  sectionHeader: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 8,
+    gap: 10,
+    flexWrap: "wrap",
+  },
+  sectionTitle: {
+    fontSize: 14.5,
+    fontWeight: 800,
+    color: "var(--dt-text)",
+    letterSpacing: "-0.2px",
+    borderLeft: "3px solid var(--dt-accent)",
+    paddingLeft: 10,
+    lineHeight: 1.2,
+  },
+  sectionMeta: {
+    fontSize: 12,
+    color: "var(--dt-text4)",
+    fontWeight: 500,
+  },
+  blurb: {
+    fontSize: 12,
+    color: "var(--dt-text4)",
+    margin: "0 0 14px",
+    lineHeight: 1.5,
+  },
+  toolbar: {
+    display: "flex",
+    alignItems: "center",
+    gap: 10,
+    marginBottom: 14,
+    flexWrap: "wrap",
+  },
+  toolbarMobile: {
+    flexDirection: "column",
+    alignItems: "stretch",
+    gap: 8,
+  },
+  searchWrap: {
+    position: "relative",
+    display: "flex",
+    alignItems: "center",
+    flex: 1,
+    minWidth: 200,
+  },
+  searchIcon: {
+    position: "absolute",
+    left: 11,
+    fontSize: 15,
+    color: "var(--dt-text4)",
+    pointerEvents: "none",
+  },
+  searchInput: {
+    width: "100%",
+    minWidth: 0,
+    boxSizing: "border-box",
+    border: "1px solid var(--dt-border3)",
+    borderRadius: 10,
+    padding: "10px 32px 10px 30px",
+    outline: "none",
+    fontSize: 14,
+    fontFamily: "inherit",
+    color: "var(--dt-text)",
+    background: "var(--dt-surface)",
+  },
+  searchClear: {
+    position: "absolute",
+    right: 8,
+    border: "none",
+    background: "transparent",
+    color: "var(--dt-text4)",
+    fontSize: 12,
+    cursor: "pointer",
+    padding: 4,
+    lineHeight: 1,
+  },
+  filterRow: {
+    display: "flex",
+    gap: 6,
+    flexShrink: 0,
+  },
+  filterPill: {
+    border: "1px solid var(--dt-border2)",
+    background: "var(--dt-surface)",
+    color: "var(--dt-text3)",
+    borderRadius: 999,
+    padding: "7px 14px",
+    fontSize: 12,
+    fontWeight: 700,
+    cursor: "pointer",
+    fontFamily: "inherit",
+    whiteSpace: "nowrap",
+  },
+  filterPillOn: {
+    background: "var(--dt-accent)",
+    borderColor: "var(--dt-accent)",
+    color: "#f7f9ff",
+  },
+  tableWrap: {
+    border: "1px solid var(--dt-border2)",
+    borderRadius: 10,
+    overflowX: "auto",
+    WebkitOverflowScrolling: "touch",
+  },
+  table: {
+    width: "100%",
+    borderCollapse: "collapse",
+    fontSize: 13,
+    minWidth: 720,
+  },
+  th: {
+    textAlign: "left",
+    padding: "9px 12px",
+    background: "var(--dt-surface2)",
+    color: "var(--dt-text4)",
+    fontSize: 10,
+    fontWeight: 700,
+    textTransform: "uppercase",
+    letterSpacing: "0.4px",
+    whiteSpace: "nowrap",
+    borderBottom: "1px solid var(--dt-border2)",
+  },
+  thProduct: { minWidth: 220 },
+  thNum: { textAlign: "right" },
+  thAction: { width: 96 },
+  tr: {
+    borderTop: "1px solid var(--dt-border2)",
+  },
+  td: {
+    padding: "10px 12px",
+    color: "var(--dt-text2)",
+    verticalAlign: "middle",
+    borderTop: "1px solid var(--dt-border2)",
+  },
+  tdProduct: {
+    color: "var(--dt-text)",
+    fontWeight: 600,
+  },
+  tdNum: { textAlign: "right", whiteSpace: "nowrap" },
+  tdPrice: {
+    fontFamily: "'IBM Plex Mono', monospace",
+    fontWeight: 700,
+    color: "var(--dt-text)",
+  },
+  tdMuted: { color: "var(--dt-text4)", fontSize: 12, whiteSpace: "nowrap" },
+  tdAction: { textAlign: "right" },
+  productName: {
+    display: "block",
+    lineHeight: 1.35,
+  },
+  muted: { color: "var(--dt-text5)" },
+  notSetInline: {
+    color: "var(--dt-warnFg)",
+    fontWeight: 700,
+    fontSize: 11,
+  },
+  skuChip: {
+    display: "inline-block",
+    background: "var(--dt-surface2)",
+    color: "var(--dt-text3)",
+    borderRadius: 6,
+    padding: "3px 7px",
+    fontSize: 11,
+    fontFamily: "'IBM Plex Mono', monospace",
+    fontWeight: 600,
+    whiteSpace: "nowrap",
+  },
+  rowBtn: {
+    border: "none",
+    borderRadius: 8,
+    background: "linear-gradient(135deg, #0f766e 0%, #0d9488 100%)",
+    color: "#f7f9ff",
+    padding: "7px 14px",
+    fontSize: 11.5,
+    fontWeight: 800,
+    cursor: "pointer",
+    fontFamily: "inherit",
+    whiteSpace: "nowrap",
+  },
+  rowBtnGhost: {
+    border: "1px solid var(--dt-border2)",
+    borderRadius: 8,
+    background: "var(--dt-surface)",
+    color: "var(--dt-text3)",
+    padding: "7px 14px",
+    fontSize: 11.5,
+    fontWeight: 700,
+    cursor: "pointer",
+    fontFamily: "inherit",
+    whiteSpace: "nowrap",
+  },
+
+  // ── Mobile list ──
+  mobileList: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 8,
+  },
+  mobileCard: {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "stretch",
+    gap: 7,
+    width: "100%",
+    textAlign: "left",
+    border: "1px solid var(--dt-border2)",
+    borderRadius: 10,
+    background: "var(--dt-surface)",
+    padding: "12px 12px 10px",
+    cursor: "pointer",
+    fontFamily: "inherit",
+  },
+  mobileCardTop: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  mobileName: {
+    fontSize: 13.5,
+    fontWeight: 700,
+    color: "var(--dt-text)",
+    lineHeight: 1.35,
+    minWidth: 0,
+  },
+  notSet: {
+    fontSize: 11.5,
+    fontWeight: 700,
+    color: "var(--dt-warnFg)",
+  },
+  slabChips: {
+    display: "flex",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  slabChip: {
+    display: "inline-flex",
+    alignItems: "baseline",
+    gap: 6,
+    background: "var(--dt-surface2)",
+    border: "1px solid var(--dt-border2)",
+    borderRadius: 8,
+    padding: "5px 9px",
+    fontSize: 12,
+    color: "var(--dt-text2)",
+    fontFamily: "'IBM Plex Mono', monospace",
+    fontWeight: 600,
+  },
+  slabChipMoq: {
+    fontSize: 11,
+    color: "var(--dt-accent)",
+    fontWeight: 800,
+  },
+  mobileHint: {
+    fontSize: 10.5,
+    color: "var(--dt-text5)",
+    fontWeight: 600,
+    textTransform: "uppercase",
+    letterSpacing: "0.4px",
+  },
+
+  // ── Lightbox ──
+  overlay: {
+    position: "fixed",
+    inset: 0,
+    background: "rgba(8,12,20,0.55)",
+    backdropFilter: "blur(2px)",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 12,
+    zIndex: 1200,
+  },
+  sheet: {
+    width: "100%",
+    maxWidth: 560,
+    maxHeight: "90vh",
+    display: "flex",
+    flexDirection: "column",
+    background: "var(--dt-surface)",
+    border: "1px solid var(--dt-border)",
+    borderRadius: 16,
+    boxShadow: "0 24px 60px -20px rgba(8,12,20,0.6)",
+    overflow: "hidden",
+  },
+  sheetHead: {
+    display: "flex",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: 10,
+    padding: "16px 16px 12px",
+    borderBottom: "1px solid var(--dt-border2)",
+  },
+  sheetTitle: {
+    fontSize: 15,
+    fontWeight: 800,
+    color: "var(--dt-text)",
+    lineHeight: 1.3,
+  },
+  sheetSub: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    marginTop: 5,
+    fontSize: 11.5,
+    color: "var(--dt-text4)",
+    flexWrap: "wrap",
+  },
+  closeBtn: {
+    border: "1px solid var(--dt-border2)",
+    background: "var(--dt-surface)",
+    color: "var(--dt-text3)",
+    borderRadius: 8,
+    width: 30,
+    height: 30,
+    fontSize: 12,
+    cursor: "pointer",
+    flexShrink: 0,
+    lineHeight: 1,
+  },
+  sheetBody: {
+    padding: "14px 16px",
+    overflowY: "auto",
+    WebkitOverflowScrolling: "touch",
+  },
+  sheetFoot: {
+    display: "flex",
+    justifyContent: "flex-end",
+    gap: 8,
+    padding: "12px 16px",
+    borderTop: "1px solid var(--dt-border2)",
+    background: "var(--dt-surface2)",
+  },
+  editList: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 8,
+  },
+  editHeadRow: {
+    display: "grid",
+    gridTemplateColumns: "minmax(0,1fr) minmax(0,1.2fr) minmax(0,1.2fr) 32px",
+    gap: 8,
+    fontSize: 10,
+    fontWeight: 700,
+    textTransform: "uppercase",
+    letterSpacing: "0.4px",
+    color: "var(--dt-text4)",
+  },
+  editRow: {
+    display: "grid",
+    gridTemplateColumns: "minmax(0,1fr) minmax(0,1.2fr) minmax(0,1.2fr) 32px",
+    gap: 8,
+    alignItems: "center",
+  },
+  editRowReadOnly: {
+    gridTemplateColumns: "minmax(0,1fr) minmax(0,1.2fr) minmax(0,1.2fr)",
+    background: "var(--dt-surface2)",
+    borderRadius: 8,
+    padding: "8px 10px",
+  },
+  readCell: {
+    fontSize: 13,
+    fontWeight: 700,
+    color: "var(--dt-text)",
+    fontFamily: "'IBM Plex Mono', monospace",
+  },
+  input: {
+    width: "100%",
+    minWidth: 0,
+    boxSizing: "border-box",
+    border: "1px solid var(--dt-border3)",
+    borderRadius: 8,
+    padding: "9px 10px",
+    outline: "none",
+    fontSize: 14,
+    fontFamily: "inherit",
+    color: "var(--dt-text)",
+    background: "var(--dt-surface)",
+  },
+  rowDeleteBtn: {
+    border: "1px solid var(--dt-border2)",
+    background: "var(--dt-surface)",
+    color: "var(--dt-dangerFg)",
+    borderRadius: 8,
+    width: 32,
+    height: 34,
+    fontSize: 11,
+    cursor: "pointer",
+    lineHeight: 1,
+  },
+  addBtn: {
+    marginTop: 12,
+    width: "100%",
+    border: "1px dashed var(--dt-border3)",
+    background: "transparent",
+    color: "var(--dt-text3)",
+    borderRadius: 10,
+    padding: "10px 12px",
+    fontSize: 12.5,
+    fontWeight: 700,
+    cursor: "pointer",
+    fontFamily: "inherit",
+  },
+  primaryBtn: {
+    border: "none",
+    borderRadius: 10,
+    background: "linear-gradient(135deg, #0f766e 0%, #0d9488 100%)",
+    color: "#f7f9ff",
+    padding: "10px 18px",
+    fontSize: 12.5,
+    fontWeight: 800,
+    cursor: "pointer",
+    fontFamily: "inherit",
+    boxShadow: "0 6px 16px -8px rgba(13,148,136,0.6)",
+  },
+  secondaryBtn: {
+    border: "1px solid var(--dt-border2)",
+    borderRadius: 10,
+    background: "var(--dt-surface)",
+    color: "var(--dt-text3)",
+    padding: "10px 18px",
+    fontSize: 12.5,
+    fontWeight: 700,
+    cursor: "pointer",
+    fontFamily: "inherit",
+  },
+  btnDisabled: {
+    opacity: 0.55,
+    cursor: "not-allowed",
+  },
+  moreWrap: {
+    display: "flex",
+    justifyContent: "center",
+    marginTop: 14,
+  },
+  emptyState: {
+    padding: "26px 12px",
+    textAlign: "center",
+    color: "var(--dt-text4)",
+    fontSize: 13,
+  },
+  errorBox: {
+    marginTop: 12,
+    fontSize: 12,
+    fontWeight: 700,
+    borderRadius: 8,
+    padding: "9px 11px",
+    background: "var(--dt-errBg)",
+    color: "var(--dt-dangerFg)",
+    border: "1px solid var(--dt-dangerBorder)",
+  },
+  viewOnlyNote: {
+    marginTop: 12,
+    fontSize: 11.5,
+    color: "var(--dt-text4)",
+    textAlign: "center",
+  },
+};
