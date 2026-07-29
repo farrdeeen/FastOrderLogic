@@ -164,16 +164,20 @@ def write_mysql(entries: dict[str, list[dict]], config: dict[str, str], force: b
                 text("SELECT collection, COUNT(*) FROM brain_entries GROUP BY collection")
             ).all()
         }
-        occupied = {k: v for k, v in existing.items() if v}
-        if occupied and not force:
-            raise SystemExit(
-                f"brain_entries already holds rows {occupied} — refusing to overwrite. "
-                "Re-run with --force if you really mean to replace them."
-            )
 
         total = 0
         for collection, rows in entries.items():
             if not rows:
+                continue
+            # Per-collection, not all-or-nothing: on restart the app re-seeds
+            # products and FAQ from their live sources by itself, and those rows
+            # are fresher than Chroma's. The curated collections (team answers,
+            # gaps) have no such source and must come across. Skipping a populated
+            # collection also avoids merging two id sets and leaving stale chunks
+            # behind, which a blind upsert would do.
+            if existing.get(collection) and not force:
+                _log(f"  - {collection} already has {existing[collection]} rows — "
+                     f"SKIPPED (--force to replace)")
                 continue
             params = []
             for r in rows:
