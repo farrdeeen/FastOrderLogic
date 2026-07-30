@@ -827,28 +827,11 @@ def _extract_order_id_candidate(message: str, history: list[dict]) -> Optional[s
 
 
 def _infer_language(message: str, fallback: str = "en") -> str:
-    """The chat language, from the script the customer is writing in.
-
-    Devanagari is checked LAST: Hindi shares it with Marathi/Nepali, so it is the
-    catch-all for that block rather than a signal. Every script we can name here
-    must also exist in ai_service._LANGUAGE_NAMES — a code that maps to nothing
-    silently becomes English, which is how a Telugu customer got answered in
-    Hinglish."""
-    text_value = message or ""
-    for pattern, code in (
-        (r"[\u0980-\u09FF]", "bn"),   # Bengali / Assamese
-        (r"[\u0A00-\u0A7F]", "pa"),   # Gurmukhi (Punjabi)
-        (r"[\u0A80-\u0AFF]", "gu"),   # Gujarati
-        (r"[\u0B00-\u0B7F]", "or"),   # Odia
-        (r"[\u0B80-\u0BFF]", "ta"),   # Tamil
-        (r"[\u0C00-\u0C7F]", "te"),   # Telugu
-        (r"[\u0C80-\u0CFF]", "kn"),   # Kannada
-        (r"[\u0D00-\u0D7F]", "ml"),   # Malayalam
-        (r"[\u0900-\u097F]", "hi"),   # Devanagari (Hindi) — last, see docstring
-    ):
-        if re.search(pattern, text_value):
-            return code
-    return fallback or "en"
+    """The chat language. Delegates to services/language.py, which owns BOTH the
+    script table and the display names — keeping them in one place is what stops
+    a detected language from having no name and silently becoming English."""
+    from services.language import detect
+    return detect(message, fallback=fallback)
 
 
 def _log_ai_failure(db: Session, session_id: int, reason: str, extra: Optional[dict] = None) -> None:

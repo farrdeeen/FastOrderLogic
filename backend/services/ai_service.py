@@ -917,8 +917,11 @@ async def build_prompt_layers(language: Optional[str] = None) -> list[dict]:
     # ── Trailing layers: appended AFTER the retrieved context, so they are the
     # last instructions the model reads. Both are editable blocks now.
     from services import core_rules
-    lang_name = _LANGUAGE_NAMES.get((language or "").lower())
-    if lang_name and lang_name != "English":
+    from services.language import reply_language_name
+    # "" for English/Hinglish and for any language we deliberately answer in
+    # another (a low-resource language answered in the regional lingua franca).
+    lang_name = reply_language_name(language or "")
+    if lang_name:
         lang_text = core_rules.text_for("dir_language", language=lang_name)
         if lang_text:
             layers.append({"id": "dir_language", "label": "Reply Language",
@@ -1120,14 +1123,6 @@ async def _call_openrouter(system: str, history: list[dict], user_msg: str) -> s
 # Main reply — OpenRouter → sales-agent handoff
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Every code services/chat_service._infer_language can return MUST be here: a
-# missing entry makes the language directive silently vanish and Aria answers in
-# Hinglish regardless of what the customer wrote.
-_LANGUAGE_NAMES = {
-    "en": "English", "hi": "Hindi", "bn": "Bangla (Bengali)", "or": "Odia",
-    "ta": "Tamil", "pa": "Punjabi", "as": "Assamese",
-    "te": "Telugu", "kn": "Kannada", "ml": "Malayalam", "gu": "Gujarati",
-}
 
 
 async def generate_reply(conversation_history: list[dict], user_message: str, language: Optional[str] = None, extra_context: Optional[str] = None) -> str:
@@ -1225,7 +1220,8 @@ async def generate_followup_message(
     order_id: Optional[str] = None,
 ) -> str:
     """One short follow-up in the chat's language + tone. kind ∈ {payment_reminder, order_nudge}."""
-    lang_name = _LANGUAGE_NAMES.get((language or "en").lower(), "the customer's language")
+    from services.language import NAMES as _LANG_NAMES, reply_language
+    lang_name = _LANG_NAMES.get(reply_language(language or "en"), "the customer's language")
     if kind == "payment_reminder":
         goal = (
             f"The customer already placed order {order_id or ''} but has NOT paid yet. Send ONE short, warm "

@@ -236,7 +236,7 @@ def run():
 
     print("\n── Language detection (regression: Telugu answered in Hinglish) ──")
     from services.chat_service import _infer_language
-    from services.ai_service import _LANGUAGE_NAMES
+    from services import language as LANG
     check("the live Telugu message is detected",
           _infer_language("సర్, మీ డివైస్‌ను ద్వారా ఇప్పటికే డిస్పాచ్ చేశాము") == "te")
     check("a bare Telugu word is detected", _infer_language("సర్") == "te")
@@ -246,9 +246,43 @@ def run():
                               ("Hindi", "कीमत क्या है", "hi"),
                               ("Hinglish stays English", "kuch kam kijiye", "en")):
         check(f"{label} detected", _infer_language(text) == want, _infer_language(text))
-    check("EVERY detectable language code has a display name",
-          all(_LANGUAGE_NAMES.get(c) for c in
-              ("bn", "pa", "gu", "or", "ta", "te", "kn", "ml", "hi", "en")))
+    check("the language tables are self-consistent (no code without a name)",
+          LANG.verify() == [], str(LANG.verify()))
+
+    for label, text, want in (
+        ("Marathi", "मला दहा नग पाहिजे, किंमत काय आहे?", "mr"),
+        ("Nepali", "मलाई दस थान चाहिन्छ, कति पर्छ?", "ne"),
+        ("Konkani", "म्हाका धा जाय, कितलो?", "kok"),
+        ("Urdu", "مجھے دس پیس چاہیے، قیمت کیا ہے؟", "ur"),
+        ("Assamese", "মোৰ দহটা লাগে, কিমান দাম?", "as"),
+        ("Bengali", "আমার দশটা লাগবে, দাম কত?", "bn"),
+        ("Odia", "ମୋତେ ଦଶଟି ଦରକାର", "or"),
+        ("Santali", "ᱟᱢ ᱫᱚ ᱜᱮᱞ ᱞᱟᱹᱠᱛᱤ", "sat"),
+        ("Manipuri", "ꯑꯩꯉꯣꯟꯗ ꯇꯔꯥ ꯃꯊꯧ ꯇꯥꯏ", "mni"),
+    ):
+        check(f"{label} detected", _infer_language(text) == want, _infer_language(text))
+
+    # Marathi "मला" is a substring of Nepali "मलाई": substring matching would
+    # score both languages off one Nepali word, so matching must be whole-token.
+    check("Nepali is not mistaken for Marathi on मलाई",
+          _infer_language("मलाई यो चाहिन्छ") == "ne")
+    check("Marathi still wins on मला", _infer_language("मला हे पाहिजे") == "mr")
+
+    # Hindi is the highest-volume language; a marker table that steals from it
+    # would be far worse than one that misses a rarer language.
+    hindi = ("कीमत क्या है", "मुझे चाहिए", "कितना है भाई", "नहीं चाहिए",
+             "और कुछ", "यह कितने का है", "हाँ ठीक है", "आपका पता क्या है")
+    stolen = [h for h in hindi if _infer_language(h) != "hi"]
+    check("ordinary Hindi is never misclassified", not stolen, str(stolen))
+
+    # Low-resource languages are detected but answered in a language the customer
+    # very likely also reads — a bad reply in their own language is worse.
+    check("a redirected language answers in its target",
+          LANG.reply_language_name("sat") == "Hindi"
+          and LANG.reply_language_name("ks") == "Urdu"
+          and LANG.reply_language_name("kok") == "Marathi")
+    check("English yields no language directive",
+          LANG.reply_language_name("en") == "")
 
     print(f"\n{'='*58}\n{PASS} passed, {len(FAIL)} failed")
     if FAIL:
