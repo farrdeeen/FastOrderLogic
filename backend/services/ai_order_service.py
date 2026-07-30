@@ -41,7 +41,7 @@ _STORE_URL = (os.getenv("MTM_STORE_URL") or os.getenv("STORE_BASE_URL") or "http
 
 # ─── Public entry point ───────────────────────────────────────────────────────
 
-def place_ai_order(order_data: dict, db: Session) -> dict:
+def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = None) -> dict:
     """
     Create an order in the database from AI-collected customer details.
 
@@ -58,6 +58,13 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
         items — [{"sku": "...", "quantity": n}] any OTHER catalogue products the
             customer wants in the same order (multi-item orders), each priced from
             its own catalogue price. Unknown/duplicate SKUs are dropped.
+
+    `wholesale` (server-computed, NEVER from the AI JSON) is the settled outcome of
+    a Wholesale-Agent negotiation — {"sku", "unit_price", "free_delivery"} from
+    wholesale_agent.settled_price(). When its sku matches the MAIN product, that
+    price replaces the catalogue price for the main line and free delivery zeroes
+    the delivery charge. It deliberately does NOT touch combo add-ons or extra
+    catalogue items: only the negotiated product was negotiated.
 
     Returns dict:
         success, order_id, message, total,
@@ -117,6 +124,17 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
     product_id   = product["product_id"]
     product_name = product["name"]
     base_unit_price = Decimal(str(product["sale_price"] or product["price"] or 0))
+
+    # A settled wholesale negotiation REPLACES the shelf price for the main line.
+    # Without this the bot spent a whole conversation agreeing a bulk rate and then
+    # billed the single-piece price anyway — the customer sees one number in chat
+    # and a different, higher one on the payment link.
+    ws_applied = bool(wholesale and wholesale.get("sku") == sku
+                      and Decimal(str(wholesale.get("unit_price") or 0)) > 0)
+    if ws_applied:
+        base_unit_price = Decimal(str(wholesale["unit_price"]))
+        logger.info("AI order: wholesale price ₹%s/pc applied to sku=%s (catalogue ₹%s)",
+                    base_unit_price, sku, product["sale_price"] or product["price"])
 
     if base_unit_price <= 0:
         logger.error("AI order: product '%s' has zero/invalid price.", sku)
@@ -231,8 +249,12 @@ def place_ai_order(order_data: dict, db: Session) -> dict:
     subtotal = sum((li["total_price"] for li in line_items), Decimal("0"))
     total_items_count = sum(li["quantity"] for li in line_items)
     # Single shipment for the whole order — delivery is charged once, from the
-    # main product only (combo add-ons ship together with it).
+    # main product only (combo add-ons ship together with it). Free delivery is
+    # the Wholesale Agent's FIRST concession, so it has to survive to the invoice:
+    # billing it after giving it away is the same broken promise as the price.
     delivery_charge = Decimal(str(product.get("delivery_cost") or 0))
+    if ws_applied and wholesale.get("free_delivery"):
+        delivery_charge = Decimal("0")
     total_amount = subtotal + delivery_charge
     # GST shown the same way as the offline create-order flow: 18% of subtotal.
     gst_amount = (subtotal * Decimal("0.18")).quantize(Decimal("0.01"))

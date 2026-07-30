@@ -85,6 +85,13 @@ def ensure_columns(db: Session) -> None:
         "wholesale_sku": "VARCHAR(120) NULL",
         "wholesale_qty": "INT NULL",
         "wholesale_stage": "INT NOT NULL DEFAULT 0",
+        # The price actually QUOTED on the last turn, and whether delivery was
+        # thrown in with it. Recorded rather than re-derived: the stage stored
+        # alongside is the NEXT rung (build_context advances before returning), so
+        # reconstructing "what did we just say?" from it is an off-by-one waiting
+        # to happen — and this number is what the customer is agreeing to pay.
+        "wholesale_unit_price": "DECIMAL(12,2) NULL",
+        "wholesale_free_delivery": "TINYINT(1) NOT NULL DEFAULT 0",
     }
     try:
         existing = {r[0] for r in db.execute(text("SHOW COLUMNS FROM chat_sessions")).fetchall()}
@@ -296,28 +303,56 @@ def offer_for_stage(band: dict, stage: int) -> dict:
 
 # ── Session state ─────────────────────────────────────────────────────────────
 
+_EMPTY_STATE = {"sku": "", "qty": 0, "stage": 0, "unit_price": 0.0, "free_delivery": False}
+
+
 def get_state(db: Session, session_id: int) -> dict:
     ensure_columns(db)
     try:
         row = db.execute(
-            text("SELECT wholesale_sku, wholesale_qty, wholesale_stage "
+            text("SELECT wholesale_sku, wholesale_qty, wholesale_stage, "
+                 "wholesale_unit_price, wholesale_free_delivery "
                  "FROM chat_sessions WHERE id = :sid"),
             {"sid": session_id},
         ).mappings().first()
     except Exception as exc:
-        logger.debug("wholesale_agent: state read failed: %s", exc)
-        return {"sku": "", "qty": 0, "stage": 0}
+        # The two price columns are newer than the other three. If provisioning
+        # them ever fails, read the rung anyway rather than losing the whole
+        # negotiation: the ladder keeps working and only the billing hand-off
+        # falls back to the catalogue price — the behaviour before they existed.
+        logger.warning("wholesale_agent: price columns unreadable (%s) — falling back "
+                       "to rung-only state; run scripts/migrate_wholesale_agent.py", exc)
+        db.rollback()
+        try:
+            row = db.execute(
+                text("SELECT wholesale_sku, wholesale_qty, wholesale_stage "
+                     "FROM chat_sessions WHERE id = :sid"),
+                {"sid": session_id},
+            ).mappings().first()
+        except Exception as exc2:
+            logger.debug("wholesale_agent: state read failed: %s", exc2)
+            return dict(_EMPTY_STATE)
+        if not row:
+            return dict(_EMPTY_STATE)
+        return {**_EMPTY_STATE,
+                "sku": (row["wholesale_sku"] or "").strip(),
+                "qty": int(row["wholesale_qty"] or 0),
+                "stage": int(row["wholesale_stage"] or 0)}
     if not row:
-        return {"sku": "", "qty": 0, "stage": 0}
+        return dict(_EMPTY_STATE)
     return {
         "sku": (row["wholesale_sku"] or "").strip(),
         "qty": int(row["wholesale_qty"] or 0),
         "stage": int(row["wholesale_stage"] or 0),
+        "unit_price": float(row["wholesale_unit_price"] or 0),
+        "free_delivery": bool(row["wholesale_free_delivery"]),
     }
 
 
-def set_state(db: Session, session_id: int, sku: str, qty: int, stage: int) -> bool:
-    """Persist the rung. Returns False when nothing was written.
+def set_state(db: Session, session_id: int, sku: str, qty: int, stage: int,
+              unit_price: float = 0.0, free_delivery: bool = False) -> bool:
+    """Persist the rung AND the price just quoted. Returns False when nothing was
+    written.
 
     An UPDATE that matches no row is the dangerous case: the ladder would silently
     never advance, so the customer haggles and the price never moves — which reads
@@ -327,8 +362,11 @@ def set_state(db: Session, session_id: int, sku: str, qty: int, stage: int) -> b
     try:
         result = db.execute(
             text("UPDATE chat_sessions SET wholesale_sku = :sku, wholesale_qty = :qty, "
-                 "wholesale_stage = :stage WHERE id = :sid"),
-            {"sku": (sku or "")[:120], "qty": int(qty or 0), "stage": int(stage), "sid": session_id},
+                 "wholesale_stage = :stage, wholesale_unit_price = :unit, "
+                 "wholesale_free_delivery = :freedel WHERE id = :sid"),
+            {"sku": (sku or "")[:120], "qty": int(qty or 0), "stage": int(stage),
+             "unit": round(float(unit_price or 0), 2), "freedel": 1 if free_delivery else 0,
+             "sid": session_id},
         )
         db.commit()
         if not result.rowcount:
@@ -337,14 +375,67 @@ def set_state(db: Session, session_id: int, sku: str, qty: int, stage: int) -> b
             return False
         return True
     except Exception as exc:
-        logger.warning("wholesale_agent: state write failed for session %s: %s", session_id, exc)
+        # Same fallback as get_state: if the price columns are missing, still
+        # advance the rung. A frozen ladder is the worst failure this module has —
+        # the customer haggles and the price never moves.
+        logger.warning("wholesale_agent: state write failed for session %s (%s) — retrying "
+                       "without the price columns", session_id, exc)
         db.rollback()
-        return False
+        try:
+            result = db.execute(
+                text("UPDATE chat_sessions SET wholesale_sku = :sku, wholesale_qty = :qty, "
+                     "wholesale_stage = :stage WHERE id = :sid"),
+                {"sku": (sku or "")[:120], "qty": int(qty or 0), "stage": int(stage),
+                 "sid": session_id},
+            )
+            db.commit()
+            return bool(result.rowcount)
+        except Exception as exc2:
+            logger.warning("wholesale_agent: rung write also failed for session %s: %s",
+                           session_id, exc2)
+            db.rollback()
+            return False
 
 
 def reset(db: Session, session_id: int) -> None:
     """Drop the negotiation (product changed, or the order was placed)."""
-    set_state(db, session_id, "", 0, 0)
+    set_state(db, session_id, "", 0, 0, 0.0, False)
+
+
+def settled_price(db: Session, session_id: int, sku: str, qty: int) -> Optional[dict]:
+    """The price this order must be billed at, or None to price it at retail.
+
+    This is the whole point of the branch: the customer agreed to a number Aria
+    worked down to, so the order has to charge THAT, not the shelf price. It is
+    read from the session — never from the order JSON — because a price the model
+    is allowed to state is a price the customer can talk down.
+
+    Ordering FEWER pieces than were negotiated does not keep the negotiated price:
+    the slab that applies to the smaller quantity is dearer, so the quote is lifted
+    to that slab's floor. Otherwise "negotiate 100, order 10" is a standing
+    discount anyone can farm."""
+    if not sku or qty < 1:
+        return None
+    state = get_state(db, session_id)
+    if state["sku"] != sku or state["unit_price"] <= 0:
+        return None
+
+    unit = state["unit_price"]
+    band = price_band(db, sku, qty)
+    if not band:
+        # Below the smallest MOQ — there is no wholesale slab for what they are
+        # actually buying, so this is an ordinary retail order.
+        logger.info("wholesale: session %s ordered %s pcs of %s — below any slab, "
+                    "billing at retail", session_id, qty, sku)
+        return None
+    floor = float(band["min_price"])
+    if unit < floor:
+        logger.info("wholesale: session %s negotiated ₹%s for %s pcs but is ordering %s pcs — "
+                    "lifting to the ₹%s floor of the slab that applies",
+                    session_id, unit, state["qty"], qty, floor)
+        unit = floor
+    return {"sku": sku, "unit_price": round(unit, 2),
+            "free_delivery": bool(state["free_delivery"]), "negotiated_qty": state["qty"]}
 
 
 # ── The context block handed to the model ─────────────────────────────────────
@@ -395,8 +486,11 @@ def build_context(db: Session, session_id: int, sku: str, qty: int,
                 offer = {**offer, "unit_price": round(held, 2),
                          "is_final": held <= float(band["min_price"]) + 0.5}
 
-    # Next push-back gets the next rung; once at the floor we stay there.
-    set_state(db, session_id, sku, qty, stage if offer["is_final"] else stage + 1)
+    # Next push-back gets the next rung; once at the floor we stay there. The
+    # price quoted RIGHT NOW is stored with it — that is the number the customer
+    # is being asked to agree to, and the one the order must be billed at.
+    set_state(db, session_id, sku, qty, stage if offer["is_final"] else stage + 1,
+              unit_price=offer["unit_price"], free_delivery=offer["free_delivery"])
 
     name = product_name or band["product_name"] or "this product"
     unit = offer["unit_price"]

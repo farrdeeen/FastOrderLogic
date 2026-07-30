@@ -2552,8 +2552,27 @@ async def handle_inbound_message(
 
         # Wrap the whole placement so a failure NEVER leaves the customer with no
         # reply — they always get a confirmation or a graceful fallback message.
+        # The price this chat settled on, read from the session BEFORE the order is
+        # placed (placing it clears the negotiation). Server-side on purpose: the
+        # order JSON carries no price, so nothing the model can be talked into
+        # saying can become what the customer is billed.
+        _ws_settled = None
         try:
-            result        = place_ai_order(order_data, db)
+            from services import wholesale_agent as wsa
+            _ws_settled = wsa.settled_price(
+                db, session_id,
+                str(order_data.get("sku") or "").strip(),
+                int(order_data.get("quantity") or 1),
+            )
+            if _ws_settled:
+                logger.info("AI order: billing session %s at the negotiated ₹%s/pc (free delivery=%s)",
+                            session_id, _ws_settled["unit_price"], _ws_settled["free_delivery"])
+        except Exception:
+            logger.warning("wholesale settled-price lookup failed for session %s", session_id,
+                           exc_info=True)
+
+        try:
+            result        = place_ai_order(order_data, db, wholesale=_ws_settled)
             customer_name = order_data.get("name", "Customer")
             # A duplicate (order already exists) gets the dedup reminder, not a
             # fresh "order confirmed" message.

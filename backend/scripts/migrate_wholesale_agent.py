@@ -8,6 +8,11 @@ What it changes
   chat_sessions  + wholesale_sku   VARCHAR(120) NULL   which SKU is being negotiated
                  + wholesale_qty   INT NULL            for how many pieces
                  + wholesale_stage INT NOT NULL DEF 0  which rung of the ladder
+                 + wholesale_unit_price   DECIMAL(12,2) the price last QUOTED
+                 + wholesale_free_delivery TINYINT(1)   delivery conceded in it
+
+The last two are what the ORDER is billed at. Without them a negotiation settled a
+price in chat and the order still charged the single-piece catalogue price.
 
 What it only CHECKS (and reports on)
   • wholesale_price — the price book. Created and owned by
@@ -52,6 +57,10 @@ COLUMNS = [
      "COMMENT 'pieces the buyer asked for'"),
     ("chat_sessions", "wholesale_stage", "INT NOT NULL DEFAULT 0 "
      "COMMENT '0=opening quote 1=free delivery 2+=price concessions'"),
+    ("chat_sessions", "wholesale_unit_price", "DECIMAL(12,2) NULL "
+     "COMMENT 'per-piece price last QUOTED — what the order is billed at'"),
+    ("chat_sessions", "wholesale_free_delivery", "TINYINT(1) NOT NULL DEFAULT 0 "
+     "COMMENT 'delivery was conceded in that quote'"),
 ]
 
 # (table, column) that must already exist for the feature to work end to end.

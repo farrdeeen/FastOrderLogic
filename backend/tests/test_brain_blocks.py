@@ -179,7 +179,8 @@ def run():
     real_band, real_get, real_set = m.price_band, m.get_state, m.set_state
     m.price_band = lambda db, sku, qty: band
     m.get_state = lambda db, sid: dict(state)
-    m.set_state = lambda db, sid, sku, qty, stage: state.update(sku=sku, qty=qty, stage=stage)
+    m.set_state = (lambda db, sid, sku, qty, stage, unit_price=0.0, free_delivery=False:
+                   state.update(sku=sku, qty=qty, stage=stage))
     # build_context() is now facts + ONE rung line: the "HOW TO NEGOTIATE"
     # paragraph it used to append was a hardcoded restatement of the editable
     # "Wholesale — How to negotiate" rule, so editing that rule changed nothing.
@@ -206,7 +207,7 @@ def run():
     # price, I cannot move" before any negotiation happened.
     m.price_band = lambda db, sku, qty: {**band, "max_price": 1590.0}
     m.get_state = lambda db, sid: {"sku": "SKU", "qty": 10, "stage": 0}
-    m.set_state = lambda db, sid, sku, qty, stage: None
+    m.set_state = lambda db, sid, sku, qty, stage, unit_price=0.0, free_delivery=False: None
     flat = m.build_context(None, 1, "SKU", 10, "X")
     m.price_band, m.get_state, m.set_state = real_band, real_get, real_set
     check("a no-spread slab still opens as an opening quote",
@@ -241,7 +242,8 @@ def run():
             m.is_marked_wholesaler, m.qty_threshold)
     m.price_band = _band_for
     m.get_state = lambda db, sid: dict(st)
-    m.set_state = lambda db, sid, sku, qty, stage: st.update(sku=sku, qty=qty, stage=stage)
+    m.set_state = (lambda db, sid, sku, qty, stage, unit_price=0.0, free_delivery=False:
+        st.update(sku=sku, qty=qty, stage=stage))
     m.entry_moq = lambda db, sku: 10
     m.is_marked_wholesaler = lambda db, phone: True
     m.qty_threshold = lambda: 10
@@ -291,13 +293,126 @@ def run():
     m.price_band = lambda db, sku, qty: (
         bad[(SKU_A, 50)] if qty >= 50 else bad[(SKU_A, 10)])
     m.get_state = lambda db, sid: dict(st2)
-    m.set_state = lambda db, sid, sku, qty, stage: None
+    m.set_state = lambda db, sid, sku, qty, stage, unit_price=0.0, free_delivery=False: None
     ctx = m.build_context(None, 38, SKU_A, 60, "")
     m.price_band, m.get_state, m.set_state = real2
     raised = float(next(l for l in ctx.splitlines() if l.startswith("- Price:"))
                    .split("₹")[1].split(" ")[0].replace(",", ""))
     check("a mis-entered dearer slab is clamped to its floor, not the raw rung",
           raised == 2300.0, f"quoted {raised}, expected the 2300 floor (raw rung would be 2367)")
+
+    # ── Regression: the negotiated price has to reach the INVOICE ─────────────
+    # The ladder settled a price in chat and place_ai_order billed the catalogue
+    # single-piece price anyway, so the customer saw one number in the chat and a
+    # higher one on the payment link.
+    row = {"sku": "", "qty": 0, "stage": 0, "unit_price": 0.0, "free_delivery": False}
+    real3 = (m.price_band, m.get_state, m.set_state, m.ensure_columns)
+    m.price_band = lambda db, sku, qty: (
+        None if sku != SKU_A or qty < 10 else
+        (bands[(SKU_A, 50)] if qty >= 50 else bands[(SKU_A, 10)]))
+    m.get_state = lambda db, sid: dict(row)
+    m.set_state = (lambda db, sid, sku, qty, stage, unit_price=0.0, free_delivery=False:
+                   row.update(sku=sku, qty=qty, stage=stage,
+                              unit_price=unit_price, free_delivery=free_delivery))
+    m.ensure_columns = lambda db: None
+    for _ in range(5):                       # haggle down to the floor
+        m.build_context(None, 38, SKU_A, 40, "Mantra L1")
+    agreed = row["unit_price"]
+    settled = m.settled_price(None, 38, SKU_A, 40)
+    fewer = m.settled_price(None, 38, SKU_A, 10)
+    tiny = m.settled_price(None, 38, SKU_A, 2)
+    other = m.settled_price(None, 38, "SOME-OTHER-SKU", 40)
+    row.update(sku="", qty=0, stage=0, unit_price=0.0, free_delivery=False)
+    none_negotiated = m.settled_price(None, 38, SKU_A, 40)
+    m.price_band, m.get_state, m.set_state, m.ensure_columns = real3
+
+    check("the quoted price is recorded, not re-derived from the rung",
+          agreed == 2212.0, str(agreed))
+    check("the order bills the negotiated price",
+          settled and settled["unit_price"] == 2212.0, str(settled))
+    check("a delivery concession survives to the invoice",
+          settled and settled["free_delivery"] is True, str(settled))
+    # Otherwise "negotiate 100, order 10" is a standing discount anyone can farm.
+    check("ordering fewer pieces lifts the price to that slab's floor",
+          fewer and fewer["unit_price"] == 2212.0, str(fewer))
+    check("below every slab the order falls back to retail", tiny is None, str(tiny))
+    check("a different product never inherits the negotiated price", other is None, str(other))
+    check("a chat that never negotiated is unaffected", none_negotiated is None)
+
+    # And the order path itself must honour it — assert on what reaches the INSERT.
+    from services import ai_order_service as aos
+
+    class _R:
+        def __init__(s, rows=None):
+            s._rows, s.rowcount, s.lastrowid = rows or [], 1, 1
+
+        def mappings(s):
+            return s
+
+        def first(s):
+            return s._rows[0] if s._rows else None
+
+        def fetchall(s):
+            return s._rows
+
+        def fetchone(s):
+            return s._rows[0] if s._rows else None
+
+    grabbed = {}
+
+    class _DB:
+        def execute(s, stmt, params=None):
+            if "INSERT INTO orders" in str(stmt):
+                grabbed["order"] = dict(params or {})
+            return _R()
+
+        def commit(s):
+            pass
+
+        def rollback(s):
+            pass
+
+    real4 = (aos._fetch_product_by_sku, aos.get_product_addons,
+             aos._get_or_create_offline_customer, aos._find_or_create_address,
+             aos._generate_order_id)
+    aos._fetch_product_by_sku = lambda sku, db: {
+        "product_id": 43, "name": "Mantra L1", "sku": SKU_A,
+        "price": 2500.0, "sale_price": 0, "delivery_cost": 90.0}
+    aos.get_product_addons = lambda sku, db: {"variants": [], "combos": []}
+    aos._get_or_create_offline_customer = lambda *a, **k: 1
+    aos._find_or_create_address = lambda *a, **k: 1
+    aos._generate_order_id = lambda db, cid: "AI-TEST1"
+    order = {"name": "Ravi", "mobile": "9312347643", "address": "12 MG Road",
+             "city": "Pune", "state": "Maharashtra", "pincode": "411001",
+             "product_name": "Mantra L1", "sku": SKU_A, "quantity": 40}
+    grabbed.clear()
+    retail_res = aos.place_ai_order(dict(order), _DB())
+    retail_row = dict(grabbed.get("order") or {})
+    grabbed.clear()
+    ws_res = aos.place_ai_order(dict(order), _DB(),
+                                wholesale={"sku": SKU_A, "unit_price": 2212.0, "free_delivery": True})
+    ws_row = dict(grabbed.get("order") or {})
+    grabbed.clear()
+    mismatch_res = aos.place_ai_order(dict(order), _DB(),
+                                      wholesale={"sku": "OTHER", "unit_price": 100.0, "free_delivery": True})
+    (aos._fetch_product_by_sku, aos.get_product_addons,
+     aos._get_or_create_offline_customer, aos._find_or_create_address,
+     aos._generate_order_id) = real4
+
+    check("a retail order still bills the catalogue price",
+          retail_res.get("unit_price") == 2500.0
+          and float(retail_row.get("total_amount", 0)) == 2500 * 40 + 90,
+          f"{retail_res.get('unit_price')} / {retail_row.get('total_amount')}")
+    check("a wholesale order bills the negotiated price end to end",
+          ws_res.get("unit_price") == 2212.0
+          and float(ws_row.get("subtotal", 0)) == 2212.0 * 40,
+          f"{ws_res.get('unit_price')} / {ws_row.get('subtotal')}")
+    check("free delivery zeroes the delivery charge on the order row",
+          float(ws_row.get("total_amount", 0)) == 2212.0 * 40, str(ws_row.get("total_amount")))
+    check("GST is charged on the negotiated subtotal",
+          abs(float(ws_row.get("gst", 0)) - 2212.0 * 40 * 0.18) < 0.01, str(ws_row.get("gst")))
+    check("a negotiation for another product never leaks into this order",
+          mismatch_res.get("unit_price") == 2500.0, str(mismatch_res.get("unit_price")))
 
     print("\n── Customer Memory branch ──")
     cr.reset_all()
