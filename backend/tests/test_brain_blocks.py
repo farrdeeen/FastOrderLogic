@@ -199,6 +199,57 @@ def run():
     check("the floor never leaks into the facts given to the model",
           not leaks, str(sorted(set(leaks))))
 
+    print("\n── Wholesale entry (regression: live session 38) ──")
+    # Session 38 asked "30 pcs Mantra L1 price ?" and got RETAIL pricing, because
+    # the decision keyed off current_product — which still held the PREVIOUS
+    # product. Pin every way in, and every way out.
+    MANTRA, OTHER = "21-37-84716050-43", "12-48-84713020-89"
+    band = {"moq": 10, "min_price": 2212.0, "max_price": 2275.0,
+            "delivery_cost": 90.0, "product_name": "Mantra L1", "product_id": 43}
+    st = {"sku": "", "qty": 0, "stage": 0}
+    marked = [False]
+    real = (wsa.price_band, wsa.entry_moq, wsa.get_state, wsa.set_state, wsa.is_marked_wholesaler)
+    wsa.price_band = lambda db, sku, qty: band if (sku == MANTRA and qty >= 10) else None
+    wsa.entry_moq = lambda db, sku: 10 if sku == MANTRA else 0
+    wsa.get_state = lambda db, sid: dict(st)
+    wsa.set_state = lambda db, sid, sku, qty, stage: st.update(sku=sku, qty=qty, stage=stage)
+    wsa.is_marked_wholesaler = lambda db, phone: marked[0]
+
+    e = lambda **kw: wsa.evaluate_entry(None, 38, "919312347643", **kw)
+    check("bulk qty on the product named THIS message enters",
+          e(sku=MANTRA, msg_qty=30) == {"enter": True, "qty": 30, "reason": wsa.REASON_BULK_QTY})
+    check("bulk qty as the answer to 'kitne pieces?' enters",
+          e(sku=MANTRA, msg_qty=30, qty_is_field_answer=True)["reason"] == wsa.REASON_QTY_ANSWER)
+    marked[0] = True
+    d = e(sku=MANTRA, msg_qty=None)
+    check("a MARKED wholesaler enters with no quantity at all",
+          d["enter"] and d["qty"] == 10 and d["reason"] == wsa.REASON_MARKED)
+    marked[0] = False
+    st.update(sku=MANTRA, qty=30, stage=2)
+    check("a haggle with no restated quantity stays in",
+          e(sku=MANTRA, msg_qty=None)["reason"] == wsa.REASON_IN_PROGRESS)
+    st.update(sku="", qty=0, stage=0)
+    check("below the threshold does NOT enter", not e(sku=MANTRA, msg_qty=5)["enter"])
+    check("a product with no slab does NOT enter", not e(sku=OTHER, msg_qty=50)["enter"])
+    check("no resolved product does NOT enter", not e(sku="", msg_qty=100)["enter"])
+    wsa.price_band, wsa.entry_moq, wsa.get_state, wsa.set_state, wsa.is_marked_wholesaler = real
+
+    print("\n── Language detection (regression: Telugu answered in Hinglish) ──")
+    from services.chat_service import _infer_language
+    from services.ai_service import _LANGUAGE_NAMES
+    check("the live Telugu message is detected",
+          _infer_language("సర్, మీ డివైస్‌ను ద్వారా ఇప్పటికే డిస్పాచ్ చేశాము") == "te")
+    check("a bare Telugu word is detected", _infer_language("సర్") == "te")
+    for label, text, want in (("Kannada", "ಬೆಲೆ ಎಷ್ಟು", "kn"),
+                              ("Malayalam", "വില എത്ര", "ml"),
+                              ("Gujarati", "ભાવ કેટલો", "gu"),
+                              ("Hindi", "कीमत क्या है", "hi"),
+                              ("Hinglish stays English", "kuch kam kijiye", "en")):
+        check(f"{label} detected", _infer_language(text) == want, _infer_language(text))
+    check("EVERY detectable language code has a display name",
+          all(_LANGUAGE_NAMES.get(c) for c in
+              ("bn", "pa", "gu", "or", "ta", "te", "kn", "ml", "hi", "en")))
+
     print(f"\n{'='*58}\n{PASS} passed, {len(FAIL)} failed")
     if FAIL:
         print("FAILED:", *FAIL, sep="\n  - ")

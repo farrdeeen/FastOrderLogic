@@ -1120,9 +1120,13 @@ async def _call_openrouter(system: str, history: list[dict], user_msg: str) -> s
 # Main reply — OpenRouter → sales-agent handoff
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Every code services/chat_service._infer_language can return MUST be here: a
+# missing entry makes the language directive silently vanish and Aria answers in
+# Hinglish regardless of what the customer wrote.
 _LANGUAGE_NAMES = {
     "en": "English", "hi": "Hindi", "bn": "Bangla (Bengali)", "or": "Odia",
     "ta": "Tamil", "pa": "Punjabi", "as": "Assamese",
+    "te": "Telugu", "kn": "Kannada", "ml": "Malayalam", "gu": "Gujarati",
 }
 
 

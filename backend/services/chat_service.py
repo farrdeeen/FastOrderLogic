@@ -827,17 +827,27 @@ def _extract_order_id_candidate(message: str, history: list[dict]) -> Optional[s
 
 
 def _infer_language(message: str, fallback: str = "en") -> str:
+    """The chat language, from the script the customer is writing in.
+
+    Devanagari is checked LAST: Hindi shares it with Marathi/Nepali, so it is the
+    catch-all for that block rather than a signal. Every script we can name here
+    must also exist in ai_service._LANGUAGE_NAMES — a code that maps to nothing
+    silently becomes English, which is how a Telugu customer got answered in
+    Hinglish."""
     text_value = message or ""
-    if re.search(r"[\u0980-\u09FF]", text_value):   # Bengali / Assamese script
-        return "bn"
-    if re.search(r"[\u0A00-\u0A7F]", text_value):   # Gurmukhi (Punjabi)
-        return "pa"
-    if re.search(r"[\u0B00-\u0B7F]", text_value):   # Odia
-        return "or"
-    if re.search(r"[\u0B80-\u0BFF]", text_value):   # Tamil
-        return "ta"
-    if re.search(r"[\u0900-\u097F]", text_value):   # Devanagari (Hindi)
-        return "hi"
+    for pattern, code in (
+        (r"[\u0980-\u09FF]", "bn"),   # Bengali / Assamese
+        (r"[\u0A00-\u0A7F]", "pa"),   # Gurmukhi (Punjabi)
+        (r"[\u0A80-\u0AFF]", "gu"),   # Gujarati
+        (r"[\u0B00-\u0B7F]", "or"),   # Odia
+        (r"[\u0B80-\u0BFF]", "ta"),   # Tamil
+        (r"[\u0C00-\u0C7F]", "te"),   # Telugu
+        (r"[\u0C80-\u0CFF]", "kn"),   # Kannada
+        (r"[\u0D00-\u0D7F]", "ml"),   # Malayalam
+        (r"[\u0900-\u097F]", "hi"),   # Devanagari (Hindi) — last, see docstring
+    ):
+        if re.search(pattern, text_value):
+            return code
     return fallback or "en"
 
 
@@ -852,6 +862,39 @@ def _log_ai_failure(db: Session, session_id: int, reason: str, extra: Optional[d
         save_message(db, session_id, "system", f"[ai_failure] {reason[:180]}", meta=meta)
     except Exception as exc:
         logger.debug("could not log ai_failure for %s: %s", session_id, exc)
+
+
+def _wholesale_handover_notice(db: Session, session_id: int, sku: str, qty: int,
+                               reason: str) -> None:
+    """Tell the watching admin — and only the admin — that this chat is now being
+    answered by the Wholesale Agent.
+
+    Saved as a `system` message, which is never delivered to WhatsApp (only
+    `_send_text_and_save_ai` sends), so the customer never learns they were routed
+    or that bulk pricing exists for them.
+
+    Posted once per (session, product): re-announcing it on every haggle would
+    bury the conversation an operator is trying to read."""
+    try:
+        from services import wholesale_agent as wsa
+        already = db.execute(
+            text("""SELECT 1 FROM chat_messages
+                    WHERE session_id = :sid AND sender = 'system'
+                      AND message LIKE :marker LIMIT 1"""),
+            {"sid": session_id, "marker": f"%[wholesale] {sku}%"},
+        ).first()
+        if already:
+            return
+        why = wsa.REASON_TEXT.get(reason, reason or "bulk enquiry")
+        save_message(
+            db, session_id, "system",
+            f"[wholesale] {sku} — chat forwarded to the Wholesale Agent ({why}, {qty} pcs). "
+            "Pricing is now quoted from the wholesale price book.",
+            meta={"flow": "wholesale_handover", "level": "warning", "admin_only": True,
+                  "sku": sku, "qty": qty, "reason": reason},
+        )
+    except Exception as exc:
+        logger.debug("wholesale handover notice failed for %s: %s", session_id, exc)
 
 
 def _mark_session_urgent_for_human(db: Session, session_id: int) -> None:
@@ -1746,6 +1789,49 @@ async def handle_inbound_message(
         awaiting_field = _awaiting_personal_field(history_for_context)
         raw_intent = intent
 
+    # ── Wholesale Agent: decide the MODE before any product routing ────────────
+    # This has to happen here, not later. The first live bulk enquiry ("30 pcs
+    # Mantra L1 price ?") was answered with retail pricing because the decision
+    # sat further down and keyed off `current_product`, which still held the
+    # PREVIOUS product — the one the customer had just moved on from. It also
+    # never ran at all on the product-browse path, which returns early to ask
+    # "is this the product you mean?".
+    #
+    # So: resolve the SKU this message is actually about, decide once, and record
+    # the mode on the session. Everything downstream reads the mode.
+    _ws_mode = False
+    _ws_sku = ""
+    _ws_qty = 0
+    _ws_name = (current_product or {}).get("name", "")
+    try:
+        from services import wholesale_agent as wsa
+        _ws_sku = (current_product or {}).get("sku") or ""
+        # A message that names a product AND a quantity ("30 pcs Mantra L1") is
+        # about the NEW product; resolve it before deciding, or we price the old one.
+        if llm_product_query:
+            from services.ai_service import resolve_product_semantic
+            _resolved_ws = await resolve_product_semantic(llm_product_query)
+            if _resolved_ws and _resolved_ws.get("sku"):
+                _ws_sku = _resolved_ws["sku"]
+                _ws_name = _resolved_ws.get("name") or _resolved_ws.get("product") or _ws_name
+        _ws_decision = wsa.evaluate_entry(
+            db, session_id, phone, _ws_sku,
+            msg_qty=(understanding or {}).get("quantity"),
+            qty_is_field_answer=(field_answer == "quantity"),
+        )
+        if _ws_decision["enter"]:
+            _ws_mode = True
+            _ws_qty = _ws_decision["qty"]
+            from services.customer_category import WHOLESALER, update_customer_category
+            update_customer_category(db, phone, WHOLESALER)
+            _set_current_product(db, session_id, _ws_sku, _ws_name)
+            current_product = {"sku": _ws_sku, "name": _ws_name}
+            _wholesale_handover_notice(db, session_id, _ws_sku, _ws_qty, _ws_decision["reason"])
+            logger.info("wholesale mode ON: session=%s sku=%s qty=%s reason=%s",
+                        session_id, _ws_sku, _ws_qty, _ws_decision["reason"])
+    except Exception as _ws_exc:
+        logger.warning("wholesale mode evaluation failed: %s", _ws_exc)
+
     # ── Greeting → personalised, language-aware welcome (recognises returning
     #    customers from the orders DB; mirrors Hinglish/Hindi/English style). The
     #    LLM itself decides "is_greeting" — no keyword list; a message that greets
@@ -2115,7 +2201,7 @@ async def handle_inbound_message(
     _low_conf_ambiguous = (confidence == "low" and not llm_product_query)
     if (not awaiting_field and not address_block and not support_query
             and not non_product_query and not _block_for_pending and not _skip_for_collection
-            and not _low_conf_ambiguous
+            and not _low_conf_ambiguous and not _ws_mode
             and intent in ("product_browse", "place_order")):
         logger.info("handle_inbound: %s intent — trying product card+photo for %r", intent, text_body[:60])
         share = None
@@ -2339,49 +2425,26 @@ async def handle_inbound_message(
         )
         rag_context = (rag_context + "\n\n" + product_lock).strip() if rag_context else product_lock
 
-    # ── Wholesale Agent branch ────────────────────────────────────────────────
-    # Ask for enough pieces of a product that HAS a wholesale slab and the
-    # negotiating branch answers instead of the retail flow: the customer is
-    # tagged a Wholesaler, and Aria walks a fixed concession ladder computed in
-    # services/wholesale_agent.py. The price never comes from the model — only the
-    # one number it is allowed to say next, so the floor cannot be talked out of it.
-    #
-    # Two ways in, because a haggle rarely repeats the quantity:
-    #   • this message states a qty at or above the threshold, or
-    #   • this session is already negotiating THIS product ("aur kam karo").
-    try:
-        from services import wholesale_agent as wsa
-        _ws_sku = (current_product or {}).get("sku") or ""
-        _ws_state = wsa.get_state(db, session_id) if _ws_sku else {"sku": "", "qty": 0}
-        _msg_qty = (understanding or {}).get("quantity")
-        _ws_qty = 0
-        if _ws_sku and _msg_qty and int(_msg_qty) >= wsa.qty_threshold():
-            _ws_qty = int(_msg_qty)
-        elif _ws_sku and _ws_state["sku"] == _ws_sku and _ws_state["qty"]:
-            _ws_qty = _ws_state["qty"]        # mid-negotiation follow-up
-
-        if _ws_qty:
+    # ── Wholesale Agent: the quote for this turn ──────────────────────────────
+    # The MODE was decided at the top of the turn (see "Wholesale Agent: decide the
+    # MODE"); all that is left is to compute the rung and hand the model the one
+    # price it may quote. The floor stays server-side.
+    if _ws_mode and _ws_sku and _ws_qty:
+        try:
+            from services import wholesale_agent as wsa
             _ws_block = wsa.build_context(db, session_id, _ws_sku, _ws_qty,
                                           (current_product or {}).get("name", ""))
             if _ws_block:
-                from services.customer_category import WHOLESALER, update_customer_category
-                update_customer_category(db, phone, WHOLESALER)
-                _ws_parts = [
+                _ws_text = "\n\n".join(p for p in [
                     core_rules.text_for("ws_negotiation"),
                     _ws_block,
                     core_rules.text_for("ws_order_collection"),
                     core_rules.text_for("ws_escalation"),
-                ]
-                _ws_text = "\n\n".join(p for p in _ws_parts if p)
+                ] if p)
                 rag_context = (rag_context + "\n\n" + _ws_text).strip() if rag_context else _ws_text
-                logger.info("wholesale branch: session=%s sku=%s qty=%s stage=%s",
-                            session_id, _ws_sku, _ws_qty, _ws_state.get("stage"))
-        elif _ws_state.get("sku") and _ws_state["sku"] != _ws_sku:
-            wsa.reset(db, session_id)         # moved to another product
-    except Exception as _ws_exc:
-        # A negotiation that can't be priced must never break the reply — fall
-        # through to the normal retail answer.
-        logger.warning("wholesale branch skipped: %s", _ws_exc)
+        except Exception as _ws_exc:
+            # A negotiation that cannot be priced must never break the reply.
+            logger.warning("wholesale quote failed: %s", _ws_exc)
 
         # Inject the current product's FULL knowledge (specs, FAQ, delivery charge,
         # warranty, description) DETERMINISTICALLY — not via similarity search.

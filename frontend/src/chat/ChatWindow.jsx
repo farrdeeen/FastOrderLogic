@@ -1724,6 +1724,39 @@ function MessageBubble({ msg, onPreview, operatorImage, onReply }) {
     const isPaymentQr = meta.flow === "payment_qr" && meta.qr_url;
     const paymentUrl = meta.payment_url || "";
 
+    // Internal warning banner — never sent to the customer, only shown to staff
+    // reading the thread. Distinct from the ordinary system bubble (which is
+    // already faintly amber) so a routing change can't be skimmed past.
+    if (meta.level === "warning") {
+      return (
+        <Box sx={{ ...chatStyles.msgWrapper("system"), my: "8px" }}>
+          <Box
+            sx={{
+              display: "flex", alignItems: "flex-start", gap: "8px",
+              maxWidth: "88%", padding: "8px 12px", borderRadius: "8px",
+              background: "rgba(245,158,11,0.14)",
+              border: "1px solid rgba(245,158,11,0.55)",
+              borderLeft: "4px solid #f59e0b",
+              fontSize: "12.5px", lineHeight: 1.45,
+              color: WA.textPrimary, textAlign: "left",
+            }}
+          >
+            <span style={{ fontSize: "14px", lineHeight: 1.2 }}>⚠️</span>
+            <span>
+              <b style={{ color: "#b45309" }}>
+                {meta.flow === "wholesale_handover"
+                  ? "Forwarded to Wholesale Agent"
+                  : "Internal notice"}
+              </b>
+              <span style={{ opacity: 0.6, fontWeight: 600 }}> · admin only</span>
+              <br />
+              {msg.message.replace(/^\[[a-z_]+\]\s*/i, "")}
+            </span>
+          </Box>
+        </Box>
+      );
+    }
+
     return (
       <Box sx={{ ...chatStyles.msgWrapper("system"), my: "6px" }}>
         <Box

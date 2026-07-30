@@ -141,6 +141,90 @@ def price_band(db: Session, sku: str, qty: int) -> Optional[dict]:
     }
 
 
+def entry_moq(db: Session, sku: str) -> int:
+    """The smallest MOQ this product has a wholesale price for.
+
+    Used when a customer is already MARKED a wholesaler but hasn't named a
+    quantity: they still deserve the bulk price, so we quote the entry-level slab
+    rather than the retail one."""
+    try:
+        row = db.execute(
+            text("SELECT MIN(moq) FROM wholesale_price WHERE sku_id = :sku"), {"sku": sku},
+        ).first()
+        return int(row[0]) if row and row[0] else 0
+    except Exception:
+        return 0
+
+
+def is_marked_wholesaler(db: Session, phone: str) -> bool:
+    """Is this customer tagged a Wholesaler on their customer record?
+
+    The tag can be set by the AI when a bulk order is placed OR by a human agent
+    watching the chat, which is the case that matters here: an operator who marks
+    someone a wholesaler mid-conversation expects the very next reply to be a
+    wholesale reply, without the customer having to restate a quantity."""
+    try:
+        from services.customer_category import WHOLESALER, get_customer_record
+        record = get_customer_record(db, phone)
+        return bool(record and int(record.get("category") or 0) == WHOLESALER)
+    except Exception as exc:
+        logger.debug("wholesale_agent: category lookup failed: %s", exc)
+        return False
+
+
+# Why a session entered the branch — shown to admins in the handover notice.
+REASON_MARKED = "marked_wholesaler"
+REASON_BULK_QTY = "bulk_quantity"
+REASON_QTY_ANSWER = "quantity_answer"
+REASON_IN_PROGRESS = "in_progress"
+
+REASON_TEXT = {
+    REASON_MARKED: "customer is marked a Wholesaler",
+    REASON_BULK_QTY: "asked for a bulk quantity",
+    REASON_QTY_ANSWER: "answered the quantity question with a bulk number",
+    REASON_IN_PROGRESS: "negotiation already in progress",
+}
+
+
+def evaluate_entry(db: Session, session_id: int, phone: str, sku: str,
+                   msg_qty: Optional[int] = None,
+                   qty_is_field_answer: bool = False) -> dict:
+    """Should this turn be answered by the Wholesale Agent, and for what quantity?
+
+    Returns {"enter", "qty", "reason"}. `enter` is False when the product has no
+    wholesale price for that quantity — there is nothing to negotiate with, so the
+    retail flow must answer instead of inventing a discount.
+
+    Four ways in, checked in this order:
+      1. the negotiation is already running for this product;
+      2. the message states a bulk quantity;
+      3. a bulk quantity arrives as the ANSWER to "kitne pieces chahiye?";
+      4. the customer is MARKED a wholesaler — then no quantity is needed at all
+         and we quote from the entry slab.
+    """
+    out = {"enter": False, "qty": 0, "reason": ""}
+    sku = (sku or "").strip()
+    if not sku:
+        return out
+
+    threshold = qty_threshold()
+    state = get_state(db, session_id)
+    qty = 0
+    reason = ""
+
+    if state["sku"] == sku and state["qty"]:
+        qty, reason = state["qty"], REASON_IN_PROGRESS
+    elif msg_qty and int(msg_qty) >= threshold:
+        qty = int(msg_qty)
+        reason = REASON_QTY_ANSWER if qty_is_field_answer else REASON_BULK_QTY
+    elif is_marked_wholesaler(db, phone):
+        qty, reason = entry_moq(db, sku), REASON_MARKED
+
+    if qty < 1 or not price_band(db, sku, qty):
+        return out
+    return {"enter": True, "qty": qty, "reason": reason}
+
+
 def has_wholesale_pricing(db: Session, sku: str) -> bool:
     try:
         return bool(db.execute(
