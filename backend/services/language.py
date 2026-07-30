@@ -112,6 +112,14 @@ NAMES: dict[str, str] = {
 # the customer's own language is worse than a good one in a language they also
 # read. Each target is the regional lingua franca. Delete an entry to start
 # replying in that language directly.
+#
+# NOTE on the entries that cannot currently fire — ks, sd, brx, mai, doi, sa are
+# named and mapped here but are NOT separately detectable: they share a script
+# with a much larger language (Perso-Arabic with Urdu, Devanagari with Hindi) and
+# have no marker table, so a message in them is detected as that larger language.
+# The outcome is the same answer this table specifies, so nothing is lost. They
+# stay listed so the intent is recorded if marker words are ever added — and so
+# the choice is a decision on the page rather than an accident.
 REPLY_IN: dict[str, str] = {
     "sat": "hi",     # Santali    — Jharkhand/WB/Odisha belt
     "mai": "hi",     # Maithili   — Bihar
