@@ -68,10 +68,12 @@ export async function resetCoreRule(blockId) {
   return res.data;
 }
 
-// Add a brand-new admin-authored rule. It is appended after the built-in blocks,
-// so it becomes the last instruction in Aria's prompt.
-export async function createCoreRule(title, text) {
-  const res = await api.post("/knowledge/core-rules", { title, text });
+// Add a brand-new admin-authored rule to a branch. It is appended after that
+// branch's built-in blocks, so it becomes the last instruction Aria reads there.
+// `group` comes from the region's `addable_group` (the server rejects anything
+// else); omitting it files the rule under the always-on core prompt.
+export async function createCoreRule(title, text, group) {
+  const res = await api.post("/knowledge/core-rules", { title, text, ...(group ? { group } : {}) });
   return res.data;
 }
 

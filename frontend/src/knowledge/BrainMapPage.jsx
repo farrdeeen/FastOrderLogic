@@ -153,10 +153,17 @@ function injectBrainStyles() {
 }
 
 // ── Graph geometry constants ──────────────────────────────────────────────────
-const CORE_R = 54, HUB_R = 50, LEAF_R = 26, MORE_R = 20;
+const CORE_R = 54, HUB_R = 50, LEAF_R = 26, MORE_R = 20, ADD_R = 24;
 const CAP_STEP = 8;
 const EMPTY_SET = new Set();
-const nodeRadius = (n) => (n.kind === "core" ? CORE_R : n.kind === "hub" ? HUB_R : n.kind === "more" ? MORE_R : LEAF_R);
+const nodeRadius = (n) => (n.kind === "core" ? CORE_R : n.kind === "hub" ? HUB_R
+  : n.kind === "more" ? MORE_R : n.kind === "add" ? ADD_R : LEAF_R);
+
+// A leaf is a RULE (an editable prompt block) rather than a memory/tag when it
+// carries one of the block kinds. Deciding by shape, not by which hub it hangs
+// under, is what lets Customer Memory hold both read-only tags and real rules.
+const RULE_KINDS = new Set(["prompt", "directive", "machinery", "message"]);
+const isRuleNode = (item) => !!item && RULE_KINDS.has(item.kind);
 
 // Short human labels for a leaf, per region kind.
 const firstWords = (s, n = 6) => {
@@ -164,7 +171,7 @@ const firstWords = (s, n = 6) => {
   return w.slice(0, n).join(" ") + (w.length > n ? "…" : "");
 };
 function leafLabel(rid, item) {
-  if (rid === "core_rules" || rid === "wholesale_agent") return item.title || item.text || "Rule";
+  if (isRuleNode(item)) return item.title || item.text || "Rule";
   if (rid === "customer_memory") return item.label || "Tag";
   if (rid === "knowledge_gaps") return item.question || item.document || "Gap";
   const m = item.metadata || {};
@@ -222,7 +229,7 @@ const sortByDistance = (a, b) =>
 function BrainGraph({
   map, expanded, childrenByRegion, capByRegion, loadingRegions,
   traceActive, traceFired, traceLeaves, focus,
-  onToggleHub, onSelectLeaf, onShowMore, t, compact,
+  onToggleHub, onSelectLeaf, onShowMore, onAddRule, t, compact,
 }) {
   const wrapRef = useRef(null);
   const svgRef = useRef(null);
@@ -374,6 +381,12 @@ function BrainGraph({
       if (extra > 0) {
         desiredNodes.push({ id: `more-${r.id}`, kind: "more", region: r, extra, hubId: r.id });
         desiredLinks.push({ id: `lk-more-${r.id}`, sourceId: r.id, targetId: `more-${r.id}`, color: r.color, rid: r.id, kind: "twig" });
+      }
+      // A branch you can extend grows an "add" bud of its own, so adding a rule
+      // is done where the rule will live rather than in a form somewhere else.
+      if (r.addable_group) {
+        desiredNodes.push({ id: `add-${r.id}`, kind: "add", region: r, hubId: r.id });
+        desiredLinks.push({ id: `lk-add-${r.id}`, sourceId: r.id, targetId: `add-${r.id}`, color: r.color, rid: r.id, kind: "twig" });
       }
     });
 
@@ -629,6 +642,7 @@ function BrainGraph({
     if (n.kind === "hub") onToggleHub(n.region.id);
     else if (n.kind === "leaf") onSelectLeaf(n.region.id, n.item);
     else if (n.kind === "more") onShowMore(n.region.id);
+    else if (n.kind === "add") onAddRule(n.region);
   };
 
   const zoomBy = (mult) => {
@@ -723,6 +737,22 @@ function BrainGraph({
               );
             }
 
+            if (n.kind === "add") {
+              // Dimmed during a trace like any leaf that didn't fire — it is a
+              // control, not a rule, so it never "fires".
+              return (
+                <g key={n.id} data-nid={n.id} ref={nodeRefCb} onPointerDown={onNodePointerDown}
+                  style={{ cursor: "pointer", opacity: traceActive ? 0.4 : 1 }}>
+                  <circle r={ADD_R} fill={`${n.region.color}18`} stroke={n.region.color}
+                    strokeWidth={1.8} strokeDasharray="4 3" />
+                  <text textAnchor="middle" dominantBaseline="central" fontSize={22} fontWeight={400}
+                    fill={n.region.color} style={{ pointerEvents: "none" }}>+</text>
+                  <text y={ADD_R + 14} textAnchor="middle" fontSize={9.5} fontWeight={700}
+                    fill={n.region.color} style={{ pointerEvents: "none" }}>Add rule</text>
+                </g>
+              );
+            }
+
             // leaf
             const lit = traceActive && traceLeaves.has(n.id);
             const dim = traceActive && !lit;
@@ -785,11 +815,9 @@ function Banner({ msg, t }) {
 // ─────────────────────────────────────────────────────────────────────────────
 // What each block kind means, in the admin's words. Every instruction that
 // reaches a language model is one of these — nothing is hardcoded out of view.
-// Block groups the map draws as their OWN hub instead of as rows under Core
-// Rules — they fire only in their own situation, so listing them beside the
-// always-on rules would misrepresent when they apply. Mirrors
-// core_rules.BRANCH_GROUPS on the server.
-const BRANCH_GROUPS = ["Wholesale Agent"];
+// (Which groups are drawn as their own hub instead of as rows under Core Rules
+// is decided by the server and arrives as `map.branch_groups` — this file used to
+// keep its own copy, which would silently mis-file every block of a new branch.)
 
 const KIND_META = {
   prompt:    { label: "System prompt",  color: "#f59e0b", note: "Injected into every single reply." },
@@ -871,7 +899,8 @@ function CoreRuleEditor({ block, t, onSaved, onDeleted, flash }) {
         InputProps={{ sx: { fontSize: 13, fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" } }} />
       {isCustom ? (
         <Typography sx={{ fontSize: 11.5, color: t.text4 }}>
-          Your own rule — appended after the built-in blocks, so it's the last thing Aria reads.
+          Your own rule, in <b>{block.group}</b> — read after that branch's built-in blocks, so it wins
+          a contradiction with them.
         </Typography>
       ) : block.overridden && (
         <Typography sx={{ fontSize: 11.5, color: t.text4 }}>
@@ -1350,49 +1379,102 @@ function BrainSettings({ t, flash, onSaved }) {
   );
 }
 
-// ── Add a core rule (core_rules region) ───────────────────────────────────────
+// ── Add a rule to a branch ────────────────────────────────────────────────────
 // Built-in blocks are carved out of the hardcoded prompt; this adds a brand-new
-// one of your own, appended last so it's the final instruction Aria reads.
-function AddCoreRule({ t, flash, onAdded }) {
+// one of your own to whichever branch you're standing on, appended after that
+// branch's built-ins so it is the last thing Aria reads there.
+//
+// The three branches differ in WHEN the rule fires, which is the only thing an
+// admin has to get right — so the copy says it plainly per branch.
+const ADD_RULE_HELP = {
+  core_rules: {
+    scope: "Goes into Aria's system prompt for every conversation",
+    note: "This is behaviour, not knowledge. For facts a customer might ask about, teach a Team Answer instead.",
+    titlePh: "e.g. No same-day delivery promises",
+    textPh: "e.g. Never promise same-day delivery unless the city is in SAME_DAY_CITIES.",
+  },
+  wholesale_agent: {
+    scope: "Fires only inside a wholesale negotiation",
+    note: "A retail buyer never sees it. Never write a price here — the price is computed per step from the price book so the floor can't be talked out of Aria.",
+    titlePh: "e.g. Ask about monthly volume",
+    textPh: "e.g. Before the final price, ask what monthly volume they expect and mention repeat-supply terms.",
+  },
+  customer_memory: {
+    scope: "Appended to the customer's own record, on every reply",
+    note: "Use it to tell Aria what to DO with what she knows about them. The facts themselves (orders, address, lifetime value) come from MySQL and stay read-only.",
+    titlePh: "e.g. Greet by first name only",
+    textPh: "e.g. Use only the customer's first name, never their full name.",
+  },
+};
+
+function RuleComposer({ region, t, flash, onAdded, autoFocus }) {
   const [title, setTitle] = useState("");
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
-  const [open, setOpen] = useState(false);
+  const help = ADD_RULE_HELP[region?.id] || ADD_RULE_HELP.core_rules;
   const canSave = text.trim().length >= 3;
+
   const add = async () => {
     if (!canSave) return;
     setBusy(true);
     try {
-      const res = await createCoreRule(title.trim(), text.trim());
-      flash("Rule added — live from Aria's next reply.");
-      setTitle(""); setText(""); setOpen(false);
+      const res = await createCoreRule(title.trim(), text.trim(), region?.addable_group);
+      flash(`Rule added to ${region?.label || "Core Rules"} — live from Aria's next reply.`);
+      setTitle(""); setText("");
       onAdded?.(res.block);
     } catch (e) { flash(e?.response?.data?.detail || "Could not add the rule.", "error"); }
     finally { setBusy(false); }
   };
+
+  return (
+    <Stack spacing={1.25}>
+      <Box sx={{ p: 1.25, borderRadius: 2, bgcolor: t.rowBg, border: `1px solid ${t.rowBorder}` }}>
+        <Typography sx={{ fontSize: 12.5, fontWeight: 800, color: region?.color || t.text }}>
+          {help.scope}
+        </Typography>
+        <Typography sx={{ fontSize: 11.5, color: t.text3, mt: 0.4 }}>{help.note}</Typography>
+      </Box>
+      <TextField size="small" label="Short title" value={title} onChange={(e) => setTitle(e.target.value)}
+        fullWidth autoFocus={autoFocus} placeholder={help.titlePh} />
+      <TextField size="small" label="Rule text" value={text} onChange={(e) => setText(e.target.value)} fullWidth
+        multiline minRows={3} placeholder={help.textPh} />
+      <Box sx={{ textAlign: "right" }}>
+        <Button size="small" variant="contained" startIcon={<BoltIcon />} onClick={add} disabled={!canSave || busy}
+          sx={{ bgcolor: region?.color || "#d97706", "&:hover": { filter: "brightness(0.9)" } }}>
+          {busy ? "Adding…" : "Add rule"}
+        </Button>
+      </Box>
+    </Stack>
+  );
+}
+
+function AddRuleCard({ regions, t, flash, onAdded }) {
+  const [open, setOpen] = useState(false);
+  const [rid, setRid] = useState(regions[0]?.id);
+  const region = regions.find((r) => r.id === rid) || regions[0];
+  if (!region) return null;
   return (
     <Paper sx={{ ...card(t), p: 1.75, mb: 1.5, borderColor: "#fde68a" }}>
       <Stack direction="row" alignItems="center" spacing={1} sx={{ cursor: "pointer" }} onClick={() => setOpen((o) => !o)}>
         <BoltIcon sx={{ color: "#f59e0b" }} />
-        <Typography sx={{ fontSize: 13.5, fontWeight: 800, color: t.text, flex: 1 }}>Add a core rule</Typography>
+        <Typography sx={{ fontSize: 13.5, fontWeight: 800, color: t.text, flex: 1 }}>Add a rule</Typography>
         <Button size="small" startIcon={<AddIcon />}>{open ? "Close" : "Add"}</Button>
       </Stack>
       {open && (
         <Stack spacing={1.25} mt={1.5}>
-          <Typography sx={{ fontSize: 12, color: t.text3 }}>
-            Goes straight into Aria's system prompt for <b>every</b> conversation — this is
-            behaviour, not knowledge. For facts a customer might ask about, teach a Team
-            Answer or edit the policy doc instead.
-          </Typography>
-          <TextField size="small" label="Short title" value={title} onChange={(e) => setTitle(e.target.value)} fullWidth
-            placeholder="e.g. No same-day delivery promises" />
-          <TextField size="small" label="Rule text" value={text} onChange={(e) => setText(e.target.value)} fullWidth
-            multiline minRows={3}
-            placeholder="e.g. Never promise same-day delivery unless the city is in SAME_DAY_CITIES." />
-          <Box sx={{ textAlign: "right" }}>
-            <Button size="small" variant="contained" startIcon={<BoltIcon />} onClick={add} disabled={!canSave || busy}
-              sx={{ bgcolor: "#d97706", "&:hover": { bgcolor: "#b45309" } }}>{busy ? "Adding…" : "Add rule"}</Button>
-          </Box>
+          <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
+            {regions.map((r) => (
+              <Chip key={r.id} size="small" label={r.label} onClick={() => setRid(r.id)}
+                sx={{
+                  fontWeight: 700, cursor: "pointer",
+                  bgcolor: r.id === rid ? `${r.color}22` : t.chipBg,
+                  color: r.id === rid ? r.color : t.text3,
+                  border: `1px solid ${r.id === rid ? r.color : "transparent"}`,
+                }} />
+            ))}
+          </Stack>
+          <RuleComposer region={region} t={t} flash={flash}
+            onAdded={(b) => { setOpen(false); onAdded?.(region.id, b); }} />
         </Stack>
       )}
     </Paper>
@@ -1464,6 +1546,7 @@ export default function BrainMapPage() {
   const [capByRegion, setCapByRegion] = useState({});
 
   const [selected, setSelected] = useState(null);   // { kind, data }
+  const [addTarget, setAddTarget] = useState(null); // region the "+" node opened
   const [reseeding, setReseeding] = useState(false);
 
   // Camera requests to the graph: bump `nonce` to trigger fit/focus/reset.
@@ -1487,18 +1570,27 @@ export default function BrainMapPage() {
   const unavailable = map && map.available === false;
 
   // ── Load one region's real children into node data ──────────────────────────
+  // Which blocks belong to a hub is decided by the SERVER (region.rule_group +
+  // map.branch_groups), so the branch names live in exactly one place. A region
+  // with rule_group === null takes every block that is not on a branch.
+  const branchGroups = useMemo(() => map?.branch_groups || [], [map]);
   const loadRegionChildren = useCallback(async (rid) => {
     setLoadingRegions((s) => new Set(s).add(rid));
     try {
+      const region = (map?.regions || []).find((r) => r.id === rid);
       let rows = [];
-      if (rid === "core_rules") {
+      if (rid === "customer_memory") {
+        // Read-only tags first, then the editable rules that act on them.
         const res = await fetchCoreRules();
-        rows = (res.blocks || []).filter((b) => !BRANCH_GROUPS.includes(b.group));
-      } else if (rid === "wholesale_agent") {
+        rows = [
+          ...(map?.customer_rules?.tags || []),
+          ...(res.blocks || []).filter((b) => b.group === region?.rule_group),
+        ];
+      } else if (region?.children_kind === "rule") {
         const res = await fetchCoreRules();
-        rows = (res.blocks || []).filter((b) => b.group === "Wholesale Agent");
-      } else if (rid === "customer_memory") {
-        rows = map?.customer_rules?.tags || [];
+        rows = region.rule_group
+          ? (res.blocks || []).filter((b) => b.group === region.rule_group)
+          : (res.blocks || []).filter((b) => !branchGroups.includes(b.group));
       } else if (rid === "knowledge_gaps") {
         const data = await fetchKnowledgeGaps("open"); rows = data.items || [];
       } else {
@@ -1513,7 +1605,7 @@ export default function BrainMapPage() {
     } finally {
       setLoadingRegions((s) => { const n = new Set(s); n.delete(rid); return n; });
     }
-  }, [map, flash]);
+  }, [map, branchGroups, flash]);
 
   // Auto-expand the three high-traffic regions on first load (desktop only);
   // phones start collapsed and just fit the hub ring.
@@ -1545,6 +1637,15 @@ export default function BrainMapPage() {
   }, [compact]);
 
   const onSelectLeaf = useCallback((rid, item) => setSelected({ kind: rid, data: item }), []);
+
+  // A rule added to a branch has to show up ON that branch straight away —
+  // reload its children, keep it open, and frame it.
+  const afterRuleAdded = useCallback((rid) => {
+    loadMap();
+    loadRegionChildren(rid);
+    setExpanded((prev) => new Set(prev).add(rid));
+    bumpFocus("hub", rid);
+  }, [loadMap, loadRegionChildren, bumpFocus]);
 
   // ── Reflect drawer edits back into node data + hub counts ───────────────────
   const replaceChild = (rid, id, next) => setChildrenByRegion((prev) => ({ ...prev, [rid]: (prev[rid] || []).map((x) => (x.id === id ? next : x)) }));
@@ -1638,8 +1739,11 @@ export default function BrainMapPage() {
 
   // ── Inspector title + region (for the drawer chrome) ────────────────────────
   const selectedRegion = useMemo(() => (map?.regions || []).find((r) => r.id === selected?.kind) || null, [map, selected]);
-  const inspectorTitle = (selected?.kind === "core_rules" || selected?.kind === "wholesale_agent")
-    ? (selected.data.title || "Core rule")
+  const addableRegions = useMemo(() => (map?.regions || []).filter((r) => r.addable_group), [map]);
+  // Customer Memory holds both kinds of leaf, so the editor is chosen by what the
+  // node IS (a rule block vs a MySQL-derived tag), not by which hub it hangs on.
+  const selectedIsRule = isRuleNode(selected?.data);
+  const inspectorTitle = selectedIsRule ? (selected.data.title || "Rule")
     : selected?.kind === "customer_memory" ? selected.data.label
     : selected?.kind === "knowledge_gaps" ? "Unanswered question"
     : selected?.kind === "admin_knowledge" ? "Team answer"
@@ -1726,7 +1830,7 @@ export default function BrainMapPage() {
                   loadingRegions={loadingRegions} traceActive={!!trace} traceFired={trace?.fired || EMPTY_SET}
                   traceLeaves={trace?.leaves || EMPTY_SET} focus={focus}
                   onToggleHub={toggleHub} onSelectLeaf={onSelectLeaf} onShowMore={showMore}
-                  t={t} compact={compact}
+                  onAddRule={setAddTarget} t={t} compact={compact}
                 />
               </Box>
               <Typography sx={{ textAlign: "center", fontSize: 12, color: t.text3, pt: 1, pb: 0.5, flexShrink: 0 }}>
@@ -1772,19 +1876,38 @@ export default function BrainMapPage() {
             <LivePrompt t={t} flash={flash} />
             <BrainSettings t={t} flash={flash} onSaved={loadMap} />
 
-            {/* Region-level tools (no longer behind a list page) */}
-            <AddCoreRule t={t} flash={flash} onAdded={() => {
-              loadMap();
-              loadRegionChildren("core_rules");
-              setExpanded((prev) => new Set(prev).add("core_rules"));
-              bumpFocus("hub", "core_rules");
-            }} />
+            {/* Region-level tools (no longer behind a list page). The same
+                composer the "+" node on a hub opens, with the branch picked from
+                a list instead of from the graph. */}
+            <AddRuleCard regions={addableRegions} t={t} flash={flash}
+              onAdded={(rid) => afterRuleAdded(rid)} />
             <TeachInline t={t} flash={flash} onTaught={() => { loadMap(); if (childrenRef.current.admin_knowledge) loadRegionChildren("admin_knowledge"); }} />
             </Box>
 
             </Box>
           </>
         )}
+
+        {/* ── Add a rule to the branch whose "+" node was tapped ── */}
+        <Dialog open={!!addTarget} onClose={() => setAddTarget(null)} fullWidth maxWidth="sm" fullScreen={compact}
+          PaperProps={{ sx: { background: t.cardBg, backgroundImage: "none", borderRadius: compact ? 0 : 3 } }}>
+          {addTarget && (
+            <Box>
+              <Stack direction="row" alignItems="center" spacing={1}
+                sx={{ px: { xs: 2, sm: 2.5 }, py: 1.75, borderBottom: `1px solid ${t.cardBorder}` }}>
+                <RegionIcon name={addTarget.icon} sx={{ color: addTarget.color }} />
+                <Typography sx={{ fontSize: 15, fontWeight: 800, color: t.text, flex: 1 }}>
+                  New rule in {addTarget.label}
+                </Typography>
+                <IconButton onClick={() => setAddTarget(null)} aria-label="Close"><CloseIcon /></IconButton>
+              </Stack>
+              <Box sx={{ px: { xs: 2, sm: 2.5 }, py: 2 }}>
+                <RuleComposer region={addTarget} t={t} flash={flash} autoFocus
+                  onAdded={() => { const rid = addTarget.id; setAddTarget(null); afterRuleAdded(rid); }} />
+              </Box>
+            </Box>
+          )}
+        </Dialog>
 
         {/* ── Inspector lightbox — centred so there's real room to edit on a big
              screen; full-screen on phones where a centred box would be cramped. ── */}
@@ -1809,10 +1932,10 @@ export default function BrainMapPage() {
                 <IconButton onClick={() => setSelected(null)} aria-label="Close"><CloseIcon /></IconButton>
               </Stack>
               <Box sx={{ px: { xs: 2, sm: 2.5 }, py: 2, overflowY: "auto", flex: 1, minHeight: 0 }}>
-              {(selected.kind === "core_rules" || selected.kind === "wholesale_agent") && (
+              {selectedIsRule && (
                 <CoreRuleEditor block={selected.data} t={t} flash={flash}
-                  onSaved={(b) => { setSelected({ kind: "core_rules", data: b }); replaceChild("core_rules", b.id, b); }}
-                  onDeleted={(id) => { removeChild("core_rules", id); bumpCount("core_rules", -1); setSelected(null); }} />
+                  onSaved={(b) => { setSelected({ kind: selected.kind, data: b }); replaceChild(selected.kind, b.id, b); }}
+                  onDeleted={(id) => { removeChild(selected.kind, id); bumpCount(selected.kind, -1); setSelected(null); }} />
               )}
               {(selected.kind === "product_knowledge" || selected.kind === "faq_policy" || selected.kind === "admin_knowledge") && (
                 <MemoryEntryEditor collection={selected.kind} entry={selected.data} t={t} flash={flash}
@@ -1824,7 +1947,7 @@ export default function BrainMapPage() {
                   onResolved={(id) => { removeChild("knowledge_gaps", id); bumpCount("knowledge_gaps", -1); setSelected(null); loadMap(); }}
                   onDismissed={(id) => { removeChild("knowledge_gaps", id); bumpCount("knowledge_gaps", -1); setSelected(null); }} />
               )}
-              {selected.kind === "customer_memory" && <TagView tag={selected.data} t={t} />}
+              {selected.kind === "customer_memory" && !selectedIsRule && <TagView tag={selected.data} t={t} />}
               </Box>
             </Box>
           )}

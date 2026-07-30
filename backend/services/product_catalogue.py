@@ -29,6 +29,24 @@ logger = logging.getLogger(__name__)
 
 _REFRESH_MINS  = int(os.getenv("CATALOGUE_REFRESH_MINUTES", "60"))
 
+# The line that opens the catalogue layer of every system prompt. It is a rule —
+# it decides which link the agent is willing to send — so it lives in the Brain Map
+# (Core Rules → Retrieved knowledge) with this literal as its default and its
+# safety net. See services/core_rules.py: ret_catalogue_header.
+_CATALOGUE_HEADER = (
+    "PRODUCT CATALOGUE (use this to answer product questions). When sharing a product link, use the "
+    "EXACT link shown for that product below — NEVER the generic mtm-store.com/shop:"
+)
+
+
+def _catalogue_header() -> str:
+    try:
+        from services import core_rules
+        return core_rules.text_for("ret_catalogue_header") or _CATALOGUE_HEADER
+    except Exception as exc:                      # pragma: no cover - defensive
+        logger.warning("catalogue header rule unavailable (%s)", exc)
+        return _CATALOGUE_HEADER
+
 # mtm-store.com online store — the source of the product catalogue, the product
 # links and the photos the AI sales agent shares with customers.
 # Product pages live at  {store}/shop/<slug>
@@ -240,10 +258,7 @@ def get_catalogue_summary_for_prompt() -> str:
     if not _catalogue:
         return "Product catalogue not loaded yet."
 
-    lines = [
-        "PRODUCT CATALOGUE (use this to answer product questions). When sharing a product link, use the "
-        "EXACT link shown for that product below — NEVER the generic mtm-store.com/shop:",
-    ]
+    lines = [_catalogue_header()]
     for p in _catalogue[:60]:   # cap at 60 to keep prompt lean
         name  = p.get("name") or "?"
         sku   = p.get("sku") or "?"

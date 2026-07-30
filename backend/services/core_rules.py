@@ -38,8 +38,17 @@ Safety
     no overrides at all — until an admin edits, the live agent is byte-identical.
   • Any parse/IO error degrades to a single "Full System Prompt" block and the
     verbatim default — the live agent must never break because of this module.
-  • Machinery blocks are `required`: they can be edited but not switched off, so
-    an empty classifier prompt can never take the bot down.
+  • `required` blocks can be edited but not switched off. Two kinds qualify: the
+    helper-LLM prompts (an empty classifier prompt would take the bot down) and
+    the structural headers that label a block of facts ("CUSTOMER CONTEXT:",
+    "QUOTE EXACTLY THIS"), where switching off would leave the model a naked list
+    of numbers with no idea what they are.
+
+Facts vs. rules
+  Every call site that composes a context block keeps its FACTS in code — order
+  ids, prices, addresses, tags — and reads its INSTRUCTIONS from here. That split
+  is what makes the Brain Map honest: a fact cannot be edited into a lie, and a
+  rule cannot fire from somewhere the admin can't see.
 """
 
 from __future__ import annotations
@@ -67,7 +76,23 @@ KIND_MESSAGE = "message"      # customer-visible text composed in code
 # Core Rules. A branch is still an ordinary set of blocks — it just fires only in
 # its own situation, so showing it beside the always-on rules would mislead.
 GROUP_WHOLESALE = "Wholesale Agent"
-BRANCH_GROUPS = (GROUP_WHOLESALE,)
+GROUP_CUSTOMER = "Customer Memory"
+BRANCH_GROUPS = (GROUP_WHOLESALE, GROUP_CUSTOMER)
+
+# Where an admin-authored rule may be filed. "Custom" is the always-on core prompt
+# (a KIND_PROMPT block, joined into every reply); a branch group makes the new rule
+# a KIND_DIRECTIVE that fires only where that branch fires. Adding a rule to a
+# branch is the only way to extend it without a deploy, so the Brain Map offers
+# exactly these three targets and the API rejects anything else.
+GROUP_CUSTOM = "Custom"
+ADDABLE_GROUPS = (GROUP_CUSTOM, GROUP_WHOLESALE, GROUP_CUSTOMER)
+
+# Where a custom rule fires, in the admin's words — shown on the block itself.
+_CUSTOM_WHERE = {
+    GROUP_CUSTOM: "Appended after the built-in rules — the last thing Aria reads, in every reply.",
+    GROUP_WHOLESALE: "Only inside a wholesale negotiation, after the built-in Wholesale Agent rules.",
+    GROUP_CUSTOMER: "Appended to the customer's own record, after the built-in Customer Memory rules.",
+}
 
 # ── Layer-1 prompt blocks ─────────────────────────────────────────────────────
 # (id, human title, group, unique heading marker that STARTS the block).
@@ -164,6 +189,110 @@ _LOOSE_SPECS: list[dict] = [
             "link so the order can be dispatched. Do NOT ask any further questions or suggest new products."
         ),
     },
+    {
+        "id": "dir_order_confirmed", "title": "Order — Summary confirmed, place it",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The customer has just said yes to the order summary. This is the "
+                 "instruction that actually turns a 'haan' into an order.",
+        "default": (
+            "ORDER STAGE — THE CUSTOMER HAS JUST CONFIRMED THE ORDER SUMMARY. Place the order NOW: your "
+            "ENTIRE reply must be the single ```json order block and nothing else — no summary, no "
+            "\"Confirm karen?\", no product card/photo/price, no \"ab main order place kar raha hoon\" "
+            "(announcing it does not create the order, only the JSON does). Build it from the details "
+            "already collected in this conversation, including EVERY item the customer added (extras go in "
+            "`items`). If exactly one required field is genuinely missing from the chat, ask only for that "
+            "one field instead — never re-ask for a confirmation they have already given."
+        ),
+    },
+    {
+        "id": "dir_order_more_items", "title": "Order — Adding more items",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The customer wants to add another product to an order already being collected.",
+        "default": (
+            "ORDER STAGE — THE CUSTOMER WANTS TO ADD MORE ITEMS to this order. Keep everything they already "
+            "chose and add the new item(s). Every item must be a REAL entry from the PRODUCT CATALOGUE or "
+            "this product's AVAILABLE ADD-ONS block — never invent a product, accessory or price. If they "
+            "haven't said which product yet, ask that ONE question. Once they name it, show ONE updated "
+            "summary listing every item with its quantity, and on their agreement place the order with the "
+            "extra products in the JSON `items` list."
+        ),
+    },
+    {
+        "id": "dir_product_lock", "title": "Order — Lock the current product",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "Every reply once a product is in focus. Use {name} and {sku} where "
+                 "the locked product's name and SKU should go.",
+        "placeholders": ["{name}", "{sku}"],
+        "default": (
+            "CURRENT PRODUCT IN THIS CONVERSATION (locked fact — do not alter or drop): "
+            "{name} (SKU: {sku}). This is the MAIN product "
+            "being discussed/ordered unless the customer's latest message explicitly names a "
+            "different product. If you emit the order JSON, use this exact sku and product_name — "
+            "never leave sku blank, and never put a quantity or other phrase in product_name. Any FURTHER "
+            "products the customer added to the same order go in `items`/`add_ons` alongside it — this lock "
+            "fixes the main product, it does not limit the order to one item."
+        ),
+    },
+    {
+        "id": "dir_addons_header", "title": "Order — Add-ons header",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE, "required": True,
+        "where": "Opens the add-on list when the product in focus has variants or combos. "
+                 "Use {product} where its name should go.",
+        "placeholders": ["{product}"],
+        "default": 'AVAILABLE ADD-ONS for "{product}" (never mention these for a different product):',
+    },
+    {
+        "id": "dir_addons_suggest", "title": "Order — Offer the add-ons once",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The add-ons for this product have NOT been suggested yet in this chat.",
+        "default": (
+            "Mention these ONCE now, right after quoting the price, and ask if they want one. This is "
+            "a suggestion, not a requirement — if they don't respond, decline, or move on to giving "
+            "their details, drop it and continue with the base product. Never repeat the ask or hold "
+            "up the order over it."
+        ),
+    },
+    {
+        "id": "dir_addons_asked", "title": "Order — Add-ons already offered",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The add-ons were already suggested earlier in this same conversation.",
+        "default": (
+            "You already asked about these earlier in this conversation — do NOT ask again, "
+            "just act on the customer's existing answer if they gave one. If they never answered, "
+            "do NOT chase it — proceed with the base product, no add-ons."
+        ),
+    },
+    {
+        "id": "dir_interaction_style", "title": "Style — Low-typing customer",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The customer has been answering with menu numbers rather than typing, "
+                 "so Aria switches to numbered options.",
+        "default": (
+            "INTERACTION STYLE — LOW-TYPING CUSTOMER: this customer prefers SELECTING numbered options "
+            "over typing (rural market; typing is hard for them). Whenever you ask ANY question with a "
+            "limited set of answers — yes/no confirmation, product/variant/add-on choice, 'same address?', "
+            "quantity suggestions — format the choices as a short numbered list, ONE per line, each under "
+            "6 words, like:\n1️⃣ Haan ✅\n2️⃣ Nahi ❌\nNever more than 4 options. If the customer replies "
+            "with just a number, treat it as selecting that option from YOUR last message. For fields that "
+            "can't be options (name, address, email), ask in the simplest possible words, one at a time. "
+            "Keep every message extremely short and simple."
+        ),
+    },
+    {
+        "id": "dir_followup_payment", "title": "Follow-up — Payment reminder goal",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The 24h follow-up for an order that was placed but never paid. "
+                 "Use {order_id} where the order number should go.",
+        "placeholders": ["{order_id}"],
+        "default": ("services.ai_service", "_FOLLOWUP_PAYMENT_GOAL"),
+    },
+    {
+        "id": "dir_followup_nudge", "title": "Follow-up — Resume the purchase goal",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The 24h follow-up for a customer who browsed but never ordered — there is "
+                 "no order and no payment link yet.",
+        "default": ("services.ai_service", "_FOLLOWUP_NUDGE_GOAL"),
+    },
     # ── Style, appended to EVERY reply (services/ai_service.py) ───────────────
     {
         "id": "dir_language", "title": "Reply language",
@@ -241,6 +370,212 @@ _LOOSE_SPECS: list[dict] = [
             "anything about credit, exclusivity or dispatch dates."
         ),
     },
+    # The frame and the per-rung lines that used to live inside
+    # wholesale_agent.build_context(). Only the PRICE is computed there now; every
+    # word around it is a block. The old "HOW TO NEGOTIATE" paragraph is gone
+    # rather than moved: it restated "Wholesale — How to negotiate" above almost
+    # verbatim, from code, so editing that rule here changed nothing.
+    {
+        "id": "ws_frame", "title": "Wholesale — Quote frame",
+        "group": "Wholesale Agent", "kind": KIND_DIRECTIVE, "required": True,
+        "where": "The first line of every computed wholesale quote — it tells the "
+                 "model which hat it is wearing.",
+        "default": "WHOLESALE NEGOTIATION — this customer is a bulk buyer and you are the wholesale agent.",
+    },
+    {
+        "id": "ws_quote_header", "title": "Wholesale — Quote exactly this",
+        "group": "Wholesale Agent", "kind": KIND_DIRECTIVE, "required": True,
+        "where": "Labels the computed price lines. Cannot be switched off — without "
+                 "it the model gets a bare list of numbers and no instruction to "
+                 "hold them.",
+        "default": "QUOTE EXACTLY THIS, and nothing else:",
+    },
+    {
+        "id": "ws_stage_opening", "title": "Wholesale — Rung 1: opening quote",
+        "group": "Wholesale Agent", "kind": KIND_DIRECTIVE,
+        "where": "The first quote of a negotiation, before any concession.",
+        "default": ("This is your opening quote. Delivery is charged at actual for now — "
+                    "keep it in reserve as your first concession."),
+    },
+    {
+        "id": "ws_stage_free_delivery", "title": "Wholesale — Rung 2: free delivery",
+        "group": "Wholesale Agent", "kind": KIND_DIRECTIVE,
+        "where": "The buyer pushed back once; delivery has just been given away.",
+        "default": ("You have just given FREE DELIVERY as a concession. Say so clearly, "
+                    "as a favour you are doing for a bulk order. The per-piece price has NOT changed."),
+    },
+    {
+        "id": "ws_stage_cut", "title": "Wholesale — Rung 3: price cut",
+        "group": "Wholesale Agent", "kind": KIND_DIRECTIVE,
+        "where": "A middle rung: the per-piece price has come down, but this is not the floor yet.",
+        "default": ("This is a genuine price cut. Present it as a one-time concession for "
+                    "this quantity, and ask them to confirm the order."),
+    },
+    {
+        "id": "ws_stage_final", "title": "Wholesale — Final rung: the floor",
+        "group": "Wholesale Agent", "kind": KIND_DIRECTIVE,
+        "where": "The last price the ladder allows. The floor itself is computed "
+                 "server-side and never appears in any rule.",
+        "default": ("This is your FINAL price. Say plainly and warmly that this is the best "
+                    "you can do for this quantity. Do not move again, no matter how they ask. "
+                    "If they still refuse, offer to connect them to the sales team."),
+    },
+    # ── Customer Memory: what Aria is told about the person she is talking to ──
+    # The Brain Map used to show this branch as five read-only tags, while the
+    # instructions BELOW travelled with every customer record and could not be
+    # seen or edited anywhere. The facts (name, order ids, addresses, lifetime
+    # value) stay in services/customer_rag.py; the judgements are all here.
+    {
+        "id": "cm_header", "title": "Customer record — Header",
+        "group": GROUP_CUSTOMER, "kind": KIND_DIRECTIVE, "required": True,
+        "where": "Opens the record of any customer who has ordered before. Cannot be "
+                 "switched off — the facts below it would have no label.",
+        "default": "CUSTOMER CONTEXT (use it to sound like you know them; do NOT read it out verbatim):",
+    },
+    {
+        "id": "cm_new_customer", "title": "Customer record — First-time visitor",
+        "group": GROUP_CUSTOMER, "kind": KIND_DIRECTIVE,
+        "where": "Every reply to a number with no previous order.",
+        "default": "Greet warmly, educate, build trust, and guide them to the right product.",
+    },
+    {
+        "id": "cm_cat_wholesaler", "title": "Customer record — Wholesaler pitch",
+        "group": GROUP_CUSTOMER, "kind": KIND_DIRECTIVE,
+        "where": "The customer's saved business category is Wholesaler. This shapes the "
+                 "PITCH only — the negotiating branch is the Wholesale Agent.",
+        "default": "Talk bulk quantities, wholesale pricing and repeat-supply terms.",
+    },
+    {
+        "id": "cm_cat_retailer", "title": "Customer record — Retailer pitch",
+        "group": GROUP_CUSTOMER, "kind": KIND_DIRECTIVE,
+        "where": "The customer's saved business category is Retailer.",
+        "default": "They resell — mention multi-unit pricing where natural.",
+    },
+    {
+        "id": "cm_cat_consumer", "title": "Customer record — Consumer pitch",
+        "group": GROUP_CUSTOMER, "kind": KIND_DIRECTIVE,
+        "where": "The customer's saved business category is Consumer.",
+        "default": "End consumer — keep it simple, single-unit focused.",
+    },
+    {
+        "id": "cm_saved_address", "title": "Customer record — Reuse the saved address",
+        "group": GROUP_CUSTOMER, "kind": KIND_DIRECTIVE,
+        "where": "The customer has a delivery address on file from an earlier order.",
+        "default": "If they say 'same address'/'same as last order', USE this — do NOT re-ask.",
+    },
+    {
+        "id": "cm_priority", "title": "Customer record — High-value treatment",
+        "group": GROUP_CUSTOMER, "kind": KIND_DIRECTIVE,
+        "where": "The customer is tagged High-Value Customer or Wholesale Buyer.",
+        "default": "Prioritise this customer: offer bulk pricing and faster, attentive help.",
+    },
+    {
+        "id": "cm_long_gap", "title": "Customer record — Back after a long gap",
+        "group": GROUP_CUSTOMER, "kind": KIND_DIRECTIVE,
+        "where": "The customer is tagged Returning After Long Gap.",
+        "default": "They're back after a long gap — welcome them back warmly.",
+    },
+    {
+        "id": "cm_order_history", "title": "Customer record — Past orders",
+        "group": GROUP_CUSTOMER, "kind": KIND_DIRECTIVE,
+        "where": "Closes the all-channel order list (AI / Wix / offline / mTm-store).",
+        "default": "Use this to answer questions about past orders and items.",
+    },
+    {
+        "id": "cm_latest_paid", "title": "Customer record — Latest order is PAID",
+        "group": GROUP_CUSTOMER, "kind": KIND_DIRECTIVE,
+        "where": "The customer's most recent order is already paid. This is the rule that "
+                 "stops Aria re-selling to someone who has just bought.",
+        "default": (
+            "This order is DONE. Do NOT ask for payment again, do NOT send any payment "
+            "reminder/link/UPI/QR, and do NOT try to place a new order or collect order details "
+            "(name/address/quantity) — the customer is NOT placing an order now unless they "
+            "explicitly ask to buy something new. Your job here is post-sale: thank them, confirm "
+            "the order is placed and PAID, and reassure them their order is CONFIRMED and DISPATCH "
+            "IS UNDER PROCESS (tracking details will follow here). Then answer any question they ask."
+        ),
+    },
+    {
+        "id": "cm_latest_pending", "title": "Customer record — Latest order UNPAID",
+        "group": GROUP_CUSTOMER, "kind": KIND_DIRECTIVE,
+        "where": "The customer's most recent order has not been paid yet.",
+        "default": (
+            "If the customer says they have PAID/'payment done', do NOT deny it: thank them, "
+            "say the team is verifying the payment, and that dispatch follows once confirmed. "
+            "Do NOT keep pushing the pay link if they already claim payment."
+        ),
+    },
+    {
+        "id": "cm_pending_order", "title": "Customer record — Has a pending order",
+        "group": GROUP_CUSTOMER, "kind": KIND_DIRECTIVE,
+        "where": "An earlier order is still awaiting payment.",
+        "default": "Do NOT place a new order — remind them to complete payment for this one.",
+    },
+    # ── Headers that travel with retrieved memories ───────────────────────────
+    # Each one tells the model how much to trust the block of facts beneath it, so
+    # they are rules, not formatting. Required: the facts alone, unlabelled, invite
+    # exactly the invention they exist to prevent.
+    {
+        "id": "ret_knowledge_header", "title": "Retrieved — Products & FAQ header",
+        "group": "Retrieved knowledge", "kind": KIND_DIRECTIVE, "required": True,
+        "where": "Labels the Product + FAQ memories pulled in for this message.",
+        "default": "RELEVANT KNOWLEDGE (use for the answer; never invent specs/prices):",
+    },
+    {
+        "id": "ret_admin_header", "title": "Retrieved — Team Answers header",
+        "group": "Retrieved knowledge", "kind": KIND_DIRECTIVE, "required": True,
+        "where": "Labels the curated Team Answers pulled in for this message.",
+        "default": ("TEAM-CURATED ANSWERS (written by our own team for questions like this — "
+                    "trust these over your own guesses; keep the facts exactly as stated):"),
+    },
+    {
+        "id": "ret_product_details_header", "title": "Retrieved — Current product details header",
+        "group": "Retrieved knowledge", "kind": KIND_DIRECTIVE, "required": True,
+        "where": "Opens the full spec sheet of the product in focus, injected deterministically "
+                 "(not by similarity) so 'iski RAM kitni hai?' can be answered. It is the rule "
+                 "that makes these values outrank anything said earlier in the chat.",
+        "default": (
+            "CURRENT PRODUCT FULL DETAILS (ground truth from the live store, looked up "
+            "moments ago — answer specification/technical/FAQ/delivery-charge/warranty "
+            "questions about this product from HERE, quoting exact values. These values "
+            "OVERRIDE anything stated earlier in the chat history, including any older "
+            "delivery charge. If a specific detail the customer asks for is genuinely "
+            "not below, say you'll confirm it with the team — never invent it):"
+        ),
+    },
+    {
+        "id": "ret_catalogue_header", "title": "Retrieved — Catalogue header",
+        "group": "Retrieved knowledge", "kind": KIND_DIRECTIVE, "required": True,
+        "where": "Opens the live product catalogue layer in every system prompt.",
+        "default": ("services.product_catalogue", "_CATALOGUE_HEADER"),
+    },
+    # ── Order facts: the guards on the ground-truth order block ───────────────
+    {
+        "id": "ord_no_tracking", "title": "Order facts — Tracking unavailable",
+        "group": "Order facts", "kind": KIND_DIRECTIVE,
+        "where": "The order is dispatched but the courier returned no scan.",
+        "default": "Carrier tracking: unavailable right now — do NOT invent a status or ETA",
+    },
+    {
+        "id": "ord_not_dispatched", "title": "Order facts — Not dispatched yet",
+        "group": "Order facts", "kind": KIND_DIRECTIVE,
+        "where": "The order has no AWB yet, so there is no ETA to give.",
+        "default": "Carrier tracking: not applicable, order not dispatched yet — do NOT invent an ETA",
+    },
+    {
+        "id": "ord_no_order_phone", "title": "Order facts — No order for this number",
+        "group": "Order facts", "kind": KIND_DIRECTIVE,
+        "where": "An order lookup by phone number found nothing.",
+        "default": ("Ask the customer to double-check, or share their Order ID (e.g. WIX#14923 or AI-00001) "
+                    "or the mobile number the order was placed under."),
+    },
+    {
+        "id": "ord_no_order_id", "title": "Order facts — No order for this ID",
+        "group": "Order facts", "kind": KIND_DIRECTIVE,
+        "where": "An order lookup by Order ID found nothing.",
+        "default": ("Ask the customer to double-check the Order ID, or share the phone number "
+                    "the order was placed under."),
+    },
     # ── Machinery: the helper LLM calls that decide what happens ──────────────
     {
         "id": "sys_classifier", "title": "Intent classifier",
@@ -263,6 +598,52 @@ _LOOSE_SPECS: list[dict] = [
                  "step with the Payment Policy block — it is a SECOND statement of the "
                  "same policy, and it only flags, it never blocks or rewrites a reply.",
         "default": ("services.ai_service", "_POLICY_CHECK_PROMPT"),
+    },
+    # The four short composers. Each one writes a single customer-facing message on
+    # its own LLM call, so the always-on Core Rules never reach it — these prompts
+    # are the ONLY instructions behind those messages, which is exactly why they
+    # belong in the map.
+    {
+        "id": "sys_greeting", "title": "Composer — Opening greeting",
+        "group": "AI machinery", "kind": KIND_MACHINERY, "required": True,
+        "where": "Writes the first message of a conversation. The customer's record is "
+                 "appended to it, which is how a returning buyer gets welcomed by name.",
+        "default": ("services.ai_service", "_GREETING_SYSTEM"),
+    },
+    {
+        # A DIRECTIVE, not machinery: it is appended to the greeting prompt in one
+        # situation and can be switched off (the catalogue link is added in code
+        # either way). Every machinery block is `required` — an empty helper-LLM
+        # prompt would break routing — so anything optional cannot be one.
+        "id": "dir_greeting_first", "title": "Composer — Very first message",
+        "group": "AI machinery", "kind": KIND_DIRECTIVE,
+        "where": "Added to the greeting prompt on a customer's very first message, when the "
+                 "catalogue link is appended in code below the greeting.",
+        "default": ("services.ai_service", "_GREETING_FIRST_SYSTEM"),
+    },
+    {
+        "id": "sys_order_cta", "title": "Composer — Ask for the order",
+        "group": "AI machinery", "kind": KIND_MACHINERY, "required": True,
+        "where": "Writes the nudge sent just after a product has been shared. Use {product} "
+                 "where the product name should go.",
+        "placeholders": ["{product}"],
+        "default": ("services.ai_service", "_ORDER_CTA_SYSTEM"),
+    },
+    {
+        "id": "sys_model_confirm", "title": "Composer — Confirm which product",
+        "group": "AI machinery", "kind": KIND_MACHINERY, "required": True,
+        "where": "Writes the 'did you mean X?' question. {name} is the resolved product; the "
+                 "reply is REJECTED and a fixed phrasing sent instead if it drops that name.",
+        "placeholders": ["{name}"],
+        "default": ("services.ai_service", "_MODEL_CONFIRM_SYSTEM"),
+    },
+    {
+        "id": "sys_followup", "title": "Composer — 24h follow-up",
+        "group": "AI machinery", "kind": KIND_MACHINERY, "required": True,
+        "where": "Writes the follow-up message. {goal} is filled by whichever of the two "
+                 "Follow-up directives applies (payment reminder or resume the purchase).",
+        "placeholders": ["{goal}"],
+        "default": ("services.ai_service", "_FOLLOWUP_SYSTEM"),
     },
     # ── Customer-visible text composed in code ────────────────────────────────
     {
@@ -438,16 +819,22 @@ def get_blocks() -> list[dict]:
                                     b["text"], overrides, KIND_PROMPT))
 
     # Admin-authored rules, appended last (no default text to revert to — they are
-    # deleted rather than reset).
+    # deleted rather than reset). A rule stored before groups existed has no
+    # "group" key: it was written against the always-on core prompt, so it keeps
+    # firing there.
     for c in (overrides.get(_CUSTOM_KEY) or []):
         if not isinstance(c, dict) or not c.get("id"):
             continue
+        group = c.get("group") if c.get("group") in ADDABLE_GROUPS else GROUP_CUSTOM
         out.append({
             "id": c["id"],
             "title": (c.get("title") or "Custom rule"),
-            "group": "Custom",
-            "kind": KIND_PROMPT,
-            "where": "Appended after the built-in rules — the last thing Aria reads.",
+            "group": group,
+            # Only a core custom rule joins the always-on prompt; a branch rule is
+            # a directive, so assemble_core_prompt() leaves it out and it reaches
+            # the model solely from its branch's own call site.
+            "kind": KIND_PROMPT if group == GROUP_CUSTOM else KIND_DIRECTIVE,
+            "where": _CUSTOM_WHERE.get(group, _CUSTOM_WHERE[GROUP_CUSTOM]),
             "placeholders": [],
             "required": False,
             "text": c.get("text") or "",
@@ -491,6 +878,33 @@ def text_for(block_id: str, **substitutions) -> str:
         except Exception:
             return value            # an admin typo in a placeholder must not crash
     return value
+
+
+def blocks_in_group(group: str) -> list[dict]:
+    """Every block filed under `group`, built-ins first then admin-authored ones.
+    Never raises — the Brain Map must render even if the store is unreachable."""
+    try:
+        return [b for b in get_blocks() if b["group"] == group]
+    except Exception as exc:
+        logger.warning("core_rules.blocks_in_group(%s) failed (%s)", group, exc)
+        return []
+
+
+def custom_texts(group: str) -> list[str]:
+    """The effective text of every ENABLED admin-authored rule in `group`, in the
+    order they were added.
+
+    This is how a branch grows without a deploy: the built-in blocks of a branch are
+    read by id at their exact position in the context (order matters — the wholesale
+    quote sits between two of them), and whatever the admin has added is appended
+    after them by the call site. Never raises: a reply must not depend on this."""
+    try:
+        return [b["text"].strip() for b in get_blocks()
+                if b.get("custom") and b["group"] == group
+                and b["enabled"] and (b["text"] or "").strip()]
+    except Exception as exc:
+        logger.warning("core_rules.custom_texts(%s) failed (%s)", group, exc)
+        return []
 
 
 def set_block(block_id: str, text: Optional[str] = None, enabled: Optional[bool] = None) -> Optional[dict]:
@@ -545,18 +959,23 @@ def _set_custom_block(block_id: str, text: Optional[str] = None, enabled: Option
     return get_block(block_id)
 
 
-def add_block(title: str, text: str) -> Optional[dict]:
-    """Append a brand-new admin-authored rule to the core prompt. Returns the new
-    block, or None when the text is empty."""
+def add_block(title: str, text: str, group: Optional[str] = None) -> Optional[dict]:
+    """Append a brand-new admin-authored rule to `group` (default: the always-on
+    core prompt). Returns the new block, or None when the text is empty or the
+    group is not one an admin may file a rule under."""
     text = (text or "").strip()
     if not text:
+        return None
+    group = group or GROUP_CUSTOM
+    if group not in ADDABLE_GROUPS:
         return None
     title = (title or "").strip() or "Custom rule"
     block_id = f"{_CUSTOM_PREFIX}{uuid.uuid4().hex[:12]}"
     with _lock:
         overrides = dict(_read_overrides())
         customs = [dict(c) for c in (overrides.get(_CUSTOM_KEY) or []) if isinstance(c, dict)]
-        customs.append({"id": block_id, "title": title[:80], "text": text, "enabled": True})
+        customs.append({"id": block_id, "title": title[:80], "text": text,
+                        "enabled": True, "group": group})
         overrides[_CUSTOM_KEY] = customs
         _write_overrides(overrides)
     return get_block(block_id)

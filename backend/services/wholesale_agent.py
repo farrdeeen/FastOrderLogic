@@ -53,6 +53,26 @@ STAGE_FIRST_CUT = 2      # first actual price concession
 
 _COLUMNS_READY = False
 
+# The two lines that frame the computed quote. They are Brain-Map blocks like every
+# other rule, but they are also structural: without them the model receives a bare
+# list of rupee figures and no instruction to hold them. Marked `required` in the
+# block store (un-switchable) and backed by these literals in case the store itself
+# is unreachable — a negotiation must never quote a naked number.
+_FRAME_FALLBACK = "WHOLESALE NEGOTIATION — this customer is a bulk buyer and you are the wholesale agent."
+_QUOTE_HEADER_FALLBACK = "QUOTE EXACTLY THIS, and nothing else:"
+
+
+def _rule(block_id: str, fallback: str = "") -> str:
+    """One Wholesale-Agent rule as the admin currently has it (Brain Map →
+    Wholesale Agent). Never raises: the PRICE is computed server-side and must
+    still reach the model even if the rule store is down."""
+    try:
+        from services import core_rules
+        return core_rules.text_for(block_id) or fallback
+    except Exception as exc:                      # pragma: no cover - defensive
+        logger.warning("wholesale rule %s unavailable (%s)", block_id, exc)
+        return fallback
+
 
 # ── Schema (self-provisioning; scripts/migrate_wholesale_agent.py does it too) ─
 
@@ -351,12 +371,12 @@ def build_context(db: Session, session_id: int, sku: str, qty: int,
     unit = offer["unit_price"]
     total = unit * qty
     lines = [
-        "WHOLESALE NEGOTIATION — this customer is a bulk buyer and you are the wholesale agent.",
-        # Deliberately avoids the word "slab": the instruction below forbids
-        # mentioning one, and models parrot vocabulary they are handed.
+        _rule("ws_frame", _FRAME_FALLBACK),
+        # Deliberately avoids the word "slab": the rules forbid mentioning one, and
+        # models parrot vocabulary they are handed.
         f"Product: {name} | Quantity: {qty} pieces (bulk pricing applies from {band['moq']} up).",
         "",
-        "QUOTE EXACTLY THIS, and nothing else:",
+        _rule("ws_quote_header", _QUOTE_HEADER_FALLBACK),
         f"- Price: ₹{unit:,.0f} per piece.",
         f"- Order value: ₹{total:,.0f} for {qty} pieces.",
     ]
@@ -366,29 +386,29 @@ def build_context(db: Session, session_id: int, sku: str, qty: int,
         dc = offer["delivery_cost"]
         lines.append(f"- Delivery: {'free' if dc == 0 else f'₹{dc:,.0f} extra, charged at actual'}.")
 
-    lines += [
-        "",
-        "HOW TO NEGOTIATE:",
-        "- Quote the price above as YOUR price. Never mention slabs, margins, a price range, "
-        "a minimum, a maximum, or that a system calculated it.",
-        "- NEVER offer a lower price than the one above, and never invite the customer to name "
-        "their own price. If they push, hold this number and sell the value — warranty, "
-        "genuine stock, GST invoice, after-sales support.",
-    ]
+    # This block used to carry its own "HOW TO NEGOTIATE" paragraph, which restated
+    # the "Wholesale — How to negotiate" rule almost word for word. Editing that
+    # rule in the Brain Map therefore changed nothing: the hardcoded copy arrived
+    # right beside it and said the old thing. The paragraph is gone; the rule is
+    # injected by the caller immediately before this block, and only the RUNG line
+    # — the one thing that genuinely varies per step — is added here.
+    #
+    # Stage is tested BEFORE is_final, exactly as the old if/elif chain did: a slab
+    # with no spread between max and min is "final" from its opening quote, and it
+    # must still read as an opening quote, not as a last concession.
     if offer["stage"] == STAGE_OPENING:
-        lines.append("- This is your opening quote. Delivery is charged at actual for now — "
-                     "keep it in reserve as your first concession.")
+        rung = _rule("ws_stage_opening")
     elif offer["stage"] == STAGE_FREE_DELIVERY:
-        lines.append("- You have just given FREE DELIVERY as a concession. Say so clearly, "
-                     "as a favour you are doing for a bulk order. The per-piece price has NOT changed.")
+        rung = _rule("ws_stage_free_delivery")
     elif offer["is_final"]:
-        lines.append("- This is your FINAL price. Say plainly and warmly that this is the best "
-                     "you can do for this quantity. Do not move again, no matter how they ask. "
-                     "If they still refuse, offer to connect them to the sales team.")
+        rung = _rule("ws_stage_final")
     else:
-        lines.append("- This is a genuine price cut. Present it as a one-time concession for "
-                     "this quantity, and ask them to confirm the order.")
+        rung = _rule("ws_stage_cut")
+    if rung:
+        lines.append(f"- {rung}")
 
+    # Admin-authored Wholesale rules are appended by the caller, after the built-in
+    # branch rules, so they are the last word on the negotiation.
     return "\n".join(lines)
 
 

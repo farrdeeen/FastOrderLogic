@@ -74,6 +74,37 @@ def _knob(key: str):
         logger.debug("brain_settings unavailable for %s (%s) — using fallback", key, exc)
     return _ENV_KNOB_FALLBACK[key]
 
+
+def _rule(block_id: str, **subs) -> str:
+    """One Customer-Memory rule, as the admin currently has it (Brain Map →
+    Customer Memory). "" when it is switched off, so the line it belongs to
+    degrades to the bare fact instead of disappearing.
+
+    The FACTS in this module — names, order ids, addresses, lifetime value — stay
+    in code and cannot be edited. Everything that tells the model what to DO with
+    them is a block, so nothing reaches the customer from a rule nobody can see."""
+    try:
+        from services import core_rules
+        return core_rules.text_for(block_id, **subs)
+    except Exception as exc:                      # pragma: no cover - defensive
+        logger.warning("customer context rule %s unavailable (%s)", block_id, exc)
+        return ""
+
+
+# Saved business category → the pitch rule that goes with it.
+_CATEGORY_RULE = {
+    "Wholesaler": "cm_cat_wholesaler",
+    "Retailer": "cm_cat_retailer",
+    "Consumer": "cm_cat_consumer",
+}
+
+
+def _join_fact(fact: str, rule: str) -> str:
+    """'<fact>. <rule>' — or just the fact when the rule is switched off (no
+    trailing space left behind)."""
+    return f"{fact} {rule}" if rule else fact
+
+
 # Keyword-fallback knowledge (only used when semantic search is unavailable) —
 # built from the stored memories themselves, see _load_chunks().
 _chunks: list[str] = []
@@ -145,8 +176,8 @@ def get_customer_context(db: Session, phone: str) -> str:
         return ""
 
     if not row or not (row.get("orders_n") or 0):
-        return ("CUSTOMER CONTEXT: New customer / first-time visitor (no previous orders). "
-                "Greet warmly, educate, build trust, and guide them to the right product.")
+        return _join_fact("CUSTOMER CONTEXT: New customer / first-time visitor (no previous orders).",
+                          _rule("cm_new_customer"))
 
     name = row.get("name") or "the customer"
     orders_n = int(row.get("orders_n") or 0)
@@ -159,7 +190,7 @@ def get_customer_context(db: Session, phone: str) -> str:
     last_addr = _last_order_address(db, tail)
 
     lines = [
-        "CUSTOMER CONTEXT (use it to sound like you know them; do NOT read it out verbatim):",
+        _rule("cm_header") or "CUSTOMER CONTEXT:",
         f"- {name} — {', '.join(tags)}.",
         f"- With us since {since}; {orders_n} order(s), {paid_n} paid"
         + (f", lifetime value ~₹{ltv:,.0f}." if ltv else "."),
@@ -171,14 +202,10 @@ def get_customer_context(db: Session, phone: str) -> str:
         from services.customer_category import get_customer_record
         _rec = get_customer_record(db, digits)
         if _rec and _rec.get("category_label"):
-            lines.append(
-                f"- Customer category: {_rec['category_label']}. "
-                + ("Talk bulk quantities, wholesale pricing and repeat-supply terms."
-                   if _rec["category_label"] == "Wholesaler"
-                   else "They resell — mention multi-unit pricing where natural."
-                   if _rec["category_label"] == "Retailer"
-                   else "End consumer — keep it simple, single-unit focused.")
-            )
+            lines.append(_join_fact(
+                f"- Customer category: {_rec['category_label']}.",
+                _rule(_CATEGORY_RULE.get(_rec["category_label"], "cm_cat_consumer")),
+            ))
     except Exception:
         pass
     if products:
@@ -190,23 +217,28 @@ def get_customer_context(db: Session, phone: str) -> str:
         if last_addr.get("email"):
             lines.append(f"- Email on file: {last_addr['email']}.")
         if last_addr.get("full_address"):
-            lines.append(
-                f"- Last delivery address on file: {last_addr['full_address']}. "
-                "If they say 'same address'/'same as last order', USE this — do NOT re-ask."
-            )
+            lines.append(_join_fact(
+                f"- Last delivery address on file: {last_addr['full_address']}.",
+                _rule("cm_saved_address"),
+            ))
     if "High-Value Customer" in tags or "Wholesale Buyer" in tags:
-        lines.append("- Prioritise this customer: offer bulk pricing and faster, attentive help.")
+        _priority = _rule("cm_priority")
+        if _priority:
+            lines.append(f"- {_priority}")
     if "Returning After Long Gap" in tags:
-        lines.append("- They're back after a long gap — welcome them back warmly.")
+        _long_gap = _rule("cm_long_gap")
+        if _long_gap:
+            lines.append(f"- {_long_gap}")
     # Latest order's true payment state (source of truth = orders row).
     # All-channel order items — covers AI, Wix, offline, mTm-store so the AI can
     # answer "what did I order?" regardless of which channel the order came from.
     all_items_ctx = _all_order_items_context(db, tail)
     if all_items_ctx:
+        _history_rule = _rule("cm_order_history")
         lines.append(
             "- Order history (all channels — AI/Wix/offline/mTm-store):\n"
             + all_items_ctx
-            + "\n  Use this to answer questions about past orders and items."
+            + (f"\n  {_history_rule}" if _history_rule else "")
         )
 
     if latest:
@@ -214,29 +246,31 @@ def get_customer_context(db: Session, phone: str) -> str:
         lutr = (latest.get("utr_number") or "").strip()
         loid = latest.get("order_id")
         if lpay in ("paid", "success", "accepted"):
-            lines.append(
+            lines.append(_join_fact(
                 f"- Latest order {loid} is ALREADY PAID and CONFIRMED"
-                + (f" (UTR/Ref: {lutr})" if lutr else "")
-                + ". This order is DONE. Do NOT ask for payment again, do NOT send any payment "
-                "reminder/link/UPI/QR, and do NOT try to place a new order or collect order details "
-                "(name/address/quantity) — the customer is NOT placing an order now unless they "
-                "explicitly ask to buy something new. Your job here is post-sale: thank them, confirm "
-                "the order is placed and PAID, and reassure them their order is CONFIRMED and DISPATCH "
-                "IS UNDER PROCESS (tracking details will follow here). Then answer any question they ask."
-            )
+                + (f" (UTR/Ref: {lutr})" if lutr else "") + ".",
+                _rule("cm_latest_paid"),
+            ))
         else:
-            lines.append(
+            lines.append(_join_fact(
                 f"- Latest order {loid} payment is PENDING"
                 + (f", but a UTR/Ref ({lutr}) is on record — payment is under verification" if lutr else "")
-                + ". If the customer says they have PAID/'payment done', do NOT deny it: thank them, "
-                "say the team is verifying the payment, and that dispatch follows once confirmed. "
-                "Do NOT keep pushing the pay link if they already claim payment."
-            )
+                + ".",
+                _rule("cm_latest_pending"),
+            ))
     if pend:
-        lines.append(
-            f"- HAS A PENDING ORDER {pend['order_id']} (payment pending). Do NOT place a new order — "
-            "remind them to complete payment for this one."
-        )
+        lines.append(_join_fact(
+            f"- HAS A PENDING ORDER {pend['order_id']} (payment pending).",
+            _rule("cm_pending_order"),
+        ))
+    # Admin-authored Customer-Memory rules, appended last so they are the final
+    # thing said about this customer — same contract as a custom core rule.
+    try:
+        from services import core_rules
+        for extra in core_rules.custom_texts(core_rules.GROUP_CUSTOMER):
+            lines.append(f"- {extra}")
+    except Exception as exc:                      # pragma: no cover - defensive
+        logger.warning("custom customer-memory rules unavailable (%s)", exc)
     return "\n".join(lines)
 
 
@@ -404,9 +438,21 @@ def _customer_tags(orders_n: int, paid_n: int, ltv: float, max_qty: int, last_at
 # Layer 2 — Product + FAQ knowledge retrieval (MySQL vectors, keyword fallback)
 # ─────────────────────────────────────────────────────────────────────────────
 
-_KNOWLEDGE_HEADER = "RELEVANT KNOWLEDGE (use for the answer; never invent specs/prices):\n- "
-_ADMIN_HEADER = ("TEAM-CURATED ANSWERS (written by our own team for questions like this — "
-                 "trust these over your own guesses; keep the facts exactly as stated):\n- ")
+# How much the model should trust the memories beneath each header is a RULE, so
+# both headers are Brain-Map blocks (Core Rules → Retrieved knowledge). They can be
+# reworded but not switched off: an unlabelled list of specs invites exactly the
+# invention the header exists to prevent, hence the literal fallback.
+_KNOWLEDGE_HEADER_DEFAULT = "RELEVANT KNOWLEDGE (use for the answer; never invent specs/prices):"
+_ADMIN_HEADER_DEFAULT = ("TEAM-CURATED ANSWERS (written by our own team for questions like this — "
+                         "trust these over your own guesses; keep the facts exactly as stated):")
+
+
+def _knowledge_header() -> str:
+    return (_rule("ret_knowledge_header") or _KNOWLEDGE_HEADER_DEFAULT) + "\n- "
+
+
+def _admin_header() -> str:
+    return (_rule("ret_admin_header") or _ADMIN_HEADER_DEFAULT) + "\n- "
 
 
 def _rank_knowledge(query: str, k: int) -> list[dict]:
@@ -494,7 +540,7 @@ def retrieve_knowledge(query: str, k: Optional[int] = None) -> str:
     if vs.is_available():
         lines = [h["document"].strip() for h in _rank_knowledge(query, k) if h["kept"]]
         if lines:
-            return _KNOWLEDGE_HEADER + "\n- ".join(lines)
+            return _knowledge_header() + "\n- ".join(lines)
         # Store up but empty (not yet seeded) → fall through to keyword fallback.
 
     return _keyword_knowledge(query, k)
@@ -510,7 +556,7 @@ def retrieve_admin_answers(query: str, k: Optional[int] = None) -> str:
     k = int(k if k is not None else _knob("admin_k"))
     lines = [_admin_line(h) for h in _rank_admin_answers(query, k, float(_knob("admin_distance_threshold")))
              if h["kept"]]
-    return (_ADMIN_HEADER + "\n- ".join(lines)) if lines else ""
+    return (_admin_header() + "\n- ".join(lines)) if lines else ""
 
 
 # ── Trace: what a given customer message would actually retrieve ──────────────
@@ -555,7 +601,7 @@ def trace_retrieval(query: str, product_hint: str = "") -> dict:
     kept_docs = [h["document"].strip() for h in knowledge_hits if h["kept"]]
     keyword_fallback = False
     if kept_docs:
-        knowledge_text = _KNOWLEDGE_HEADER + "\n- ".join(kept_docs)
+        knowledge_text = _knowledge_header() + "\n- ".join(kept_docs)
     elif knowledge_query:
         knowledge_text = _keyword_knowledge(knowledge_query, knowledge_k)
         keyword_fallback = bool(knowledge_text)
@@ -576,7 +622,7 @@ def trace_retrieval(query: str, product_hint: str = "") -> dict:
         "candidates": [_trace_row(h) for h in knowledge_hits] + [_trace_row(h) for h in admin_hits],
         "injected": {
             "knowledge": knowledge_text,
-            "admin": (_ADMIN_HEADER + "\n- ".join(admin_lines)) if admin_lines else "",
+            "admin": (_admin_header() + "\n- ".join(admin_lines)) if admin_lines else "",
         },
     }
 

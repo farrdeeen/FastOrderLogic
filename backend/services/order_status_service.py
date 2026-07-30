@@ -174,6 +174,31 @@ def _money(value) -> str:
 _PAID_STATUSES = {"paid", "success", "accepted"}
 
 
+# The ORDER FACTS block is ground truth — every value in it comes from the orders
+# row and stays in code. The few lines that tell the model what NOT to do with a
+# missing value are rules, so they live in the Brain Map (Core Rules → Order facts).
+
+def _rule(block_id: str) -> str:
+    try:
+        from services import core_rules
+        return core_rules.text_for(block_id)
+    except Exception as exc:                      # pragma: no cover - defensive
+        logger.warning("order-facts rule %s unavailable (%s)", block_id, exc)
+        return ""
+
+
+def _append_rule(lines: list, block_id: str) -> None:
+    """Add a rule as its own '- ' bullet, or nothing when it is switched off."""
+    value = _rule(block_id)
+    if value:
+        lines.append(f"- {value}")
+
+
+def _join_rule(fact: str, block_id: str) -> str:
+    value = _rule(block_id)
+    return f"{fact} {value}" if value else fact
+
+
 def _order_facts_block(order: dict, tracking: Optional[dict], index: int, total: int) -> str:
     """One order's ground-truth facts for generate_reply()'s extra_context — NOT a
     customer-facing string. The AI composes the actual reply from this; it never
@@ -205,9 +230,9 @@ def _order_facts_block(order: dict, tracking: Optional[dict], index: int, total:
         if tracking.get("latest_location"):
             lines.append(f"- Last scan: {tracking.get('latest_scan') or 'update'} at {tracking['latest_location']}")
     elif dispatched:
-        lines.append("- Carrier tracking: unavailable right now — do NOT invent a status or ETA")
+        _append_rule(lines, "ord_no_tracking")
     else:
-        lines.append("- Carrier tracking: not applicable, order not dispatched yet — do NOT invent an ETA")
+        _append_rule(lines, "ord_not_dispatched")
     lines.append(f"- MUST remind customer payment is pending: {'yes' if must_nudge else 'no'}")
     return "\n".join(lines)
 
@@ -219,10 +244,9 @@ async def build_order_facts_for_phone(db, phone: str) -> str:
     orders = find_orders_by_phone(db, phone)
     if not orders:
         tail = _phone_tail(phone)
-        return (
-            f"ORDER FACTS: No order found for phone number ending {tail or 'unknown'}. "
-            "Ask the customer to double-check, or share their Order ID (e.g. WIX#14923 or AI-00001) "
-            "or the mobile number the order was placed under."
+        return _join_rule(
+            f"ORDER FACTS: No order found for phone number ending {tail or 'unknown'}.",
+            "ord_no_order_phone",
         )
     parts = []
     for i, order in enumerate(orders, start=1):
@@ -236,9 +260,9 @@ async def build_order_facts_for_id(db, order_id: str) -> str:
     fact, including the no-match case."""
     order = find_order_by_id(db, order_id)
     if not order:
-        return (
-            f"ORDER FACTS: No order found matching Order ID '{order_id}'. "
-            "Ask the customer to double-check the Order ID, or share the phone number the order was placed under."
+        return _join_rule(
+            f"ORDER FACTS: No order found matching Order ID '{order_id}'.",
+            "ord_no_order_id",
         )
     tracking = await fetch_tracking_status(order)
     return _order_facts_block(order, tracking, index=1, total=1)

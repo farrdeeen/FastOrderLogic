@@ -180,13 +180,14 @@ def run():
     m.price_band = lambda db, sku, qty: band
     m.get_state = lambda db, sid: dict(state)
     m.set_state = lambda db, sid, sku, qty, stage: state.update(sku=sku, qty=qty, stage=stage)
-    # Check the FACTS half only. The instruction half legitimately contains the
-    # words "minimum"/"maximum" because it forbids saying them — matching those
-    # would be testing the prohibition, not a leak.
+    # build_context() is now facts + ONE rung line: the "HOW TO NEGOTIATE"
+    # paragraph it used to append was a hardcoded restatement of the editable
+    # "Wholesale — How to negotiate" rule, so editing that rule changed nothing.
+    # With it gone the whole block is checkable, not just the half above it.
     leaks = []
     for _ in range(6):
         ctx = m.build_context(None, 1, "SKU", 10, "X")
-        facts = ctx.split("HOW TO NEGOTIATE:")[0]
+        facts = ctx
         at_floor = "FINAL price" in ctx
         for token in ("1590", "1,590", "minimum", "maximum", "price band", "price range", "floor"):
             numeric = token.replace(",", "").isdigit()
@@ -198,6 +199,79 @@ def run():
     m.price_band, m.get_state, m.set_state = real_band, real_get, real_set
     check("the floor never leaks into the facts given to the model",
           not leaks, str(sorted(set(leaks))))
+
+    # A slab with no spread is "final" from its opening quote. It must still read
+    # as an opening quote — the old if/elif chain tested stage BEFORE is_final,
+    # and flattening that order would tell a first-time buyer "this is my FINAL
+    # price, I cannot move" before any negotiation happened.
+    m.price_band = lambda db, sku, qty: {**band, "max_price": 1590.0}
+    m.get_state = lambda db, sid: {"sku": "SKU", "qty": 10, "stage": 0}
+    m.set_state = lambda db, sid, sku, qty, stage: None
+    flat = m.build_context(None, 1, "SKU", 10, "X")
+    m.price_band, m.get_state, m.set_state = real_band, real_get, real_set
+    check("a no-spread slab still opens as an opening quote",
+          "opening quote" in flat and "FINAL price" not in flat)
+
+    print("\n── Customer Memory branch ──")
+    cr.reset_all()
+    cm = [b for b in cr.get_blocks() if b["group"] == cr.GROUP_CUSTOMER]
+    check("customer-memory rules are registered", len(cm) >= 10, str(len(cm)))
+    check("customer-memory rules are situational, not always-on",
+          all(b["kind"] == cr.KIND_DIRECTIVE for b in cm))
+    check("customer-memory rules are NOT joined into the base prompt",
+          all(b["text"] not in cr.assemble_core_prompt() for b in cm))
+    check("the record header cannot be switched off",
+          cr.get_block("cm_header")["required"] is True)
+
+    from services import customer_rag as crag
+    check("a live customer line reads its rule from the store",
+          crag._rule("cm_pending_order") == cr.text_for("cm_pending_order"))
+    check("a fact keeps its rule appended",
+          crag._join_fact("- HAS A PENDING ORDER AI-1 (payment pending).", "Do NOT place a new order.")
+          == "- HAS A PENDING ORDER AI-1 (payment pending). Do NOT place a new order.")
+    check("a switched-off rule leaves the bare fact, with no trailing space",
+          crag._join_fact("- HAS A PENDING ORDER AI-1 (payment pending).", "")
+          == "- HAS A PENDING ORDER AI-1 (payment pending).")
+
+    print("\n── Adding a rule to a branch ──")
+    cr.reset_all()
+    core_rule = cr.add_block("Core", "Never promise same-day delivery.")
+    ws_rule = cr.add_block("WS", "Ask what monthly volume they expect.", group=cr.GROUP_WHOLESALE)
+    cm_rule = cr.add_block("CM", "Use only their first name.", group=cr.GROUP_CUSTOMER)
+    check("a rule can be filed under each addable branch",
+          [core_rule["group"], ws_rule["group"], cm_rule["group"]]
+          == [cr.GROUP_CUSTOM, cr.GROUP_WHOLESALE, cr.GROUP_CUSTOMER])
+    check("an unknown group is refused", cr.add_block("x", "y", group="Products") is None)
+    check("only a CORE custom rule joins the always-on prompt",
+          core_rule["kind"] == cr.KIND_PROMPT
+          and ws_rule["kind"] == cr.KIND_DIRECTIVE and cm_rule["kind"] == cr.KIND_DIRECTIVE)
+    prompt = cr.assemble_core_prompt()
+    check("the core rule reaches every reply", "Never promise same-day delivery." in prompt)
+    check("branch rules stay out of every reply",
+          "monthly volume" not in prompt and "first name" not in prompt)
+    check("each branch sees its own custom rule",
+          cr.custom_texts(cr.GROUP_WHOLESALE) == ["Ask what monthly volume they expect."]
+          and cr.custom_texts(cr.GROUP_CUSTOMER) == ["Use only their first name."])
+    cr.set_block(cm_rule["id"], enabled=False)
+    check("switching a branch rule off removes it from its branch",
+          cr.custom_texts(cr.GROUP_CUSTOMER) == [])
+    check("a custom rule can be deleted", cr.delete_block(ws_rule["id"]) is True)
+    check("a built-in block can NOT be deleted", cr.delete_block("cm_header") is False)
+
+    # Production has one custom rule stored before branches existed. A missing
+    # "group" key must keep meaning "the always-on core prompt", or the Store
+    # Facts rule silently stops reaching Aria on deploy.
+    import json as _json
+    blob = _json.loads(_store[cr.CONFIG_KEY])
+    blob["__custom__"].append({"id": "custom:legacy", "title": "Store Facts",
+                               "text": "Our GST number is 07AAOCM9338C1Z7.", "enabled": True})
+    stub.set_json(cr.CONFIG_KEY, blob)
+    legacy = cr.get_block("custom:legacy")
+    check("a rule stored before branches existed stays a core rule",
+          legacy["group"] == cr.GROUP_CUSTOM and legacy["kind"] == cr.KIND_PROMPT)
+    check("that legacy rule still reaches every reply",
+          "Our GST number is 07AAOCM9338C1Z7." in cr.assemble_core_prompt())
+    cr.reset_all()
 
     print("\n── Wholesale entry (regression: live session 38) ──")
     # Session 38 asked "30 pcs Mantra L1 price ?" and got RETAIL pricing, because

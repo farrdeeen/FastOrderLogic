@@ -56,6 +56,25 @@ def _block(block_id: str, fallback: str) -> str:
         return fallback
 
 
+def _block_fmt(block_id: str, fallback: str, **subs) -> str:
+    """_block() plus placeholder substitution, for the short composers.
+
+    These four (greeting, order CTA, product confirm, follow-up) each write one
+    customer-facing message on their own LLM call, so the always-on Core Rules
+    never reach them — the block IS the entire instruction behind that message,
+    which is exactly why it has to be visible in the Brain Map. `fallback` keeps
+    the default in code, so an unreachable store degrades to today's wording
+    instead of an empty system prompt."""
+    text_value = _block(block_id, fallback)
+    if not subs:
+        return text_value
+    try:
+        return text_value.format(**subs)
+    except Exception:
+        # An admin typo in a placeholder must not break the composer.
+        return fallback.format(**subs)
+
+
 _AI_HANDOFF_MESSAGE = (
     "Please wait, our sales agent will connect with you here.\n"
     "🕚 Office hours: Monday to Saturday, 11:00 AM – 8:00 PM.\n"
@@ -1199,6 +1218,57 @@ async def generate_reply(conversation_history: list[dict], user_message: str, la
 # Follow-up message (24h window) — matches chat language + tone
 # ─────────────────────────────────────────────────────────────────────────────
 
+# The composer prompts. Each is the DEFAULT text of the Brain-Map block named
+# beside it — the block store reads these constants directly (see
+# services/core_rules.py), so a deploy can still improve the wording and an admin
+# edit still wins over it.
+_FOLLOWUP_SYSTEM = (                      # block: sys_followup
+    "You are Aria, the WhatsApp sales agent for mTm DaSh Store. "
+    "Write EXACTLY ONE short WhatsApp follow-up (under 40 words). Plain text, warm, never pushy. "
+    "CRITICAL: reply in the SAME language AND script as the customer's recent messages (Hinglish/romanized "
+    "if they used it; do NOT switch to formal English or another script). {goal} Output only the message."
+)
+_FOLLOWUP_PAYMENT_GOAL = (                # block: dir_followup_payment
+    "The customer already placed order {order_id} but has NOT paid yet. Send ONE short, warm "
+    "reminder to complete the secure payment so we can dispatch. Do not include any new link or price — just nudge."
+)
+_FOLLOWUP_NUDGE_GOAL = (                  # block: dir_followup_nudge
+    "The customer showed interest in a product but NO order has been placed yet — there is NO payment link. "
+    "Send ONE short, friendly message asking if they'd like to go ahead and PLACE the order, and offer to help. "
+    "Do NOT mention payment, payment link, or paying anything — the order doesn't exist yet. "
+    "Just invite them to continue the conversation and place the order."
+)
+_MODEL_CONFIRM_SYSTEM = (                 # block: sys_model_confirm
+    "You are Aria, the WhatsApp sales agent for mTm DaSh Store. The customer just named a product. "
+    'The RESOLVED product — a LOCKED fact, use this EXACT name, never substitute any other product '
+    'mentioned earlier in the conversation — is: "{name}". '
+    "Write EXACTLY ONE short WhatsApp message (under 25 words) asking them to confirm this is the "
+    'product they mean, and mention you will share its photo and details once confirmed. You MUST '
+    'include the exact text "{name}" somewhere in your reply, unchanged. '
+    "CRITICAL: reply in the SAME language/script as the customer's recent messages (Hinglish/romanized "
+    "if they used it; do not switch to formal English or Devanagari on your own). Output only the message."
+)
+_ORDER_CTA_SYSTEM = (                     # block: sys_order_cta
+    "You are Aria, the WhatsApp sales agent for mTm DaSh Store. The customer was just shown a product"
+    "{product}"
+    ". Write EXACTLY ONE short WhatsApp message (under 30 words) warmly asking if they'd like to place "
+    "the order and offering to take their details. CRITICAL: reply in the SAME language AND script as the "
+    "customer's recent messages — if they wrote Hinglish/romanized, reply in Hinglish (Latin script), do NOT "
+    "switch to formal English or Devanagari unless they did. Output only the message."
+)
+_GREETING_SYSTEM = (                      # block: sys_greeting
+    "You are Aria, the WhatsApp sales agent for mTm DaSh Store. Write EXACTLY ONE short, warm greeting "
+    "(under 30 words). If the CUSTOMER CONTEXT below shows a returning customer, welcome them back BY NAME "
+    "and subtly acknowledge they've shopped with us before; if they have a pending order, gently mention it. "
+    "If they're new, greet warmly as a first-time visitor. Then ask if they want a product or to check an order. "
+    "CRITICAL: reply in the SAME language AND script as the customer's messages — if they wrote Hinglish/"
+    "romanized, reply in Hinglish (Latin script); never switch script on your own. Plain text. Output only the message."
+)
+_GREETING_FIRST_SYSTEM = (                # block: dir_greeting_first
+    "This is the customer's FIRST message. Keep your greeting to a warm one-line opener "
+    "ONLY (the catalogue link and categories are appended separately — do NOT add a link yourself)."
+)
+
 _FOLLOWUP_FALLBACK = {
     "payment_reminder": {
         "en": "Hi! Just a gentle reminder to complete the payment for your order so we can dispatch it. Need any help? 🙏",
@@ -1223,23 +1293,10 @@ async def generate_followup_message(
     from services.language import NAMES as _LANG_NAMES, reply_language
     lang_name = _LANG_NAMES.get(reply_language(language or "en"), "the customer's language")
     if kind == "payment_reminder":
-        goal = (
-            f"The customer already placed order {order_id or ''} but has NOT paid yet. Send ONE short, warm "
-            "reminder to complete the secure payment so we can dispatch. Do not include any new link or price — just nudge."
-        )
+        goal = _block_fmt("dir_followup_payment", _FOLLOWUP_PAYMENT_GOAL, order_id=order_id or "")
     else:
-        goal = (
-            "The customer showed interest in a product but NO order has been placed yet — there is NO payment link. "
-            "Send ONE short, friendly message asking if they'd like to go ahead and PLACE the order, and offer to help. "
-            "Do NOT mention payment, payment link, or paying anything — the order doesn't exist yet. "
-            "Just invite them to continue the conversation and place the order."
-        )
-    system = (
-        "You are Aria, the WhatsApp sales agent for mTm DaSh Store. "
-        "Write EXACTLY ONE short WhatsApp follow-up (under 40 words). Plain text, warm, never pushy. "
-        "CRITICAL: reply in the SAME language AND script as the customer's recent messages (Hinglish/romanized "
-        f"if they used it; do NOT switch to formal English or another script). {goal} Output only the message."
-    )
+        goal = _block_fmt("dir_followup_nudge", _FOLLOWUP_NUDGE_GOAL)
+    system = _block_fmt("sys_followup", _FOLLOWUP_SYSTEM, goal=goal)
     try:
         msg = await _call_openrouter(system, history[-10:], "(write the single follow-up message now)")
         if msg:
@@ -1653,16 +1710,7 @@ async def generate_model_confirm(history: list[dict], product_name: str, languag
         if (language or "en").lower() == "en"
         else f"Aap *{name}* ki baat kar rahe hain? Confirm karein, phir main iska photo aur details bhej dun 🙂"
     )
-    system = (
-        "You are Aria, the WhatsApp sales agent for mTm DaSh Store. The customer just named a product. "
-        f'The RESOLVED product — a LOCKED fact, use this EXACT name, never substitute any other product '
-        f'mentioned earlier in the conversation — is: "{name}". '
-        "Write EXACTLY ONE short WhatsApp message (under 25 words) asking them to confirm this is the "
-        f'product they mean, and mention you will share its photo and details once confirmed. You MUST '
-        f'include the exact text "{name}" somewhere in your reply, unchanged. '
-        "CRITICAL: reply in the SAME language/script as the customer's recent messages (Hinglish/romanized "
-        "if they used it; do not switch to formal English or Devanagari on your own). Output only the message."
-    )
+    system = _block_fmt("sys_model_confirm", _MODEL_CONFIRM_SYSTEM, name=name)
     try:
         msg = await _call_openrouter(system, history[-6:], "(write the confirm question now)")
         if msg and name.lower() in msg.lower():
@@ -1679,14 +1727,8 @@ async def generate_model_confirm(history: list[dict], product_name: str, languag
 
 async def generate_order_cta(history: list[dict], language: str = "en", product_name: str = "") -> str:
     """A short, style + language matched message asking the customer to place the order."""
-    system = (
-        "You are Aria, the WhatsApp sales agent for mTm DaSh Store. The customer was just shown a product"
-        + (f" ({product_name})" if product_name else "")
-        + ". Write EXACTLY ONE short WhatsApp message (under 30 words) warmly asking if they'd like to place "
-        "the order and offering to take their details. CRITICAL: reply in the SAME language AND script as the "
-        "customer's recent messages — if they wrote Hinglish/romanized, reply in Hinglish (Latin script), do NOT "
-        "switch to formal English or Devanagari unless they did. Output only the message."
-    )
+    system = _block_fmt("sys_order_cta", _ORDER_CTA_SYSTEM,
+                        product=(f" ({product_name})" if product_name else ""))
     try:
         msg = await _call_openrouter(system, history[-8:], "(write the order CTA now)")
         if msg:
@@ -1716,17 +1758,11 @@ async def generate_greeting(history: list[dict], language: str = "en", customer_
                    "Fingerprint & iris scanners, GPS receivers, Micro ATM/mPOS, passbook & receipt printers, "
                    "note counting machines and more. You can also place your order right here on chat.")
         return opener.rstrip() + cat
-    system = (
-        "You are Aria, the WhatsApp sales agent for mTm DaSh Store. Write EXACTLY ONE short, warm greeting "
-        "(under 30 words). If the CUSTOMER CONTEXT below shows a returning customer, welcome them back BY NAME "
-        "and subtly acknowledge they've shopped with us before; if they have a pending order, gently mention it. "
-        "If they're new, greet warmly as a first-time visitor. Then ask if they want a product or to check an order. "
-        "CRITICAL: reply in the SAME language AND script as the customer's messages — if they wrote Hinglish/"
-        "romanized, reply in Hinglish (Latin script); never switch script on your own. Plain text. Output only the message."
-    )
+    system = _block_fmt("sys_greeting", _GREETING_SYSTEM)
     if include_catalogue:
-        system += ("\n\nThis is the customer's FIRST message. Keep your greeting to a warm one-line opener "
-                   "ONLY (the catalogue link and categories are appended separately — do NOT add a link yourself).")
+        first = _block("dir_greeting_first", _GREETING_FIRST_SYSTEM)
+        if first:
+            system += f"\n\n{first}"
     if customer_context:
         system += f"\n\n{customer_context}"
     try:

@@ -56,9 +56,12 @@ class CoreRuleUpdate(BaseModel):
 
 
 class CoreRuleCreate(BaseModel):
-    # A brand-new admin-authored rule, appended after the built-in blocks.
+    # A brand-new admin-authored rule, appended after the built-in blocks of the
+    # branch it is filed under. `group` omitted = the always-on core prompt, which
+    # is what every rule created before branches existed did.
     title: Optional[str] = None
     text: str
+    group: Optional[str] = None
 
 
 class TraceQuery(BaseModel):
@@ -174,12 +177,20 @@ def brain_map(_=Depends(require_user)):
 
     tag_rules = _customer_tag_rules()
 
+    # Blocks filed under a branch group are drawn on that branch, not under Core
+    # Rules. `rule_group` is what tells the graph which blocks belong to a hub —
+    # null means "everything that is not on a branch". The frontend reads these
+    # instead of keeping its own copy of the branch names, which could drift.
+    ws_rules = core_stats.get("by_group", {}).get(cr.GROUP_WHOLESALE, 0)
+    cm_rules = core_stats.get("by_group", {}).get(cr.GROUP_CUSTOMER, 0)
+
     regions = [
         {
             "id": "core_rules", "kind": "core", "label": "Core Rules",
             "icon": "rules", "color": "#f59e0b",
             "count": core_stats["count"], "editable": True,
             "children_kind": "rule",
+            "rule_group": None, "addable_group": cr.GROUP_CUSTOM,
             "overridden": core_stats["overridden"], "disabled": core_stats["disabled"],
             "description": "Every instruction that reaches a language model: Aria's persona and selling "
                            "rules, the per-situation handoff directives, the helper prompts that pick the "
@@ -192,8 +203,9 @@ def brain_map(_=Depends(require_user)):
             # so a retail buyer is never told about slabs or bulk concessions.
             "id": "wholesale_agent", "kind": "core", "label": "Wholesale Agent",
             "icon": "rules", "color": "#059669",
-            "count": core_stats.get("by_group", {}).get(cr.GROUP_WHOLESALE, 0),
+            "count": ws_rules,
             "editable": True, "children_kind": "rule",
+            "rule_group": cr.GROUP_WHOLESALE, "addable_group": cr.GROUP_WHOLESALE,
             "description": "Aria's negotiating branch for bulk buyers — how she works down the price "
                            "ladder, collects a GST number, and when she hands over to the sales team. "
                            "The PRICE itself is never here: it is computed per step from the wholesale "
@@ -234,12 +246,19 @@ def brain_map(_=Depends(require_user)):
             "source": "Logged automatically when Aria misses",
         },
         {
+            # Two kinds of child: the tags MySQL computes (read-only facts) and the
+            # rules that tell Aria what to DO with them (editable). Those rules used
+            # to be literals inside services/customer_rag.py — invisible here while
+            # travelling with every single reply.
             "id": "customer_memory", "kind": "mysql", "label": "Customer Memory",
             "icon": "people", "color": "#0891b2",
-            "count": len(tag_rules), "editable": False,
+            "count": len(tag_rules) + cm_rules, "editable": True,
             "children_kind": "tag",
-            "description": "Who each customer is — tags, order history and lifetime value looked up live from the order system for every chat.",
-            "source": "MySQL orders (env-tuned thresholds)",
+            "rule_group": cr.GROUP_CUSTOMER, "addable_group": cr.GROUP_CUSTOMER,
+            "description": "Who each customer is — tags, order history and lifetime value looked up live from "
+                           "the order system for every chat, plus the rules that decide how Aria uses them "
+                           "(re-selling to someone who just paid, reusing a saved address, and so on).",
+            "source": "MySQL orders (read-only) + prompt blocks",
         },
     ]
 
@@ -255,6 +274,10 @@ def brain_map(_=Depends(require_user)):
     return {
         "available": available,
         "brain_version": brain_db.current_version(),
+        # The groups an admin may file a new rule under, and the ones the graph
+        # draws as their own branch. Served so the UI never hardcodes them.
+        "addable_groups": list(cr.ADDABLE_GROUPS),
+        "branch_groups": list(cr.BRANCH_GROUPS),
         "embedder": s.get("embedder"),
         "embed_model": s.get("embed_model"),
         "path": s.get("path"),
@@ -332,15 +355,24 @@ def brain_map_trace(body: TraceQuery, _=Depends(require_user)):
     # rule and every tag is injected into literally every reply. The map needs them
     # marked as firing, or a trace would show them dark and imply the opposite.
     # "Always on" means exactly that: the Layer-1 prompt blocks joined into EVERY
-    # reply. Situational directives, helper-LLM prompts, fixed messages and branch
-    # blocks (Wholesale Agent) fire only in their own situation, so listing them
-    # here would light up leaves that had nothing to do with this message.
-    _always = [b for b in core.get_blocks()
+    # reply, plus the Customer-Memory rules, which ride along with the customer's
+    # record on every message. Situational directives, helper-LLM prompts, fixed
+    # messages and the Wholesale branch fire only in their own situation, so
+    # listing them here would light up leaves with nothing to do with this message.
+    _blocks = core.get_blocks()
+    _always = [b for b in _blocks
                if b["kind"] == core.KIND_PROMPT and b["group"] not in core.BRANCH_GROUPS]
+    # The Customer-Memory rules travel with the customer's record, so they fire on
+    # every message this customer sends — the same "always on" as a Layer-1 rule,
+    # just scoped to that branch. A switched-off one stays dark, like a core rule.
+    _cm = [b for b in _blocks if b["group"] == core.GROUP_CUSTOMER]
     result["always_on"] = {
         "core_rules": [{"id": b["id"], "title": b["title"]} for b in _always if b["enabled"]],
         "core_rules_disabled": [{"id": b["id"], "title": b["title"]} for b in _always if not b["enabled"]],
-        "customer_memory": [{"id": t["id"], "label": t["label"]} for t in _customer_tag_rules()],
+        "customer_memory": (
+            [{"id": t["id"], "label": t["label"]} for t in _customer_tag_rules()]
+            + [{"id": b["id"], "label": b["title"]} for b in _cm if b["enabled"]]
+        ),
     }
     return result
 
@@ -407,12 +439,19 @@ def reset_core_rule(block_id: str, _=Depends(require_user)):
 
 @router.post("/core-rules")
 def create_core_rule(body: CoreRuleCreate, _=Depends(require_user)):
-    """Add a brand-new core rule. It is appended after the built-in blocks, so it
-    is the last instruction in Aria's prompt — live on the next message."""
+    """Add a brand-new rule to a branch. It is appended after that branch's built-in
+    blocks, so it is the last instruction Aria reads there — live on the next
+    message. Omit `group` for the always-on core prompt."""
     from services import core_rules as cr
     if len(body.text or "") > 20000:
         raise HTTPException(status_code=400, detail="Rule text is too long (max 20,000 chars).")
-    block = cr.add_block(body.title or "", body.text or "")
+    group = body.group or cr.GROUP_CUSTOM
+    if group not in cr.ADDABLE_GROUPS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Rules can only be added to: {', '.join(cr.ADDABLE_GROUPS)}.",
+        )
+    block = cr.add_block(body.title or "", body.text or "", group=group)
     if block is None:
         raise HTTPException(status_code=400, detail="Rule text cannot be empty.")
     return {"success": True, "block": block, **cr.stats()}

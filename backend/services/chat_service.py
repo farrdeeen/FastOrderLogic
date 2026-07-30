@@ -2368,24 +2368,9 @@ async def handle_inbound_message(
     # had already said yes, and the order never got its JSON.
     _stage_directive = ""
     if _confirming_order_summary:
-        _stage_directive = (
-            "ORDER STAGE — THE CUSTOMER HAS JUST CONFIRMED THE ORDER SUMMARY. Place the order NOW: your "
-            "ENTIRE reply must be the single ```json order block and nothing else — no summary, no "
-            "\"Confirm karen?\", no product card/photo/price, no \"ab main order place kar raha hoon\" "
-            "(announcing it does not create the order, only the JSON does). Build it from the details "
-            "already collected in this conversation, including EVERY item the customer added (extras go in "
-            "`items`). If exactly one required field is genuinely missing from the chat, ask only for that "
-            "one field instead — never re-ask for a confirmation they have already given."
-        )
+        _stage_directive = core_rules.text_for("dir_order_confirmed")
     elif wants_more_items:
-        _stage_directive = (
-            "ORDER STAGE — THE CUSTOMER WANTS TO ADD MORE ITEMS to this order. Keep everything they already "
-            "chose and add the new item(s). Every item must be a REAL entry from the PRODUCT CATALOGUE or "
-            "this product's AVAILABLE ADD-ONS block — never invent a product, accessory or price. If they "
-            "haven't said which product yet, ask that ONE question. Once they name it, show ONE updated "
-            "summary listing every item with its quantity, and on their agreement place the order with the "
-            "extra products in the JSON `items` list."
-        )
+        _stage_directive = core_rules.text_for("dir_order_more_items")
     if _stage_directive:
         rag_context = (rag_context + "\n\n" + _stage_directive).strip() if rag_context else _stage_directive
     # Lock the product identity as an explicit fact rather than leaving the model to
@@ -2397,16 +2382,12 @@ async def handle_inbound_message(
     # then failed validation. current_product is already tracked deterministically
     # in chat_sessions; surface it every turn so the model can't drift on it.
     if current_product and current_product.get("sku"):
-        product_lock = (
-            f"CURRENT PRODUCT IN THIS CONVERSATION (locked fact — do not alter or drop): "
-            f"{current_product.get('name')} (SKU: {current_product.get('sku')}). This is the MAIN product "
-            "being discussed/ordered unless the customer's latest message explicitly names a "
-            "different product. If you emit the order JSON, use this exact sku and product_name — "
-            "never leave sku blank, and never put a quantity or other phrase in product_name. Any FURTHER "
-            "products the customer added to the same order go in `items`/`add_ons` alongside it — this lock "
-            "fixes the main product, it does not limit the order to one item."
+        product_lock = core_rules.text_for(
+            "dir_product_lock",
+            name=current_product.get("name"), sku=current_product.get("sku"),
         )
-        rag_context = (rag_context + "\n\n" + product_lock).strip() if rag_context else product_lock
+        if product_lock:
+            rag_context = (rag_context + "\n\n" + product_lock).strip() if rag_context else product_lock
 
     # ── Wholesale Agent: the quote for this turn ──────────────────────────────
     # The MODE was decided at the top of the turn (see "Wholesale Agent: decide the
@@ -2418,11 +2399,15 @@ async def handle_inbound_message(
             _ws_block = wsa.build_context(db, session_id, _ws_sku, _ws_qty,
                                           (current_product or {}).get("name", ""))
             if _ws_block:
+                # Order matters: how-to-negotiate is read immediately BEFORE the
+                # computed quote it governs, and anything the admin added to this
+                # branch is read last, so it wins a contradiction with the built-ins.
                 _ws_text = "\n\n".join(p for p in [
                     core_rules.text_for("ws_negotiation"),
                     _ws_block,
                     core_rules.text_for("ws_order_collection"),
                     core_rules.text_for("ws_escalation"),
+                    *core_rules.custom_texts(core_rules.GROUP_WHOLESALE),
                 ] if p)
                 rag_context = (rag_context + "\n\n" + _ws_text).strip() if rag_context else _ws_text
         except Exception as _ws_exc:
@@ -2446,15 +2431,7 @@ async def handle_inbound_message(
                 _detail = await get_product_detail_cached(_cp.get("id"))
                 _doc = build_product_document(_cp, detail=_detail)
                 if _doc:
-                    details_block = (
-                        "CURRENT PRODUCT FULL DETAILS (ground truth from the live store, looked up "
-                        "moments ago — answer specification/technical/FAQ/delivery-charge/warranty "
-                        "questions about this product from HERE, quoting exact values. These values "
-                        "OVERRIDE anything stated earlier in the chat history, including any older "
-                        "delivery charge. If a specific detail the customer asks for is genuinely "
-                        "not below, say you'll confirm it with the team — never invent it):\n"
-                        + _doc
-                    )
+                    details_block = core_rules.text_for("ret_product_details_header") + "\n" + _doc
                     rag_context = (rag_context + "\n\n" + details_block).strip()
         except Exception as _exc:
             logger.warning("current-product details injection failed: %s", _exc)
@@ -2470,7 +2447,7 @@ async def handle_inbound_message(
         _addons = get_product_addons(current_product["sku"], db)
         if _addons["variants"] or _addons["combos"]:
             addon_lines = [
-                f'AVAILABLE ADD-ONS for "{current_product.get("name")}" (never mention these for a different product):'
+                core_rules.text_for("dir_addons_header", product=current_product.get("name"))
             ]
             for v in _addons["variants"]:
                 prices = v.get("prices") or {}
@@ -2485,37 +2462,20 @@ async def handle_inbound_message(
                     "if added to this order"
                 )
             if _addon_suggestion_already_sent(db, session_id, current_product["sku"]):
-                addon_lines.append(
-                    "You already asked about these earlier in this conversation — do NOT ask again, "
-                    "just act on the customer's existing answer if they gave one. If they never answered, "
-                    "do NOT chase it — proceed with the base product, no add-ons."
-                )
+                addon_lines.append(core_rules.text_for("dir_addons_asked"))
             else:
-                addon_lines.append(
-                    "Mention these ONCE now, right after quoting the price, and ask if they want one. This is "
-                    "a suggestion, not a requirement — if they don't respond, decline, or move on to giving "
-                    "their details, drop it and continue with the base product. Never repeat the ask or hold "
-                    "up the order over it."
-                )
+                addon_lines.append(core_rules.text_for("dir_addons_suggest"))
                 _addon_suggest_sku = current_product["sku"]
-            addon_block = "\n".join(addon_lines)
+            addon_block = "\n".join(line for line in addon_lines if line)
             rag_context = (rag_context + "\n\n" + addon_block).strip() if rag_context else addon_block
 
     # Adaptive style directive — the "smart options" layer. For low-typing
     # customers every finite-answer question the AI asks becomes a short numbered
     # list they can answer with one digit.
     if interaction_style != "text":
-        style_directive = (
-            "INTERACTION STYLE — LOW-TYPING CUSTOMER: this customer prefers SELECTING numbered options "
-            "over typing (rural market; typing is hard for them). Whenever you ask ANY question with a "
-            "limited set of answers — yes/no confirmation, product/variant/add-on choice, 'same address?', "
-            "quantity suggestions — format the choices as a short numbered list, ONE per line, each under "
-            "6 words, like:\n1️⃣ Haan ✅\n2️⃣ Nahi ❌\nNever more than 4 options. If the customer replies "
-            "with just a number, treat it as selecting that option from YOUR last message. For fields that "
-            "can't be options (name, address, email), ask in the simplest possible words, one at a time. "
-            "Keep every message extremely short and simple."
-        )
-        rag_context = (rag_context + "\n\n" + style_directive).strip() if rag_context else style_directive
+        style_directive = core_rules.text_for("dir_interaction_style")
+        if style_directive:
+            rag_context = (rag_context + "\n\n" + style_directive).strip() if rag_context else style_directive
 
     ai_reply = await generate_reply(history_for_context, text_body, language=language, extra_context=rag_context)
     ai_failure_context = get_last_ai_failure_context()
