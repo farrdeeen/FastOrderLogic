@@ -1789,9 +1789,18 @@ async def handle_inbound_message(
     try:
         from services import wholesale_agent as wsa
         _ws_sku = (current_product or {}).get("sku") or ""
+        _ws_msg_qty = (understanding or {}).get("quantity")
         # A message that names a product AND a quantity ("30 pcs Mantra L1") is
         # about the NEW product; resolve it before deciding, or we price the old one.
-        if llm_product_query:
+        #
+        # But NOT once a negotiation is running. resolve_product_semantic() is a
+        # similarity search: it always returns its closest match, so a bare haggle
+        # ("mujhe 2250 mai mil raha hai") re-resolved to a DIFFERENT product and the
+        # next quote came off that product's price book — which both confused the
+        # buyer and reset the ladder. Mid-negotiation, switching products takes an
+        # explicit signal: a quantity, exactly as entering the branch does.
+        _ws_negotiating = bool(wsa.get_state(db, session_id)["sku"])
+        if llm_product_query and (not _ws_negotiating or _ws_msg_qty):
             from services.ai_service import resolve_product_semantic
             _resolved_ws = await resolve_product_semantic(llm_product_query)
             if _resolved_ws and _resolved_ws.get("sku"):
@@ -1799,7 +1808,7 @@ async def handle_inbound_message(
                 _ws_name = _resolved_ws.get("name") or _resolved_ws.get("product") or _ws_name
         _ws_decision = wsa.evaluate_entry(
             db, session_id, phone, _ws_sku,
-            msg_qty=(understanding or {}).get("quantity"),
+            msg_qty=_ws_msg_qty,
             qty_is_field_answer=(field_answer == "quantity"),
         )
         if _ws_decision["enter"]:

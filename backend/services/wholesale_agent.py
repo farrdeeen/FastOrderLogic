@@ -232,11 +232,16 @@ def evaluate_entry(db: Session, session_id: int, phone: str, sku: str,
     qty = 0
     reason = ""
 
-    if state["sku"] == sku and state["qty"]:
-        qty, reason = state["qty"], REASON_IN_PROGRESS
-    elif msg_qty and int(msg_qty) >= threshold:
+    # A quantity STATED IN THIS MESSAGE wins over the one already being negotiated.
+    # The other order round — in-progress first — meant that once a negotiation was
+    # running, "40 pcs lelunga, kuch kam kijiye" was discarded and the buyer kept
+    # being quoted for their original quantity. Raising the order is the strongest
+    # buying signal there is; it must never be the one input we ignore.
+    if msg_qty and int(msg_qty) >= threshold:
         qty = int(msg_qty)
         reason = REASON_QTY_ANSWER if qty_is_field_answer else REASON_BULK_QTY
+    elif state["sku"] == sku and state["qty"]:
+        qty, reason = state["qty"], REASON_IN_PROGRESS
     elif is_marked_wholesaler(db, phone):
         qty, reason = entry_moq(db, sku), REASON_MARKED
 
@@ -360,9 +365,35 @@ def build_context(db: Session, session_id: int, sku: str, qty: int,
         return None
 
     state = get_state(db, session_id)
-    same_deal = state["sku"] == sku and state["qty"] == qty
-    stage = state["stage"] if same_deal else STAGE_OPENING
+    # Only a PRODUCT change starts a new negotiation. A QUANTITY change must not:
+    # this used to require an exact qty match, so a buyer who said "40 pcs lelunga,
+    # kuch kam kijiye" was thrown back to the opening price — every concession
+    # already given silently retracted, mid-haggle. Live session 38 sat at the max
+    # price for six turns that way, never touching the ₹63 the band allowed.
+    same_product = state["sku"] == sku
+    stage = state["stage"] if same_product else STAGE_OPENING
     offer = offer_for_stage(band, stage)
+
+    # A bigger order should never carry a bigger per-piece price. With a sane price
+    # book it cannot (a higher MOQ is a cheaper slab), so reaching the clamp below
+    # means the slabs are mis-entered. When they are, the two rules collide and the
+    # FLOOR wins: holding the smaller quantity's price would sell the bigger order
+    # under its own floor, and losing money is worse than an awkward quote. We give
+    # back as much of the difference as the floor allows and log the bad data.
+    if same_product and 0 < state["qty"] < qty:
+        prev_band = price_band(db, sku, state["qty"])
+        if prev_band:
+            prev_unit = offer_for_stage(prev_band, stage)["unit_price"]
+            if prev_unit < offer["unit_price"]:
+                held = max(prev_unit, float(band["min_price"]))
+                if held > prev_unit:
+                    logger.warning(
+                        "wholesale price book: sku=%s slab for %s pcs (floor %s) is dearer than "
+                        "the slab for %s pcs (quoted %s) — raising a quote on a BIGGER order",
+                        sku, qty, band["min_price"], state["qty"], prev_unit,
+                    )
+                offer = {**offer, "unit_price": round(held, 2),
+                         "is_final": held <= float(band["min_price"]) + 0.5}
 
     # Next push-back gets the next rung; once at the floor we stay there.
     set_state(db, session_id, sku, qty, stage if offer["is_final"] else stage + 1)

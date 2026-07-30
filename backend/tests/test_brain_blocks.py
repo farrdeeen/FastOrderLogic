@@ -212,6 +212,93 @@ def run():
     check("a no-spread slab still opens as an opening quote",
           "opening quote" in flat and "FINAL price" not in flat)
 
+    # ── Regression: live session 38 sat at the max price for six turns ─────────
+    # Two bugs cancelled into "the ladder never moves". evaluate_entry() checked
+    # "negotiation in progress" BEFORE the quantity in the message, so "40 pcs
+    # lelunga, kuch kam kijiye" was discarded; and build_context() keyed the rung
+    # on (sku, qty) exactly, so a quantity that DID get through reset the ladder to
+    # the opening price. The buyer asked for ₹2,250 on a band whose floor is
+    # ₹2,212 — a closeable deal, lost to a stuck quote.
+    SKU_A, SKU_B = "A-43", "B-137"
+    bands = {
+        (SKU_A, 10): {"moq": 10, "min_price": 2212.0, "max_price": 2275.0,
+                      "delivery_cost": 90.0, "product_name": "Mantra L1"},
+        (SKU_A, 50): {"moq": 50, "min_price": 2200.0, "max_price": 2250.0,
+                      "delivery_cost": 90.0, "product_name": "Mantra L1"},
+        (SKU_B, 10): {"moq": 10, "min_price": 1590.0, "max_price": 1650.0,
+                      "delivery_cost": 90.0, "product_name": "Other"},
+    }
+
+    def _band_for(db, sku, qty):
+        best = None
+        for (s, moq), b in bands.items():
+            if s == sku and qty >= moq and (best is None or moq > best["moq"]):
+                best = b
+        return best
+
+    st = {"sku": "", "qty": 0, "stage": 0}
+    real = (m.price_band, m.get_state, m.set_state, m.entry_moq,
+            m.is_marked_wholesaler, m.qty_threshold)
+    m.price_band = _band_for
+    m.get_state = lambda db, sid: dict(st)
+    m.set_state = lambda db, sid, sku, qty, stage: st.update(sku=sku, qty=qty, stage=stage)
+    m.entry_moq = lambda db, sku: 10
+    m.is_marked_wholesaler = lambda db, phone: True
+    m.qty_threshold = lambda: 10
+
+    # (message resolves to, quantity the understander found). Turn 2 is the killer:
+    # a bare haggle naming no product, which semantic search answered with SKU_B.
+    turns = [(SKU_A, 30), (SKU_B, None), (SKU_B, None), (SKU_A, 30), (SKU_A, 40), (SKU_B, None)]
+    current, quotes = {"sku": ""}, []
+    for resolves_to, msg_qty in turns:
+        # The chat_service guard: mid-negotiation only a stated quantity may switch
+        # products, so a bare haggle keeps the deal it is haggling over.
+        sku = resolves_to if (not st["sku"] or msg_qty) else (current["sku"] or resolves_to)
+        dec = m.evaluate_entry(None, 38, "9312347643", sku, msg_qty=msg_qty)
+        if not dec["enter"]:
+            continue
+        ctx = m.build_context(None, 38, sku, dec["qty"], "")
+        current["sku"] = sku
+        unit = float(next(l for l in ctx.splitlines() if l.startswith("- Price:"))
+                     .split("₹")[1].split(" ")[0].replace(",", ""))
+        quotes.append((sku, dec["qty"], unit))
+    m.price_band, m.get_state, m.set_state, m.entry_moq, \
+        m.is_marked_wholesaler, m.qty_threshold = real
+
+    check("a bare haggle never switches the product being negotiated",
+          all(s == SKU_A for s, _, _ in quotes), str([s for s, _, _ in quotes]))
+    check("a quantity stated mid-negotiation is honoured",
+          [q for _, q, _ in quotes] == [30, 30, 30, 30, 40, 40],
+          str([q for _, q, _ in quotes]))
+    check("the quoted price never rises during a negotiation",
+          all(quotes[i][2] >= quotes[i + 1][2] for i in range(len(quotes) - 1)),
+          str([u for _, _, u in quotes]))
+    check("the ladder actually leaves the maximum",
+          quotes[-1][2] < 2275.0, str([u for _, _, u in quotes]))
+    check("the ladder reaches the floor and never breaches it",
+          quotes[-1][2] == 2212.0 and all(u >= 2212.0 for _, _, u in quotes),
+          str([u for _, _, u in quotes]))
+
+    # If the price book is mis-entered so the BIGGER slab is dearer, the two rules
+    # collide: hold the smaller quantity's price, or respect the bigger slab's
+    # floor? The floor wins — selling under it loses real money — but the clamp
+    # still gives back everything above the floor rather than quoting the raw rung.
+    bad = {(SKU_A, 10): dict(bands[(SKU_A, 10)]),
+           (SKU_A, 50): {"moq": 50, "min_price": 2300.0, "max_price": 2400.0,
+                         "delivery_cost": 90.0, "product_name": "Mantra L1"}}
+    st2 = {"sku": SKU_A, "qty": 10, "stage": 2}
+    real2 = (m.price_band, m.get_state, m.set_state)
+    m.price_band = lambda db, sku, qty: (
+        bad[(SKU_A, 50)] if qty >= 50 else bad[(SKU_A, 10)])
+    m.get_state = lambda db, sid: dict(st2)
+    m.set_state = lambda db, sid, sku, qty, stage: None
+    ctx = m.build_context(None, 38, SKU_A, 60, "")
+    m.price_band, m.get_state, m.set_state = real2
+    raised = float(next(l for l in ctx.splitlines() if l.startswith("- Price:"))
+                   .split("₹")[1].split(" ")[0].replace(",", ""))
+    check("a mis-entered dearer slab is clamped to its floor, not the raw rung",
+          raised == 2300.0, f"quoted {raised}, expected the 2300 floor (raw rung would be 2367)")
+
     print("\n── Customer Memory branch ──")
     cr.reset_all()
     cm = [b for b in cr.get_blocks() if b["group"] == cr.GROUP_CUSTOMER]
