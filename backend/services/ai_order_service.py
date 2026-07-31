@@ -38,6 +38,52 @@ logger = logging.getLogger(__name__)
 AI_CHANNEL = "AI_ASSISTANT"
 _STORE_URL = (os.getenv("MTM_STORE_URL") or os.getenv("STORE_BASE_URL") or "https://mtm-store.com").rstrip("/")
 
+# How long an UNPAID order for the same product blocks a duplicate. Tunable from
+# the Brain Map (Settings → "Same item re-order block"); the env var is only its
+# default, same contract as every other knob in brain_settings.
+_UNPAID_DEDUP_DAYS_DEFAULT = 7
+
+# The two duplicate-order messages. Defaults live here, admins edit them in the
+# Brain Map under Fixed messages — a customer-visible string that nobody can see
+# or change is exactly what the map exists to eliminate.
+_DUP_ORDER_PAID = (
+    "Aapne aaj hi ye order {order_id} place kiya hai (payment ho chuka hai) ✅ "
+    "Agar aapko ek aur chahiye to hamari team aapse confirm kar legi 🙏"
+)
+_DUP_ORDER_UNPAID = (
+    "Aapka order {order_id} pehle se placed hai aur {amount} ka payment pending hai. "
+    "Payment complete kar dein to hum turant dispatch kar denge 🙏"
+)
+
+
+def _unpaid_dedup_days() -> int:
+    try:
+        from services import brain_settings
+        value = brain_settings.get("unpaid_reorder_block_days")
+        if value is not None:
+            return int(value)
+    except Exception as exc:
+        logger.debug("unpaid dedup window unavailable (%s) — using default", exc)
+    try:
+        return int(os.getenv("UNPAID_REORDER_BLOCK_DAYS", _UNPAID_DEDUP_DAYS_DEFAULT))
+    except (TypeError, ValueError):
+        return _UNPAID_DEDUP_DAYS_DEFAULT
+
+
+def _msg(block_id: str, fallback: str, **subs) -> str:
+    """One customer-visible message as the admin currently has it, with the code
+    constant as the fallback. Never raises — an unreachable brain must not stop an
+    order reply from going out."""
+    try:
+        from services import core_rules
+        text_value = core_rules.text_for(block_id, **subs) or ""
+    except Exception as exc:
+        logger.warning("ai_order_service: block %s unavailable (%s) — using default", block_id, exc)
+        text_value = ""
+    if not text_value:
+        text_value = fallback.format(**subs) if subs else fallback
+    return " ".join(text_value.split())
+
 
 # ─── Public entry point ───────────────────────────────────────────────────────
 
@@ -275,11 +321,18 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
         name=name, mobile=mobile, email=email, db=db, gst_number=v.get("gst_number", ""))
 
     # ── Dedup: don't re-place an order the customer already has ─────────────────
-    # If an unpaid AI order for this customer + product was created in the last
-    # 24h, return it instead of creating a duplicate (the AI sometimes re-collects
-    # details for someone who already ordered).
-    # Any-channel dedup: if this customer already ordered the SAME product in the
-    # last 24h (offline, AI, web — paid or unpaid), don't place a duplicate.
+    # Any-channel dedup: if this customer already ordered the SAME product recently
+    # (offline, AI, web — paid or unpaid), don't place a duplicate.
+    #
+    # PAID and UNPAID get different windows on purpose. A paid order only blocks a
+    # re-order for a day: buying the same thing again a week later is a normal
+    # repeat sale. An UNPAID one blocks for much longer (_UNPAID_DEDUP_DAYS),
+    # because the order is still standing and re-placing it just splits one
+    # customer across two half-orders — the customer should be finishing the
+    # payment on the order they already have. This is the last line of defence
+    # behind the Brain-Map rule "Customer record — Asking again for an UNPAID
+    # item": the rule keeps the conversation from getting here, and this keeps the
+    # duplicate out of the database when the model emits the JSON anyway.
     existing = db.execute(
         text("""
             SELECT o.order_id, o.total_amount, o.payment_status
@@ -287,25 +340,31 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
             JOIN order_items oi ON oi.order_id = o.order_id
             WHERE o.offline_customer_id = :ocid
               AND oi.product_id = :pid
-              AND o.created_at >= NOW() - INTERVAL 24 HOUR
+              AND LOWER(COALESCE(o.order_status,'')) <> 'rejected'
+              AND (
+                    o.created_at >= NOW() - INTERVAL 24 HOUR
+                 OR (LOWER(COALESCE(o.payment_status,'')) NOT IN ('paid','success','accepted')
+                     AND o.created_at >= NOW() - INTERVAL :unpaid_days DAY)
+              )
             ORDER BY o.created_at DESC
             LIMIT 1
         """),
-        {"ocid": offline_customer_id, "pid": product_id},
+        {"ocid": offline_customer_id, "pid": product_id, "unpaid_days": _unpaid_dedup_days()},
     ).fetchone()
     if existing:
         paid = str(existing.payment_status or "").lower() in ("paid", "success", "accepted")
         logger.info("AI order dedup: existing order %s (paid=%s) for customer %s product %s — not re-placing",
                     existing.order_id, paid, offline_customer_id, product_id)
+        due = float(existing.total_amount or total_amount or 0)
         msg = (
-            f"Aapne aaj hi ye order {existing.order_id} place kiya hai (payment ho chuka hai) ✅ "
-            f"Agar aapko ek aur chahiye to hamari team aapse confirm kar legi 🙏"
+            _msg("msg_dup_order_paid", _DUP_ORDER_PAID, order_id=existing.order_id)
             if paid else
-            f"Aapka order {existing.order_id} pehle se placed hai aur payment pending hai. "
-            f"Payment complete kar dein to hum turant dispatch kar denge 🙏"
+            _msg("msg_dup_order_unpaid", _DUP_ORDER_UNPAID,
+                 order_id=existing.order_id, amount=f"₹{due:,.0f}" if due else "")
         )
         return {
             "success": True, "duplicate": True, "order_id": existing.order_id,
+            "duplicate_unpaid": not paid,
             "product_name": product_name, "unit_price": float(unit_price), "quantity": quantity,
             "total": float(existing.total_amount or total_amount), "message": msg,
         }

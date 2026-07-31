@@ -263,6 +263,10 @@ def get_customer_context(db: Session, phone: str) -> str:
             f"- HAS A PENDING ORDER {pend['order_id']} (payment pending).",
             _rule("cm_pending_order"),
         ))
+        # …and WHAT is in it. Without the item list the model could not tell that
+        # the product being discussed is the one already ordered, so it re-collected
+        # the details and placed the same order again.
+        lines.extend(_unpaid_order_lines(unpaid_orders(db, phone)))
     # Admin-authored Customer-Memory rules, appended last so they are the final
     # thing said about this customer — same contract as a custom core rule.
     try:
@@ -272,6 +276,89 @@ def get_customer_context(db: Session, phone: str) -> str:
     except Exception as exc:                      # pragma: no cover - defensive
         logger.warning("custom customer-memory rules unavailable (%s)", exc)
     return "\n".join(lines)
+
+
+def unpaid_orders(db: Session, phone: str, limit: int = 3) -> list[dict]:
+    """The customer's orders that are placed but NOT paid, newest first, WITH their
+    items and SKUs.
+
+    This is a FACT lookup, not a rule: it exists because "HAS A PENDING ORDER
+    00042#00007" told the model an order existed but not WHAT was in it — so a
+    customer asking for the very item they had already ordered read as a fresh
+    enquiry, and the whole name/address collection ran again. chat_service uses the
+    SKUs to detect that overlap deterministically; the text below puts the same
+    facts in front of the model. Rejected orders stay invisible here, exactly as
+    they are everywhere else in this module.
+
+    Returns [] on any error — a failed lookup must never block a reply."""
+    digits = _phone_tail(phone)
+    if len(digits) < 7:
+        return []
+    try:
+        rows = db.execute(
+            text(f"""
+                SELECT o.order_id, o.total_amount, o.created_at,
+                       COALESCE(p.sku_id, '') AS sku,
+                       COALESCE(p.name, 'Item') AS pname,
+                       oi.quantity AS qty
+                FROM orders o
+                JOIN order_items oi ON oi.order_id = o.order_id
+                LEFT JOIN products p ON p.product_id = oi.product_id
+                LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
+                LEFT JOIN customer c ON c.customer_id = o.customer_id
+                WHERE (oc.mobile LIKE :t OR c.mobile LIKE :t)
+                  AND {_NOT_REJECTED}
+                  AND LOWER(COALESCE(o.payment_status,'')) NOT IN {_PAID_SQL}
+                ORDER BY o.created_at DESC
+                LIMIT 30
+            """),
+            {"t": f"%{digits}"},
+        ).mappings().all()
+    except Exception as exc:
+        logger.warning("unpaid-order lookup failed: %s", exc)
+        return []
+
+    from collections import OrderedDict
+    by_order: "OrderedDict[str, dict]" = OrderedDict()
+    for r in rows:
+        oid = r["order_id"]
+        if oid not in by_order:
+            if len(by_order) >= limit:
+                continue
+            by_order[oid] = {
+                "order_id": oid,
+                "total": float(r["total_amount"] or 0),
+                "created_at": r["created_at"],
+                "items": [],
+            }
+        by_order[oid]["items"].append({
+            "sku": (r["sku"] or "").strip(),
+            "name": (r["pname"] or "Item").strip(),
+            "qty": int(r["qty"] or 0),
+        })
+    return list(by_order.values())
+
+
+def _unpaid_order_lines(orders: list[dict]) -> list[str]:
+    """The itemised unpaid-order facts, one line per order, closed by the rule that
+    says how to read them."""
+    if not orders:
+        return []
+    lines = []
+    for o in orders:
+        items = ", ".join(
+            f"{it['qty']}× {it['name']}" + (f" [SKU {it['sku']}]" if it["sku"] else "")
+            for it in o["items"]
+        )
+        when = o["created_at"].strftime("%d %b %Y") if o.get("created_at") else "?"
+        lines.append(
+            f"- UNPAID ORDER {o['order_id']} (placed {when}, ₹{o['total']:,.0f}, payment PENDING) "
+            f"contains: {items}."
+        )
+    rule = _rule("cm_unpaid_items")
+    if rule:
+        lines.append(f"  {rule}")
+    return lines
 
 
 def _purchased_products_and_qty(db: Session, tail: str) -> tuple[list[str], int]:

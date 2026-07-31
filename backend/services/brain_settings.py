@@ -118,6 +118,18 @@ _FIELDS: list[dict] = [
                 "Below this, the normal retail flow answers.",
     },
     {
+        "key": "unpaid_reorder_block_days", "kind": "int",
+        "default": _env_int("UNPAID_REORDER_BLOCK_DAYS", 7),
+        "min": 0, "max": 365,
+        "group": "Orders", "label": "Same item re-order block (days, unpaid)",
+        "help": "How long an UNPAID order for a product stops a second order for that same "
+                "product being created. Inside this window the customer is pushed to complete "
+                "the payment on the order they already have instead. A PAID order always "
+                "blocks for 24 hours only — buying the same thing again later is a normal "
+                "repeat sale. Set to 0 to drop back to that same 24-hour rule for unpaid "
+                "orders too.",
+    },
+    {
         "key": "long_gap_days", "kind": "int", "default": _env_int("RAG_LONG_GAP_DAYS", 120),
         "min": 1, "max": 3650,
         "group": "Customer tags", "label": "Returning After Long Gap (days idle)",

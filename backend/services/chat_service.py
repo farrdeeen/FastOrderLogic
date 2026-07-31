@@ -58,6 +58,12 @@ from services.order_status_service import (
     build_order_facts_for_id,
     build_order_facts_for_phone,
 )
+from services.vision_service import (
+    KIND_DAMAGE,
+    KIND_DOCUMENT,
+    KIND_PAYMENT,
+    as_customer_turn,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -658,18 +664,30 @@ def _is_cancel_request(message: str) -> bool:
     return any(h in (message or "").lower() for h in _CANCEL_HINTS)
 
 
+_MEDIA_UNREADABLE_EN = (
+    "Thanks for sharing! 🙏 I couldn't make that out clearly. "
+    "Please TYPE your question or concern in a message and I'll help you right away."
+)
+_MEDIA_UNREADABLE_HI = (
+    "Share karne ke liye dhanyavaad! 🙏 Ye mujhe theek se samajh nahi aaya. "
+    "Kripya apni baat ya sawaal TYPE karke bhej dein, main turant aapki madad karungi."
+)
+_PAYMENT_PROOF_ACK = (
+    "Payment screenshot ke liye dhanyavaad 🙏 Hamari team ise verify karke "
+    "aapko jaldi confirm karegi. Confirm hote hi order dispatch ho jayega."
+)
+
+
 def _media_type_request(language: str, media_kind: str = "file") -> str:
-    """Ask the customer to TYPE their concern, in the chat's language. Used for any
-    non-payment media (audio / video / photo / document) the bot can't act on."""
-    if (language or "en").lower() == "en":
-        return (
-            "Thanks for sharing! 🙏 I'm not able to listen to/view media here. "
-            "Please TYPE your question or concern in a message and I'll help you right away."
-        )
-    return (
-        "Share karne ke liye dhanyavaad! 🙏 Main yahan audio/video/photo nahi sun/dekh paati. "
-        "Kripya apni baat ya sawaal TYPE karke bhej dein, main turant aapki madad karungi."
-    )
+    """Ask the customer to TYPE their concern, in the chat's language.
+
+    This is now the LAST resort, not the standard answer to a picture: photos are
+    read by vision_service and handled like a typed message. It still fires for
+    audio/video, for an unreadable image, and whenever image reading is down."""
+    block = ("msg_media_unreadable_en" if (language or "en").lower() == "en"
+             else "msg_media_unreadable_hi")
+    fallback = _MEDIA_UNREADABLE_EN if block.endswith("_en") else _MEDIA_UNREADABLE_HI
+    return core_rules.text_for(block) or fallback
 
 
 # COD / cancel / payment-method / refund — about an existing order, never a
@@ -983,6 +1001,76 @@ def _merge_order_draft(db: Session, session_id: int, order_data: dict) -> list[s
     return restored
 
 
+def _norm_sku(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+
+
+def _unpaid_item_match(unpaid: list[dict], sku: str, message: str) -> Optional[dict]:
+    """The customer's own unpaid order that ALREADY contains the product now being
+    discussed — or None.
+
+    Matched two ways, both exact rather than fuzzy: the SKU the session is locked
+    onto (chat_sessions.current_sku, which is products.sku_id — the same value the
+    unpaid rows carry), and any unpaid SKU literally present in what the customer
+    just typed. Nothing is inferred from product NAMES: the similarity search that
+    resolves a name always returns its closest match, so it would eventually match
+    everything — the same trap that silently switched products mid-negotiation in
+    wholesale_agent. A false positive here refuses a genuine sale.
+
+    Only orders inside the re-order block window count, the SAME window
+    ai_order_service uses to refuse a duplicate. If they disagreed, an abandoned
+    order from months ago would have Aria refusing to sell while place_ai_order
+    happily created the order the moment the model pushed the JSON through.
+
+    Returns {"order_id", "total", "item"} for the matched line."""
+    if not unpaid:
+        return None
+    from services.ai_order_service import _unpaid_dedup_days
+    cutoff_days = _unpaid_dedup_days()
+    want = _norm_sku(sku)
+    typed = _norm_sku(message)
+    now = datetime.now()
+    for order in unpaid:
+        placed = order.get("created_at")
+        if placed and cutoff_days and (now - placed).days > cutoff_days:
+            continue
+        for item in order.get("items") or []:
+            item_sku = _norm_sku(item.get("sku"))
+            if not item_sku:
+                continue
+            if (want and item_sku == want) or (len(item_sku) >= 4 and item_sku in typed):
+                return {"order_id": order["order_id"], "total": order.get("total") or 0,
+                        "item": item}
+    return None
+
+
+async def _unpaid_same_item_context(db: Session, phone: str, hit: dict) -> str:
+    """FACTS about the already-ordered-but-unpaid item + the rule for what to do
+    about it. The pay link is fetched (reusing the order's existing Razorpay link
+    when there is one) so the reply can actually close the loop instead of telling
+    the customer to look for an older message."""
+    item = hit["item"]
+    amount = float(hit.get("total") or 0)
+    fact = (
+        f"ALREADY ORDERED — NOT PAID: {item['qty']}× {item['name']}"
+        + (f" (SKU {item['sku']})" if item.get("sku") else "")
+        + f" is on the customer's order {hit['order_id']}"
+        + (f", total ₹{amount:,.0f}" if amount else "")
+        + ", which is placed and waiting only for payment."
+    )
+    try:
+        details = await create_payment_link_details(
+            hit["order_id"], amount, "", phone,
+        )
+        pay_url = (details or {}).get("short_url") or ""
+        if pay_url:
+            fact += f" Payment link for this order: {pay_url}"
+    except Exception as exc:
+        logger.warning("unpaid-item pay link unavailable for %s: %s", hit["order_id"], exc)
+    rule = core_rules.text_for("cm_unpaid_same_item")
+    return f"{fact}\n{rule}" if rule else fact
+
+
 def _order_attempt_fact(db: Session, session_id: int) -> str:
     """Ground truth about whether this chat has actually produced an order.
 
@@ -1264,6 +1352,7 @@ async def handle_inbound_media(
     local_mime_type = media_type or "application/octet-stream"
     local_file_name = filename or f"whatsapp-{local_mime_type.split('/')[0]}"
     local_file_size = None
+    media_bytes = b""
 
     if media_id:
         try:
@@ -1284,6 +1373,28 @@ async def handle_inbound_media(
         except Exception as exc:
             logger.warning("Could not store inbound WA media %s: %s", media_id, exc)
     media_kind = "image" if str(local_mime_type).startswith("image/") else "document"
+
+    # ── Look at the picture ───────────────────────────────────────────────────
+    # One vision call answers everything we need to know about it: what it is, what
+    # it shows, any text on it. Before this, an image could only ever answer "is
+    # this a payment screenshot?" and every other photo — a product the customer
+    # wants, a damaged delivery, a written address — got the "I can't see images"
+    # dead end, on the most engaged messages in the chat.
+    reading: dict = {}
+    if media_kind == "image":
+        try:
+            from services import vision_service
+            reading = await vision_service.understand_image(
+                image_url=local_media_url or media_url,
+                image_bytes=media_bytes or None,
+                mime=local_mime_type,
+            )
+        except Exception as exc:
+            logger.warning("image reading failed for %s: %s", phone, exc)
+
+    image_kind = (reading or {}).get("kind") or ""
+    description = (reading or {}).get("description") or ""
+
     meta = {
         "flow": "customer_media",
         "media_type": media_kind,
@@ -1294,6 +1405,10 @@ async def handle_inbound_media(
         "file_size": local_file_size,
         "wa_media_id": media_id,
     }
+    if reading:
+        # Kept on the message so the dashboard shows what Aria saw, and so a wrong
+        # reading can be recognised from the transcript instead of guessed at.
+        meta["vision"] = reading
     quoted = _resolve_quoted_message(db, reply_to_wa_id, session_id=session_id)
     if quoted:
         meta["reply_to"] = quoted
@@ -1301,35 +1416,53 @@ async def handle_inbound_media(
         db,
         session_id,
         "user",
-        f"[media:{media_kind}] {local_file_name}",
+        f"[media:{media_kind}] {description or local_file_name}",
         wa_message_id=wa_message_id,
         meta=meta,
     )
 
     # Payment screenshot? Acknowledge it and flag the chat so the team verifies —
     # don't let a payment proof fall through to a generic "thanks for the image".
-    if media_kind == "image":
-        try:
-            from services.ai_service import detect_payment_screenshot
-            if await detect_payment_screenshot(local_media_url or media_url):
-                reply = ("Payment screenshot ke liye dhanyavaad 🙏 Hamari team ise verify karke "
-                         "aapko jaldi confirm karegi. Confirm hote hi order dispatch ho jayega.")
-                _mark_session_urgent_for_human(db, session_id)
-                await _send_text_and_save_ai(
-                    db,
-                    session_id,
-                    phone,
-                    reply,
-                    meta={"flow": "payment_proof", "flag": "urgent"},
-                    log_label="payment-proof ack",
-                )
-                return reply
-        except Exception as exc:
-            logger.warning("payment screenshot check failed for %s: %s", phone, exc)
+    if image_kind == KIND_PAYMENT:
+        reply = core_rules.text_for("msg_payment_proof_ack") or _PAYMENT_PROOF_ACK
+        _mark_session_urgent_for_human(db, session_id)
+        await _send_text_and_save_ai(
+            db,
+            session_id,
+            phone,
+            reply,
+            meta={"flow": "payment_proof", "flag": "urgent",
+                  "amount_seen": (reading or {}).get("amount", ""),
+                  "reference_seen": (reading or {}).get("reference", "")},
+            log_label="payment-proof ack",
+        )
+        return reply
 
-    # Any other media (audio / video / photo / document that isn't a payment proof):
-    # we can't reliably act on it — ask the customer, in their chat language, to TYPE
-    # their concern so the AI (or an agent) can help.
+    # Anything else we could actually read becomes the customer's message and goes
+    # through the ordinary pipeline — product search, the brain, the wholesale
+    # branch, order collection. A photo of a product now sells like a typed model
+    # name, because from here down it IS one.
+    turn = as_customer_turn(reading) if reading else ""
+    if turn:
+        directive = core_rules.text_for("dir_photo_seen")
+        if image_kind == KIND_DAMAGE:
+            # A damage photo is a complaint, not a lead. Flag it for a human before
+            # replying — the AI has no returns flow and must not invent one.
+            _mark_session_urgent_for_human(db, session_id)
+            directive = "\n".join(p for p in [directive, core_rules.text_for("dir_photo_damage")] if p)
+        elif image_kind == KIND_DOCUMENT:
+            directive = "\n".join(p for p in [directive, core_rules.text_for("dir_photo_document")] if p)
+        return await handle_inbound_message(
+            db=db,
+            phone=phone,
+            text_body=turn,
+            contact_name=contact_name,
+            reply_to_wa_id=reply_to_wa_id,
+            image_note=directive or " ",
+        )
+
+    # Audio / video / an unreadable photo / vision switched off: we still can't act
+    # on it — ask the customer, in their chat language, to TYPE their concern.
     language = _chat_language(db, session_id)
     reply = _media_type_request(language, media_kind)
     await _send_text_and_save_ai(
@@ -1605,7 +1738,16 @@ async def handle_inbound_message(
     contact_name: str = "",
     wa_message_id: Optional[str] = None,
     reply_to_wa_id: str = "",
+    image_note: str = "",
 ) -> str:
+    """The whole inbound pipeline for one customer turn.
+
+    `image_note` is set only when this turn came from a PHOTO: handle_inbound_media
+    has already saved the customer's image message and read the picture, and
+    `text_body` is that reading rewritten as the customer's words. The note itself
+    is the directive that tells the model it is looking at a described photo. It
+    also means "the message row already exists" — saving it again would put a
+    duplicate text bubble in the transcript beside the image."""
     phone      = normalize_phone(phone)
     session    = get_or_create_session(db, phone, contact_name)
     session_id = session["id"]
@@ -1623,10 +1765,11 @@ async def handle_inbound_message(
     # If the customer quote-replied to an older message, record it on the user
     # message so the dashboard shows the tag and the AI knows the context.
     quoted = _resolve_quoted_message(db, reply_to_wa_id, session_id=session_id)
-    save_message(
-        db, session_id, "user", text_body, wa_message_id=wa_message_id,
-        meta=({"reply_to": quoted} if quoted else None),
-    )
+    if not image_note:
+        save_message(
+            db, session_id, "user", text_body, wa_message_id=wa_message_id,
+            meta=({"reply_to": quoted} if quoted else None),
+        )
 
     if session.get("is_human"):
         logger.info("Human mode ON for session %s — skipping AI", session_id)
@@ -1653,6 +1796,12 @@ async def handle_inbound_message(
     history = get_conversation_history(db, session_id, limit=40)
     if history and history[-1]["role"] == "user" and history[-1]["content"] == text_body:
         history_for_context = history[:-1]
+    elif image_note and history and history[-1]["role"] == "user" \
+            and history[-1]["content"].startswith("[media:"):
+        # This turn IS that photo — text_body is its reading. Leaving the stub in
+        # would describe the same picture to the model twice, in two wordings,
+        # which reads as two different photos.
+        history_for_context = history[:-1]
     else:
         history_for_context = history
 
@@ -1662,7 +1811,13 @@ async def handle_inbound_message(
     # Auto-detect language from the customer's message (script + typed words) —
     # no language menu is shown.
     preferred_language = session.get("preferred_language") or ""
-    language = preferred_language or _infer_language(text_body)
+    if image_note:
+        # text_body here is the vision model's ENGLISH description of the photo, so
+        # detecting the language from it would answer every photo in English.
+        # Carry the language the customer has actually been typing in.
+        language = preferred_language or _chat_language(db, session_id)
+    else:
+        language = preferred_language or _infer_language(text_body)
 
     # ── Customer context — fetched ONCE, up front, so every AI-composed reply
     #    below (order lookups, escalations, nudges, general chat) can be
@@ -1670,10 +1825,15 @@ async def handle_inbound_message(
     #    no LLM cost.) ──────────────────────────────────────────────────────────
     _early_cust_ctx = ""
     _has_pending_order = False
+    _unpaid_orders: list[dict] = []
     try:
-        from services.customer_rag import get_customer_context as _gcc
+        from services.customer_rag import get_customer_context as _gcc, unpaid_orders as _uo
         _early_cust_ctx = _gcc(db, phone)
         _has_pending_order = "HAS A PENDING ORDER" in _early_cust_ctx
+        # The unpaid orders WITH their SKUs — so "do they already own this?" is a
+        # lookup, not something the model has to notice in a wall of context.
+        if _has_pending_order:
+            _unpaid_orders = _uo(db, phone)
     except Exception as _exc:
         logger.debug("Early customer context lookup failed: %s", _exc)
 
@@ -1719,6 +1879,17 @@ async def handle_inbound_message(
     # The model extracts meaning from the conversation; the keyword classifier is
     # only a fallback so behaviour never regresses if the LLM call fails.
     current_product = _get_current_product(db, session_id)
+    # Is the product in play ALREADY sitting on an unpaid order of theirs? Decided
+    # here, before any routing, because the answer changes the route: the product
+    # card and the order-collection path both have to stand down so the reply can
+    # push the existing payment instead of starting the same order over.
+    _unpaid_hit = _unpaid_item_match(
+        _unpaid_orders, (current_product or {}).get("sku", ""), text_body,
+    )
+    if _unpaid_hit:
+        logger.info("handle_inbound: session %s is asking about %s, already on UNPAID order %s",
+                    session_id, _unpaid_hit["item"].get("sku") or _unpaid_hit["item"]["name"],
+                    _unpaid_hit["order_id"])
     understanding = None
     try:
         from services.ai_service import understand_message
@@ -2178,7 +2349,13 @@ async def handle_inbound_message(
     # a specific product in this conversation, redirect to the general AI (which
     # will remind them to pay). Once they have a current_product set (they are mid-
     # browse), let them continue so they can compare and eventually place a new order.
-    _block_for_pending = _has_pending_order and not (current_product and current_product.get("sku"))
+    # …and ALWAYS block it when the product they are on is the very item sitting
+    # unpaid: having a current_product is normally the signal that they are mid-
+    # browse and may legitimately order, but not when the browse is of something
+    # they have already ordered and not paid for.
+    _block_for_pending = _has_pending_order and (
+        bool(_unpaid_hit) or not (current_product and current_product.get("sku"))
+    )
     # Stop the re-confirm loop: once the current product's card was already shown and
     # the customer is NOT naming a new product (refers_current / affirmative), do NOT
     # re-enter product discovery — fall through to the AI for ORDER COLLECTION.
@@ -2352,6 +2529,10 @@ async def handle_inbound_message(
     except Exception as exc:
         logger.warning("RAG context build failed: %s", exc)
         rag_context = ""
+    # This turn is a photo, already read and described. Say so, so the model
+    # answers the picture instead of apologising for not being able to see it.
+    if image_note and image_note.strip():
+        rag_context = (rag_context + "\n\n" + image_note).strip() if rag_context else image_note
     # Make the AI aware of the quoted/tagged message the customer is replying to.
     if quoted and quoted.get("text"):
         who = "your earlier message" if quoted.get("sender") != "user" else "their own earlier message"
@@ -2370,6 +2551,16 @@ async def handle_inbound_message(
     _attempt_fact = _order_attempt_fact(db, session_id)
     if _attempt_fact:
         rag_context = (rag_context + "\n\n" + _attempt_fact).strip() if rag_context else _attempt_fact
+
+    # The item they are asking about is already on an unpaid order of their own.
+    # This goes in LAST of the order facts and carries the live pay link, so the
+    # reply pushes that payment instead of re-collecting the same order.
+    if _unpaid_hit:
+        try:
+            _unpaid_ctx = await _unpaid_same_item_context(db, phone, _unpaid_hit)
+            rag_context = (rag_context + "\n\n" + _unpaid_ctx).strip() if rag_context else _unpaid_ctx
+        except Exception as exc:
+            logger.warning("unpaid same-item context failed for session %s: %s", session_id, exc)
 
     # ORDER STAGE — tell the model where this order actually stands, from session
     # state rather than leaving it to re-read 40 turns of history. Without it the
@@ -2949,9 +3140,12 @@ def _chat_language(db: Session, session_id: int) -> str:
         ).scalar()
         if pref:
             return str(pref).lower()
+        # Skip media stubs: what a photo shows is described in ENGLISH by the vision
+        # model, so inferring the chat language from it would answer a Hindi
+        # customer in English for the rest of the conversation.
         last_user = db.execute(
             text("SELECT message FROM chat_messages WHERE session_id = :sid AND sender = 'user' "
-                 "ORDER BY timestamp DESC LIMIT 1"),
+                 "AND message NOT LIKE '[media:%' ORDER BY timestamp DESC LIMIT 1"),
             {"sid": session_id},
         ).scalar()
         return _infer_language(last_user or "")

@@ -511,6 +511,31 @@ _LOOSE_SPECS: list[dict] = [
         "where": "An earlier order is still awaiting payment.",
         "default": "Do NOT place a new order — remind them to complete payment for this one.",
     },
+    {
+        "id": "cm_unpaid_items", "title": "Customer record — What is in the unpaid order",
+        "group": GROUP_CUSTOMER, "kind": KIND_DIRECTIVE,
+        "where": "Closes the itemised list of the unpaid order. The rule below is the one "
+                 "that decides what Aria DOES about it; this one only says how to read the "
+                 "list.",
+        "default": "These items are already ordered and are waiting for payment — they are NOT a new enquiry.",
+    },
+    {
+        "id": "cm_unpaid_same_item", "title": "Customer record — Asking again for an UNPAID item",
+        "group": GROUP_CUSTOMER, "kind": KIND_DIRECTIVE,
+        "where": "The product the customer is asking about right now is already sitting in "
+                 "their own unpaid order. This is the rule that stops Aria re-collecting "
+                 "name/address and placing the same order a second time.",
+        "default": (
+            "STOP — do NOT start a new order for this item and do NOT ask for name, address, "
+            "pincode or quantity again. The customer ALREADY has this exact item on an order "
+            "that is only waiting for payment. Tell them warmly that the order is already "
+            "placed and reserved for them, state the order ID, the item and the amount, and "
+            "ask them to complete the payment on the link so it can be dispatched today. "
+            "Answer any question they ask about the product as usual — just keep steering back "
+            "to completing that payment. Place a NEW order ONLY if they say clearly that they "
+            "want an EXTRA piece IN ADDITION to the one already ordered."
+        ),
+    },
     # ── Headers that travel with retrieved memories ───────────────────────────
     # Each one tells the model how much to trust the block of facts beneath it, so
     # they are rules, not formatting. Required: the facts alone, unlabelled, invite
@@ -592,6 +617,16 @@ _LOOSE_SPECS: list[dict] = [
         "default": ("services.ai_service", "_UNDERSTAND_SYSTEM"),
     },
     {
+        "id": "sys_vision", "title": "Image understanding (photos)",
+        "group": "AI machinery", "kind": KIND_MACHINERY, "required": True,
+        "where": "Runs on every photo a customer sends. It only DESCRIBES the picture and "
+                 "classifies it (payment proof / product / damage / document / screenshot); "
+                 "the description is then handled like a typed message, so the reply itself "
+                 "still comes from the ordinary rules. Edit this to change what Aria looks "
+                 "for in a photo — the JSON keys it returns must stay as they are.",
+        "default": ("services.vision_service", "_VISION_SYSTEM"),
+    },
+    {
         "id": "sys_policy_check", "title": "Policy compliance check",
         "group": "AI machinery", "kind": KIND_MACHINERY, "required": True,
         "where": "Reviews a composed reply and flags it for human review. Keep this in "
@@ -645,7 +680,79 @@ _LOOSE_SPECS: list[dict] = [
         "placeholders": ["{goal}"],
         "default": ("services.ai_service", "_FOLLOWUP_SYSTEM"),
     },
+    # ── Photos the customer sends ─────────────────────────────────────────────
+    # A picture is read once (sys_vision above) and then handled like a typed
+    # message. These three say what to DO once it has been read.
+    {
+        "id": "dir_photo_seen", "title": "Photo — How to use what Aria saw",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "Added whenever a customer sends a photo Aria could read. It labels the "
+                 "description of the image, which arrives as the customer's message.",
+        "default": ("The customer sent a PHOTO and this is what it shows. Treat it as if they "
+                    "had described it to you. Do not say you cannot see images, and do not ask "
+                    "them to type it again — answer the picture. If the picture is of a product, "
+                    "identify it from our catalogue and continue the sale from there. Never claim "
+                    "to see anything beyond what is described here."),
+    },
+    {
+        "id": "dir_photo_damage", "title": "Photo — Damaged / wrong item",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The photo shows a broken, damaged or wrong product. The chat is also "
+                 "flagged for a human in code.",
+        "default": ("Apologise sincerely, do NOT argue with what the photo shows and do NOT "
+                    "promise a refund, replacement or pickup yourself — our team decides that. "
+                    "Ask for the order ID if you don't have it, tell them the team is being "
+                    "alerted right now, and stay warm and unhurried. Do not try to sell them "
+                    "anything in this reply."),
+    },
+    {
+        "id": "dir_photo_document", "title": "Photo — Document / address / card",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The photo is an invoice, GST certificate, visiting card or a written address.",
+        "default": ("Read the details out of the description and USE them — confirm back what "
+                    "you understood (name, address, pincode, GST number) in one short line and "
+                    "ask them to correct it if anything is wrong. Never guess a digit you were "
+                    "not given: if a pincode or number is missing or unreadable, ask for just "
+                    "that one thing."),
+    },
     # ── Customer-visible text composed in code ────────────────────────────────
+    {
+        "id": "msg_media_unreadable_en", "title": "Message — Photo could not be read (English)",
+        "group": "Fixed messages", "kind": KIND_MESSAGE,
+        "where": "Sent when a photo/audio/video cannot be read at all (too blurry, an unsupported "
+                 "type, or image reading is switched off). Aria asks them to type instead.",
+        "default": ("services.chat_service", "_MEDIA_UNREADABLE_EN"),
+    },
+    {
+        "id": "msg_media_unreadable_hi", "title": "Message — Photo could not be read (Hinglish)",
+        "group": "Fixed messages", "kind": KIND_MESSAGE,
+        "where": "The same message for non-English chats.",
+        "default": ("services.chat_service", "_MEDIA_UNREADABLE_HI"),
+    },
+    {
+        "id": "msg_payment_proof_ack", "title": "Message — Payment screenshot received",
+        "group": "Fixed messages", "kind": KIND_MESSAGE,
+        "where": "Sent the moment a customer sends a payment screenshot. The chat is flagged "
+                 "urgent for the team in code either way.",
+        "default": ("services.chat_service", "_PAYMENT_PROOF_ACK"),
+    },
+    {
+        "id": "msg_dup_order_paid", "title": "Message — Same item already ordered AND paid",
+        "group": "Fixed messages", "kind": KIND_MESSAGE,
+        "where": "The customer's order for this product was already placed and paid recently, so "
+                 "a second one is not created. {order_id} is filled in by the server.",
+        "placeholders": ["{order_id}"],
+        "default": ("services.ai_order_service", "_DUP_ORDER_PAID"),
+    },
+    {
+        "id": "msg_dup_order_unpaid", "title": "Message — Same item already ordered, UNPAID",
+        "group": "Fixed messages", "kind": KIND_MESSAGE,
+        "where": "The last line of defence behind the 'Asking again for an UNPAID item' rule: the "
+                 "order JSON still arrived, so the server refused to duplicate the order and sent "
+                 "this instead. {order_id} and {amount} are filled in by the server.",
+        "placeholders": ["{order_id}", "{amount}"],
+        "default": ("services.ai_order_service", "_DUP_ORDER_UNPAID"),
+    },
     {
         "id": "msg_ai_handoff", "title": "Message — AI unavailable",
         "group": "Fixed messages", "kind": KIND_MESSAGE,
