@@ -754,6 +754,24 @@ _LOOSE_SPECS: list[dict] = [
         "default": ("services.ai_order_service", "_DUP_ORDER_UNPAID"),
     },
     {
+        "id": "msg_bulk_handover_en", "title": "Message — Bulk enquiry sent to the team (English)",
+        "group": "Fixed messages", "kind": KIND_MESSAGE,
+        "where": "Sent when a customer asks for a bulk quantity of a product that has NO "
+                 "wholesale price slab. The Wholesale Agent cannot negotiate without a "
+                 "floor, so the chat stops selling and goes to a human. Fixed text on "
+                 "purpose — an AI-composed reply here is where an invented rate would "
+                 "appear. {qty} and {product} are filled in by the server.",
+        "placeholders": ["{qty}", "{product}"],
+        "default": ("services.chat_service", "_BULK_HANDOVER_EN"),
+    },
+    {
+        "id": "msg_bulk_handover_hi", "title": "Message — Bulk enquiry sent to the team (Hinglish)",
+        "group": "Fixed messages", "kind": KIND_MESSAGE,
+        "where": "The same message for non-English chats.",
+        "placeholders": ["{qty}", "{product}"],
+        "default": ("services.chat_service", "_BULK_HANDOVER_HI"),
+    },
+    {
         "id": "msg_ai_handoff", "title": "Message — AI unavailable",
         "group": "Fixed messages", "kind": KIND_MESSAGE,
         "where": "Sent verbatim when the AI provider fails, so the chat is never silent.",

@@ -35,6 +35,7 @@ State
 from __future__ import annotations
 
 import logging
+import re
 from typing import Optional
 
 from sqlalchemy import text
@@ -204,13 +205,56 @@ REASON_MARKED = "marked_wholesaler"
 REASON_BULK_QTY = "bulk_quantity"
 REASON_QTY_ANSWER = "quantity_answer"
 REASON_IN_PROGRESS = "in_progress"
+REASON_NO_PRICE_BOOK = "no_price_book"
 
 REASON_TEXT = {
     REASON_MARKED: "customer is marked a Wholesaler",
     REASON_BULK_QTY: "asked for a bulk quantity",
     REASON_QTY_ANSWER: "answered the quantity question with a bulk number",
     REASON_IN_PROGRESS: "negotiation already in progress",
+    REASON_NO_PRICE_BOOK: "bulk quantity but this product has NO wholesale price slab",
 }
+
+# Words that mark a number as a PIECE COUNT. A bare number is never read as a
+# quantity: a message carries pincodes, phone numbers, prices and order ids, and
+# reading "2250" in "mujhe 2250 mai mil raha hai" as 2,250 pieces would route a
+# haggling retail buyer into a bulk negotiation.
+_QTY_UNIT_WORDS = (
+    "pcs", "pc", "pces", "piece", "pieces", "peice", "peices", "nos", "no's",
+    "qty", "quantity", "unit", "units", "adad", "nag", "पीस", "नग", "पीसेस",
+)
+_QTY_UNITS_RE = "|".join(sorted(_QTY_UNIT_WORDS, key=len, reverse=True))
+# "20 pcs" / "20pcs" / "pcs 20" / "qty: 20"
+_QTY_AFTER_RE = re.compile(rf"(\d{{1,6}})\s*(?:{_QTY_UNITS_RE})\b", re.IGNORECASE)
+_QTY_BEFORE_RE = re.compile(rf"\b(?:{_QTY_UNITS_RE})\s*[:=-]?\s*(\d{{1,6}})\b", re.IGNORECASE)
+
+
+def quantity_in_text(message: str) -> Optional[int]:
+    """A piece count stated in this message, found WITHOUT the LLM — or None.
+
+    `understand_message` is the primary source of `quantity`, but it is one LLM
+    call: a timeout, a 429 or a malformed JSON body makes it return None, and the
+    bulk buyer then falls silently back to the retail flow at single-unit prices.
+    Nothing else in the pipeline was watching the quantity, so the biggest order
+    of the day depended on one helper call succeeding. This is the floor under it.
+
+    Deliberately conservative — a number only counts when a unit word sits next to
+    it. Missing a bulk enquiry costs one turn (the customer restates it); reading
+    a pincode as a quantity quotes wholesale rates to a retail buyer."""
+    text_value = str(message or "")
+    if not text_value:
+        return None
+    found = [m.group(1) for m in _QTY_AFTER_RE.finditer(text_value)]
+    found += [m.group(1) for m in _QTY_BEFORE_RE.finditer(text_value)]
+    best = None
+    for raw in found:
+        try:
+            n = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= n <= 1_000_000 and (best is None or n > best):
+            best = n
+    return best
 
 
 def evaluate_entry(db: Session, session_id: int, phone: str, sku: str,
@@ -218,9 +262,15 @@ def evaluate_entry(db: Session, session_id: int, phone: str, sku: str,
                    qty_is_field_answer: bool = False) -> dict:
     """Should this turn be answered by the Wholesale Agent, and for what quantity?
 
-    Returns {"enter", "qty", "reason"}. `enter` is False when the product has no
-    wholesale price for that quantity — there is nothing to negotiate with, so the
-    retail flow must answer instead of inventing a discount.
+    Returns {"enter", "qty", "reason", "handover"}.
+
+    `enter` is True only when there is a real price slab to negotiate from.
+    `handover` is True when the customer HAS stated a bulk quantity but this
+    product has no wholesale price at all: the agent cannot negotiate without a
+    server-side floor, and the one thing it must never do is let the model invent
+    a bulk discount. That case belongs to a human, and it used to fall through to
+    the retail flow — a 50-piece enquiry answered at single-unit price with nobody
+    alerted. Both flags false = an ordinary retail turn.
 
     Four ways in, checked in this order:
       1. the negotiation is already running for this product;
@@ -229,7 +279,7 @@ def evaluate_entry(db: Session, session_id: int, phone: str, sku: str,
       4. the customer is MARKED a wholesaler — then no quantity is needed at all
          and we quote from the entry slab.
     """
-    out = {"enter": False, "qty": 0, "reason": ""}
+    out = {"enter": False, "qty": 0, "reason": "", "handover": False}
     sku = (sku or "").strip()
     if not sku:
         return out
@@ -252,9 +302,21 @@ def evaluate_entry(db: Session, session_id: int, phone: str, sku: str,
     elif is_marked_wholesaler(db, phone):
         qty, reason = entry_moq(db, sku), REASON_MARKED
 
-    if qty < 1 or not price_band(db, sku, qty):
+    if qty < 1:
         return out
-    return {"enter": True, "qty": qty, "reason": reason}
+    if not price_band(db, sku, qty):
+        # Only a STATED quantity earns the handover. A marked wholesaler who has
+        # named no quantity gets `qty` from entry_moq(), which is 0 when there is
+        # no price book — so they never reach here. In-progress can't reach here
+        # either: a running negotiation has a slab by definition. That leaves
+        # exactly the case a human should see — someone asking for real bulk of a
+        # product we have no bulk price for.
+        if reason in (REASON_BULK_QTY, REASON_QTY_ANSWER):
+            logger.info("wholesale: %s pcs of %s requested but there is NO price slab — handing to a human",
+                        qty, sku)
+            return {"enter": False, "qty": qty, "reason": REASON_NO_PRICE_BOOK, "handover": True}
+        return out
+    return {"enter": True, "qty": qty, "reason": reason, "handover": False}
 
 
 def has_wholesale_pricing(db: Session, sku: str) -> bool:

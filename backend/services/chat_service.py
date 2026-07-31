@@ -898,6 +898,63 @@ def _wholesale_handover_notice(db: Session, session_id: int, sku: str, qty: int,
         logger.debug("wholesale handover notice failed for %s: %s", session_id, exc)
 
 
+_BULK_HANDOVER_EN = (
+    "Thank you for the bulk enquiry! 🙏 For {qty} pieces of {product} our wholesale team "
+    "handles the pricing personally. I've passed this chat to them and they will get back "
+    "to you here shortly with their best offer."
+)
+_BULK_HANDOVER_HI = (
+    "Bulk enquiry ke liye dhanyavaad! 🙏 {product} ke {qty} pieces ke liye pricing hamari "
+    "wholesale team khud handle karti hai. Maine ye chat unhe forward kar di hai — wo jaldi "
+    "yahin aapko apna best rate bhejenge."
+)
+
+
+def _bulk_handover_message(language: str, qty: int, product: str) -> str:
+    """What the customer is told when a bulk enquiry goes to the sales team.
+
+    Fixed text, not an AI-composed reply, on purpose: this fires precisely because
+    there is no wholesale price to quote, and a composed reply is exactly where an
+    invented rate would appear."""
+    english = (language or "en").lower() == "en"
+    block = "msg_bulk_handover_en" if english else "msg_bulk_handover_hi"
+    fallback = _BULK_HANDOVER_EN if english else _BULK_HANDOVER_HI
+    subs = {"qty": qty, "product": product or "this product"}
+    text_value = core_rules.text_for(block, **subs)
+    if not text_value:
+        text_value = fallback.format(**subs)
+    return f"{text_value}\n\n{_support_footer(language)}"
+
+
+def _bulk_no_pricebook_notice(db: Session, session_id: int, sku: str, qty: int) -> None:
+    """Tell the watching admin why this chat stopped selling — and that a price
+    slab is missing. Saved as a `system` message, so it never reaches WhatsApp.
+
+    Deliberately separate from _wholesale_handover_notice: that one says pricing
+    is now quoted from the wholesale price book, which is the opposite of what
+    happened here. Posted once per (session, product), same as that one."""
+    try:
+        already = db.execute(
+            text("""SELECT 1 FROM chat_messages
+                    WHERE session_id = :sid AND sender = 'system'
+                      AND message LIKE :marker LIMIT 1"""),
+            {"sid": session_id, "marker": f"%[bulk-no-price] {sku}%"},
+        ).first()
+        if already:
+            return
+        save_message(
+            db, session_id, "system",
+            f"[bulk-no-price] {sku} — customer asked for {qty} pcs, but this product has NO "
+            "row in wholesale_price, so the Wholesale Agent cannot negotiate. Chat handed to "
+            "the sales team. Add a price slab (Dashboard → Wholesale Pricing) to let the agent "
+            "handle this product automatically.",
+            meta={"flow": "wholesale_no_pricebook", "level": "warning", "admin_only": True,
+                  "sku": sku, "qty": qty},
+        )
+    except Exception as exc:
+        logger.debug("bulk no-pricebook notice failed for %s: %s", session_id, exc)
+
+
 def _mark_session_urgent_for_human(db: Session, session_id: int) -> None:
     ensure_chat_session_columns(db)
     db.execute(
@@ -1956,11 +2013,22 @@ async def handle_inbound_message(
     _ws_mode = False
     _ws_sku = ""
     _ws_qty = 0
+    _ws_bulk_handover = None
     _ws_name = (current_product or {}).get("name", "")
     try:
         from services import wholesale_agent as wsa
         _ws_sku = (current_product or {}).get("sku") or ""
         _ws_msg_qty = (understanding or {}).get("quantity")
+        if not _ws_msg_qty:
+            # The LLM is the primary reader of quantity, but it is ONE call — a
+            # timeout or a 429 returned None and the bulk buyer dropped silently
+            # back to retail pricing. "20 pcs" is not a judgement call, so it does
+            # not need a model to survive. Only fills a gap; a number the LLM did
+            # extract always wins (it reads "ek dozen", this doesn't).
+            _ws_msg_qty = wsa.quantity_in_text(text_body)
+            if _ws_msg_qty:
+                logger.info("wholesale: quantity %s read from the text (LLM gave none), session=%s",
+                            _ws_msg_qty, session_id)
         # A message that names a product AND a quantity ("30 pcs Mantra L1") is
         # about the NEW product; resolve it before deciding, or we price the old one.
         #
@@ -1992,8 +2060,39 @@ async def handle_inbound_message(
             _wholesale_handover_notice(db, session_id, _ws_sku, _ws_qty, _ws_decision["reason"])
             logger.info("wholesale mode ON: session=%s sku=%s qty=%s reason=%s",
                         session_id, _ws_sku, _ws_qty, _ws_decision["reason"])
+        elif _ws_decision.get("handover"):
+            # Real bulk quantity, no price book for this product. The agent has no
+            # floor to enforce, so nobody quotes: the chat goes to the sales team.
+            _ws_bulk_handover = {"sku": _ws_sku, "qty": _ws_decision["qty"],
+                                 "name": _ws_name}
     except Exception as _ws_exc:
         logger.warning("wholesale mode evaluation failed: %s", _ws_exc)
+
+    # ── Route: bulk enquiry we have no wholesale price for → a human ───────────
+    # Returns before any retail quote goes out. Letting the AI carry on would
+    # answer a 50-piece enquiry at single-unit price, and letting it improvise a
+    # bulk rate is the one thing the wholesale design forbids — the floor is
+    # server-side precisely so no prompt can be talked past it.
+    if _ws_bulk_handover:
+        _bulk_qty = _ws_bulk_handover["qty"]
+        _bulk_name = _ws_bulk_handover["name"] or _ws_bulk_handover["sku"]
+        _mark_session_urgent_for_human(db, session_id)
+        _bulk_no_pricebook_notice(db, session_id, _ws_bulk_handover["sku"], _bulk_qty)
+        try:
+            from services.customer_category import WHOLESALER, update_customer_category
+            update_customer_category(db, phone, WHOLESALER)
+        except Exception:
+            logger.debug("bulk handover: customer category update failed", exc_info=True)
+        reply = _bulk_handover_message(language, _bulk_qty, _bulk_name)
+        await _send_text_and_save_ai(
+            db, session_id, phone, reply,
+            meta={"flow": "wholesale_no_pricebook", "flag": "urgent",
+                  "sku": _ws_bulk_handover["sku"], "qty": _bulk_qty},
+            log_label="bulk handover (no price book)",
+        )
+        logger.info("bulk handover: session=%s sku=%s qty=%s — no wholesale slab, sent to the team",
+                    session_id, _ws_bulk_handover["sku"], _bulk_qty)
+        return reply
 
     # ── Greeting → personalised, language-aware welcome (recognises returning
     #    customers from the orders DB; mirrors Hinglish/Hindi/English style). The

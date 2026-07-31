@@ -493,7 +493,8 @@ def run():
 
     e = lambda **kw: wsa.evaluate_entry(None, 38, "919312347643", **kw)
     check("bulk qty on the product named THIS message enters",
-          e(sku=MANTRA, msg_qty=30) == {"enter": True, "qty": 30, "reason": wsa.REASON_BULK_QTY})
+          e(sku=MANTRA, msg_qty=30) == {"enter": True, "qty": 30,
+                                        "reason": wsa.REASON_BULK_QTY, "handover": False})
     check("bulk qty as the answer to 'kitne pieces?' enters",
           e(sku=MANTRA, msg_qty=30, qty_is_field_answer=True)["reason"] == wsa.REASON_QTY_ANSWER)
     marked[0] = True
@@ -508,7 +509,39 @@ def run():
     check("below the threshold does NOT enter", not e(sku=MANTRA, msg_qty=5)["enter"])
     check("a product with no slab does NOT enter", not e(sku=OTHER, msg_qty=50)["enter"])
     check("no resolved product does NOT enter", not e(sku="", msg_qty=100)["enter"])
+
+    # Bulk quantity with NO price book → a human, never a retail quote and never an
+    # improvised bulk rate. The agent has no floor to enforce for this product.
+    nopb = e(sku=OTHER, msg_qty=50)
+    check("bulk qty with no price book HANDS OVER to a human",
+          nopb["handover"] and nopb["qty"] == 50 and nopb["reason"] == wsa.REASON_NO_PRICE_BOOK, str(nopb))
+    check("the handover never enters the negotiation", not nopb["enter"])
+    check("below the threshold with no price book does NOT hand over",
+          not e(sku=OTHER, msg_qty=5)["handover"])
+    check("a slab product never hands over", not e(sku=MANTRA, msg_qty=30)["handover"])
+    marked[0] = True
+    check("a marked wholesaler with NO quantity does not hand over a no-slab product",
+          not e(sku=OTHER, msg_qty=None)["handover"])
+    marked[0] = False
+    check("no resolved product never hands over", not e(sku="", msg_qty=100)["handover"])
     wsa.price_band, wsa.entry_moq, wsa.get_state, wsa.set_state, wsa.is_marked_wholesaler = real
+
+    # Quantity read WITHOUT the LLM — the floor under a failed understand_message.
+    print("\n── Deterministic quantity fallback ──")
+    for text_in, want in (
+        ("mujhe 20 pcs chahiye", 20), ("20pcs bhejo", 20), ("50 pieces ka rate?", 50),
+        ("qty: 30", 30), ("100 nos chahiye", 100), ("15 units", 15),
+        ("mujhe 12 nag chahiye", 12), ("30 पीस चाहिए", 30),
+    ):
+        check(f"reads {text_in!r} as {want}", wsa.quantity_in_text(text_in) == want,
+              str(wsa.quantity_in_text(text_in)))
+    # The dangerous half: a bare number is NEVER a quantity.
+    for text_in in ("mera pincode 201301 hai", "mujhe 2250 mai mil raha hai",
+                    "mera number 9876543210", "order 00042#00007 kahan hai",
+                    "price 2499 hai kya", "haan bhejo", ""):
+        check(f"never reads a quantity from {text_in!r}", wsa.quantity_in_text(text_in) is None,
+              str(wsa.quantity_in_text(text_in)))
+    check("the largest stated quantity wins", wsa.quantity_in_text("2 pcs nahi, 40 pcs chahiye") == 40)
 
     print("\n── Language detection (regression: Telugu answered in Hinglish) ──")
     from services.chat_service import _infer_language
