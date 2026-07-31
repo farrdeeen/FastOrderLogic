@@ -16,13 +16,15 @@ import { openChatPeek } from "../chat/chatPeekBus";
 
 // Channel order/colours now come from chartTheme().CH (theme-aware — the near-
 // black "AI Assistant" swatch becomes legible in dark mode). See ./theme.js.
+// Chronological — ordered by how far back each window reaches, nearest first.
+// "This Month"/"Last Month" are calendar months bucketed day-wise (this one runs
+// 1st → today; last month is closed at both ends). This array IS the dropdown
+// order; keep it sorted by reach when adding a period.
 const PERIODS = [
   { id: "today", label: "Today" },
-  // Calendar months, day-wise buckets like "15 Days": this one to date (1st →
-  // today), and the whole previous one (closed at both ends).
   { id: "month", label: "This Month" },
-  { id: "last_month", label: "Last Month" },
   { id: "15d", label: "15 Days" },
+  { id: "last_month", label: "Last Month" },
   { id: "3m", label: "3 Months" },
   { id: "6m", label: "6 Months" },
   { id: "12m", label: "12 Months" },
@@ -248,6 +250,8 @@ function ItemsOrderedCard({ items = [], periodLabel = "", big = false }) {
   const list = items || [];
   const top = list.slice(0, 5);
   const units = list.reduce((s, r) => s + (Number(r.qty) || 0), 0);
+  // Units on orders we actually got paid for (mTm invoice, paid, not rejected).
+  const paidUnits = list.reduce((s, r) => s + (Number(r.qty_paid) || 0), 0);
 
   const Row = (r, i) => (
     <div
@@ -351,6 +355,7 @@ function ItemsOrderedCard({ items = [], periodLabel = "", big = false }) {
           items={list}
           periodLabel={periodLabel}
           units={units}
+          paidUnits={paidUnits}
           onClose={() => setOpen(false)}
           ct={ct}
           big={big}
@@ -366,6 +371,7 @@ function ItemsLightbox({
   items = [],
   periodLabel = "",
   units = 0,
+  paidUnits = 0,
   onClose,
   ct,
   big = false,
@@ -436,7 +442,10 @@ function ItemsLightbox({
               }}
             >
               {periodLabel ? `${periodLabel} · ` : ""}
-              {num(items.length)} products · {num(units)} units
+              {num(items.length)} products · {num(units)} ordered ·{" "}
+              <b style={{ color: "#10b981", fontWeight: 800 }}>
+                {num(paidUnits)} paid
+              </b>
             </div>
           </div>
           <button
@@ -478,65 +487,125 @@ function ItemsLightbox({
               No items ordered in this period.
             </div>
           ) : (
-            items.map((r, i) => (
+            <>
+              {/* Column header — without it "12  3" reads as two mystery numbers. */}
               <div
-                key={`${r.name}-${i}`}
                 style={{
                   display: "flex",
                   alignItems: "center",
                   gap: 12,
-                  padding: big ? "10px 0" : "8px 0",
-                  borderBottom: i < items.length - 1 ? ct.cardBorder : "none",
+                  position: "sticky",
+                  top: 0,
+                  zIndex: 1,
+                  background: ct.cardBg,
+                  padding: big ? "8px 0 6px" : "6px 0 5px",
+                  borderBottom: ct.cardBorder,
+                  fontSize: big ? 11 : 10,
+                  fontWeight: 800,
+                  letterSpacing: 0.4,
+                  textTransform: "uppercase",
+                  color: ct.labMuted,
                 }}
               >
+                <span style={{ flexShrink: 0, width: 24 }} />
+                <span style={{ flex: 1, minWidth: 0 }}>Item</span>
                 <span
                   style={{
                     flexShrink: 0,
-                    width: 24,
-                    fontSize: big ? 13 : 11.5,
-                    fontWeight: 700,
-                    color: ct.labMuted,
+                    minWidth: big ? 52 : 46,
                     textAlign: "right",
                   }}
                 >
-                  {i + 1}
-                </span>
-                <span
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    fontSize: big ? 15 : 13,
-                    color: ct.kpiValue,
-                    overflowWrap: "anywhere",
-                  }}
-                >
-                  {r.name}
+                  Ordered
                 </span>
                 <span
                   style={{
                     flexShrink: 0,
-                    fontSize: big ? 12 : 11,
-                    color: ct.labMuted,
-                    whiteSpace: "nowrap",
-                  }}
-                >
-                  {num(r.orders)} {Number(r.orders) === 1 ? "order" : "orders"}
-                </span>
-                <span
-                  style={{
-                    flexShrink: 0,
-                    minWidth: 46,
+                    minWidth: big ? 52 : 46,
                     textAlign: "right",
-                    fontSize: big ? 15 : 13,
-                    fontWeight: 800,
-                    color: ct.hover,
-                    whiteSpace: "nowrap",
+                    color: "#10b981",
                   }}
+                  title="Units on paid orders with an mTm invoice (not rejected)"
                 >
-                  {num(r.qty)}
+                  Paid
                 </span>
               </div>
-            ))
+              {items.map((r, i) => (
+                <div
+                  key={`${r.name}-${i}`}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 12,
+                    padding: big ? "10px 0" : "8px 0",
+                    borderBottom: i < items.length - 1 ? ct.cardBorder : "none",
+                  }}
+                >
+                  <span
+                    style={{
+                      flexShrink: 0,
+                      width: 24,
+                      fontSize: big ? 13 : 11.5,
+                      fontWeight: 700,
+                      color: ct.labMuted,
+                      textAlign: "right",
+                    }}
+                  >
+                    {i + 1}
+                  </span>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div
+                      style={{
+                        fontSize: big ? 15 : 13,
+                        color: ct.kpiValue,
+                        overflowWrap: "anywhere",
+                      }}
+                    >
+                      {r.name}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: big ? 12 : 11,
+                        color: ct.labMuted,
+                        marginTop: 1,
+                      }}
+                    >
+                      {num(r.orders)} {Number(r.orders) === 1 ? "order" : "orders"}
+                      {" · "}
+                      {num(r.orders_paid)} paid
+                    </div>
+                  </div>
+                  <span
+                    style={{
+                      flexShrink: 0,
+                      minWidth: big ? 52 : 46,
+                      textAlign: "right",
+                      fontSize: big ? 15 : 13,
+                      fontWeight: 800,
+                      color: ct.hover,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {num(r.qty)}
+                  </span>
+                  {/* Paid units — greyed at 0 so a wall of green zeroes doesn't
+                      shout on periods where nothing settled yet. */}
+                  <span
+                    style={{
+                      flexShrink: 0,
+                      minWidth: big ? 52 : 46,
+                      textAlign: "right",
+                      fontSize: big ? 15 : 13,
+                      fontWeight: 800,
+                      color: Number(r.qty_paid) > 0 ? "#10b981" : ct.labMuted,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {num(r.qty_paid)}
+                  </span>
+                </div>
+              ))}
+            </>
           )}
         </div>
       </div>
@@ -1949,28 +2018,55 @@ export default function SalesOverviewSection() {
         >
           Sales Overview
         </h3>
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          {periods.map((p) => (
-            <button
-              key={p.id}
-              onClick={() => selectPeriod(p.id)}
-              style={{
-                fontSize: big ? 14 : 12,
-                fontWeight: 700,
-                padding: big ? "8px 16px" : "6px 12px",
-                borderRadius: 8,
-                cursor: "pointer",
-                border:
-                  "1px solid " +
-                  (period === p.id ? ct.periodActiveBorder : ct.periodBorder),
-                background: period === p.id ? ct.periodActiveBg : ct.cardBg,
-                color: period === p.id ? ct.periodActiveText : ct.periodText,
-              }}
-            >
-              {p.label}
-            </button>
-          ))}
-        </div>
+        {/* One chronological dropdown rather than a row of pills — seven periods
+            no longer fit on a phone without wrapping into two lines. Users
+            without `dashboard:history` have exactly one period, so they get a
+            static label instead of a one-option select. */}
+        {periods.length > 1 ? (
+          <select
+            value={period}
+            onChange={(e) => selectPeriod(e.target.value)}
+            aria-label="Date range"
+            style={{
+              fontSize: big ? 14 : 12,
+              fontWeight: 700,
+              fontFamily: "inherit",
+              padding: big ? "8px 12px" : "6px 10px",
+              borderRadius: 8,
+              cursor: "pointer",
+              border: "1px solid " + ct.periodActiveBorder,
+              background: ct.cardBg,
+              color: ct.periodText,
+              minWidth: big ? 150 : 128,
+            }}
+          >
+            {periods.map((p) => (
+              // Options render in the OS palette on some browsers — set the
+              // colours explicitly so dark mode doesn't produce white-on-white.
+              <option
+                key={p.id}
+                value={p.id}
+                style={{ background: ct.cardBg, color: ct.periodText }}
+              >
+                {p.label}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <span
+            style={{
+              fontSize: big ? 14 : 12,
+              fontWeight: 700,
+              padding: big ? "8px 16px" : "6px 12px",
+              borderRadius: 8,
+              border: "1px solid " + ct.periodActiveBorder,
+              background: ct.periodActiveBg,
+              color: ct.periodActiveText,
+            }}
+          >
+            {periods[0]?.label}
+          </span>
+        )}
       </div>
 
       {/* ── Top KPIs ── */}

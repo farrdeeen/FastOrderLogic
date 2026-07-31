@@ -405,12 +405,17 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
         )).mappings().all()
 
         # Items ordered in the window — product name + total qty + #orders it appears
-        # in. Feeds the "Items Ordered" KPI (top 5 on the card, full list in its
+        # in, each also split out for FULFILLED orders only (paid, mTm invoice, not
+        # rejected — the same _FULFILLED rule as the charts). The lightbox shows
+        # ordered vs paid side by side, so "50 ordered, 8 paid" is readable at a
+        # glance. Feeds the "Items Ordered" KPI (top 5 on the card, full list in its
         # lightbox). Excludes the Offline channel (COALESCE keeps NULL/other channels
         # in). Capped at 500 rows so the payload stays lean on 12-month views.
         items_ordered = db.execute(text(
             f"SELECT COALESCE(p.name,'Item') name, "
-            f"SUM(oi.quantity) qty, COUNT(DISTINCT oi.order_id) orders "
+            f"SUM(oi.quantity) qty, COUNT(DISTINCT oi.order_id) orders, "
+            f"SUM(CASE WHEN {_FULFILLED} THEN oi.quantity ELSE 0 END) qty_paid, "
+            f"COUNT(DISTINCT CASE WHEN {_FULFILLED} THEN oi.order_id END) orders_paid "
             f"FROM order_items oi JOIN orders o ON o.order_id=oi.order_id "
             f"LEFT JOIN products p ON p.product_id=oi.product_id "
             f"WHERE {_period_clause(period, 'o.created_at')} AND COALESCE(LOWER(o.channel),'') <> 'offline' "
@@ -525,7 +530,9 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             },
             "channels": [{"channel": r["ch"], "orders": int(r["orders"] or 0), "revenue": float(r["revenue"] or 0)} for r in chan],
             "channels_kpi": [{"channel": r["ch"], "orders": int(r["orders"] or 0)} for r in chan_kpi],
-            "items_ordered": [{"name": r["name"], "qty": int(r["qty"] or 0), "orders": int(r["orders"] or 0)} for r in items_ordered],
+            "items_ordered": [{"name": r["name"], "qty": int(r["qty"] or 0), "orders": int(r["orders"] or 0),
+                               "qty_paid": int(r["qty_paid"] or 0), "orders_paid": int(r["orders_paid"] or 0)}
+                              for r in items_ordered],
             "channel_series": channel_series,
             "timeseries": [{"bucket": str(r["bucket"]), "total": int(r["total"] or 0), "approved": int(r["approved"] or 0),
                             "new_orders": int(r["new_orders"] or 0), "repeat_orders": int(r["repeat_orders"] or 0)} for r in ts],
