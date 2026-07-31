@@ -6,6 +6,7 @@ export const ALL_PAGE_IDS = [
   "serial-search",
   "chat",
   "knowledge",
+  "marketing",
 ];
 
 // Feature-level permissions. Pages answer "which screens?"; features answer
@@ -59,7 +60,14 @@ const ALIAS_TO_FEATURE = Object.entries(FEATURE_ALIASES).reduce(
 
 // Admin is a downgraded tier: every page except the Knowledge Base, and none
 // of the feature-gated surfaces. Super admin retains everything.
-export const ADMIN_PAGE_IDS = ALL_PAGE_IDS.filter((page) => page !== "knowledge");
+// Mirrors SUPER_ADMIN_ONLY_PAGE_IDS in backend/services/access_control.py.
+// Marketing agents spend from a shared AI wallet and can publish in the store's
+// name, so like the Knowledge Base it is not part of the default admin tier.
+export const SUPER_ADMIN_ONLY_PAGE_IDS = ["knowledge", "marketing"];
+
+export const ADMIN_PAGE_IDS = ALL_PAGE_IDS.filter(
+  (page) => !SUPER_ADMIN_ONLY_PAGE_IDS.includes(page),
+);
 
 const SUPER_ADMIN_ROLES = ["superadmin", "super_admin", "super-admin", "owner"];
 const ADMIN_ROLES = ["admin"];
@@ -72,6 +80,17 @@ const PAGE_ALIASES = {
   "serial-search": ["serial-search", "serial_search", "serialSearch", "serial"],
   chat: ["chat", "support", "whatsapp"],
   knowledge: ["knowledge", "kb", "rag", "knowledge-base", "training"],
+  // "product-reels" stays an alias: the AI-video tab grew into the marketing
+  // suite, and existing Clerk metadata granting the old id must keep working.
+  marketing: [
+    "marketing",
+    "ai-agents",
+    "ai_agents",
+    "agents",
+    "product-reels",
+    "product_reels",
+    "reels",
+  ],
 };
 
 const ALIAS_TO_PAGE = Object.entries(PAGE_ALIASES).reduce((acc, [page, aliases]) => {

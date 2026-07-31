@@ -52,7 +52,15 @@ class KillSwitchEngaged(RuntimeError):
 def _guard_spend(reel_id: Optional[str], segment_id: Optional[str]) -> None:
     """Called immediately before every OpenRouter (billable) call. Blocks if the
     kill switch is on, and AUTO-ENGAGES it the moment recorded spend reaches the
-    user-set ceiling — so cost can never run past the limit the user set."""
+    user-set ceiling — so cost can never run past the limit the user set.
+
+    Two ceilings apply, and the tighter one wins:
+      • the reel-only ceiling in reel_settings (kept so an admin can cap video
+        generation specifically without throttling the rest of the AI), and
+      • the shared AI wallet in services/marketing/wallet.py, which counts chat,
+        agent and reel spend together. Before the wallet existed, reels could sit
+        under its own ceiling while total AI spend ran away unwatched.
+    """
     settings = store.get_settings()
     if settings.get("kill_switch"):
         raise KillSwitchEngaged(settings.get("kill_reason") or "Kill switch is engaged")
@@ -63,6 +71,18 @@ def _guard_spend(reel_id: Optional[str], segment_id: Optional[str]) -> None:
             reason = f"Spend ceiling reached: ₹{spent:.2f} ≥ ₹{float(ceiling):.2f}"
             store.engage_kill_switch(reason)
             raise KillSwitchEngaged(reason)
+
+    # The shared wallet. A halt here is reported with its own reason so the admin
+    # can tell "reels hit its cap" apart from "the whole AI wallet is stopped".
+    try:
+        from services.marketing import wallet as _mkt_wallet
+        from services.marketing import config as _mkt_config
+    except Exception:  # marketing suite not importable — fall back to reel-only
+        return
+    try:
+        _mkt_wallet.guard(_mkt_config.SPENDER_REELS)
+    except _mkt_wallet.WalletHalted as exc:
+        raise KillSwitchEngaged(str(exc)) from exc
 
 
 # ── Filesystem layout under backend/media/reels/{reel_id}/ ────────────────────

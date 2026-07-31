@@ -1,0 +1,456 @@
+"""
+services/marketing/tools/workflow.py
+────────────────────────────────────
+The tools that produce work: creatives, posts, campaigns, delegation and
+reports.
+
+Everything marked `outward=True` here is what the autonomy dial gates (see
+tools/__init__.dispatch). When an agent is set to 'approve', these never run at
+all — the call is intercepted and becomes a pending_approval row. When it is set
+to 'auto', they run and produce a 'queued' row that the worker executes.
+
+Note what these tools do NOT do: none of them talks to Meta, Google, Instagram or
+YouTube. They record an intent in mkt_work. The channel adapters that turn a
+queued row into a real API call arrive with their phases, and they read the row —
+so the approval gate sits upstream of every future integration by construction,
+rather than each adapter having to remember to check it.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from typing import Any, Dict
+
+from .. import agents as agent_registry
+from .. import config, store
+from . import Tool, ToolContext, register
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_when(value: Any) -> Any:
+    """Accept an ISO timestamp from the model; None means 'as soon as approved'."""
+    if not value:
+        return None
+    raw = str(value).strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    # store.now() is naive UTC; strip any offset so the two are comparable.
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(tz=None).replace(tzinfo=None)
+    return parsed
+
+
+# ── Content Creator ───────────────────────────────────────────────────────────
+
+
+def _create_creative(args: Dict[str, Any], ctx: ToolContext) -> Any:
+    product = str(args.get("product") or "").strip()
+    if not product:
+        return "A product is required. Call list_products first and use a real one."
+    fmt = str(args.get("format") or "image").lower()
+    if fmt not in {"image", "video"}:
+        return "format must be 'image' or 'video'."
+
+    work_id = store.create_work(
+        kind=config.KIND_CREATIVE,
+        agent=ctx.agent,
+        title=f"{fmt.title()}: {product}"[:200],
+        status=config.STATUS_QUEUED,
+        parent_id=ctx.work_id,
+        payload={
+            "product": product,
+            "format": fmt,
+            "angle": args.get("angle"),
+            "headline": args.get("headline"),
+            "body": args.get("body"),
+            "summary": args.get("angle") or args.get("headline"),
+        },
+    )
+    if not work_id:
+        return "Could not queue the creative (database unavailable)."
+    return (
+        f"Creative queued as {work_id} ({fmt} for {product}). It will be generated "
+        "and will then appear in the Content tab."
+    )
+
+
+register(Tool(
+    name="create_creative",
+    description=(
+        "Queue a postable creative for a real catalogue product — an image, or a "
+        "video where video generation has been authorised. Call list_products first: "
+        "the product, its price and its features must come from there."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "product": {"type": "string", "description": "Product name or model number, exactly as list_products returned it."},
+            "format": {"type": "string", "enum": ["image", "video"], "description": "Defaults to image. Video costs far more."},
+            "angle": {"type": "string", "description": "The single message this creative makes, in one sentence."},
+            "headline": {"type": "string", "description": "Overlay headline, under 60 characters."},
+            "body": {"type": "string", "description": "Optional supporting line."},
+        },
+        "required": ["product"],
+    },
+    handler=_create_creative,
+    agents=(config.AGENT_CONTENT,),
+    outward=True,
+    creates_kind=config.KIND_CREATIVE,
+    approval_title="Creative awaiting approval",
+))
+
+
+# ── Social Media Manager ──────────────────────────────────────────────────────
+
+_PLATFORMS = ["instagram", "facebook", "youtube", "whatsapp"]
+
+
+def _schedule_post(args: Dict[str, Any], ctx: ToolContext) -> Any:
+    platforms = args.get("platforms") or []
+    if isinstance(platforms, str):
+        platforms = [platforms]
+    platforms = [p for p in (str(x).lower().strip() for x in platforms) if p in _PLATFORMS]
+    if not platforms:
+        return f"At least one valid platform is required: {', '.join(_PLATFORMS)}."
+
+    caption = str(args.get("caption") or "").strip()
+    if not caption:
+        return "A caption is required."
+
+    when = _parse_when(args.get("scheduled_for"))
+    creative_id = args.get("creative_id")
+    if creative_id and not store.get_work(str(creative_id)):
+        return (
+            f"No creative found with id {creative_id}. Call list_work with "
+            "kind='creative' to see what exists."
+        )
+
+    work_id = store.create_work(
+        kind=config.KIND_POST,
+        agent=ctx.agent,
+        title=(args.get("title") or caption)[:200],
+        status=config.STATUS_SCHEDULED if when else config.STATUS_QUEUED,
+        parent_id=str(creative_id) if creative_id else ctx.work_id,
+        scheduled_for=when,
+        payload={
+            "platforms": platforms,
+            "caption": caption,
+            "creative_id": creative_id,
+            "summary": caption[:200],
+        },
+    )
+    if not work_id:
+        return "Could not schedule the post (database unavailable)."
+    timing = f"for {when.isoformat()} UTC" if when else "to go out as soon as it is processed"
+    return f"Post {work_id} scheduled {timing} on {', '.join(platforms)}."
+
+
+register(Tool(
+    name="schedule_post",
+    description=(
+        "Put a post on the calendar for one or more platforms, optionally attached to "
+        "an existing creative. Times are UTC ISO-8601. Omit the time to publish as "
+        "soon as it is processed."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "platforms": {
+                "type": "array", "items": {"type": "string", "enum": _PLATFORMS},
+                "description": "Where to publish.",
+            },
+            "caption": {"type": "string", "description": "The caption text."},
+            "creative_id": {"type": "string", "description": "id of a creative from list_work."},
+            "scheduled_for": {"type": "string", "description": "UTC ISO-8601, e.g. 2026-08-05T09:30:00."},
+            "title": {"type": "string", "description": "Short label for the calendar."},
+        },
+        "required": ["platforms", "caption"],
+    },
+    handler=_schedule_post,
+    agents=(config.AGENT_SOCIAL,),
+    outward=True,
+    creates_kind=config.KIND_POST,
+    approval_title="Post awaiting approval",
+))
+
+
+# ── Ad Agent ──────────────────────────────────────────────────────────────────
+
+
+def _propose_campaign(args: Dict[str, Any], ctx: ToolContext) -> Any:
+    platform = str(args.get("platform") or "").lower().strip()
+    if platform not in {"meta", "google"}:
+        return "platform must be 'meta' or 'google'."
+    try:
+        budget = float(args.get("daily_budget_inr") or 0)
+    except (TypeError, ValueError):
+        budget = 0.0
+    if budget <= 0:
+        return "daily_budget_inr must be a positive number of rupees."
+
+    objective = str(args.get("objective") or "").strip()
+    if not objective:
+        return "An objective is required (e.g. 'website purchases', 'lead generation')."
+
+    work_id = store.create_work(
+        kind=config.KIND_CAMPAIGN,
+        agent=ctx.agent,
+        title=(args.get("name") or f"{platform} — {objective}")[:200],
+        status=config.STATUS_QUEUED,
+        parent_id=ctx.work_id,
+        payload={
+            "platform": platform,
+            "objective": objective,
+            "daily_budget_inr": budget,
+            "audience": args.get("audience"),
+            "creative_ids": args.get("creative_ids") or [],
+            "rationale": args.get("rationale"),
+            "summary": f"{platform} · ₹{budget:.0f}/day · {objective}",
+        },
+    )
+    if not work_id:
+        return "Could not record the proposal (database unavailable)."
+    return (
+        f"Campaign proposal {work_id} recorded: {platform}, ₹{budget:.0f}/day, "
+        f"{objective}. It will not spend anything until a super admin authorises the "
+        "budget and the ad account is switched to live."
+    )
+
+
+register(Tool(
+    name="propose_campaign",
+    description=(
+        "Propose an ad campaign with an explicit daily rupee budget, objective, "
+        "audience and creatives. This never launches anything by itself — a super "
+        "admin authorises the budget and switches the account live."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "platform": {"type": "string", "enum": ["meta", "google"]},
+            "objective": {"type": "string", "description": "What the campaign optimises for."},
+            "daily_budget_inr": {"type": "number", "description": "Daily budget in rupees."},
+            "audience": {"type": "string", "description": "Who it targets, in a sentence."},
+            "creative_ids": {"type": "array", "items": {"type": "string"}},
+            "name": {"type": "string"},
+            "rationale": {"type": "string", "description": "Why this is worth running, citing numbers you read."},
+        },
+        "required": ["platform", "objective", "daily_budget_inr"],
+    },
+    handler=_propose_campaign,
+    agents=(config.AGENT_ADS,),
+    outward=True,
+    creates_kind=config.KIND_CAMPAIGN,
+    approval_title="Campaign awaiting budget authorisation",
+))
+
+
+def _adjust_campaign(args: Dict[str, Any], ctx: ToolContext) -> Any:
+    campaign_id = str(args.get("campaign_id") or "").strip()
+    campaign = store.get_work(campaign_id) if campaign_id else None
+    if not campaign or campaign.get("kind") != config.KIND_CAMPAIGN:
+        return f"No campaign found with id {campaign_id!r}. Use list_work with kind='campaign'."
+
+    action = str(args.get("action") or "").lower().strip()
+    if action not in {"pause", "resume", "set_budget"}:
+        return "action must be 'pause', 'resume' or 'set_budget'."
+
+    payload = {"action": action, "campaign_id": campaign_id, "reason": args.get("reason")}
+    if action == "set_budget":
+        try:
+            new_budget = float(args.get("daily_budget_inr") or 0)
+        except (TypeError, ValueError):
+            new_budget = 0.0
+        if new_budget <= 0:
+            return "set_budget needs a positive daily_budget_inr."
+        current = float((campaign.get("payload") or {}).get("daily_budget_inr") or 0)
+        if current and new_budget > current:
+            # The agent's charter says it recommends increases rather than taking
+            # them. Enforce that here too, so a persuasive prompt can't override it.
+            return (
+                f"You cannot raise a budget yourself (₹{current:.0f} → ₹{new_budget:.0f}). "
+                "Recommend the increase in your report with the numbers that justify "
+                "it; a super admin decides."
+            )
+        payload["daily_budget_inr"] = new_budget
+
+    work_id = store.create_work(
+        kind=config.KIND_TASK,
+        agent=ctx.agent,
+        title=f"{action} · {campaign.get('title')}"[:200],
+        status=config.STATUS_QUEUED,
+        parent_id=campaign_id,
+        payload={**payload, "summary": f"{action} on {campaign.get('title')}"},
+    )
+    if not work_id:
+        return "Could not record the adjustment (database unavailable)."
+    return f"Adjustment {work_id} recorded: {action} on campaign {campaign_id}."
+
+
+register(Tool(
+    name="adjust_campaign",
+    description=(
+        "Pause or resume a campaign, or lower its daily budget. Budget increases are "
+        "not available to you — recommend those in your report instead."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "campaign_id": {"type": "string"},
+            "action": {"type": "string", "enum": ["pause", "resume", "set_budget"]},
+            "daily_budget_inr": {"type": "number", "description": "Required for set_budget. Must not exceed the current budget."},
+            "reason": {"type": "string", "description": "Why, citing the numbers you read."},
+        },
+        "required": ["campaign_id", "action"],
+    },
+    handler=_adjust_campaign,
+    agents=(config.AGENT_ADS,),
+    outward=True,
+    creates_kind=config.KIND_TASK,
+    approval_title="Campaign adjustment awaiting approval",
+))
+
+
+# ── Top Manager ───────────────────────────────────────────────────────────────
+
+
+def _delegate(args: Dict[str, Any], ctx: ToolContext) -> Any:
+    target = str(args.get("agent") or "").lower().strip()
+    if target not in config.AGENT_IDS:
+        return f"agent must be one of: {', '.join(config.AGENT_IDS)}."
+    if target == config.AGENT_MANAGER:
+        return "You cannot delegate to yourself."
+    if not agent_registry.is_enabled(target):
+        return (
+            f"{agent_registry.display_name(target)} is switched off, so it will not "
+            "pick this up. Mention it in your report instead."
+        )
+
+    instruction = str(args.get("instruction") or "").strip()
+    if not instruction:
+        return "An instruction is required — one specific sentence."
+
+    work_id = store.create_work(
+        kind=config.KIND_TASK,
+        agent=target,
+        title=instruction[:200],
+        status=config.STATUS_QUEUED,
+        parent_id=ctx.work_id,
+        payload={"instruction": instruction, "delegated_by": ctx.agent,
+                 "summary": instruction[:200]},
+    )
+    if not work_id:
+        return "Could not delegate (database unavailable)."
+    return (
+        f"Delegated to {agent_registry.display_name(target)} as {work_id}. "
+        f"That agent's own autonomy setting ({agent_registry.autonomy_for(target)}) "
+        "still applies to whatever it does next."
+    )
+
+
+register(Tool(
+    name="delegate",
+    description=(
+        "Hand one specific piece of work to another agent. One sentence, actionable, "
+        "grounded in a number you actually read. Do not delegate vague busywork."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "agent": {"type": "string", "enum": [a for a in config.AGENT_IDS if a != config.AGENT_MANAGER]},
+            "instruction": {"type": "string"},
+        },
+        "required": ["agent", "instruction"],
+    },
+    handler=_delegate,
+    agents=(config.AGENT_MANAGER,),
+))
+
+
+def _write_report(args: Dict[str, Any], ctx: ToolContext) -> Any:
+    summary = str(args.get("summary") or "").strip()
+    if not summary:
+        return "A summary is required."
+    work_id = store.create_work(
+        kind=config.KIND_REPORT,
+        agent=ctx.agent,
+        title=(args.get("title") or "Marketing report")[:200],
+        status=config.STATUS_DONE,
+        parent_id=ctx.work_id,
+        payload={
+            "summary": summary,
+            "metrics": args.get("metrics") or {},
+            "recommendations": args.get("recommendations") or [],
+        },
+    )
+    if not work_id:
+        return "Could not save the report (database unavailable)."
+    return f"Report {work_id} saved. It is now visible on the Overview tab."
+
+
+register(Tool(
+    name="write_report",
+    description=(
+        "Save your findings as a report on the Overview tab. Include only metrics you "
+        "read from a tool; if a number was unavailable, say so in the summary rather "
+        "than filling it in."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "summary": {"type": "string", "description": "A few sentences a busy owner can read."},
+            "metrics": {
+                "type": "object",
+                "description": "Flat key/value numbers, e.g. revenue_inr, orders, roas.",
+            },
+            "recommendations": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["summary"],
+    },
+    handler=_write_report,
+    agents=(config.AGENT_MANAGER,),
+))
+
+
+# ── everyone ──────────────────────────────────────────────────────────────────
+
+
+def _notify_admin(args: Dict[str, Any], ctx: ToolContext) -> Any:
+    message = str(args.get("message") or "").strip()
+    if not message:
+        return "A message is required."
+    work_id = store.create_work(
+        kind=config.KIND_TASK,
+        agent=ctx.agent,
+        title=f"⚠ {message[:180]}",
+        status=config.STATUS_PENDING_APPROVAL,
+        parent_id=ctx.work_id,
+        payload={"notice": message, "summary": message[:200],
+                 "from_agent": ctx.agent, "requires": "attention"},
+    )
+    return (
+        f"Flagged for the admin as {work_id}."
+        if work_id
+        else "Could not flag it (database unavailable)."
+    )
+
+
+register(Tool(
+    name="notify_admin",
+    description=(
+        "Raise something that needs a human decision — a blocker, a missing "
+        "connection, a number that looks wrong. Use it sparingly."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {"message": {"type": "string"}},
+        "required": ["message"],
+    },
+    handler=_notify_admin,
+    agents=config.AGENT_IDS,
+))

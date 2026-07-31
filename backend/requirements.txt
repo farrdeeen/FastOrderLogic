@@ -20,6 +20,11 @@ ecdsa==0.19.1
 
 # --- Requests / HTTP ---
 requests==2.32.5
+# httpx is used in production code (services/ai_service.py, whatsapp_service.py)
+# but was only ever present transitively. Pinned so a dependency reshuffle can't
+# take the WhatsApp bot down. The marketing agent runtime uses requests instead —
+# it runs synchronously inside the worker's thread, like services/reels.
+httpx==0.26.0
 urllib3==2.5.0
 certifi==2025.11.12
 charset-normalizer==3.4.4

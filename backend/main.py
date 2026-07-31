@@ -33,6 +33,7 @@ from services.affiliate_lead_poller import start_affiliate_lead_poller
 from services.chat_summary_scheduler import start_daily_chat_summary_scheduler
 from routes.affiliate_webhook import router as affiliate_webhook_router
 from routes.reels import router as reels_router
+from routes.marketing import router as marketing_router
 from routes.wholesale_pricing import router as wholesale_pricing_router
 
 
@@ -73,6 +74,7 @@ app.include_router(serial_search_router)
 app.include_router(payment_webhook_router)
 app.include_router(affiliate_webhook_router)
 app.include_router(reels_router)
+app.include_router(marketing_router)
 app.include_router(wholesale_pricing_router)
 
 @app.get("/")
@@ -130,3 +132,19 @@ async def on_startup():
     except Exception as exc:
         import logging
         logging.getLogger(__name__).warning("Meta datafeed auto-refresh failed: %s", exc)
+
+    # Marketing agent suite. The worker runs in every gunicorn worker and claims
+    # mkt_work rows atomically (services/marketing/store.claim_work), so running
+    # it everywhere is safe — and a row orphaned by a restart gets reclaimed once
+    # its claim goes stale, which the reels ThreadPoolExecutor never does.
+    try:
+        from services.marketing import store as marketing_store
+        from services.marketing.worker import start_marketing_worker
+        from services.marketing.manager import start_marketing_manager_scheduler
+
+        marketing_store.ensure_schema()
+        start_marketing_worker()
+        start_marketing_manager_scheduler()
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Marketing suite failed to start: %s", exc)

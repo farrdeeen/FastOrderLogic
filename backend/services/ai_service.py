@@ -1140,6 +1140,25 @@ async def _call_openrouter(system: str, history: list[dict], user_msg: str) -> s
                 "prompt_tokens": pt, "completion_tokens": ct,
                 "ai_cost": round(pt / 1e6 * _COST_IN_PER_M + ct / 1e6 * _COST_OUT_PER_M, 6),
             })
+            # Also record into the single AI wallet (services/marketing/wallet.py),
+            # so chat spend and marketing/reel spend finally sit in one ledger and
+            # one ceiling can actually mean something. The ContextVar +
+            # chat_messages.meta write above is untouched, so /chat/ai-cost and the
+            # dashboard's JSON_EXTRACT aggregates keep working exactly as before.
+            # Imported lazily and swallowed on failure: accounting must never be
+            # able to fail the customer reply it is measuring.
+            try:
+                from services.marketing import wallet as _mkt_wallet
+                from services.marketing import config as _mkt_config
+
+                _mkt_wallet.record_llm_usage(
+                    agent=_mkt_config.SPENDER_CHAT,
+                    model=_OPENROUTER_MODEL,
+                    usage=usage,
+                    reported_cost_usd=data.get("usage", {}).get("cost"),
+                )
+            except Exception as _wallet_exc:
+                logger.debug("_call_openrouter: wallet record skipped (%s)", _wallet_exc)
     except Exception:
         pass
     choices = data.get("choices") or []

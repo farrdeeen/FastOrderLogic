@@ -14,7 +14,7 @@ import DeviceTransactionForm from "./components/DeviceTransactionForm";
 import DashboardPage from "./dashboard/DashboardPage";
 import SerialSearchPage from "./components/SerialSearchPage";
 import KnowledgeBasePage from "./knowledge/KnowledgeBasePage";
-import ProductReelsPage from "./reels/ProductReelsPage";
+import MarketingPage from "./marketing/MarketingPage";
 import { useThemeController } from "./dashboard/theme";
 import {
   accessFromServer,
@@ -197,7 +197,7 @@ function AppInner() {
   const { dark } = useThemeController();
   // Dashboard, Orders, Chat and Knowledge are dark-aware; the shell goes dark on
   // those pages.
-  const shellDark = dark && ["dashboard", "orders", "chat", "knowledge", "product-reels"].includes(activePage);
+  const shellDark = dark && ["dashboard", "orders", "chat", "knowledge", "marketing"].includes(activePage);
   const shellBg = shellDark ? "#070b16" : "#f7f6f3";
 
   // Drive the global theme attribute that the Orders + Chat stylesheets key off
@@ -271,14 +271,17 @@ function AppInner() {
     (pageId) => canAccessPage(access, pageId),
     [access],
   );
-  // Product Reels is not part of the page-access model — it's a super-admin-only
-  // surface tucked under Knowledge. canView() is canAccess() plus that one gate,
-  // used by the nav guards so navigating to it isn't bounced back to a fallback.
+  // Marketing (the four agents, the AI wallet, and the reel generator that used
+  // to be its own "Product Reels" tab) is a super-admin surface. It IS in the
+  // page-access model now — see ALL_PAGE_IDS / SUPER_ADMIN_ONLY_PAGE_IDS in
+  // auth/accessControl.js — but super admins reach it without an explicit grant,
+  // so canView() keeps that one extra gate. "product-reels" still resolves here
+  // for anyone whose Clerk metadata predates the rename.
   // (Brain Map lives as a tab inside the Knowledge page itself, gated the same way.)
   const canView = useCallback(
     (pageId) =>
       canAccessPage(access, pageId) ||
-      (pageId === "product-reels" && access.isSuperAdmin),
+      (["marketing", "product-reels"].includes(pageId) && access.isSuperAdmin),
     [access],
   );
   const hasAnyAccess = access.allowedPages.length > 0;
@@ -337,7 +340,7 @@ function AppInner() {
     "device-entry": "Bulk Device In/Out",
     "serial-search": "🔎 Serial & Order Search",
     knowledge: "🧠 AI Knowledge Base",
-    "product-reels": "🎬 AI Product Reels",
+    marketing: "📣 Marketing Agents",
   }[activePage];
 
   // ── Core fetch: parallel count + page-0, then concurrent batches ──────────
@@ -1014,14 +1017,14 @@ function AppInner() {
               </div>
             </Fade>
 
-            {/* ═══════════ AI PRODUCT REELS PAGE (super admin only) ═══════════ */}
+            {/* ═══════════ MARKETING AGENTS (super admin only) ═══════════ */}
             <Fade
-              in={activePage === "product-reels" && access.isSuperAdmin}
+              in={activePage === "marketing" && access.isSuperAdmin}
               mountOnEnter
               unmountOnExit
             >
               <div style={{ width: "100%", minWidth: 0 }}>
-                <ProductReelsPage />
+                <MarketingPage />
               </div>
             </Fade>
           </Box>

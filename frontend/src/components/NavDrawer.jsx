@@ -23,7 +23,7 @@ import {
   ShoppingCart as ShoppingCartIcon,
   Forum as ForumIcon,
   Psychology as PsychologyIcon,
-  Movie as MovieIcon,
+  Campaign as CampaignIcon,
   Logout as LogoutIcon,
 } from "@mui/icons-material";
 import { useThemeController } from "../dashboard/theme";
@@ -85,10 +85,11 @@ export default function NavDrawer({
     { text: "Orders", icon: <ShoppingCartIcon />, id: "orders" },
     { text: "Chat", icon: <ForumIcon />, id: "chat" },
     { text: "Knowledge", icon: <PsychologyIcon />, id: "knowledge" },
-    // Product Reels sits under Knowledge and is super-admin only — it isn't part
-    // of the page-access model, so it's gated purely on isSuperAdmin (never
-    // filtered by allowedPages). Brain Map now lives as a tab inside Knowledge.
-    { text: "Product Reels", icon: <MovieIcon />, id: "product-reels", superAdminOnly: true },
+    // Marketing (four agents + the AI wallet + the reel generator that used to be
+    // the "Product Reels" tab) is super-admin only. It's gated purely on
+    // isSuperAdmin rather than allowedPages, so a super admin always sees it
+    // without needing an explicit grant. Brain Map lives as a tab inside Knowledge.
+    { text: "Marketing", icon: <CampaignIcon />, id: "marketing", superAdminOnly: true },
   ].filter((item) =>
     item.superAdminOnly
       ? isSuperAdmin

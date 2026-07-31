@@ -1,0 +1,400 @@
+"""
+routes/marketing.py
+───────────────────
+Super-admin API for the marketing agent suite. Every route is gated by
+require_super_admin at the router level — hiding a nav item is not access
+control, so the server enforces it too (same reasoning as routes/reels.py).
+
+Endpoints
+    GET    /marketing/config                    — agents, kinds, statuses, flags
+    GET    /marketing/agents                    — live per-agent config
+    PUT    /marketing/agents/{id}               — model / autonomy / prompt / cap
+    POST   /marketing/agents/{id}/reset         — back to shipped defaults
+    POST   /marketing/agents/{id}/run           — run one agent now, ad hoc
+    GET    /marketing/models                    — OpenRouter text-model catalogue
+    GET    /marketing/wallet                    — spend, ceiling, breakdown
+    PUT    /marketing/wallet                    — ceiling, kill switch, caps
+    GET    /marketing/work                      — the board
+    GET    /marketing/work/{id}                 — one item
+    POST   /marketing/work/{id}/approve         — release a gated action
+    POST   /marketing/work/{id}/reject          — decline it
+    DELETE /marketing/work/{id}                 — remove an item
+    GET    /marketing/connections               — accounts + MCP servers
+    GET    /marketing/connections/kinds         — what can be connected
+    POST   /marketing/connections               — create / update
+    POST   /marketing/connections/{id}/test     — verify it works
+    POST   /marketing/connections/{id}/live     — draft ⇄ live toggle
+    DELETE /marketing/connections/{id}          — remove
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+
+from auth.clerk_auth import require_super_admin
+from services.marketing import (
+    agents as agent_registry,
+    config,
+    connections,
+    crypto,
+    manager,
+    runtime,
+    store,
+    wallet,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(
+    prefix="/marketing",
+    tags=["Marketing"],
+    dependencies=[Depends(require_super_admin)],
+)
+
+
+def _actor(user: dict) -> str:
+    return str((user or {}).get("sub") or (user or {}).get("user_id") or "")[:64]
+
+
+# ── Config ────────────────────────────────────────────────────────────────────
+
+
+@router.get("/config")
+def marketing_config(_=Depends(require_super_admin)):
+    """Everything the UI needs to render itself without hardcoding vocabulary."""
+    return {
+        "agents": agent_registry.describe(),
+        "autonomy_levels": list(config.AUTONOMY_LEVELS),
+        "work_kinds": list(config.WORK_KINDS),
+        "work_statuses": list(config.WORK_STATUSES),
+        "connection_kinds": connections.describe_kinds(),
+        "default_model": config.DEFAULT_AGENT_MODEL,
+        "max_tool_hops": config.MAX_TOOL_HOPS,
+        "secrets_configured": crypto.available(),
+        "openrouter_configured": bool(config.OPENROUTER_API_KEY),
+        "worker_enabled": config.WORKER_ENABLED,
+        "manager_hour": config.MANAGER_HOUR,
+    }
+
+
+# ── Agents ────────────────────────────────────────────────────────────────────
+
+
+class AgentUpdate(BaseModel):
+    model: Optional[str] = None
+    autonomy: Optional[str] = None
+    enabled: Optional[bool] = None
+    system_prompt: Optional[str] = None
+    daily_cap_inr: Optional[float] = None
+
+
+@router.get("/agents")
+def list_agents(_=Depends(require_super_admin)):
+    return {"agents": agent_registry.describe()}
+
+
+@router.put("/agents/{agent_id}")
+def update_agent(agent_id: str, body: AgentUpdate, _=Depends(require_super_admin)):
+    if agent_id not in config.AGENT_IDS:
+        raise HTTPException(status_code=404, detail=f"Unknown agent '{agent_id}'")
+    patch = {k: v for k, v in body.model_dump().items() if v is not None}
+    if not patch:
+        raise HTTPException(status_code=400, detail="Nothing to update")
+    if "autonomy" in patch and patch["autonomy"] not in config.AUTONOMY_LEVELS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"autonomy must be one of: {', '.join(config.AUTONOMY_LEVELS)}",
+        )
+    updated = agent_registry.update_agent(agent_id, patch)
+    if updated is None:
+        raise HTTPException(status_code=500, detail="Could not save the agent settings")
+    return {"agent": agent_id, "config": updated}
+
+
+@router.post("/agents/{agent_id}/reset")
+def reset_agent(agent_id: str, _=Depends(require_super_admin)):
+    if agent_id not in config.AGENT_IDS:
+        raise HTTPException(status_code=404, detail=f"Unknown agent '{agent_id}'")
+    return {"agent": agent_id, "config": agent_registry.reset_agent(agent_id)}
+
+
+class AgentRunRequest(BaseModel):
+    instruction: str
+    run_now: bool = False
+
+
+@router.post("/agents/{agent_id}/run")
+def run_agent_now(
+    agent_id: str, body: AgentRunRequest, user=Depends(require_super_admin)
+):
+    """Give an agent a one-off instruction.
+
+    Queued by default so it goes through the same worker, claim and wallet path
+    as everything else. `run_now=true` runs it inline — handy for trying a prompt,
+    but it blocks the request for as long as the agent takes.
+    """
+    if agent_id not in config.AGENT_IDS:
+        raise HTTPException(status_code=404, detail=f"Unknown agent '{agent_id}'")
+    instruction = (body.instruction or "").strip()
+    if not instruction:
+        raise HTTPException(status_code=400, detail="An instruction is required")
+    if not agent_registry.is_enabled(agent_id):
+        raise HTTPException(
+            status_code=409,
+            detail=f"{agent_registry.display_name(agent_id)} is switched off",
+        )
+
+    work_id = store.create_work(
+        kind=config.KIND_TASK,
+        agent=agent_id,
+        title=instruction[:200],
+        status=config.STATUS_QUEUED,
+        payload={"instruction": instruction, "summary": instruction[:200],
+                 "requested_by": _actor(user), "source": "manual"},
+    )
+    if not work_id:
+        raise HTTPException(status_code=500, detail="Could not queue the task")
+
+    if not body.run_now:
+        return {"work_id": work_id, "status": config.STATUS_QUEUED,
+                "message": "Queued — the worker will pick it up shortly."}
+
+    if not store.claim_work(work_id, "inline"):
+        return {"work_id": work_id, "status": config.STATUS_QUEUED,
+                "message": "The worker claimed it first; watch the board."}
+    try:
+        result = runtime.run_agent(
+            agent_id, instruction, work_id=work_id, actor=_actor(user)
+        )
+    except runtime.AgentError as exc:
+        store.finish_work(work_id, status=config.STATUS_FAILED, error=str(exc))
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    store.merge_payload(work_id, {
+        "reply": result.reply, "hops": result.hops, "model": result.model,
+        "cost_inr": result.cost_inr,
+        "tool_calls": [{"name": c["name"], "result": c["result"][:300]}
+                       for c in result.tool_calls],
+    })
+    store.finish_work(work_id, status=config.STATUS_DONE)
+    return {
+        "work_id": work_id, "status": config.STATUS_DONE, "reply": result.reply,
+        "hops": result.hops, "model": result.model, "cost_inr": result.cost_inr,
+        "tool_calls": result.tool_calls,
+        "halted": result.halted, "halt_reason": result.halt_reason,
+    }
+
+
+@router.post("/manager/run-daily")
+def run_daily_review(_=Depends(require_super_admin)):
+    """Queue the Top Manager's review now instead of waiting for the schedule."""
+    work_id = manager.queue_daily_review(force=True)
+    if not work_id:
+        raise HTTPException(
+            status_code=409, detail="The Top Manager is switched off"
+        )
+    return {"work_id": work_id, "status": config.STATUS_QUEUED}
+
+
+@router.get("/models")
+def list_models(_=Depends(require_super_admin)):
+    """OpenRouter's live catalogue, for the per-agent model picker."""
+    try:
+        return {"models": runtime.list_models()}
+    except runtime.AgentError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+# ── Wallet ────────────────────────────────────────────────────────────────────
+
+
+class WalletUpdate(BaseModel):
+    ceiling_inr: Optional[float] = None
+    kill_switch: Optional[bool] = None
+    alert_at_pct: Optional[int] = None
+    per_agent_caps: Optional[Dict[str, float]] = None
+
+
+@router.get("/wallet")
+def get_wallet(days: int = 30, _=Depends(require_super_admin)):
+    return wallet.status(days=days)
+
+
+@router.put("/wallet")
+def update_wallet(body: WalletUpdate, user=Depends(require_super_admin)):
+    patch = {k: v for k, v in body.model_dump().items() if v is not None}
+    if not patch:
+        raise HTTPException(status_code=400, detail="Nothing to update")
+    wallet.update_policy(patch, updated_by=_actor(user))
+    return wallet.status()
+
+
+# ── The board ─────────────────────────────────────────────────────────────────
+
+
+@router.get("/work")
+def list_work(
+    kind: Optional[str] = None,
+    status: Optional[str] = None,
+    agent: Optional[str] = None,
+    limit: int = 100,
+    _=Depends(require_super_admin),
+):
+    if kind and kind not in config.WORK_KINDS:
+        raise HTTPException(status_code=400, detail=f"Unknown kind '{kind}'")
+    if status and status not in config.WORK_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Unknown status '{status}'")
+    if agent and agent not in config.AGENT_IDS:
+        raise HTTPException(status_code=400, detail=f"Unknown agent '{agent}'")
+    return {
+        "work": store.list_work(kind=kind, status=status, agent=agent, limit=limit),
+        "pending_approval": len(
+            store.list_work(status=config.STATUS_PENDING_APPROVAL, limit=200)
+        ),
+    }
+
+
+@router.get("/work/{work_id}")
+def get_work(work_id: str, _=Depends(require_super_admin)):
+    work = store.get_work(work_id)
+    if not work:
+        raise HTTPException(status_code=404, detail="Not found")
+    work["children"] = store.list_work(parent_id=work_id, limit=100)
+    return work
+
+
+@router.post("/work/{work_id}/approve")
+def approve_work(work_id: str, user=Depends(require_super_admin)):
+    """Release a gated action.
+
+    The row was created by the autonomy gate holding a tool call; approving it
+    moves it to 'queued', where the worker picks it up and performs the action
+    the agent originally asked for.
+    """
+    work = store.get_work(work_id)
+    if not work:
+        raise HTTPException(status_code=404, detail="Not found")
+    if work.get("status") != config.STATUS_PENDING_APPROVAL:
+        raise HTTPException(
+            status_code=409,
+            detail=f"This item is '{work.get('status')}', not awaiting approval",
+        )
+    payload = work.get("payload") or {}
+    scheduled = payload.get("arguments", {}).get("scheduled_for")
+    store.update_work(
+        work_id,
+        status=config.STATUS_APPROVED,
+        approved_by=_actor(user),
+        approved_at=store.now(),
+        error=None,
+    )
+    return {
+        "work_id": work_id,
+        "status": config.STATUS_APPROVED,
+        "scheduled_for": scheduled,
+    }
+
+
+class RejectRequest(BaseModel):
+    reason: Optional[str] = None
+
+
+@router.post("/work/{work_id}/reject")
+def reject_work(work_id: str, body: RejectRequest, user=Depends(require_super_admin)):
+    work = store.get_work(work_id)
+    if not work:
+        raise HTTPException(status_code=404, detail="Not found")
+    store.update_work(
+        work_id,
+        status=config.STATUS_REJECTED,
+        approved_by=_actor(user),
+        approved_at=store.now(),
+        error=(body.reason or "Rejected by a super admin")[:2000],
+    )
+    return {"work_id": work_id, "status": config.STATUS_REJECTED}
+
+
+@router.delete("/work/{work_id}")
+def delete_work(work_id: str, _=Depends(require_super_admin)):
+    if not store.get_work(work_id):
+        raise HTTPException(status_code=404, detail="Not found")
+    store.update_work(work_id, status=config.STATUS_REJECTED, error="Deleted")
+    return {"work_id": work_id, "deleted": True}
+
+
+# ── Connections ───────────────────────────────────────────────────────────────
+
+
+@router.get("/connections/kinds")
+def connection_kinds(_=Depends(require_super_admin)):
+    """Declared above the /{id} routes on purpose — FastAPI matches in order, so a
+    literal path registered after a parameterised one is never reached (the same
+    landmine routes/knowledge.py and routes/reels.py document)."""
+    return {
+        "kinds": connections.describe_kinds(),
+        "secrets_configured": crypto.available(),
+    }
+
+
+@router.get("/connections")
+def list_connections(kind: Optional[str] = None, _=Depends(require_super_admin)):
+    return {"connections": connections.list_public(kind)}
+
+
+class ConnectionSave(BaseModel):
+    kind: str
+    label: str
+    account_ref: Optional[str] = None
+    secret: Optional[Dict[str, Any]] = None
+    config: Optional[Dict[str, Any]] = None
+    connection_id: Optional[str] = None
+
+
+@router.post("/connections")
+def save_connection(body: ConnectionSave, _=Depends(require_super_admin)):
+    conn_id, error = connections.save(
+        kind=body.kind,
+        label=body.label,
+        account_ref=body.account_ref,
+        secret=body.secret,
+        conf=body.config,
+        connection_id=body.connection_id,
+    )
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+    return {"connection": connections.public(store.get_connection(conn_id))}
+
+
+@router.post("/connections/{connection_id}/test")
+def test_connection(connection_id: str, _=Depends(require_super_admin)):
+    ok, message = connections.test(connection_id)
+    return {
+        "ok": ok,
+        "message": message,
+        "connection": connections.public(store.get_connection(connection_id)),
+    }
+
+
+class LiveToggle(BaseModel):
+    live: bool
+
+
+@router.post("/connections/{connection_id}/live")
+def toggle_live(connection_id: str, body: LiveToggle, _=Depends(require_super_admin)):
+    """Authenticating an account and letting agents act on it are separate
+    decisions; this is the second one, and it is the one that spends money."""
+    if not connections.set_live(connection_id, body.live):
+        raise HTTPException(status_code=404, detail="Connection not found")
+    return {"connection": connections.public(store.get_connection(connection_id))}
+
+
+@router.delete("/connections/{connection_id}")
+def delete_connection(connection_id: str, _=Depends(require_super_admin)):
+    if not store.get_connection(connection_id):
+        raise HTTPException(status_code=404, detail="Not found")
+    connections.delete(connection_id)
+    return {"deleted": True}

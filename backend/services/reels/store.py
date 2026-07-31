@@ -502,6 +502,24 @@ def record_billing_event(
     finally:
         db.close()
 
+    # Mirror into the shared AI wallet (services/marketing/wallet.py) so reel
+    # spend shows up alongside chat and agent spend in one ledger. Done here
+    # rather than at the two pipeline call sites so a future billable step can't
+    # forget to. reel_billing_events stays the reel-local source of truth.
+    try:
+        from services.marketing import wallet as _mkt_wallet
+        from services.marketing import config as _mkt_config
+
+        _mkt_wallet.record(
+            agent=_mkt_config.SPENDER_REELS,
+            kind=kind,
+            cost_inr=float(cost_inr or 0),
+            model=model,
+            external_ref=reel_id,
+        )
+    except Exception as exc:  # accounting must never fail the generation
+        logger.debug("reels: wallet mirror skipped (%s)", exc)
+
 
 def total_spend_inr() -> float:
     ensure_tables()

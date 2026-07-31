@@ -12,6 +12,7 @@ ALL_PAGE_IDS = [
     "serial-search",
     "chat",
     "knowledge",
+    "marketing",
 ]
 
 PAGE_ALIASES = {
@@ -22,6 +23,13 @@ PAGE_ALIASES = {
     "serial-search": {"serial-search", "serial_search", "serialsearch", "serial"},
     "chat": {"chat", "support", "whatsapp"},
     "knowledge": {"knowledge", "kb", "rag", "knowledge-base", "training"},
+    # "product-reels" is kept as an alias: the AI-video tab grew into the full
+    # marketing suite, and any Clerk metadata still granting the old id should
+    # keep working rather than silently losing access.
+    "marketing": {
+        "marketing", "ai-agents", "ai_agents", "agents",
+        "product-reels", "product_reels", "reels",
+    },
 }
 
 ALIAS_TO_PAGE = {
@@ -63,8 +71,12 @@ ALIAS_TO_FEATURE = {
     for alias in ({feature} | aliases)
 }
 
-# Admin is a downgraded tier: every page except the Knowledge Base.
-ADMIN_PAGE_IDS = [page for page in ALL_PAGE_IDS if page != "knowledge"]
+# Admin is a downgraded tier: every page except the Knowledge Base and Marketing.
+# Marketing is excluded because its agents spend from a shared AI wallet and can
+# publish in the store's name — that stays a super-admin decision. An admin can
+# still be granted it explicitly through fol_access.
+SUPER_ADMIN_ONLY_PAGE_IDS = {"knowledge", "marketing"}
+ADMIN_PAGE_IDS = [page for page in ALL_PAGE_IDS if page not in SUPER_ADMIN_ONLY_PAGE_IDS]
 
 SUPER_ADMIN_ROLES = {"superadmin", "super_admin", "super-admin", "owner"}
 ADMIN_ROLES = {"admin"}

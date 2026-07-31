@@ -1,0 +1,165 @@
+// src/marketing/marketingApi.js
+// API surface for the marketing agent suite. Thin wrappers over the shared
+// authenticated axios instance — every call hits the super-admin-only /marketing
+// router. Mirrors the shape of reels/reelsApi.js.
+
+import api from "../api/axiosInstance";
+
+// ── Config + agents ───────────────────────────────────────────────────────────
+
+export async function getMarketingConfig() {
+  const { data } = await api.get("/marketing/config");
+  return data;
+}
+
+export async function listAgents() {
+  const { data } = await api.get("/marketing/agents");
+  return data.agents || [];
+}
+
+export async function updateAgent(agentId, patch) {
+  const { data } = await api.put(`/marketing/agents/${agentId}`, patch);
+  return data.config;
+}
+
+export async function resetAgent(agentId) {
+  const { data } = await api.post(`/marketing/agents/${agentId}/reset`);
+  return data.config;
+}
+
+export async function runAgent(agentId, instruction, runNow = false) {
+  const { data } = await api.post(`/marketing/agents/${agentId}/run`, {
+    instruction,
+    run_now: runNow,
+  });
+  return data;
+}
+
+export async function runDailyReview() {
+  const { data } = await api.post("/marketing/manager/run-daily");
+  return data;
+}
+
+export async function listModels() {
+  const { data } = await api.get("/marketing/models");
+  return data.models || [];
+}
+
+// ── Wallet ────────────────────────────────────────────────────────────────────
+
+export async function getWallet(days = 30) {
+  const { data } = await api.get("/marketing/wallet", { params: { days } });
+  return data;
+}
+
+export async function updateWallet(patch) {
+  const { data } = await api.put("/marketing/wallet", patch);
+  return data;
+}
+
+// ── The board ─────────────────────────────────────────────────────────────────
+
+export async function listWork(params = {}) {
+  const { data } = await api.get("/marketing/work", { params });
+  return data;
+}
+
+export async function getWork(workId) {
+  const { data } = await api.get(`/marketing/work/${workId}`);
+  return data;
+}
+
+export async function approveWork(workId) {
+  const { data } = await api.post(`/marketing/work/${workId}/approve`);
+  return data;
+}
+
+export async function rejectWork(workId, reason) {
+  const { data } = await api.post(`/marketing/work/${workId}/reject`, { reason });
+  return data;
+}
+
+// ── Connections ───────────────────────────────────────────────────────────────
+
+export async function listConnections(kind) {
+  const { data } = await api.get("/marketing/connections", {
+    params: kind ? { kind } : {},
+  });
+  return data.connections || [];
+}
+
+export async function getConnectionKinds() {
+  const { data } = await api.get("/marketing/connections/kinds");
+  return data;
+}
+
+export async function saveConnection(payload) {
+  const { data } = await api.post("/marketing/connections", payload);
+  return data.connection;
+}
+
+export async function testConnection(connectionId) {
+  const { data } = await api.post(`/marketing/connections/${connectionId}/test`);
+  return data;
+}
+
+export async function setConnectionLive(connectionId, live) {
+  const { data } = await api.post(`/marketing/connections/${connectionId}/live`, {
+    live,
+  });
+  return data.connection;
+}
+
+export async function deleteConnection(connectionId) {
+  const { data } = await api.delete(`/marketing/connections/${connectionId}`);
+  return data;
+}
+
+// ── Display helpers ───────────────────────────────────────────────────────────
+
+export const AUTONOMY_LABELS = {
+  approve: "Needs approval",
+  auto: "Autonomous",
+  off: "Switched off",
+};
+
+export const AUTONOMY_HELP = {
+  approve:
+    "Everything this agent creates, schedules or launches is held for you to sign off. Nothing is published or charged without you.",
+  auto: "This agent acts on its own, within its daily cap and the wallet ceiling. You see what it did afterwards.",
+  off: "This agent does not run at all.",
+};
+
+export const STATUS_LABELS = {
+  draft: "Draft",
+  queued: "Queued",
+  pending_approval: "Needs approval",
+  approved: "Approved",
+  scheduled: "Scheduled",
+  running: "Running",
+  done: "Done",
+  failed: "Failed",
+  rejected: "Rejected",
+};
+
+export const KIND_LABELS = {
+  task: "Task",
+  creative: "Creative",
+  post: "Post",
+  campaign: "Campaign",
+  metric: "Metric",
+  report: "Report",
+};
+
+export function statusColor(status) {
+  if (status === "done" || status === "approved") return "success";
+  if (status === "failed" || status === "rejected") return "error";
+  if (status === "pending_approval") return "warning";
+  if (status === "running") return "info";
+  return "default";
+}
+
+export function rupees(value) {
+  const n = Number(value || 0);
+  return `₹${n.toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+}

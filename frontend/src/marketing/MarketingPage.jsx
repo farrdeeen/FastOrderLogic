@@ -1,0 +1,141 @@
+// src/marketing/MarketingPage.jsx
+// Super-admin workspace for the marketing agent suite.
+//
+// This tab used to be "Product Reels" — a single AI-video tool. The reel
+// generator is still here, now as the Content Creator's video capability, under
+// its own sub-tab. Everything else is new: four agents, one shared AI wallet, one
+// connections registry.
+//
+// Follows the reels page's styling convention: a local ThemeProvider plus a
+// `tokens()` object for the handful of colours MUI doesn't cover.
+
+import { useEffect, useMemo, useState } from "react";
+import {
+  Box, Tabs, Tab, ThemeProvider, createTheme, Stack, Chip, Alert,
+} from "@mui/material";
+import {
+  Groups as TeamIcon, AccountBalanceWallet as WalletIcon,
+  Hub as ConnectionsIcon, Movie as MovieIcon,
+} from "@mui/icons-material";
+import { useThemeController } from "../dashboard/theme";
+import ProductReelsPage from "../reels/ProductReelsPage";
+import OverviewTab from "./OverviewTab";
+import WalletTab from "./WalletTab";
+import ConnectionsTab from "./ConnectionsTab";
+import { getMarketingConfig, listWork } from "./marketingApi";
+
+const makeMuiTheme = (dark) =>
+  createTheme(
+    dark
+      ? {
+          palette: {
+            mode: "dark",
+            background: { default: "#0a0f1e", paper: "#111a2c" },
+            text: { primary: "#e9eef8", secondary: "#aab6cf" },
+            primary: { main: "#818cf8" },
+            success: { main: "#34d399" },
+            warning: { main: "#fbbf24" },
+            error: { main: "#fb7185" },
+          },
+          components: {
+            MuiPaper: { styleOverrides: { root: { backgroundImage: "none" } } },
+          },
+        }
+      : {},
+  );
+
+const tokens = (dark) =>
+  dark
+    ? {
+        text: "#e9eef8", sub: "#aab6cf", border: "rgba(148,163,184,0.18)",
+        card: "#111a2c", slot: "rgba(148,163,184,0.06)",
+      }
+    : {
+        text: "#1e293b", sub: "#64748b", border: "#e5e7eb",
+        card: "#ffffff", slot: "#f8fafc",
+      };
+
+const TABS = [
+  { id: "overview", label: "Team", icon: <TeamIcon fontSize="small" /> },
+  { id: "wallet", label: "AI Wallet", icon: <WalletIcon fontSize="small" /> },
+  { id: "connections", label: "Connections", icon: <ConnectionsIcon fontSize="small" /> },
+  { id: "reels", label: "Product Reels", icon: <MovieIcon fontSize="small" /> },
+];
+
+export default function MarketingPage() {
+  const { dark } = useThemeController();
+  const theme = useMemo(() => makeMuiTheme(dark), [dark]);
+  const t = useMemo(() => tokens(dark), [dark]);
+
+  const [tab, setTab] = useState("overview");
+  const [config, setConfig] = useState(null);
+  const [pendingCount, setPendingCount] = useState(0);
+
+  useEffect(() => {
+    getMarketingConfig().then(setConfig).catch(() => setConfig(null));
+  }, []);
+
+  // Poll only the approval count, not the whole board — an item nobody notices is
+  // an agent that looks broken, so the badge has to stay current even when the
+  // reader is on another sub-tab.
+  useEffect(() => {
+    let alive = true;
+    const tick = () =>
+      listWork({ status: "pending_approval", limit: 1 })
+        .then((d) => alive && setPendingCount(d.pending_approval || 0))
+        .catch(() => {});
+    tick();
+    const id = setInterval(tick, 30000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, [tab]);
+
+  return (
+    <ThemeProvider theme={theme}>
+      <Box sx={{ width: "100%", maxWidth: 1180, mx: "auto", color: t.text }}>
+        {config && !config.openrouter_configured && (
+          <Alert severity="error" sx={{ mb: 2 }}>
+            <strong>OPENROUTER_API_KEY is not set on the server.</strong> No agent
+            can run until it is.
+          </Alert>
+        )}
+
+        <Tabs
+          value={tab}
+          onChange={(_, v) => setTab(v)}
+          variant="scrollable"
+          scrollButtons="auto"
+          sx={{ borderBottom: 1, borderColor: t.border, mb: 2.5 }}
+        >
+          {TABS.map((x) => (
+            <Tab
+              key={x.id}
+              value={x.id}
+              iconPosition="start"
+              icon={x.icon}
+              label={
+                x.id === "overview" && pendingCount > 0 ? (
+                  <Stack direction="row" spacing={1} alignItems="center">
+                    <span>{x.label}</span>
+                    <Chip size="small" color="warning" label={pendingCount} />
+                  </Stack>
+                ) : (
+                  x.label
+                )
+              }
+              sx={{ minHeight: 48, textTransform: "none", fontWeight: 600 }}
+            />
+          ))}
+        </Tabs>
+
+        {tab === "overview" && <OverviewTab t={t} />}
+        {tab === "wallet" && <WalletTab t={t} />}
+        {tab === "connections" && <ConnectionsTab t={t} />}
+        {/* The original AI-video tool, unchanged — it brings its own ThemeProvider. */}
+        {tab === "reels" && <ProductReelsPage />}
+      </Box>
+    </ThemeProvider>
+  );
+}
