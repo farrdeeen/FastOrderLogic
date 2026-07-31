@@ -145,11 +145,13 @@ _FULFILLED = (
     "AND LOWER(o.payment_status) IN ('paid','success','accepted') "
     "AND LEFT(UPPER(COALESCE(o.order_status,'')),3)<>'REJ'"
 )
-# "month" = this calendar month to date (1st → now), bucketed day-wise. Its `days`
-# entry is nominal only — the real window comes from _period_since/_period_window,
-# which anchor on the 1st rather than counting back N days.
-_PERIODS = {"today": (1, "day"), "month": (31, "day"), "15d": (15, "day"),
-            "3m": (90, "month"), "6m": (180, "month"), "12m": (365, "month")}
+# "month" = this calendar month to date (1st → now); "last_month" = the whole
+# previous calendar month (1st → 1st of this month, exclusive). Both bucket
+# day-wise. Their `days` entries are nominal only — the real window comes from
+# _period_since/_period_until/_period_window, which anchor on calendar
+# boundaries rather than counting back N days.
+_PERIODS = {"today": (1, "day"), "month": (31, "day"), "last_month": (31, "day"),
+            "15d": (15, "day"), "3m": (90, "month"), "6m": (180, "month"), "12m": (365, "month")}
 
 # ── Drop-off funnel (Abandoned carts + Razorpay payment-page dropouts) ───────
 # Two distinct stages where a buying customer is lost:
@@ -166,29 +168,56 @@ _PERIODS = {"today": (1, "day"), "month": (31, "day"), "15d": (15, "day"),
 # the number on the card always matches the list behind it.
 
 
+# Midnight on the 1st of the current month. Deliberately interval arithmetic and
+# not DATE_FORMAT(...,'%Y-%m-01'): these strings are interpolated into queries
+# that also bind parameters, and a literal '%' breaks pymysql's format paramstyle.
+_THIS_MONTH_START = "(CURDATE() - INTERVAL (DAY(CURDATE()) - 1) DAY)"
+_LAST_MONTH_START = f"({_THIS_MONTH_START} - INTERVAL 1 MONTH)"
+
+
 def _period_since(period: str) -> str:
     """SQL expression for the start of `period` — "today" means since midnight,
-    "month" means since the 1st of the current month.
-
-    Deliberately arithmetic (no DATE_FORMAT): this string is interpolated into
-    queries that also bind parameters, and a literal '%' would break pymysql's
-    format paramstyle.
-    """
+    "month" the 1st of this month, "last_month" the 1st of the previous one."""
     days, _ = _PERIODS.get(period, _PERIODS["15d"])
     if period == "today":
         return "CURDATE()"
     if period == "month":
-        return "(CURDATE() - INTERVAL (DAY(CURDATE()) - 1) DAY)"
+        return _THIS_MONTH_START
+    if period == "last_month":
+        return _LAST_MONTH_START
     return f"NOW() - INTERVAL {days} DAY"
 
 
+def _period_until(period: str) -> str:
+    """Exclusive end of `period`, or "" when it runs up to now. Only closed
+    periods (last month) have one — everything else ends at the present."""
+    return _THIS_MONTH_START if period == "last_month" else ""
+
+
+def _period_clause(period: str, col: str) -> str:
+    """`col >= start [AND col < end]` — the whole date filter for a period.
+
+    Use this rather than `col >= _period_since(...)`: a closed period like last
+    month needs the upper bound too, or it silently spills into today.
+    """
+    until = _period_until(period)
+    clause = f"{col} >= {_period_since(period)}"
+    return f"{clause} AND {col} < {until}" if until else clause
+
+
 def _period_window(period: str) -> tuple[int, int]:
-    """The same window as `_period_since`, as unix seconds — for the Razorpay API."""
+    """The same window as `_period_clause`, as unix seconds — for the Razorpay API."""
     now = datetime.now()
+    month_start = datetime.combine(now.date().replace(day=1), datetime.min.time())
     if period == "today":
         start = datetime.combine(now.date(), datetime.min.time())
     elif period == "month":
-        start = datetime.combine(now.date().replace(day=1), datetime.min.time())
+        start = month_start
+    elif period == "last_month":
+        # A day back from the 1st lands in the previous month; snap that to its
+        # own 1st. Closed window: it ends where this month begins, not at `now`.
+        prev = (month_start - timedelta(days=1)).replace(day=1)
+        return int(prev.timestamp()), int(month_start.timestamp())
     else:
         days, _ = _PERIODS.get(period, _PERIODS["15d"])
         start = now - timedelta(days=days)
@@ -223,8 +252,13 @@ def _razorpay_dropout_rows(db, period: str) -> tuple[list, dict]:
     return [r for r in rows if r["order_id"] not in paid], raw
 
 
-def _abandoned_cart_cte(since: str) -> str:
-    """Carts that still hold items and never turned into an order."""
+def _abandoned_cart_cte(period: str) -> str:
+    """Carts that still hold items and never turned into an order.
+
+    Only the cart's own activity is period-bounded; the NOT EXISTS stays open-
+    ended on purpose, so a cart from last month that converted this month is
+    still excluded — it was never abandoned.
+    """
     return f"""
         WITH ab AS (
           SELECT c.cart_id, c.customer_id,
@@ -233,7 +267,7 @@ def _abandoned_cart_cte(since: str) -> str:
                  COUNT(ci.item_id) item_lines
           FROM carts c
           JOIN cart_items ci ON ci.cart_id = c.cart_id
-          WHERE COALESCE(c.updated_at, c.created_at) >= {since}
+          WHERE {_period_clause(period, "COALESCE(c.updated_at, c.created_at)")}
             AND NOT EXISTS (
               SELECT 1 FROM orders o
               WHERE o.customer_id = c.customer_id
@@ -279,10 +313,14 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
     ):
         raise HTTPException(status_code=403, detail="Super admin access required")
     days, bucket = _PERIODS.get(period, _PERIODS["15d"])
+    now = datetime.now()
     if period == "month":
-        days = datetime.now().day  # month-to-date: report the days actually covered
-    # "today" filters from midnight; "month" from the 1st; others from N days ago.
-    since = _period_since(period)
+        days = now.day  # month-to-date: report the days actually covered
+    elif period == "last_month":
+        days = (now.replace(day=1) - timedelta(days=1)).day  # length of that month
+    # Every date filter below goes through _period_clause: "today" from midnight,
+    # "month"/"last_month" on calendar boundaries (last month closed at both
+    # ends), the rest from N days ago.
     db = SessionLocal()
     try:
         om_cte = (
@@ -293,9 +331,17 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             f"CASE WHEN {_REPLACEMENT} THEN 1 ELSE 0 END replacement, {_OKEY} mob "
             f"FROM orders o LEFT JOIN customer c ON c.customer_id=o.customer_id "
             f"LEFT JOIN offline_customer oc ON oc.customer_id=o.offline_customer_id), "
-            f"life AS (SELECT mob, COUNT(*) cnt FROM om WHERE mob<>'' GROUP BY mob), "
-            f"p AS (SELECT om.*, COALESCE(life.cnt,1) life FROM om LEFT JOIN life ON life.mob=om.mob "
-            f"WHERE om.created_at >= {since})"
+            # Lifetime FULFILLED orders per customer (all-time, never period-scoped):
+            # mTm-series invoice + paid + not rejected. A customer only becomes
+            # "repeat" once they have 2+ of those — placing (or abandoning) more
+            # unpaid/invoice-less orders no longer promotes anyone. Replacements are
+            # excluded belt-and-braces; their invoice series is not mTm anyway.
+            f"life AS (SELECT mob, SUM(CASE WHEN fulfilled=1 AND replacement=0 THEN 1 ELSE 0 END) cnt "
+            f"FROM om WHERE mob<>'' GROUP BY mob), "
+            # 0 (not 1) is the right default: a blank-mobile order gets a synthetic
+            # key that never joins `life`, and it has no fulfilled history to claim.
+            f"p AS (SELECT om.*, COALESCE(life.cnt,0) life FROM om LEFT JOIN life ON life.mob=om.mob "
+            f"WHERE {_period_clause(period, 'om.created_at')})"
         )
         # Total excludes replacement/exchange orders. Approved/Rejected/Pending are
         # mutually exclusive and exhaustive over that non-replacement set so their
@@ -308,22 +354,26 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
               SUM(CASE WHEN replacement=0 AND approved=1 THEN 1 ELSE 0 END) approved,
               SUM(CASE WHEN replacement=0 AND approved=0 AND rejected=1 THEN 1 ELSE 0 END) rejected,
               SUM(CASE WHEN replacement=0 AND approved=0 AND rejected=0 THEN 1 ELSE 0 END) pending,
-              COUNT(DISTINCT CASE WHEN life=1 THEN mob END) new_cust,
+              -- New = 0 or 1 lifetime fulfilled order, Repeat = 2+. `<=1` (not `=1`)
+              -- keeps the two halves exhaustive now that `life` counts only
+              -- fulfilled orders: a customer whose orders were never paid sits at 0
+              -- and is still New, not uncounted.
+              COUNT(DISTINCT CASE WHEN life<=1 THEN mob END) new_cust,
               COUNT(DISTINCT CASE WHEN life>=2 THEN mob END) repeat_cust,
-              COUNT(DISTINCT CASE WHEN life=1 AND approved=1 THEN mob END) new_appr,
+              COUNT(DISTINCT CASE WHEN life<=1 AND approved=1 THEN mob END) new_appr,
               COUNT(DISTINCT CASE WHEN life>=2 AND approved=1 THEN mob END) repeat_appr,
               -- Order counts (not customer counts) per segment — the merged
               -- Customers KPI shows orders + their approval rate.
-              SUM(CASE WHEN replacement=0 AND life=1 THEN 1 ELSE 0 END) new_ord,
+              SUM(CASE WHEN replacement=0 AND life<=1 THEN 1 ELSE 0 END) new_ord,
               SUM(CASE WHEN replacement=0 AND life>=2 THEN 1 ELSE 0 END) repeat_ord,
-              SUM(CASE WHEN replacement=0 AND life=1 AND approved=1 THEN 1 ELSE 0 END) new_ord_appr,
+              SUM(CASE WHEN replacement=0 AND life<=1 AND approved=1 THEN 1 ELSE 0 END) new_ord_appr,
               SUM(CASE WHEN replacement=0 AND life>=2 AND approved=1 THEN 1 ELSE 0 END) repeat_ord_appr
             FROM p""")).mappings().first())
 
         bucket_expr = "DATE(p.created_at)" if bucket == "day" else "DATE_FORMAT(p.created_at,'%Y-%m')"
         ts = db.execute(text(om_cte + f"""
             SELECT {bucket_expr} bucket, COUNT(*) total, SUM(fulfilled) approved,
-              SUM(CASE WHEN life=1 THEN 1 ELSE 0 END) new_orders,
+              SUM(CASE WHEN life<=1 THEN 1 ELSE 0 END) new_orders,
               SUM(CASE WHEN life>=2 THEN 1 ELSE 0 END) repeat_orders
             FROM p GROUP BY bucket ORDER BY bucket""")).mappings().all()
 
@@ -345,13 +395,13 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
         )
         chan = db.execute(text(
             f"SELECT {ch_case} ch, COUNT(*) orders, {rev} revenue "
-            f"FROM orders WHERE created_at >= {since} AND {fulfilled} GROUP BY ch ORDER BY orders DESC"
+            f"FROM orders WHERE {_period_clause(period, 'created_at')} AND {fulfilled} GROUP BY ch ORDER BY orders DESC"
         )).mappings().all()
 
         # Unfiltered channel counts — feeds the Total Orders KPI distribution only.
         chan_kpi = db.execute(text(
             f"SELECT {ch_case} ch, COUNT(*) orders "
-            f"FROM orders WHERE created_at >= {since} GROUP BY ch ORDER BY orders DESC"
+            f"FROM orders WHERE {_period_clause(period, 'created_at')} GROUP BY ch ORDER BY orders DESC"
         )).mappings().all()
 
         # Items ordered in the window — product name + total qty + #orders it appears
@@ -363,7 +413,7 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             f"SUM(oi.quantity) qty, COUNT(DISTINCT oi.order_id) orders "
             f"FROM order_items oi JOIN orders o ON o.order_id=oi.order_id "
             f"LEFT JOIN products p ON p.product_id=oi.product_id "
-            f"WHERE o.created_at >= {since} AND COALESCE(LOWER(o.channel),'') <> 'offline' "
+            f"WHERE {_period_clause(period, 'o.created_at')} AND COALESCE(LOWER(o.channel),'') <> 'offline' "
             f"GROUP BY p.name ORDER BY qty DESC, orders DESC LIMIT 500"
         )).mappings().all()
 
@@ -371,7 +421,7 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
         ch_bucket = "DATE(created_at)" if bucket == "day" else "DATE_FORMAT(created_at,'%Y-%m')"
         crows = db.execute(text(
             f"SELECT {ch_bucket} b, {ch_case} ch, COUNT(*) o, {rev} r "
-            f"FROM orders WHERE created_at >= {since} AND {fulfilled} GROUP BY b, ch ORDER BY b"
+            f"FROM orders WHERE {_period_clause(period, 'created_at')} AND {fulfilled} GROUP BY b, ch ORDER BY b"
         )).mappings().all()
         CH_ORDER = ["Wix", "mTm Store", "AI Assistant", "Offline"]
         smap: dict = {}
@@ -392,7 +442,7 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             # Count chats by ACTIVITY in the window, not creation date — matches the
             # chat box, which lists by COALESCE(last_message_at, created_at). A chat
             # started earlier but messaged again today is a lead we handled today.
-            f"FROM chat_sessions cs WHERE COALESCE(cs.last_message_at, cs.created_at) >= {since}), "
+            f"FROM chat_sessions cs WHERE {_period_clause(period, 'COALESCE(cs.last_message_at, cs.created_at)')}), "
             # Lifetime chat-session count per phone (all-time, no date filter) — repeat
             # means "has chatted with us before", not "has ordered before".
             f"life AS (SELECT RIGHT(REGEXP_REPLACE(phone_number COLLATE utf8mb4_0900_ai_ci,'[^0-9]',''),10) mob, "
@@ -416,7 +466,7 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
         # use, so the card number and the list length can never disagree.
         try:
             abandoned_carts = db.execute(text(
-                _abandoned_cart_cte(since) + " SELECT COUNT(*) FROM ab"
+                _abandoned_cart_cte(period) + " SELECT COUNT(*) FROM ab"
             )).scalar() or 0
         except Exception as exc:
             # Never let the funnel take the whole overview down with it.
@@ -430,7 +480,7 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
 
         spend = dict(db.execute(text(
             "SELECT COALESCE(SUM(CAST(JSON_EXTRACT(meta,'$.ai_cost') AS DECIMAL(14,6))),0) cost "
-            f"FROM chat_messages WHERE INSTR(meta,'ai_cost')>0 AND timestamp >= {since}"
+            f"FROM chat_messages WHERE INSTR(meta,'ai_cost')>0 AND {_period_clause(period, 'timestamp')}"
         )).mappings().first())
 
         # Total customer base (all-time, not period-scoped) — dedup online (`customer`)
@@ -509,11 +559,10 @@ def dropoff_abandoned_carts(period: str = "15d", limit: int = 200, user=Depends(
     its items; that is the whole point of the list."""
     period = _guard_period(period, user)
     limit = max(1, min(int(limit or 200), 500))
-    since = _period_since(period)
     db = SessionLocal()
     try:
         rows = db.execute(text(
-            _abandoned_cart_cte(since) + """
+            _abandoned_cart_cte(period) + """
             SELECT ab.cart_id, ab.customer_id, ab.cart_at, ab.total_cart_price,
                    NULLIF(TRIM(cu.name),'') cust_name,
                    NULLIF(TRIM(cu.mobile),'') cust_mobile,

@@ -18,8 +18,10 @@ import { openChatPeek } from "../chat/chatPeekBus";
 // black "AI Assistant" swatch becomes legible in dark mode). See ./theme.js.
 const PERIODS = [
   { id: "today", label: "Today" },
-  // This calendar month to date (1st → today), day-wise buckets like "15 Days".
+  // Calendar months, day-wise buckets like "15 Days": this one to date (1st →
+  // today), and the whole previous one (closed at both ends).
   { id: "month", label: "This Month" },
+  { id: "last_month", label: "Last Month" },
   { id: "15d", label: "15 Days" },
   { id: "3m", label: "3 Months" },
   { id: "6m", label: "6 Months" },
@@ -608,16 +610,19 @@ function CustomersCard({ nc = {}, rc = {}, total = 0, big = false }) {
           alignItems: "start",
         }}
       >
+        {/* Segments are lifetime FULFILLED orders (paid, mTm invoice, not
+            rejected) — not "orders placed ever". See the `life` CTE in
+            routes/dashboard.py. */}
         <Half
           label="New"
-          sub="1 order ever"
+          sub="≤1 paid mTm order ever"
           orders={nc.orders}
           approved={nc.orders_approved}
           color="#6366f1"
         />
         <Half
           label="Repeat"
-          sub="2+ orders ever"
+          sub="2+ paid mTm orders ever"
           orders={rc.orders}
           approved={rc.orders_approved}
           color="#8b5cf6"
