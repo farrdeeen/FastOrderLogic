@@ -145,7 +145,11 @@ _FULFILLED = (
     "AND LOWER(o.payment_status) IN ('paid','success','accepted') "
     "AND LEFT(UPPER(COALESCE(o.order_status,'')),3)<>'REJ'"
 )
-_PERIODS = {"today": (1, "day"), "15d": (15, "day"), "3m": (90, "month"), "6m": (180, "month"), "12m": (365, "month")}
+# "month" = this calendar month to date (1st → now), bucketed day-wise. Its `days`
+# entry is nominal only — the real window comes from _period_since/_period_window,
+# which anchor on the 1st rather than counting back N days.
+_PERIODS = {"today": (1, "day"), "month": (31, "day"), "15d": (15, "day"),
+            "3m": (90, "month"), "6m": (180, "month"), "12m": (365, "month")}
 
 # ── Drop-off funnel (Abandoned carts + Razorpay payment-page dropouts) ───────
 # Two distinct stages where a buying customer is lost:
@@ -163,9 +167,19 @@ _PERIODS = {"today": (1, "day"), "15d": (15, "day"), "3m": (90, "month"), "6m": 
 
 
 def _period_since(period: str) -> str:
-    """SQL expression for the start of `period` — "today" means since midnight."""
+    """SQL expression for the start of `period` — "today" means since midnight,
+    "month" means since the 1st of the current month.
+
+    Deliberately arithmetic (no DATE_FORMAT): this string is interpolated into
+    queries that also bind parameters, and a literal '%' would break pymysql's
+    format paramstyle.
+    """
     days, _ = _PERIODS.get(period, _PERIODS["15d"])
-    return "CURDATE()" if period == "today" else f"NOW() - INTERVAL {days} DAY"
+    if period == "today":
+        return "CURDATE()"
+    if period == "month":
+        return "(CURDATE() - INTERVAL (DAY(CURDATE()) - 1) DAY)"
+    return f"NOW() - INTERVAL {days} DAY"
 
 
 def _period_window(period: str) -> tuple[int, int]:
@@ -173,6 +187,8 @@ def _period_window(period: str) -> tuple[int, int]:
     now = datetime.now()
     if period == "today":
         start = datetime.combine(now.date(), datetime.min.time())
+    elif period == "month":
+        start = datetime.combine(now.date().replace(day=1), datetime.min.time())
     else:
         days, _ = _PERIODS.get(period, _PERIODS["15d"])
         start = now - timedelta(days=days)
@@ -263,7 +279,9 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
     ):
         raise HTTPException(status_code=403, detail="Super admin access required")
     days, bucket = _PERIODS.get(period, _PERIODS["15d"])
-    # "today" filters from midnight; others from N days ago.
+    if period == "month":
+        days = datetime.now().day  # month-to-date: report the days actually covered
+    # "today" filters from midnight; "month" from the 1st; others from N days ago.
     since = _period_since(period)
     db = SessionLocal()
     try:

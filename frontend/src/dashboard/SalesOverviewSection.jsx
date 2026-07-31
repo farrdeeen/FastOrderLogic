@@ -18,6 +18,8 @@ import { openChatPeek } from "../chat/chatPeekBus";
 // black "AI Assistant" swatch becomes legible in dark mode). See ./theme.js.
 const PERIODS = [
   { id: "today", label: "Today" },
+  // This calendar month to date (1st → today), day-wise buckets like "15 Days".
+  { id: "month", label: "This Month" },
   { id: "15d", label: "15 Days" },
   { id: "3m", label: "3 Months" },
   { id: "6m", label: "6 Months" },

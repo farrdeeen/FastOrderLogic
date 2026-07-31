@@ -34,7 +34,7 @@ ALIAS_TO_PAGE = {
 # "which parts of a screen?" — admin keeps the Dashboard page but loses the
 # historical ranges and the three ops tabs on it.
 ALL_FEATURE_IDS = [
-    "dashboard:history",  # 15d / 3m / 6m / 12m periods (today is always allowed)
+    "dashboard:history",  # this-month / 15d / 3m / 6m / 12m (today is always allowed)
     "ai-failures",
     "invoice-pending",
     "stock-recon",

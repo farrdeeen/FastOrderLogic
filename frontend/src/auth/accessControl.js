@@ -12,7 +12,7 @@ export const ALL_PAGE_IDS = [
 // "which parts of a screen?" — needed because admin keeps the Dashboard page
 // but loses the historical ranges and the three ops tabs on it.
 export const ALL_FEATURE_IDS = [
-  "dashboard:history", // 15 Days / 3 / 6 / 12 Months periods (Today is always on)
+  "dashboard:history", // This Month / 15 Days / 3 / 6 / 12 Months (Today is always on)
   "ai-failures",
   "invoice-pending",
   "stock-recon",
