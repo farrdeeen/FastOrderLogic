@@ -28,6 +28,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from threading import Lock
 
 from fastapi import APIRouter, Request
@@ -121,6 +122,10 @@ async def book_call(payload: LeadIn, request: Request):
         "monthly_orders": payload.monthly_orders,
         "message": payload.message,
         "source": payload.source,
+        # IST: the sales desk reads these, and a UTC stamp costs them a mental
+        # conversion on every single lead.
+        "received_at": datetime.now(timezone(timedelta(hours=5, minutes=30)))
+                               .strftime("%d %b %Y, %I:%M %p IST"),
     }
 
     try:

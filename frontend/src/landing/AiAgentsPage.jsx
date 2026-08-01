@@ -162,6 +162,59 @@ function useSeo() {
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
+   Document chrome.
+
+   src/index.css paints html, body AND #root a hard-coded #f8f8f8, and gives the
+   scrollbar track a light #f3f4f6. Those are global app styles this page cannot
+   edit without touching the dashboard, so in dark mode they leak as a pale frame
+   around the page plus a white strip down the scrollbar. index.html also carries
+   Tailwind's bg-gray-100 on <body>.
+
+   Rather than fight those with !important inside the component's scoped sheet
+   (which cannot reach html/body/#root or the scrollbar pseudo-elements anyway),
+   this injects one document-level sheet while the page is mounted and removes it
+   on unmount, so the dashboard is never affected.
+   ═══════════════════════════════════════════════════════════════════════════ */
+function usePageChrome(theme) {
+  useLayoutEffect(() => {
+    const page = theme === "light" ? "#f7f8fc" : "#05070f";
+    const thumb = theme === "light" ? "#c3cad8" : "#2a3350";
+    const thumbHover = theme === "light" ? "#a7b0c2" : "#3b4670";
+
+    let el = document.getElementById("ag-doc-chrome");
+    if (!el) {
+      el = document.createElement("style");
+      el.id = "ag-doc-chrome";
+      document.head.appendChild(el);
+    }
+    el.textContent = `
+      html, body, #root {
+        background-color: ${page} !important;
+        /* color-scheme also drives form controls and the default scrollbar on
+           Firefox and Safari, where the webkit pseudo-elements do not apply. */
+        color-scheme: ${theme};
+      }
+      body { display: block !important; }
+      #root { height: auto !important; min-height: 100%; }
+      ::-webkit-scrollbar-track { background-color: ${page} !important; }
+      ::-webkit-scrollbar-thumb { background-color: ${thumb} !important; }
+      ::-webkit-scrollbar-thumb:hover { background-color: ${thumbHover} !important; }
+    `;
+
+    // Mobile browser chrome (the status/URL bar) should match, or the dark page
+    // sits inside a teal bar left over from the PWA manifest colour.
+    const meta = document.querySelector('meta[name="theme-color"]');
+    const prev = meta ? meta.getAttribute("content") : null;
+    if (meta) meta.setAttribute("content", page);
+
+    return () => {
+      el.remove();
+      if (meta && prev !== null) meta.setAttribute("content", prev);
+    };
+  }, [theme]);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
    Reveal-on-scroll. One shared IntersectionObserver for the whole page rather
    than one per element — with ~150 revealed nodes, per-element observers show
    up on a mid-range phone.
@@ -238,6 +291,7 @@ export default function AiAgentsPage() {
   const sceneRef = useRef(null);
 
   useSeo();
+  usePageChrome(theme);
   useReveal();
 
   useEffect(() => {

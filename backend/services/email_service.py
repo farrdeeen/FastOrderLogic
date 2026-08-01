@@ -12,6 +12,7 @@ Required .env to enable:
 """
 
 import os
+import re
 import logging
 import smtplib
 import ssl
@@ -28,27 +29,75 @@ _ADMIN_EMAIL = os.getenv("ORDER_EMAIL_ADMIN", "sales@mtm-store.com")
 _STORE = (os.getenv("MTM_STORE_URL") or "https://mtm-store.com").rstrip("/")
 
 
+# A Google App Password is shown in the account UI as four groups of four
+# lowercase letters ("abcd efgh ijkl mnop") purely for readability — the actual
+# credential is the 16 characters. python-dotenv preserves those spaces (quoted
+# or not) and .strip() only trims the ends, so a straight copy-paste reaches
+# smtplib as a 19-character string.
+_APP_PASSWORD_RE = re.compile(r"^[a-z]{4}(\s+[a-z]{4}){3}$", re.IGNORECASE)
+
+
+def _normalise_password(raw: str) -> str:
+    """Collapse a pasted Google App Password to its 16 characters.
+
+    Deliberately narrow: only a value matching the exact 4×4-letter shape is
+    touched. Other providers allow real spaces inside a passphrase, and silently
+    rewriting those would swap one confusing auth failure for another.
+    """
+    value = (raw or "").strip()
+    if _APP_PASSWORD_RE.match(value):
+        collapsed = re.sub(r"\s+", "", value)
+        logger.info(
+            "SMTP_PASSWORD looked like a Google App Password with display spaces "
+            "— using the %d-character value.", len(collapsed),
+        )
+        return collapsed
+    return value
+
+
 def _smtp_config() -> Optional[dict]:
     host = os.getenv("SMTP_HOST", "").strip()
     user = os.getenv("SMTP_USER", "").strip()
-    pwd = os.getenv("SMTP_PASS", "").strip()
+    # Accept BOTH spellings. The original code read SMTP_PASS; real .env files in
+    # this project use SMTP_PASSWORD. Reading only one silently disables mail —
+    # _smtp_config() returns None, every sender no-ops, and nothing looks broken
+    # until somebody notices leads are not arriving.
+    pwd = _normalise_password(os.getenv("SMTP_PASSWORD", "") or os.getenv("SMTP_PASS", ""))
     if not (host and user and pwd):
+        missing = [
+            name for name, val in
+            (("SMTP_HOST", host), ("SMTP_USER", user), ("SMTP_PASSWORD", pwd))
+            if not val
+        ]
+        logger.warning("SMTP not configured — missing %s. Email is disabled.", ", ".join(missing))
         return None
+    try:
+        port = int(os.getenv("SMTP_PORT", "587"))
+    except ValueError:
+        logger.warning("SMTP_PORT is not a number — falling back to 587")
+        port = 587
     return {
         "host": host,
-        "port": int(os.getenv("SMTP_PORT", "587")),
+        "port": port,
         "user": user,
         "pwd": pwd,
+        # SMTP_FROM may carry a display name: "mTm DaSh Store <support@mtm-store.com>".
+        # EmailMessage accepts that form in the From header as-is.
         "from": os.getenv("SMTP_FROM", "").strip() or user,
-        "tls": os.getenv("SMTP_USE_TLS", "true").lower() == "true",
+        "tls": os.getenv("SMTP_USE_TLS", "true").strip().lower() in {"1", "true", "yes", "on"},
     }
 
 
-def _send(cfg: dict, to_list: list[str], subject: str, body: str) -> None:
+def _send(cfg: dict, to_list: list[str], subject: str, body: str,
+          reply_to: Optional[str] = None) -> None:
     msg = EmailMessage()
     msg["From"] = cfg["from"]
     msg["To"] = ", ".join(to_list)
     msg["Subject"] = subject
+    # Lets the sales desk hit Reply and reach the lead rather than the mailbox
+    # the app authenticates as.
+    if reply_to:
+        msg["Reply-To"] = reply_to
     msg.set_content(body)
     if cfg["tls"]:
         ctx = ssl.create_default_context()
@@ -148,7 +197,7 @@ def send_order_email(db: Session, order_id: str) -> bool:
 
 # ── Sales lead from the public "Our AI Agents" page ───────────────────────────
 
-_LEAD_EMAIL = os.getenv("LEAD_EMAIL_ADMIN", "").strip() or _ADMIN_EMAIL
+_LEAD_EMAIL = os.getenv("LEAD_EMAIL_ADMIN", "").strip() or "sales@mtm-store.com"
 
 
 def _one_line(value: str, limit: int = 200) -> str:
@@ -165,11 +214,6 @@ def send_lead_email(lead: dict) -> bool:
     Deliberately mirrors send_order_email: same SMTP config, same guard-and-no-op
     when SMTP is unset, so a missing mail server can never turn into a 500 on a
     public marketing page."""
-    cfg = _smtp_config()
-    if not cfg:
-        logger.info("send_lead_email: SMTP not configured — skipping lead email")
-        return False
-
     name = _one_line(lead.get("name"), 120) or "—"
     company = _one_line(lead.get("company"), 120) or "—"
     email = _one_line(lead.get("email"), 160) or "—"
@@ -179,28 +223,54 @@ def send_lead_email(lead: dict) -> bool:
     # The only free-text field. Kept multi-line in the body, never in the subject.
     message = str(lead.get("message") or "").strip()[:2000] or "—"
     source = _one_line(lead.get("source"), 80) or "ai-agents page"
+    received = _one_line(lead.get("received_at"), 40) or "—"
 
     body = (
-        f"New booking request from the AI Agents page\n"
-        f"{'=' * 44}\n\n"
-        f"Name:            {name}\n"
-        f"Company:         {company}\n"
-        f"Email:           {email}\n"
-        f"Phone:           {phone}\n"
-        f"Business type:   {biz}\n"
-        f"Monthly orders:  {size}\n"
-        f"Source:          {source}\n\n"
-        f"Message:\n{message}\n\n"
-        f"{'=' * 44}\n"
-        f"Reply directly to this lead at {email}\n"
+        f"NEW BOOKING REQUEST — Our AI Agents page\n"
+        f"{'=' * 52}\n\n"
+        f"Name             : {name}\n"
+        f"Company          : {company}\n"
+        f"Email            : {email}\n"
+        f"Phone / WhatsApp : {phone}\n"
+        f"Business type    : {biz}\n"
+        f"Monthly orders   : {size}\n"
+        f"Received         : {received}\n"
+        f"Source           : {source}\n\n"
+        f"{'-' * 52}\n"
+        f"What they want to see:\n\n{message}\n\n"
+        f"{'=' * 52}\n"
+        f"Reply to this email to reach {name} directly at {email}.\n"
+        f"Phone: {phone}\n"
     )
 
+    # Log the full lead BEFORE attempting SMTP. If the mail server is down or
+    # misconfigured, the enquiry is still recoverable from the application log
+    # instead of being lost between the visitor's click and a silent failure.
+    logger.info(
+        "LEAD RECEIVED | name=%s | company=%s | email=%s | phone=%s | type=%s | orders=%s | msg=%s",
+        name, company, email, phone, biz, size, message[:300],
+    )
+
+    cfg = _smtp_config()
+    if not cfg:
+        logger.error(
+            "send_lead_email: SMTP NOT CONFIGURED — lead from %s (%s) was NOT emailed to %s. "
+            "Set SMTP_HOST, SMTP_USER and SMTP_PASSWORD in the backend .env.",
+            name, email, _LEAD_EMAIL,
+        )
+        return False
+
     try:
-        subject = f"[LEAD] Book a call — {name} ({company})"
-        _send(cfg, [_LEAD_EMAIL], subject, body)
-        logger.info("send_lead_email: lead email sent for %s", email)
+        subject = f"[LEAD] Book a call — {name}" + (f" · {company}" if company != "—" else "")
+        # Reply-To only when the address is real, so Reply never opens a dead "—".
+        _send(cfg, [_LEAD_EMAIL], subject, body,
+              reply_to=email if "@" in email else None)
+        logger.info("send_lead_email: lead email delivered to %s for %s", _LEAD_EMAIL, email)
     except Exception as exc:
-        logger.warning("send_lead_email: admin send failed: %s", exc)
+        logger.exception(
+            "send_lead_email: FAILED to email lead from %s (%s) to %s: %s",
+            name, email, _LEAD_EMAIL, exc,
+        )
         return False
 
     # Acknowledge to the person who filled the form, when the address looks real.
