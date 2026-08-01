@@ -11,6 +11,25 @@
     <meta name="apple-mobile-web-app-title" content="mTm DaSh CRM" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>mTm DaSh CRM</title>
+    <!-- Baseline SEO for the public surfaces. /ai-agents overrides title,
+         description, canonical, OG and JSON-LD at runtime (see useSeo in
+         src/landing/AiAgentsPage.jsx); these are the fallbacks a crawler sees
+         before React mounts. -->
+    <meta
+      name="description"
+      content="FastOrderLogic — an AI sales agent that sells on WhatsApp in 22 Indian languages, collects orders, takes payment and books Delhivery or Ekart. Built for e-commerce brands and wholesale suppliers in India."
+    />
+    <meta name="robots" content="index, follow" />
+    <meta name="author" content="Maseehum Task Manager Pvt. Ltd." />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="FastOrderLogic" />
+    <meta property="og:title" content="FastOrderLogic — AI sales agent for WhatsApp commerce" />
+    <meta
+      property="og:description"
+      content="Aria AI sells, negotiates, collects the order, takes payment and tracks the courier — on WhatsApp, with no app download for your customer."
+    />
+    <meta property="og:image" content="/logo.png" />
+    <meta name="twitter:card" content="summary_large_image" />
   </head>
   <body class="h-full bg-gray-100">
     <div id="root" class="h-full"></div>

@@ -18,6 +18,9 @@ const navItems = [
   { label: "About Us", href: "#about" },
   { label: "Our Products", href: productUrl },
   { label: "Our Services", href: "#services" },
+  // Real route, not an anchor — /ai-agents is its own page so it can carry its
+  // own title, description and structured data for search.
+  { label: "Our AI Agents", href: "/ai-agents", highlight: true },
   { label: "Contact Us", href: "#contact" },
 ];
 
@@ -209,6 +212,40 @@ export default function PublicSite() {
         .public-nav-links a:hover {
           background: #e9f1ee;
           color: #006a55;
+        }
+
+        /* "Our AI Agents" is the one nav item that leaves this page, so it is
+           marked with a live dot rather than left to look like another anchor. */
+        .public-nav-links a.public-nav-ai {
+          display: inline-flex;
+          align-items: center;
+          gap: 7px;
+          color: #4f46e5;
+          background: linear-gradient(96deg, rgba(99,102,241,0.10), rgba(34,211,238,0.10));
+          border: 1px solid rgba(99,102,241,0.28);
+        }
+
+        .public-nav-links a.public-nav-ai:hover {
+          background: linear-gradient(96deg, rgba(99,102,241,0.18), rgba(34,211,238,0.18));
+          color: #3730a3;
+        }
+
+        .public-nav-dot {
+          width: 7px;
+          height: 7px;
+          border-radius: 50%;
+          background: #22c55e;
+          box-shadow: 0 0 8px #22c55e;
+          animation: publicNavPulse 2.2s ease-in-out infinite;
+        }
+
+        @keyframes publicNavPulse {
+          0%, 100% { opacity: 0.45; transform: scale(0.85); }
+          50% { opacity: 1; transform: scale(1.15); }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+          .public-nav-dot { animation: none; }
         }
 
         .public-login {
@@ -727,8 +764,14 @@ export default function PublicSite() {
           aria-label="Public site navigation"
         >
           {navItems.map((item) => (
-            <a key={item.label} href={item.href} onClick={closeMenu}>
+            <a
+              key={item.label}
+              href={item.href}
+              onClick={closeMenu}
+              className={item.highlight ? "public-nav-ai" : undefined}
+            >
               {item.label}
+              {item.highlight && <span className="public-nav-dot" aria-hidden="true" />}
             </a>
           ))}
           <SignInButton mode="modal">

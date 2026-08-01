@@ -144,3 +144,87 @@ def send_order_email(db: Session, order_id: str) -> bool:
     except Exception as exc:
         logger.warning("send_order_email failed for %s: %s", order_id, exc)
         return False
+
+
+# ── Sales lead from the public "Our AI Agents" page ───────────────────────────
+
+_LEAD_EMAIL = os.getenv("LEAD_EMAIL_ADMIN", "").strip() or _ADMIN_EMAIL
+
+
+def _one_line(value: str, limit: int = 200) -> str:
+    """Collapse a field to a single trimmed line.
+
+    Anything that reaches a Subject: header must not contain CR/LF — that is the
+    classic header-injection vector, and this endpoint is public."""
+    return " ".join(str(value or "").split())[:limit]
+
+
+def send_lead_email(lead: dict) -> bool:
+    """Email the sales team about a booking request. Returns True if sent.
+
+    Deliberately mirrors send_order_email: same SMTP config, same guard-and-no-op
+    when SMTP is unset, so a missing mail server can never turn into a 500 on a
+    public marketing page."""
+    cfg = _smtp_config()
+    if not cfg:
+        logger.info("send_lead_email: SMTP not configured — skipping lead email")
+        return False
+
+    name = _one_line(lead.get("name"), 120) or "—"
+    company = _one_line(lead.get("company"), 120) or "—"
+    email = _one_line(lead.get("email"), 160) or "—"
+    phone = _one_line(lead.get("phone"), 40) or "—"
+    biz = _one_line(lead.get("business_type"), 60) or "—"
+    size = _one_line(lead.get("monthly_orders"), 60) or "—"
+    # The only free-text field. Kept multi-line in the body, never in the subject.
+    message = str(lead.get("message") or "").strip()[:2000] or "—"
+    source = _one_line(lead.get("source"), 80) or "ai-agents page"
+
+    body = (
+        f"New booking request from the AI Agents page\n"
+        f"{'=' * 44}\n\n"
+        f"Name:            {name}\n"
+        f"Company:         {company}\n"
+        f"Email:           {email}\n"
+        f"Phone:           {phone}\n"
+        f"Business type:   {biz}\n"
+        f"Monthly orders:  {size}\n"
+        f"Source:          {source}\n\n"
+        f"Message:\n{message}\n\n"
+        f"{'=' * 44}\n"
+        f"Reply directly to this lead at {email}\n"
+    )
+
+    try:
+        subject = f"[LEAD] Book a call — {name} ({company})"
+        _send(cfg, [_LEAD_EMAIL], subject, body)
+        logger.info("send_lead_email: lead email sent for %s", email)
+    except Exception as exc:
+        logger.warning("send_lead_email: admin send failed: %s", exc)
+        return False
+
+    # Acknowledge to the person who filled the form, when the address looks real.
+    # A failure here must not fail the request — the team already has the lead.
+    if "@" in email and "." in email.split("@")[-1]:
+        try:
+            _send(
+                cfg,
+                [email],
+                "Thanks — we'll be in touch about FastOrderLogic",
+                (
+                    f"Hi {name},\n\n"
+                    "Thanks for your interest in FastOrderLogic. Our team will reach out "
+                    "shortly to set up a live walkthrough on your own catalogue.\n\n"
+                    "What we'll cover:\n"
+                    "  • Aria AI selling on WhatsApp in your languages\n"
+                    "  • The wholesale negotiation ladder against your margins\n"
+                    "  • Courier plus payment automation\n"
+                    "  • Pricing for your order volume\n\n"
+                    f"Store: {_STORE}\n"
+                ),
+            )
+            logger.info("send_lead_email: acknowledgement sent to %s", email)
+        except Exception as exc:
+            logger.warning("send_lead_email: acknowledgement failed for %s: %s", email, exc)
+
+    return True

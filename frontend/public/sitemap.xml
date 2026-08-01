@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Only the two public marketing surfaces are listed. The dashboard is behind
+  Clerk and /pay is per-customer, so neither is a crawlable URL.
+  If the marketing site ever moves off mtmdash.com, this file and robots.txt
+  both need the new host.
+-->
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://mtmdash.com/</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>https://mtmdash.com/ai-agents</loc>
+    <changefreq>monthly</changefreq>
+    <priority>1.0</priority>
+  </url>
+</urlset>

@@ -1,0 +1,14 @@
+# FastOrderLogic — served from mtmdash.com
+# The signed-out root and /ai-agents are the only public marketing surfaces.
+
+User-agent: *
+Allow: /$
+Allow: /ai-agents
+
+# Signed-in application plus machine endpoints. Nothing here belongs in a search
+# result, and /pay carries a one-time payment token per customer.
+Disallow: /pay
+Disallow: /api/
+Disallow: /media/
+
+Sitemap: https://mtmdash.com/sitemap.xml

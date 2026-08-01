@@ -1,6 +1,6 @@
 import { SignedIn, SignedOut, UserButton } from "@clerk/clerk-react";
 
-import { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import { useEffect, useRef, useState, useCallback, useMemo, lazy, Suspense } from "react";
 import api from "./api/axiosInstance";
 import { useAuth, useUser } from "@clerk/clerk-react";
 import OrdersTable from "./components/orders";
@@ -10,6 +10,10 @@ import ChatPage from "./chat/ChatPage";
 import ChatNotificationListener from "./chat/ChatNotificationListener";
 import ChatPeekHost from "./chat/ChatPeekHost";
 import PublicSite from "./landing/PublicSite";
+// Lazily loaded so three.js lands in its own chunk. A static import would put
+// ~150 kB gzipped of 3D engine into the main bundle that every dashboard user
+// downloads on every visit, for a page only public visitors ever open.
+const AiAgentsPage = lazy(() => import("./landing/AiAgentsPage"));
 import DeviceTransactionForm from "./components/DeviceTransactionForm";
 import DashboardPage from "./dashboard/DashboardPage";
 import SerialSearchPage from "./components/SerialSearchPage";
@@ -165,11 +169,44 @@ function AppToast({ toast, onClose }) {
   );
 }
 
+/* Shown for the moment the lazy /ai-agents chunk is in flight. Matches that
+   page's dark background so the load reads as one continuous page rather than a
+   white flash followed by a dark page. */
+function AiAgentsBoot() {
+  return (
+    <div
+      style={{
+        minHeight: "100dvh",
+        display: "grid",
+        placeItems: "center",
+        background: "#05070f",
+        color: "#7c89a3",
+        fontFamily: "'IBM Plex Sans', system-ui, sans-serif",
+        fontSize: 13,
+        letterSpacing: "0.14em",
+        textTransform: "uppercase",
+      }}
+    >
+      Loading
+    </div>
+  );
+}
+
 export default function App() {
   // Payment redirect is a standalone page — render it before the main app so the
   // app's hooks never run on that path (keeps hook order stable in AppInner).
   if (window.location.pathname.startsWith("/pay")) {
     return <PaymentRedirectPage />;
+  }
+  // The public AI-agents pitch page. Rendered before auth on purpose: it is a
+  // marketing page that must load for a signed-out visitor (and for a crawler)
+  // without waiting on Clerk, and it must not be gated by a session.
+  if (window.location.pathname.startsWith("/ai-agents")) {
+    return (
+      <Suspense fallback={<AiAgentsBoot />}>
+        <AiAgentsPage />
+      </Suspense>
+    );
   }
   return <AppInner />;
 }

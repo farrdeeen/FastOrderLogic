@@ -35,6 +35,7 @@ from routes.affiliate_webhook import router as affiliate_webhook_router
 from routes.reels import router as reels_router
 from routes.marketing import router as marketing_router
 from routes.wholesale_pricing import router as wholesale_pricing_router
+from routes.leads import router as leads_router
 
 
 
@@ -76,6 +77,7 @@ app.include_router(affiliate_webhook_router)
 app.include_router(reels_router)
 app.include_router(marketing_router)
 app.include_router(wholesale_pricing_router)
+app.include_router(leads_router)
 
 @app.get("/")
 def home():
