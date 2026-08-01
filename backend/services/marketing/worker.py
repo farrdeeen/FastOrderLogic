@@ -28,18 +28,19 @@ import socket
 from typing import Optional
 
 from . import agents as agent_registry
-from . import config, runtime, store, wallet
+from . import config, executors, runtime, store, wallet
 
 logger = logging.getLogger(__name__)
 
 _TASK: Optional[asyncio.Task] = None
 _WORKER_ID = f"{socket.gethostname()[:40]}:{os.getpid()}"
 
-# Kinds the worker knows how to execute today. Creatives, posts and campaigns
-# become executable when their channel adapters land; until then they sit in the
-# queue and the UI shows them as awaiting that integration, which is honest —
-# better than marking them done or failing them.
-_EXECUTABLE_KINDS = {config.KIND_TASK}
+# Kinds the worker knows how to execute. `task` runs the agent loop; the rest
+# are handled by services/marketing/executors.py. Metric and report rows are
+# records, not work — nothing ever executes them.
+_EXECUTABLE_KINDS = {
+    config.KIND_TASK, config.KIND_CREATIVE, config.KIND_POST, config.KIND_CAMPAIGN,
+}
 
 
 def _execute(work: dict) -> None:
@@ -52,14 +53,18 @@ def _execute(work: dict) -> None:
     if kind not in _EXECUTABLE_KINDS:
         store.update_work(
             work_id,
-            status=config.STATUS_QUEUED,
+            status=config.STATUS_DONE,
             claimed_by=None,
             claimed_at=None,
-            error=(
-                f"'{kind}' work is not executable yet — the {kind} adapter ships with "
-                "its phase. Nothing was lost; this stays on the board."
-            ),
+            error=None,
         )
+        return
+
+    # Creatives, posts and campaigns are actions, not conversations — they go to
+    # their executor rather than the agent loop. A task row carrying an
+    # action+campaign_id is a campaign adjustment wearing a task's clothes.
+    if kind != config.KIND_TASK or executors.is_campaign_adjustment(work):
+        _run_executor(work)
         return
 
     instruction = (
@@ -90,15 +95,12 @@ def _execute(work: dict) -> None:
             actor=str(payload.get("delegated_by") or payload.get("requested_by") or ""),
         )
     except runtime.AgentError as exc:
-        # Wallet halts and rate limits are transient by nature: leave the row
-        # queued so it retries once the admin resumes, rather than burying it.
+        # Wallet halts, rate limits and a switched-off agent are transient: leave
+        # the row queued so it runs once the admin resumes, rather than burying
+        # it. The raise site marks which — inferring it from the message failed
+        # the moment an admin typed their own kill-switch reason.
         message = str(exc)
-        transient = any(
-            marker in message.lower()
-            for marker in ("rate-limit", "could not reach", "kill switch", "ceiling",
-                           "daily cap", "switched off")
-        )
-        if transient:
+        if getattr(exc, "transient", False):
             store.update_work(work_id, status=config.STATUS_QUEUED, claimed_by=None,
                               claimed_at=None, error=message)
         else:
@@ -130,6 +132,43 @@ def _execute(work: dict) -> None:
         "marketing worker: %s finished %s in %s hop(s), ₹%.4f",
         agent, work_id, result.hops, result.cost_inr,
     )
+
+
+def _run_executor(work: dict) -> None:
+    """Hand a creative / post / campaign row to its executor and record the result.
+
+    Executors return (status, error) rather than raising, so the two failure
+    shapes stay distinct: STATUS_QUEUED means "try again later" (a wallet halt, a
+    connection not yet live, a reel still rendering) and STATUS_FAILED means
+    "this will not succeed on a retry".
+    """
+    work_id = work["id"]
+    kind = work.get("kind")
+
+    executor = (
+        executors.execute_campaign_adjustment
+        if executors.is_campaign_adjustment(work)
+        else executors.EXECUTORS.get(kind)
+    )
+    if executor is None:
+        store.finish_work(work_id, status=config.STATUS_FAILED,
+                          error=f"No executor for '{kind}'.")
+        return
+
+    try:
+        status, error = executor(work)
+    except Exception as exc:  # noqa: BLE001 — a claimed row must never be stranded
+        logger.exception("marketing worker: executor crashed on %s", work_id)
+        store.finish_work(work_id, status=config.STATUS_FAILED, error=str(exc)[:2000])
+        return
+
+    if status == config.STATUS_QUEUED:
+        # Back on the board, unclaimed, with the reason visible.
+        store.update_work(work_id, status=config.STATUS_QUEUED, claimed_by=None,
+                          claimed_at=None, error=error)
+    else:
+        store.finish_work(work_id, status=status, error=error)
+    logger.info("marketing worker: %s %s → %s", kind, work_id, status)
 
 
 def run_once() -> int:

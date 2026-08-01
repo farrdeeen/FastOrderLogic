@@ -509,6 +509,57 @@ def record_wallet_event(
         return None
 
 
+def wallet_event_exists(external_ref: str) -> bool:
+    """True if a ledger row already carries this reference.
+
+    Ad-spend ingestion is idempotent on (platform, campaign, date) because it
+    re-reads a rolling window every day — without this check, a week's spend
+    would be added to the ledger seven times and ROAS would be seven times too
+    pessimistic.
+    """
+    if not external_ref or not ensure_schema():
+        return False
+    try:
+        db = SessionLocal()
+        try:
+            found = db.execute(
+                text("SELECT 1 FROM mkt_wallet_events WHERE external_ref = :ref LIMIT 1"),
+                {"ref": external_ref},
+            ).first()
+        finally:
+            db.close()
+        return found is not None
+    except Exception as exc:
+        logger.warning("marketing: wallet_event_exists failed: %s", exc)
+        # Fail as "already recorded": under-counting spend once is recoverable,
+        # double-counting it silently corrupts every ROAS figure downstream.
+        return True
+
+
+def find_work_by_external_ref(external_ref: str, kind: Optional[str] = None):
+    """One work row by its platform reference, for idempotent ingestion."""
+    if not external_ref or not ensure_schema():
+        return None
+    where = ["external_ref = :ref"]
+    params: Dict[str, Any] = {"ref": external_ref}
+    if kind:
+        where.append("kind = :kind")
+        params["kind"] = kind
+    try:
+        db = SessionLocal()
+        try:
+            row = db.execute(
+                text("SELECT * FROM mkt_work WHERE " + " AND ".join(where) + " LIMIT 1"),
+                params,
+            ).first()
+        finally:
+            db.close()
+        return _row_to_work(row) if row else None
+    except Exception as exc:
+        logger.warning("marketing: find_work_by_external_ref failed: %s", exc)
+        return None
+
+
 def total_spend_inr(
     *, since: Optional[datetime] = None, agent: Optional[str] = None
 ) -> float:

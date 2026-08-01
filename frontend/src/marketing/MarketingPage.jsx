@@ -15,13 +15,17 @@ import {
 } from "@mui/material";
 import {
   Groups as TeamIcon, AccountBalanceWallet as WalletIcon,
-  Hub as ConnectionsIcon, Movie as MovieIcon,
+  Hub as ConnectionsIcon, Movie as MovieIcon, Palette as ContentIcon,
+  CalendarMonth as SocialIcon, Campaign as AdsIcon,
 } from "@mui/icons-material";
 import { useThemeController } from "../dashboard/theme";
 import ProductReelsPage from "../reels/ProductReelsPage";
 import OverviewTab from "./OverviewTab";
 import WalletTab from "./WalletTab";
 import ConnectionsTab from "./ConnectionsTab";
+import ContentTab from "./ContentTab";
+import SocialTab from "./SocialTab";
+import AdsTab from "./AdsTab";
 import { getMarketingConfig, listWork } from "./marketingApi";
 
 const makeMuiTheme = (dark) =>
@@ -57,6 +61,9 @@ const tokens = (dark) =>
 
 const TABS = [
   { id: "overview", label: "Team", icon: <TeamIcon fontSize="small" /> },
+  { id: "content", label: "Content", icon: <ContentIcon fontSize="small" /> },
+  { id: "social", label: "Social", icon: <SocialIcon fontSize="small" /> },
+  { id: "ads", label: "Ads", icon: <AdsIcon fontSize="small" /> },
   { id: "wallet", label: "AI Wallet", icon: <WalletIcon fontSize="small" /> },
   { id: "connections", label: "Connections", icon: <ConnectionsIcon fontSize="small" /> },
   { id: "reels", label: "Product Reels", icon: <MovieIcon fontSize="small" /> },
@@ -131,6 +138,9 @@ export default function MarketingPage() {
         </Tabs>
 
         {tab === "overview" && <OverviewTab t={t} />}
+        {tab === "content" && <ContentTab t={t} />}
+        {tab === "social" && <SocialTab t={t} />}
+        {tab === "ads" && <AdsTab t={t} />}
         {tab === "wallet" && <WalletTab t={t} />}
         {tab === "connections" && <ConnectionsTab t={t} />}
         {/* The original AI-video tool, unchanged — it brings its own ThemeProvider. */}

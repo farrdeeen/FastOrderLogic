@@ -281,41 +281,76 @@ register(Tool(
 
 
 def _get_campaign_metrics(args: Dict[str, Any], ctx: ToolContext) -> Any:
+    from datetime import timedelta
+
+    from .. import insights
+
     days = max(1, min(int(args.get("days") or 30), 365))
-    since = store.now() - __import__("datetime").timedelta(days=days)
-    snapshots = store.list_work(kind=config.KIND_METRIC, since=since, limit=200)
-    ad_spend = store.total_spend_inr(since=since, agent=config.AGENT_ADS)
+    since = store.now() - timedelta(days=days)
+    snapshots = store.list_work(kind=config.KIND_METRIC, since=since, limit=500)
+    roas = insights.compute_roas(days)
 
     if not snapshots:
         return {
             "days": days,
-            "ad_spend_inr": round(ad_spend, 2),
+            "ad_spend_inr": roas["ad_spend_inr"],
             "campaigns": [],
             "roas": None,
             "_note": (
-                "No campaign metrics have been ingested yet, so ROAS cannot be "
-                "computed. Say this plainly rather than estimating a figure. Once "
-                "an ad account is connected and live, metrics land here daily."
+                "No campaign metrics have been ingested, so there is nothing to "
+                "report on ads. Say this plainly rather than estimating a figure. "
+                "Metrics arrive daily once an ad account is connected AND switched "
+                "to live in the Connections tab."
             ),
         }
 
-    campaigns = []
+    # Snapshots are per campaign-day; the agent wants per campaign. Roll them up
+    # here rather than handing the model hundreds of rows to add up itself —
+    # models are unreliable at arithmetic over long lists, and this is a number
+    # the business will act on.
+    rolled: Dict[str, Dict[str, Any]] = {}
     for row in snapshots:
         payload = row.get("payload") or {}
-        campaigns.append({
-            "campaign": row.get("title"),
-            "external_ref": row.get("external_ref"),
-            "captured_at": str(row.get("created_at") or ""),
-            **{k: v for k, v in payload.items() if k != "raw"},
+        campaign_id = str(payload.get("campaign_id") or "")
+        if not campaign_id:
+            continue
+        entry = rolled.setdefault(campaign_id, {
+            "campaign_id": campaign_id,
+            "name": payload.get("name") or campaign_id,
+            "platform": payload.get("platform") or "",
+            "spend_inr": 0.0, "impressions": 0, "clicks": 0, "conversions": 0.0,
+            "days_of_data": 0,
         })
+        entry["spend_inr"] += float(payload.get("spend_inr") or 0)
+        entry["impressions"] += int(payload.get("impressions") or 0)
+        entry["clicks"] += int(payload.get("clicks") or 0)
+        entry["conversions"] += float(payload.get("conversions") or 0)
+        entry["days_of_data"] += 1
+
+    campaigns = []
+    for entry in sorted(rolled.values(), key=lambda e: e["spend_inr"], reverse=True):
+        spend, clicks = entry["spend_inr"], entry["clicks"]
+        impressions, conversions = entry["impressions"], entry["conversions"]
+        campaigns.append({
+            **entry,
+            "spend_inr": round(spend, 2),
+            "ctr_pct": round(clicks / impressions * 100, 2) if impressions else None,
+            "cpc_inr": round(spend / clicks, 2) if clicks else None,
+            "platform_cpa_inr": round(spend / conversions, 2) if conversions else None,
+        })
+
     return {
         "days": days,
-        "ad_spend_inr": round(ad_spend, 2),
+        "ad_spend_inr": roas["ad_spend_inr"],
+        "revenue_inr": roas["revenue_inr"],
+        "roas": roas["roas"],
+        "roas_attribution": roas["attribution"],
         "campaigns": campaigns,
         "_note": (
-            "Attribution from ad click to order is not captured in this system yet, "
-            "so any ROAS you compute here is ACCOUNT-LEVEL (period ad spend against "
-            "period revenue), not per-campaign. Label it that way."
+            roas["note"]
+            + " Per-campaign figures below are the platform's own numbers: "
+            "'conversions' and 'platform_cpa_inr' are what Meta/Google counted, "
+            "not orders confirmed in our database."
         ),
     }
 

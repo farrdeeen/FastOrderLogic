@@ -163,3 +163,42 @@ export function rupees(value) {
   const n = Number(value || 0);
   return `₹${n.toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
 }
+
+// ── Ads & insights (phase 4) ──────────────────────────────────────────────────
+
+export async function getRoas(days = 30) {
+  const { data } = await api.get("/marketing/roas", { params: { days } });
+  return data;
+}
+
+export async function refreshInsights(days = 7) {
+  const { data } = await api.post("/marketing/insights/refresh", null, {
+    params: { days },
+  });
+  return data;
+}
+
+export async function getWhatsappTemplates() {
+  const { data } = await api.get("/marketing/whatsapp/templates");
+  return data;
+}
+
+// Backend media URLs come back root-relative (/media/...) unless a public base
+// is configured; prefix the API origin so <img>/<video> can load them. Mirrors
+// resolveMediaUrl in reels/reelsApi.js.
+const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+
+export function resolveMediaUrl(url) {
+  if (!url) return "";
+  if (/^(blob:|data:)/i.test(url)) return url;
+  if (/^https?:\/\//i.test(url)) return url;
+  const base = API_BASE || window.location.origin;
+  return `${base}${url.startsWith("/") ? "" : "/"}${url}`;
+}
+
+export const PLATFORM_LABELS = {
+  instagram: "Instagram",
+  facebook: "Facebook",
+  youtube: "YouTube",
+  whatsapp: "WhatsApp",
+};

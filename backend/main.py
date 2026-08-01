@@ -139,11 +139,15 @@ async def on_startup():
     # its claim goes stale, which the reels ThreadPoolExecutor never does.
     try:
         from services.marketing import store as marketing_store
-        from services.marketing.worker import start_marketing_worker
+        from services.marketing.insights import start_insights_scheduler
         from services.marketing.manager import start_marketing_manager_scheduler
+        from services.marketing.worker import start_marketing_worker
 
         marketing_store.ensure_schema()
         start_marketing_worker()
+        # Ad insights land an hour before the Top Manager's review, so its report
+        # reads today's numbers rather than yesterday's.
+        start_insights_scheduler()
         start_marketing_manager_scheduler()
     except Exception as exc:
         import logging

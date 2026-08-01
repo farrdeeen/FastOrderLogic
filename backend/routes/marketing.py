@@ -200,6 +200,54 @@ def run_daily_review(_=Depends(require_super_admin)):
     return {"work_id": work_id, "status": config.STATUS_QUEUED}
 
 
+@router.get("/roas")
+def get_roas(days: int = 30, _=Depends(require_super_admin)):
+    """Account-level ROAS plus the caveat that makes it honest."""
+    from services.marketing import insights
+
+    return insights.compute_roas(max(1, min(int(days or 30), 365)))
+
+
+@router.post("/insights/refresh")
+def refresh_insights(days: int = 7, _=Depends(require_super_admin)):
+    """Pull ad metrics now instead of waiting for the daily run.
+
+    Safe to call repeatedly: ingestion is keyed on (platform, campaign, date) and
+    skips anything already recorded, so this cannot double-count spend.
+    """
+    from services.marketing import insights
+
+    return insights.ingest_all(days=max(1, min(int(days or 7), 90)))
+
+
+@router.get("/whatsapp/templates")
+def whatsapp_templates(_=Depends(require_super_admin)):
+    """Approved WhatsApp templates, for the Social tab to offer as a choice.
+
+    Agents cannot compose WhatsApp marketing copy — only name an approved
+    template — so the UI needs the list to make that a real choice.
+    """
+    from services.marketing.channels import whatsapp_marketing
+    from services.marketing.channels.meta_graph import GraphError
+
+    rows = store.list_connections(config.CONN_WHATSAPP,
+                                  status=connections.STATUS_CONNECTED)
+    if not rows:
+        return {"templates": [], "message": "No WhatsApp Business Account connected."}
+    try:
+        templates = whatsapp_marketing.list_templates(rows[0])
+    except GraphError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {
+        "templates": templates,
+        "opt_in_window_days": whatsapp_marketing.OPTIN_WINDOW_DAYS,
+        "max_audience": whatsapp_marketing.MAX_AUDIENCE,
+        "audience_size": len(
+            whatsapp_marketing.opted_in_numbers(whatsapp_marketing.MAX_AUDIENCE)
+        ),
+    }
+
+
 @router.get("/models")
 def list_models(_=Depends(require_super_admin)):
     """OpenRouter's live catalogue, for the per-agent model picker."""

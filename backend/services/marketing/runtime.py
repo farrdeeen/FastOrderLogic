@@ -44,7 +44,17 @@ logger = logging.getLogger(__name__)
 
 
 class AgentError(RuntimeError):
-    """The run could not be completed. The message is shown to the admin."""
+    """The run could not be completed. The message is shown to the admin.
+
+    `transient` says whether a retry could succeed, and is set at the raise site
+    rather than guessed from the message. A wallet halt carries the admin's own
+    kill-switch reason ("paused over the weekend"), so keyword matching on the
+    text silently marks work permanently failed that should simply have waited.
+    """
+
+    def __init__(self, message: str, *, transient: bool = False) -> None:
+        super().__init__(message)
+        self.transient = transient
 
 
 @dataclass
@@ -121,10 +131,11 @@ def _post_completion(model: str, messages: List[dict], tool_schemas: List[dict])
             timeout=config.HTTP_TIMEOUT_SECONDS,
         )
     except requests.RequestException as exc:
-        raise AgentError(f"Could not reach OpenRouter: {exc}") from exc
+        raise AgentError(f"Could not reach OpenRouter: {exc}", transient=True) from exc
 
     if resp.status_code == 429:
-        raise AgentError("OpenRouter rate-limited this run. It will be retried.")
+        raise AgentError("OpenRouter rate-limited this run. It will be retried.",
+                         transient=True)
     if resp.status_code >= 400:
         raise AgentError(
             f"OpenRouter returned HTTP {resp.status_code}: {resp.text[:300]}"
@@ -165,7 +176,8 @@ def run_agent(
     if agent not in config.AGENT_IDS:
         raise AgentError(f"Unknown agent '{agent}'")
     if not agent_registry.is_enabled(agent):
-        raise AgentError(f"{agent_registry.display_name(agent)} is switched off.")
+        raise AgentError(f"{agent_registry.display_name(agent)} is switched off.",
+                         transient=True)
 
     model = agent_registry.model_for(agent)
     run = AgentRun(agent=agent, model=model)
@@ -174,7 +186,7 @@ def run_agent(
     try:
         wallet.guard(agent)
     except wallet.WalletHalted as exc:
-        raise AgentError(str(exc)) from exc
+        raise AgentError(str(exc), transient=True) from exc
 
     mcp_schemas, mcp_handlers = _mcp_toolset()
     tool_schemas = tools.schema_for(agent) + mcp_schemas
