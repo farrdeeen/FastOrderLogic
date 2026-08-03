@@ -17,6 +17,7 @@ import {
   Add as AddIcon, Delete as DeleteIcon, Bolt as TestIcon,
   Link as LinkIcon, LinkOff as UnlinkIcon, Refresh as RefreshIcon,
   Facebook as FacebookIcon, Google as GoogleIcon,
+  Instagram as InstagramIcon,
 } from "@mui/icons-material";
 import {
   listConnections, getConnectionKinds, saveConnection, testConnection,
@@ -31,6 +32,9 @@ const STATUS_COLOR = { connected: "success", error: "error", disconnected: "defa
 // than as one more form control.
 const FB_BLUE = "#1877F2";
 const G_BLUE = "#1A73E8";
+// Instagram has no single brand colour; its gradient is the recognisable mark.
+const IG_GRADIENT =
+  "linear-gradient(45deg,#F58529 0%,#DD2A7B 45%,#8134AF 75%,#515BD4 100%)";
 
 export default function ConnectionsTab({ t }) {
   const [rows, setRows] = useState([]);
@@ -303,13 +307,32 @@ export default function ConnectionsTab({ t }) {
             // manual dialog when the provider isn't set up on the server.
             if (k.kind === "facebook" && fbOauth?.configured) {
               return (
-                <Tooltip key={k.kind} title="Sign in and pick your Pages">
+                <Tooltip key={k.kind}
+                         title="Signs in and connects your Pages — and any Instagram account linked to them">
                   <Button variant="contained" disabled={busy}
                           startIcon={<FacebookIcon />}
                           onClick={() => connectFacebook("pages")}
                           sx={{ bgcolor: FB_BLUE, textTransform: "none",
                                 fontWeight: 600, "&:hover": { bgcolor: "#166FE5" } }}>
                     Continue with Facebook
+                  </Button>
+                </Tooltip>
+              );
+            }
+            // Instagram runs the SAME Facebook login: an IG Business account has
+            // no credential of its own and publishes with its linked Page's
+            // token. Giving it its own button makes that discoverable without
+            // anyone needing to know the relationship.
+            if (k.kind === "instagram" && fbOauth?.configured) {
+              return (
+                <Tooltip key={k.kind}
+                         title="Instagram connects through its linked Facebook Page — this signs you in and links both">
+                  <Button variant="contained" disabled={busy}
+                          startIcon={<InstagramIcon />}
+                          onClick={() => connectFacebook("pages")}
+                          sx={{ background: IG_GRADIENT, textTransform: "none",
+                                fontWeight: 600, color: "#fff" }}>
+                    Connect Instagram
                   </Button>
                 </Tooltip>
               );

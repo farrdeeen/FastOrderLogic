@@ -65,7 +65,17 @@ KIND_SPECS: Dict[str, Dict[str, Any]] = {
         "secret_fields": ["access_token"],
         "agents": [config.AGENT_SOCIAL],
         "supports_live_toggle": True,
-        "docs": "Requires an Instagram Business account linked to a Facebook Page.",
+        # Instagram is connected THROUGH Facebook: an IG Business account has no
+        # credential of its own and publishes with its linked Page's token. So
+        # its one-click button runs the Facebook login, which returns both.
+        # Pasting a token here by hand almost never works — whatever people find
+        # in Graph Explorer is usually a user token, which Meta rejects at
+        # publish time with "Cannot parse access token".
+        "oauth_provider": "facebook",
+        "oauth_start_path": "/marketing/oauth/facebook/start",
+        "docs": "Connected through Facebook — an Instagram Business account "
+                "publishes with its linked Page's token, so signing in with "
+                "Facebook connects both at once.",
     },
     config.CONN_FACEBOOK: {
         "label": "Facebook Page",
