@@ -718,6 +718,22 @@ def _to_absolute_urls(raw_urls: list[str]) -> list[str]:
     return result[:2]
 
 
+def public_product_image_url(raw_url: str) -> str:
+    """The one way to turn a stored product image path into a fetchable URL.
+
+    Public because three separate consumers need the identical answer and had
+    drifted apart: the WhatsApp agent (which sends the photo to a customer), the
+    Meta product datafeed (whose image_link Meta fetches), and the marketing
+    agents (whose image model fetches the reference photograph).
+
+    The datafeed used to build its own URL under `/api/static`, which 404s — so
+    every image_link it published was dead while the same image sent over
+    WhatsApp worked fine. Anything needing a product image URL must call this
+    rather than concatenating a base itself.
+    """
+    return _normalise_product_image_url(raw_url)
+
+
 def _normalise_product_image_url(raw_url: str) -> str:
     url = (raw_url or "").strip()
     if not url:

@@ -8,7 +8,7 @@ from datetime import datetime
 from io import StringIO
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote
 
 from sqlalchemy import text
 
@@ -22,8 +22,17 @@ DATAFEED_PATH = Path(
 )
 REFRESH_SECONDS = max(60, int(os.getenv("META_DATAFEED_REFRESH_SECONDS", "300")))
 STORE_BASE_URL = (os.getenv("DATAFEED_STORE_BASE_URL") or "https://mtm-store.com").rstrip("/")
+# NOTE: image_link is NOT built from a base here any more. This constant defaulted
+# to ".../api/static", a path that 404s for every stored image shape, so every
+# image_link Meta fetched from this feed was a dead URL — while the very same
+# photo sent over WhatsApp worked, because services/product_catalogue.py had
+# already discovered the correct root and fixed it there alone.
+# _absolute_image_url() now delegates to that module's normaliser so the feed, the
+# WhatsApp agent and the marketing agents cannot disagree again.
+# Kept only so an operator who set PRODUCT_IMAGE_PUBLIC_BASE_URL can still see it;
+# product_catalogue reads the same variable, with the store root as its fallback.
 IMAGE_PUBLIC_BASE_URL = (
-    os.getenv("PRODUCT_IMAGE_PUBLIC_BASE_URL") or "https://mtm-store.com/api/static"
+    os.getenv("PRODUCT_IMAGE_PUBLIC_BASE_URL") or STORE_BASE_URL
 ).rstrip("/")
 BRAND_NAME = os.getenv("DATAFEED_BRAND_NAME") or "mTm DaSh Store"
 DEFAULT_CATEGORY = os.getenv("DATAFEED_GOOGLE_PRODUCT_CATEGORY") or "Electronics"
@@ -246,17 +255,11 @@ def _product_slug(name: str) -> str:
 
 
 def _absolute_image_url(raw_url: str) -> str:
-    url = (raw_url or "").strip()
-    if not url:
-        return ""
-    parsed = urlparse(url)
-    if parsed.scheme in ("http", "https"):
-        return url
+    """Delegates to the catalogue's normaliser — see the note on
+    IMAGE_PUBLIC_BASE_URL above for why this no longer builds the URL itself."""
+    from services.product_catalogue import public_product_image_url
 
-    path = unquote(url.lstrip("/"))
-    if path.startswith("media/product_images/"):
-        path = path.removeprefix("media/")
-    return f"{IMAGE_PUBLIC_BASE_URL}/{path}"
+    return public_product_image_url(raw_url)
 
 
 def _strip_html(value: str) -> str:
