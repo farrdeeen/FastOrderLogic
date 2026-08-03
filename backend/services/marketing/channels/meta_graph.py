@@ -25,7 +25,14 @@ import requests
 
 logger = logging.getLogger(__name__)
 
-API_VERSION = os.getenv("WHATSAPP_API_VERSION", "v20.0")
+# Own variable, falling back to the WhatsApp one so existing installs are
+# unchanged. They must be separable: bumping WHATSAPP_API_VERSION to fix
+# something in the chat bot would otherwise silently move Instagram and Facebook
+# publishing to a different Graph version at the same time — two unrelated
+# systems, one knob, and a surprise the next time either is touched.
+API_VERSION = os.getenv(
+    "MKT_GRAPH_API_VERSION", os.getenv("WHATSAPP_API_VERSION", "v20.0")
+)
 GRAPH_BASE = f"https://graph.facebook.com/{API_VERSION}"
 TIMEOUT = int(os.getenv("MKT_GRAPH_TIMEOUT_SECONDS", "60"))
 
