@@ -103,18 +103,10 @@ def execute_creative(work: dict) -> Tuple[str, Optional[str]]:
 
     from . import images  # local import: Pillow/requests only needed on this path
 
-    # The catalogue row is the source of every factual claim on the creative. It
-    # is resolved here rather than trusted from the agent's arguments so a
-    # hallucinated price or model number cannot reach the pixels.
-    item = _catalogue_item(payload)
-    spec = {
-        **payload,
-        "reference_image_url": _reference_image(payload, item),
-        "product_description": (item or {}).get("short_description") or "",
-        "product_brand": (item or {}).get("brand") or "",
-        "product_model": (item or {}).get("model") or "",
-        "product_price_inr": (item or {}).get("price_inr"),
-    }
+    # The catalogue rows are the source of every factual claim on the creative.
+    # They are resolved here rather than trusted from the agent's arguments so a
+    # hallucinated feature or model number cannot reach the pixels.
+    spec = _creative_spec(payload)
 
     try:
         result = images.generate(spec, creative_id=work_id, work_id=work_id)
@@ -134,48 +126,111 @@ def execute_creative(work: dict) -> Tuple[str, Optional[str]]:
         "image_prompt": result["prompt"],
         # Recorded so the Content tab can show what the render was anchored to —
         # "which real product is this?" is the first question about any creative.
-        "reference_image_url": spec["reference_image_url"],
+        "reference_image_url": (spec.get("reference_image_urls") or [""])[0],
+        "reference_image_urls": spec.get("reference_image_urls") or [],
     })
     return config.STATUS_DONE, None
 
 
-def _catalogue_item(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """The catalogue row this creative is about, or None.
+"""How many products one creative may combine. Two fit as stacked panels the way
+the store's hand-made series creatives do; beyond that every panel is too small
+to read at feed size, so the agent is told to make a second creative instead."""
+MAX_PRODUCTS_PER_CREATIVE = 2
 
-    An explicit product_id wins; otherwise the free-text product name the agent
-    wrote is matched back to the catalogue. None is not fatal — the creative is
-    still generated, just without the real description, price or photograph.
+# Per product, so two products still fit inside images.MAX_REFERENCE_IMAGES.
+_REFS_PER_PRODUCT = 3
+
+
+def _catalogue_ids(payload: Dict[str, Any]) -> List[int]:
+    """The product ids this creative is about, in the order given.
+
+    Accepts `product_ids` (the list form), a single `product_id`, or nothing —
+    in which case the free-text product name the agent wrote is matched back to
+    the catalogue, which is all older rows carry.
+    """
+    raw = payload.get("product_ids")
+    if isinstance(raw, (int, str)):
+        raw = [raw]
+    elif not isinstance(raw, (list, tuple)):
+        raw = []
+    if not raw and payload.get("product_id"):
+        raw = [payload["product_id"]]
+
+    ids: List[int] = []
+    for value in raw:
+        try:
+            pid = int(value)
+        except (TypeError, ValueError):
+            continue
+        if pid not in ids:
+            ids.append(pid)
+    if ids:
+        return ids[:MAX_PRODUCTS_PER_CREATIVE]
+
+    if payload.get("product"):
+        from . import products
+
+        match = products.find_one(str(payload["product"]))
+        if match:
+            return [match["product_id"]]
+    return []
+
+
+def _creative_spec(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Merge the creative row with everything the catalogue knows about it.
+
+    The agent supplies the copy; the catalogue supplies the facts and the
+    photographs. Where they overlap the catalogue wins, because the agent can
+    hallucinate a specification and the products table cannot.
+
+    Reference photographs are the reason this matters most: images.generate has
+    always accepted them, but nothing set them, so creatives were rendered from
+    the product NAME and came back as plausible-looking hardware the store does
+    not sell. Several angles per product are sent, so the far side of the device
+    is photographed rather than imagined.
     """
     from . import products
 
-    if payload.get("product_id"):
-        found = products.by_ids([payload["product_id"]])
-        if found:
-            return found[0]
-    if payload.get("product"):
-        return products.find_one(str(payload["product"]))
-    return None
+    ids = _catalogue_ids(payload)
+    records = products.detail(ids) if ids else []
 
+    # Per-product copy the agent wrote, positional: features_by_product[0] goes
+    # with the first product. A flat `features` list stays valid for one product.
+    per_product = payload.get("features_by_product")
+    if not isinstance(per_product, (list, tuple)):
+        per_product = []
 
-def _reference_image(
-    payload: Dict[str, Any], item: Optional[Dict[str, Any]] = None
-) -> str:
-    """The real catalogue photograph to anchor the generated image to.
+    items: List[Dict[str, Any]] = []
+    references: List[str] = []
+    for index, record in enumerate(records):
+        item = dict(record)
+        if index < len(per_product) and per_product[index]:
+            item["features"] = per_product[index]
+        items.append(item)
+        references.extend((record.get("images") or [])[:_REFS_PER_PRODUCT])
 
-    images.build_prompt has always honoured `reference_image_url` — it switches
-    the request to a multimodal one and tells the model to match the product's
-    actual shape, colour and branding. Nothing ever set it, so every creative was
-    generated from the product's *name* alone, which is how you get a plausible
-    photo of a machine the store does not sell.
+    if not items:
+        # Nothing matched the catalogue. Still render, using only what the agent
+        # wrote — a creative with no reference beats silently failing the row.
+        items = [{
+            "name": payload.get("product") or "",
+            "brand": payload.get("product_brand") or "",
+            "model": payload.get("product_model") or "",
+            "short_description": payload.get("product_description") or "",
+            "features": payload.get("features") or [],
+        }]
 
-    Returning "" is fine — generation falls back to the text-only path rather
-    than failing.
-    """
-    if payload.get("reference_image_url"):
-        return str(payload["reference_image_url"])
-    if item is None:
-        item = _catalogue_item(payload)
-    return (item or {}).get("image_url") or ""
+    explicit = payload.get("reference_image_urls")
+    if isinstance(explicit, (list, tuple)) and explicit:
+        references = [str(url) for url in explicit if url]
+    elif payload.get("reference_image_url"):
+        references = [str(payload["reference_image_url"])]
+
+    return {
+        **payload,
+        "products": items,
+        "reference_image_urls": references,
+    }
 
 
 def _execute_video_creative(work: dict) -> Tuple[str, Optional[str]]:

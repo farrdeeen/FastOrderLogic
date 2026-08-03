@@ -24,6 +24,7 @@ from typing import Any, Dict
 
 from .. import agents as agent_registry
 from .. import config, store
+from ..executors import MAX_PRODUCTS_PER_CREATIVE
 from . import Tool, ToolContext, register
 
 logger = logging.getLogger(__name__)
@@ -55,15 +56,33 @@ def _create_creative(args: Dict[str, Any], ctx: ToolContext) -> Any:
     if fmt not in {"image", "video"}:
         return "format must be 'image' or 'video'."
 
-    product_id = args.get("product_id")
-    try:
-        product_id = int(product_id) if product_id not in (None, "") else None
-    except (TypeError, ValueError):
-        product_id = None
+    # Accept the list form, the single-id form, or neither. The ids are what let
+    # the executor pull the real photographs and specifications; the name alone is
+    # ambiguous, and a creative that renders invented-looking hardware is worse
+    # than no creative at all.
+    raw_ids = args.get("product_ids")
+    if raw_ids in (None, ""):
+        raw_ids = [args.get("product_id")] if args.get("product_id") else []
+    elif not isinstance(raw_ids, (list, tuple)):
+        raw_ids = [raw_ids]
+    product_ids = []
+    for value in raw_ids:
+        try:
+            pid = int(value)
+        except (TypeError, ValueError):
+            continue
+        if pid not in product_ids:
+            product_ids.append(pid)
+    product_ids = product_ids[:MAX_PRODUCTS_PER_CREATIVE]
 
     layout = str(args.get("layout") or "poster").lower()
     if layout not in {"poster", "photo"}:
         layout = "poster"
+
+    features = args.get("features") or []
+    per_product = args.get("features_by_product")
+    if not isinstance(per_product, (list, tuple)):
+        per_product = []
 
     work_id = store.create_work(
         kind=config.KIND_CREATIVE,
@@ -73,11 +92,10 @@ def _create_creative(args: Dict[str, Any], ctx: ToolContext) -> Any:
         parent_id=ctx.work_id,
         payload={
             "product": product,
-            # Carried so the executor can pull the real catalogue photograph as
-            # the image model's reference. The name alone is ambiguous; the id is
-            # not, and a creative that renders an invented-looking product is
-            # worse than no creative at all.
-            "product_id": product_id,
+            "product_ids": product_ids,
+            # Kept alongside the list so a row written by an older agent run, and
+            # anything reading the single-product shape, still resolves.
+            "product_id": product_ids[0] if product_ids else None,
             "format": fmt,
             "angle": args.get("angle"),
             "headline": args.get("headline"),
@@ -86,7 +104,9 @@ def _create_creative(args: Dict[str, Any], ctx: ToolContext) -> Any:
             # the image prompt had only the product name to work with, so every
             # creative came back as a bare product shot.
             "subheadline": args.get("subheadline"),
-            "features": args.get("features") or [],
+            "features": features,
+            "features_by_product": list(per_product),
+            "benefit_strip": args.get("benefit_strip") or [],
             "cta": args.get("cta"),
             "style_notes": args.get("style_notes"),
             "layout": layout,
@@ -109,14 +129,28 @@ register(Tool(
         "the product, its price and its features must come from there.\n"
         "You are writing the copy that gets RENDERED INTO the graphic, so write it "
         "as finished marketing copy, not as a description of what to draw. Every "
-        "claim must come from the product's catalogue description — never invent a "
-        "specification, a model number or a percentage."
+        "claim must come from the product's own catalogue record — its description, "
+        "key_benefits, use_cases, compatible_with and specifications. Never invent a "
+        "specification, a model number or a percentage.\n"
+        "Never put a price on a creative: the store changes prices and a published "
+        "graphic cannot be corrected. Prices belong in the post caption."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "product": {"type": "string", "description": "Product name or model number, exactly as list_products returned it."},
-            "product_id": {"type": "integer", "description": "The product_id from list_products. Always pass it — it is what makes the generated image match the real product."},
+            "product": {"type": "string", "description": "Product name or model number, exactly as list_products returned it. For two products, the series name."},
+            "product_ids": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": (
+                    "The product_id(s) from list_products. ALWAYS pass this — it is "
+                    "what pulls the real photographs and specifications, and without "
+                    "it the image is drawn from the product name alone. Pass two ids "
+                    "to build one creative featuring both products as a series, but "
+                    "only when they genuinely belong together; otherwise make two "
+                    "creatives. Never more than two."
+                ),
+            },
             "format": {"type": "string", "enum": ["image", "video"], "description": "Defaults to image. Video costs far more."},
             "layout": {
                 "type": "string",
@@ -135,7 +169,17 @@ register(Tool(
             "features": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "2-4 very short benefit labels shown beside icons, e.g. ['Stable Signal', 'Durable Build']. Keep each under 22 characters — longer labels get clipped in the layout. Drawn from the catalogue description.",
+                "description": "3-6 very short benefit labels shown beside icons, e.g. ['Stable Signal', 'Durable Build']. Keep each under 24 characters — longer labels get clipped in the layout. Take them from the product's key_benefits.",
+            },
+            "features_by_product": {
+                "type": "array",
+                "items": {"type": "array", "items": {"type": "string"}},
+                "description": "Only when passing two product_ids: one feature list per product, in the same order, so each panel gets its own callouts.",
+            },
+            "benefit_strip": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "3-5 very short labels for the strip across the bottom, e.g. ['Easy Setup', 'Night Vision']. Take them from the product's use_cases.",
             },
             "cta": {"type": "string", "description": "Optional short call to action, e.g. 'Order Now'."},
             "style_notes": {"type": "string", "description": "Art direction the admin asked for — colours, mood, layout preferences. Pass their wording through."},

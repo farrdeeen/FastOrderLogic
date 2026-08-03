@@ -93,10 +93,16 @@ def _execute(work: dict) -> None:
         result = runtime.run_agent(
             agent, instruction, work_id=work_id,
             actor=str(payload.get("delegated_by") or payload.get("requested_by") or ""),
-            # Products the admin picked when briefing this task. Rendered from the
-            # rows stored on the payload, so a queued task briefs the agent with
-            # the same catalogue facts an inline run would have.
-            extra_context=products.as_context_block(payload.get("products") or []),
+            # Products the admin picked when briefing this task. The payload pins
+            # the ids; the full catalogue record (benefits, use cases, specs) is
+            # read here so a queued task briefs the agent exactly as an inline run
+            # would, without every mkt_work row carrying a frozen copy of it.
+            extra_context=products.as_context_block(
+                products.detail(
+                    payload.get("product_ids")
+                    or [p.get("product_id") for p in (payload.get("products") or [])]
+                )
+            ),
         )
     except runtime.AgentError as exc:
         # Wallet halts, rate limits and a switched-off agent are transient: leave

@@ -316,7 +316,7 @@ export default function OverviewTab({ t }) {
         onSaved={() => load()}
       />
 
-      <Dialog open={!!askAgent} onClose={() => setAskAgent(null)} fullWidth maxWidth="sm">
+      <Dialog open={!!askAgent} onClose={() => setAskAgent(null)} fullWidth maxWidth="md">
         <DialogTitle>
           {askAgent?.emoji} Give {askAgent?.name} a task
         </DialogTitle>

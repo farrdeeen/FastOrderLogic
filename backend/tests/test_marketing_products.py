@@ -159,10 +159,19 @@ def run():
     picked = [
         {"product_id": 7, "name": "Mix 2000", "model": "M2000", "brand": "mTm",
          "short_description": "Counts mixed notes", "price_inr": 24500.0,
-         "image_url": "https://mtm-store.com/api/static/product_images/a.png"},
+         "warranty_months": "12 months",
+         "key_benefits": ["Counts Mixed Notes", "Fake Note Detection"],
+         "use_cases": ["Retail Counters", "Bank Branches"],
+         "compatible_with": ["Indian Currency"],
+         "certifications": ["RBI Compliant"],
+         "specifications": [{"key": "Speed", "value": "1000 notes/min"},
+                            {"key": "Display", "value": "LED"}],
+         "images": ["https://mtm-store.com/product_images/a.png",
+                    "https://mtm-store.com/product_images/b.png"],
+         "image_url": "https://mtm-store.com/product_images/a.png"},
         {"product_id": 9, "name": "Finger Scanner", "model": "FS1", "brand": "mTm",
          "short_description": None, "price_inr": None,
-         "image_url": ""},
+         "images": [], "image_url": ""},
     ]
     block = products.as_context_block(picked)
 
@@ -170,56 +179,131 @@ def run():
           "do not substitute" in block.lower() and "add" in block.lower())
     check("every picked product is named",
           "Mix 2000" in block and "Finger Scanner" in block)
-    check("ids are carried so create_creative can pass one back",
+    check("ids are carried so create_creative can pass them back",
           "[id 7]" in block and "[id 9]" in block)
-    check("a real price is rendered as rupees",
+    check("key benefits reach the agent — this is what it writes callouts from",
+          "Fake Note Detection" in block)
+    check("use cases reach it, for the bottom benefit strip",
+          "Retail Counters" in block)
+    check("real specifications reach it",
+          "Speed: 1000 notes/min" in block, block)
+    check("compatibility and certifications reach it",
+          "Indian Currency" in block and "RBI Compliant" in block)
+    check("warranty reaches it", "12 months" in block)
+    check("it is told the catalogue is the ONLY source of claims",
+          "ONLY source" in block)
+    check("a real price is rendered as rupees…",
           "₹24,500" in block, block)
-    check("a missing price says so rather than printing ₹0",
-          "price not set" in block and "₹0" not in block)
-    check("the agent is told to pass product_id back",
-          "product_id" in block)
+    check("…but explicitly marked caption-only, never for the creative",
+          "never on the creative" in block)
+    check("a missing price prints no price line at all, not ₹0",
+          "₹0" not in block)
+    check("the agent is told to pass product_ids back",
+          "product_ids" in block)
     check("no selection produces no context at all (not an empty instruction)",
           products.as_context_block([]) == "")
 
-    print("\n── Reference image: what makes the render match the real product ──")
+    print("\n── The catalogue's JSON columns are not plain JSON ──")
 
-    check("an explicit reference on the row wins",
-          executors._reference_image({"reference_image_url": "https://x/y.png"})
-          == "https://x/y.png")
+    # Every one of these shapes is present in the live products table.
+    check("a real list parses", products._parse_list(["A", "B"]) == ["A", "B"])
+    check("a JSON string parses", products._parse_list('["A","B"]') == ["A", "B"])
+    check("a DOUBLE-encoded JSON string parses — most rows are stored this way",
+          products._parse_list('"[\\"A\\",\\"B\\"]"') == ["A", "B"])
+    check('the empty-list string "[]" yields [], not a truthy string',
+          products._parse_list('"[]"') == [] and products._parse_list("[]") == [])
+    check("NULL yields []", products._parse_list(None) == [])
+    check("unparseable junk yields [] rather than raising",
+          products._parse_list("{not json") == [])
+    check("blank entries are dropped", products._parse_list('["A","  ","B"]') == ["A", "B"])
 
-    # by_ids / find_one are the only DB touchers; stub them to prove the ordering
+    print("\n── Building the creative spec from the catalogue ──")
+
+    # detail / find_one are the only DB touchers; stub them to prove the ordering
     # of preference rather than the SQL.
-    _by_name = {"Mix 2000": picked[0], "Finger Scanner": picked[1]}
-    products.by_ids = lambda ids: [picked[0]] if list(ids) == [7] else []
-    products.find_one = lambda ref: _by_name.get(ref)
+    by_id = {7: picked[0], 9: picked[1]}
+    products.detail = lambda ids: [by_id[i] for i in ids if i in by_id]
+    products.find_one = lambda ref: (
+        picked[0] if ref == "Mix 2000" else picked[1] if ref == "Finger Scanner" else None
+    )
 
-    check("product_id resolves to the catalogue photo",
-          executors._reference_image({"product_id": 7, "product": "anything"})
-          == picked[0]["image_url"])
+    spec7 = executors._creative_spec({"product_ids": [7], "product": "anything"})
+    check("product_ids resolves the full catalogue record",
+          spec7["products"][0]["name"] == "Mix 2000")
+    check("…including the key_benefits the callouts are written from",
+          "Fake Note Detection" in spec7["products"][0]["key_benefits"])
+    check("every photograph on file becomes a reference, not just the first",
+          spec7["reference_image_urls"] == picked[0]["images"],
+          str(spec7["reference_image_urls"]))
+
+    check("the legacy single product_id shape still resolves",
+          executors._creative_spec({"product_id": 7})["products"][0]["name"] == "Mix 2000")
     check("an id beats the free-text name when both are present",
-          executors._reference_image({"product_id": 7, "product": "Finger Scanner"})
-          == picked[0]["image_url"])
+          executors._creative_spec(
+              {"product_id": 7, "product": "Finger Scanner"}
+          )["products"][0]["name"] == "Mix 2000")
     check("without an id, the product NAME is matched back to the catalogue",
-          executors._reference_image({"product": "Mix 2000"})
-          == picked[0]["image_url"])
-    check("a matched product with no photo on file yields no reference",
-          executors._reference_image({"product": "Finger Scanner"}) == "")
-    check("an unmatched product yields no reference rather than a bad one",
-          executors._reference_image({"product": "Nonexistent Thing"}) == "")
+          executors._creative_spec({"product": "Mix 2000"})["products"][0]["name"]
+          == "Mix 2000")
+    check("a matched product with no photo yields no references, and still renders",
+          executors._creative_spec({"product": "Finger Scanner"})["reference_image_urls"] == []
+          and executors._creative_spec({"product": "Finger Scanner"})["products"])
+    check("an unmatched product still renders from the agent's own copy",
+          executors._creative_spec(
+              {"product": "Nonexistent Thing"}
+          )["products"][0]["name"] == "Nonexistent Thing")
+
+    two_spec = executors._creative_spec({
+        "product_ids": [7, 9],
+        "features_by_product": [["A one"], ["B one"]],
+    })
+    check("two ids resolve to two products in one creative",
+          len(two_spec["products"]) == 2)
+    check("per-product copy lands on the right product, positionally",
+          two_spec["products"][0]["features"] == ["A one"]
+          and two_spec["products"][1]["features"] == ["B one"])
+    check("references are collected across both products",
+          two_spec["reference_image_urls"] == picked[0]["images"])
+    check("a third product is refused — panels stop being readable",
+          len(executors._creative_spec({"product_ids": [7, 9, 7]})["products"]) == 2)
+    check("duplicate ids are collapsed",
+          executors._creative_spec({"product_ids": [7, 7]})["products"][0]["name"]
+          == "Mix 2000"
+          and len(executors._creative_spec({"product_ids": [7, 7]})["products"]) == 1)
+    check("an explicitly supplied reference overrides the catalogue's",
+          executors._creative_spec(
+              {"product_ids": [7], "reference_image_urls": ["https://x/y.png"]}
+          )["reference_image_urls"] == ["https://x/y.png"])
 
     print("\n── The creative must be a designed graphic, not a bare photo ──")
 
+    from services.marketing import images
     from services.marketing.images import build_prompt
 
+    def _clean_lines_probe():
+        # A real key_benefits list: long entries first, short ones further down.
+        # The short ones should win rather than the long ones being chopped.
+        return images._clean_lines(
+            ["An Extremely Long Benefit Label That Will Not Fit At All",
+             "Short One", "Another Overly Long Benefit Label Here", "Short Two",
+             "Short Three"],
+            3, width=16,
+        )
+
     spec = {
-        "product": "DaSh Extension Cable", "product_brand": "DaSh",
-        "product_model": "EXT-5M", "product_price_inr": 499.0,
-        "product_description": "SMA male to female RF extension for GPS antennas.",
+        "products": [{
+            "name": "DaSh Extension Cable", "brand": "DaSh", "model": "EXT-5M",
+            "short_description": "SMA male to female RF extension for GPS antennas.",
+            "key_benefits": ["Stable Signal", "Durable Build"],
+            "use_cases": ["GPS Antennas", "Rooftop Mounts"],
+            "compatible_with": ["DaSh Antenna", "Raivens Antenna"],
+        }],
+        "product_price_inr": 499.0,
         "headline": "Extend Your Antenna",
         "subheadline": "5M and 10M lengths",
         "features": ["Stable Signal", "Durable Build"],
         "cta": "Order Now", "style_notes": "green and white",
-        "reference_image_url": "https://mtm-store.com/product_images/a.png",
+        "reference_image_urls": ["https://mtm-store.com/product_images/a.png"],
     }
     poster = build_prompt(spec)
 
@@ -232,24 +316,99 @@ def run():
           '"5M and 10M lengths"' in poster)
     check("feature labels become icon callouts",
           '"Stable Signal"' in poster and '"Durable Build"' in poster)
-    check("the real catalogue price is rendered, formatted",
-          '"₹499"' in poster, poster)
+    check("NO price is ever rendered on the creative",
+          "₹" not in poster and "499" not in poster, poster)
+    check("…and the model is told so explicitly",
+          "Never render a price" in poster)
     check("the CTA is rendered", '"Order Now"' in poster)
+    check("compatibility comes from the catalogue, not the agent",
+          '"Raivens Antenna"' in poster)
+    check("use cases become the bottom benefit strip",
+          '"Rooftop Mounts"' in poster)
     check("the admin's art direction reaches the image model",
           "green and white" in poster)
     check("the reference photo still anchors the product",
-          "Do not redesign or restyle the product" in poster)
+          "Do not redesign, restyle, simplify, embellish or invent" in poster)
     check("it asks for a finished graphic, not a photograph",
-          "not a bare photo" in poster)
+          "not a bare product photo" in poster)
     check("and forbids inventing copy — the claims must stay true",
           "do not invent any other text" in poster.lower())
 
-    # Without explicit features the description is the source, never the model's
-    # imagination.
-    from_desc = build_prompt({k: v for k, v in spec.items() if k != "features"})
-    check("with no feature list, the real description is the source material",
-          "inventing nothing" in from_desc
-          and "SMA male to female" in from_desc)
+    # Without explicit features the catalogue's own key_benefits are used, and
+    # failing that the description — never the model's imagination.
+    no_agent_copy = {k: v for k, v in spec.items() if k != "features"}
+    from_benefits = build_prompt(no_agent_copy)
+    check("with no agent feature list, the catalogue's key_benefits are used",
+          '"Stable Signal"' in from_benefits)
+
+    bare = build_prompt({"products": [
+        {"name": "X", "short_description": "SMA male to female RF extension."}]})
+    check("with neither, the real description is the source material",
+          "invent nothing" in bare and "SMA male to female" in bare)
+    check("…but the description is marked reference-only, never to be typeset",
+          "do NOT render its sentences anywhere on the creative" in bare)
+
+    print("\n── Two products become ONE creative, not two ──")
+
+    two = build_prompt({
+        "headline": "DaSh Camera Series",
+        "products": [
+            {"name": "V380 Pro WiFi Camera", "brand": "DaSh",
+             "features": ["Night Vision", "Two-Way Audio"]},
+            {"name": "V380 Pro Dual Lens", "brand": "DaSh",
+             "features": ["Dual Lens View", "Wider Coverage"]},
+        ],
+        "reference_image_urls": ["https://x/1.png", "https://x/2.png",
+                                 "https://x/3.png", "https://x/4.png"],
+    })
+    check("both products are named in one prompt",
+          "V380 Pro WiFi Camera" in two and "V380 Pro Dual Lens" in two)
+    check("each gets its own panel, not two separate creatives",
+          "own clearly separated panel" in two and "2 products together" in two)
+    check("they are labelled Product 1 / Product 2 so photos map to panels",
+          "Product 1" in two and "Product 2" in two)
+    check("each product keeps its OWN feature callouts",
+          '"Night Vision"' in two and '"Dual Lens View"' in two)
+    check("the model is warned not to blend one product into the other",
+          "do not blend features of one product into another" in two)
+    check("one shared headline, not one per product",
+          two.count("Main headline") == 1)
+
+    print("\n── Reference photographs: the anti-hallucination rule ──")
+
+    check("the rule names the specific things models invent",
+          all(word in poster for word in
+              ("exact shape", "ports", "printed branding")))
+    check("only relight/rescale/cut-out is permitted",
+          "Do not redesign, restyle, simplify, embellish or invent" in poster)
+    check("the retail box in catalogue photos is excluded from the creative",
+          "exclude the retail box" in poster)
+    check("…unless the product IS the accessory",
+          "unless the product being advertised is itself a cable" in poster)
+    check("no reference photos → the rule is not claimed",
+          "attached photographs are the REAL products"
+          not in build_prompt({"products": [{"name": "X"}]}))
+
+    print("\n── Nothing may run off the canvas ──")
+
+    check("a global no-clipping rule covers every element, not just callouts",
+          "never let a word, line or label run off an edge" in poster.lower()
+          or "never let a word, line or label run off an edge" in poster)
+    check("paragraphs of description are banned from the artwork",
+          "do not typeset paragraphs" in poster)
+
+    check("a long label is trimmed on a WORD boundary, never mid-word",
+          images._shorten("Stable Dual Antenna Connectivity", 24)
+          == "Stable Dual Antenna", images._shorten("Stable Dual Antenna Connectivity", 24))
+    check("a label that already fits is untouched",
+          images._shorten("Night Vision", 24) == "Night Vision")
+    check("a single over-long word still yields something renderable",
+          images._shorten("Supercalifragilistic", 8) == "Supercal")
+    check("trailing punctuation is not left dangling",
+          images._shorten("Fast, reliable, secure delivery", 18) == "Fast, reliable")
+
+    check("short labels are preferred over trimming longer ones",
+          _clean_lines_probe() == ["Short One", "Short Two", "Short Three"])
 
     print("\n── 'photo' layout is still available for ad sets ──")
 
@@ -274,11 +433,11 @@ def run():
     check("bullet characters and padding are stripped",
           '"Stable Signal"' in messy, messy)
     check("an over-long label is truncated to what fits one callout row",
-          "A" * 23 not in messy and "A" * 22 in messy)
-    check("no more than 4 callouts are ever requested",
-          "list of exactly 4 feature callouts" in messy, messy)
+          "A" * 25 not in messy and "A" * 24 in messy)
+    check("no more than 6 callouts are ever requested",
+          "exactly 5 of them" in messy, messy)
     check("the model is told not to merge or clip the labels",
-          "do not merge" in messy and "never clip" in messy)
+          "never merge two labels" in messy and "never clip" in messy)
     check("a string of features is accepted, not just a list",
           '"One"' in build_prompt({"product": "X", "features": "One; Two"}))
 

@@ -145,6 +145,11 @@ LAYOUT_POSTER = "poster"
 LAYOUT_PHOTO = "photo"
 LAYOUTS = (LAYOUT_POSTER, LAYOUT_PHOTO)
 
+# Upper bound on reference photographs sent with one generation: up to three per
+# product across at most two products. Past three per product the fidelity stops
+# improving and every extra image is billed as input on every run.
+MAX_REFERENCE_IMAGES = 6
+
 # Brand palette for the poster layout. mTm's storefront creatives are dark green
 # and white with a gold accent; naming it beats letting the model pick a colour
 # scheme afresh on every generation, which is what makes a feed look incoherent.
@@ -153,18 +158,64 @@ _BRAND_STYLE = (
     "emphasised words. Clean, modern, high-contrast Indian e-commerce look."
 )
 
+# The single most important constraint. The reference photographs are of real
+# hardware the store actually ships; a creative that "improves" the product is
+# worse than useless, because a customer receives the unimproved one.
 _REFERENCE_RULE = (
-    "Match the product's real shape, colour and branding exactly as shown in the "
-    "reference image. Do not redesign or restyle the product."
+    "The attached photographs are the REAL products. Reproduce each product's "
+    "exact shape, proportions, colour, materials, buttons, ports, lens count, "
+    "antennas and printed branding precisely as photographed. Do not redesign, "
+    "restyle, simplify, embellish or invent any part of the hardware, and do not "
+    "substitute a similar-looking product. You may relight, rescale, rotate "
+    "slightly and cut the product out onto the new background — nothing more. "
+    # Catalogue photography is shot for a product page, so a good number of the
+    # reference images are packaging shots. Reproduced faithfully, they put a
+    # cardboard box in the middle of the creative.
+    "Show ONLY the device itself: exclude the retail box, packaging, printed "
+    "inserts, chargers, cables and accessories visible in the photographs, unless "
+    "the product being advertised is itself a cable or an accessory."
+)
+
+_TEXT_RULE = (
+    "Typography must be crisp, correctly spelled and fully legible at feed size. "
+    "Every piece of text must fit completely inside the canvas with a clear margin: "
+    "never let a word, line or label run off an edge, overlap another element, or "
+    "end mid-word — if something does not fit, set it smaller or use fewer words. "
+    "Keep all body copy to short labels; do not typeset paragraphs or sentences of "
+    "product description onto the creative. "
+    "Use ONLY the words given above — do not invent any other text, specification, "
+    "model number, price, percentage, rating, offer or claim. Never render a price "
+    "or a currency symbol anywhere on the creative. No lorem ipsum, no placeholder "
+    "text, no gibberish lettering, no hands, no people, no competitor logos."
 )
 
 
-def _clean_lines(value: Any, limit: int, width: int = 60) -> List[str]:
-    """Normalise a list-or-string field from the model into short display lines.
+def _shorten(text: str, width: int) -> str:
+    """Trim to `width` on a word boundary, never mid-word.
 
-    `width` is a layout constraint, not a data one: a label longer than the row
-    it sits in comes back clipped mid-word by the image model, which looks like a
-    rendering bug rather than a long label.
+    A hard slice produced labels like "Stable Dual Antenna Conn" — which the model
+    then rendered faithfully, so the creative looked like it had a text-overflow
+    bug. Dropping the last whole word reads as a deliberate short label instead.
+    """
+    text = text.strip()
+    if len(text) <= width:
+        return text
+    cut = text[:width]
+    if " " in cut:
+        cut = cut[:cut.rindex(" ")]
+    return cut.rstrip(" -–—,;:")
+
+
+def _clean_lines(value: Any, limit: int, width: int = 60) -> List[str]:
+    """Normalise a list-or-string field into short display lines.
+
+    `width` is a layout constraint, not a data one: a label longer than the row it
+    sits in comes back clipped by the image model, which looks like a rendering
+    bug rather than a long label.
+
+    Labels that already fit are preferred over longer ones that would need
+    trimming — the catalogue's key_benefits lists are long and mixed, so there is
+    usually a naturally short phrase available further down the list.
     """
     if isinstance(value, str):
         items = [part for part in re.split(r"[\n;|]+", value)]
@@ -172,11 +223,22 @@ def _clean_lines(value: Any, limit: int, width: int = 60) -> List[str]:
         items = [str(part) for part in value]
     else:
         return []
-    out = []
+
+    cleaned = []
     for item in items:
         text = " ".join(str(item).split()).strip(" -•*")
-        if text:
-            out.append(text[:width])
+        if text and text not in cleaned:
+            cleaned.append(text)
+
+    fits = [t for t in cleaned if len(t) <= width]
+    if len(fits) >= limit:
+        return fits[:limit]
+    # Not enough short ones: keep document order, trimming what must be trimmed.
+    out = []
+    for text in cleaned:
+        shortened = _shorten(text, width)
+        if shortened and shortened not in out:
+            out.append(shortened)
         if len(out) >= limit:
             break
     return out
@@ -187,9 +249,9 @@ def build_prompt(spec: Dict[str, Any]) -> str:
 
     Two layouts, because "a creative" means two different things here:
 
-      poster — a designed marketing graphic: headline, feature callouts, brand
-        colours, price badge. This is what a social post actually needs, and what
-        the team was expecting; it is the default.
+      poster — a designed marketing graphic: headline, per-product feature
+        callouts, a benefit strip, brand colours. What a social post actually
+        needs; the default.
       photo  — a clean product shot on a plain background, no lettering. Still
         wanted for ad sets and catalogue images, where a text-heavy creative
         reads as an ad and performs worse.
@@ -199,28 +261,53 @@ def build_prompt(spec: Dict[str, Any]) -> str:
     product shot no matter what copy the agent had written. The headline, body and
     angle were generated, stored, and then thrown away at render time.
 
+    `spec["products"]` is a list, so two selected products become one creative
+    with a panel each rather than two unrelated posts. Each entry carries its own
+    catalogue facts (key_benefits, use_cases, compatible_with), which is what
+    turns a generic layout into the product-specific one the store hand-makes.
+
     Copy is never invented here. Every line comes from the agent (which wrote it
     from the catalogue) or from the catalogue row itself, and the prompt says so —
     an image model asked to fill in a spec sheet will happily draw a fake model
-    number.
+    number. Price is deliberately absent from the creative in every layout: a
+    rendered price goes stale the moment the store changes it, and a published
+    graphic cannot be quietly corrected.
     """
-    product = str(spec.get("product") or "").strip()
+    items = spec.get("products") or []
+    if not items:
+        # Single-product row written before `products` existed, or an agent that
+        # only named the product. Rebuild the one-item shape so there is exactly
+        # one code path below.
+        items = [{
+            "name": spec.get("product") or "",
+            "brand": spec.get("product_brand") or "",
+            "model": spec.get("product_model") or "",
+            "short_description": spec.get("product_description") or "",
+        }]
+
     angle = str(spec.get("angle") or "").strip()
     layout = str(spec.get("layout") or LAYOUT_POSTER).strip().lower()
     if layout not in LAYOUTS:
         layout = LAYOUT_POSTER
+    has_reference = bool(spec.get("reference_image_urls") or spec.get("reference_image_url"))
 
     if layout == LAYOUT_PHOTO:
+        names = ", ".join(str(i.get("name") or "") for i in items if i.get("name"))
         parts = [
-            f"Professional product marketing photograph of: {product}.",
+            f"Professional product marketing photograph of: {names}.",
             "Clean modern commercial studio lighting, uncluttered background, "
             "sharp focus on the product, shallow depth of field, photorealistic.",
             "Square composition suitable for an Instagram feed post, with clear "
             "empty space in the lower third where a caption can be placed later.",
         ]
+        if len(items) > 1:
+            parts.append(
+                f"Show all {len(items)} products together in one balanced "
+                "arrangement, each clearly visible and none overlapping another."
+            )
         if angle:
             parts.append(f"The image should convey: {angle}.")
-        if spec.get("reference_image_url"):
+        if has_reference:
             parts.append(_REFERENCE_RULE)
         parts.append(
             "No text, no words, no letters, no numbers, no logos overlaid, "
@@ -228,70 +315,109 @@ def build_prompt(spec: Dict[str, Any]) -> str:
         )
         return " ".join(parts)
 
-    headline = str(spec.get("headline") or "").strip() or product
+    headline = str(spec.get("headline") or "").strip() or str(items[0].get("name") or "")
     subheadline = str(spec.get("subheadline") or spec.get("body") or "").strip()
-    # 22 chars is about what fits one line in a callout pill at feed size; longer
-    # labels came back visually clipped mid-word.
-    features = _clean_lines(spec.get("features"), 4, width=22)
     cta = str(spec.get("cta") or "").strip()
-    brand = str(spec.get("product_brand") or "").strip()
-    model_no = str(spec.get("product_model") or "").strip()
-    description = str(spec.get("product_description") or "").strip()
     style_notes = str(spec.get("style_notes") or "").strip()
-    price = spec.get("product_price_inr")
+    multi = len(items) > 1
 
     parts = [
-        "Design a square social-media marketing creative for an Indian "
-        "e-commerce brand — a finished promotional graphic, not a bare photo.",
-        f"Product: {product}.",
+        "Design a premium square social-media marketing creative for an Indian "
+        "consumer-electronics brand — a finished, agency-quality promotional "
+        "graphic of the kind a brand posts to Instagram, not a bare product photo.",
     ]
-    if brand:
-        parts.append(f"Brand: {brand}.")
-    if model_no:
-        parts.append(f"Model number, render exactly as written: {model_no}.")
+
+    if multi:
+        parts.append(
+            f"This creative features {len(items)} products together as a series. "
+            "Give each product its own clearly separated panel or band, stacked "
+            "vertically, with that product's own photograph, its own name as a "
+            "panel heading, and its own feature list. Both panels share one "
+            "headline at the top and one benefit strip at the bottom."
+        )
+    parts.append(
+        "Structure the layout in clear zones: a headline area at the top, the "
+        "product hero area, a feature-callout area, and a slim benefit strip "
+        "across the bottom. Generous margins, strong visual hierarchy, nothing "
+        "touching the edges."
+    )
 
     parts.append(
-        f'Headline, large and dominant at the top, render exactly: "{headline}".'
+        f'Main headline, large and dominant at the top, render exactly: "{headline}".'
     )
     if subheadline:
         parts.append(f'Supporting line under the headline, exactly: "{subheadline}".')
 
-    if features:
-        rendered = "; ".join(f'"{f}"' for f in features)
+    for index, item in enumerate(items, start=1):
+        label = "Product" if not multi else f"Product {index}"
+        name = str(item.get("name") or "").strip()
+        bits = [f'{label}: "{name}"']
+        if item.get("brand"):
+            bits.append(f'brand "{str(item["brand"]).strip()}"')
+        if item.get("model"):
+            bits.append(f'model "{str(item["model"]).strip()}"')
+        parts.append(". ".join([" · ".join(bits)]) + ".")
+
+        # Per-product callouts: the agent's own labels win; otherwise the
+        # catalogue's key_benefits, which are already written as short phrases.
+        features = _clean_lines(item.get("features"), 6, width=24)
+        if not features and not multi:
+            features = _clean_lines(spec.get("features"), 6, width=24)
+        if not features:
+            features = _clean_lines(item.get("key_benefits"), 6, width=24)
+        if features:
+            rendered = "; ".join(f'"{f}"' for f in features)
+            parts.append(
+                f"Its feature callouts, exactly {len(features)} of them, each a "
+                f"small flat line-art icon beside its label. Labels verbatim, in "
+                f"order: {rendered}. Render each label once, on its own row, in "
+                "full — never merge two labels into one row, never repeat a label, "
+                "never add a label that is not listed, and never clip, truncate or "
+                "abbreviate one. Size the rows to fit the longest label."
+            )
+        elif item.get("short_description"):
+            # SOURCE MATERIAL, not copy. Handed over without this framing the model
+            # sets the whole paragraph as a line of body text and runs it off the
+            # edge of the canvas.
+            parts.append(
+                "Write three short benefit callouts with flat line-art icons, each "
+                "label at most 24 characters, derived from the following product "
+                "description. The description is reference material only — do NOT "
+                "render its sentences anywhere on the creative, and invent nothing "
+                f'beyond it: "{str(item["short_description"])[:400]}".'
+            )
+
+    strip = _clean_lines(spec.get("benefit_strip"), 5, width=22)
+    if not strip:
+        strip = _clean_lines(items[0].get("use_cases"), 5, width=22)
+    if strip:
+        rendered = "; ".join(f'"{s}"' for s in strip)
         parts.append(
-            "Down one side, a vertical list of exactly "
-            f"{len(features)} feature callouts, each a small simple line-art icon "
-            f"beside its label. The {len(features)} labels, in order, verbatim: "
-            f"{rendered}. Render each label once, in its own row — do not merge "
-            "two labels into one row, do not repeat a label, and do not add a "
-            "callout that is not in this list. Size the rows to the longest label "
-            "so every label fits on one line in full; never clip, truncate or "
-            "abbreviate a label."
+            f"Across the bottom, a slim horizontal strip of {len(strip)} small "
+            f"icon-and-label pairs, labels verbatim: {rendered}."
         )
-    elif description:
-        # No explicit callouts: give the model the real description as source
-        # material rather than letting it invent selling points.
+
+    compat = _clean_lines(items[0].get("compatible_with"), 4, width=24)
+    if compat and not multi:
         parts.append(
-            "Add two or three short benefit callouts with small line-art icons, "
-            "drawn strictly from this product description and inventing nothing: "
-            f'"{description[:400]}".'
+            "Include a small 'Compatible with' row listing exactly: "
+            + "; ".join(f'"{c}"' for c in compat) + "."
         )
 
     parts.append(
-        "The product photograph is the hero: large, centred, sharply lit, "
-        "occupying the middle of the composition."
+        "The product photographs are the hero of the composition: large, sharply "
+        "lit, cleanly cut out, with a soft contact shadow so they sit on the "
+        "background rather than float."
     )
-    if spec.get("reference_image_url"):
+    if has_reference:
         parts.append(_REFERENCE_RULE)
-
-    if price is not None:
-        try:
+        if multi:
             parts.append(
-                "Include a small price badge reading exactly "
-                f'"₹{float(price):,.0f}".'
+                "The attached photographs are grouped by product in the order the "
+                "products are listed above. Keep each product's identity distinct — "
+                "do not blend features of one product into another."
             )
-        except (TypeError, ValueError):
-            pass
+
     if cta:
         parts.append(f'Call-to-action button or ribbon reading exactly: "{cta}".')
     if angle:
@@ -300,14 +426,7 @@ def build_prompt(spec: Dict[str, Any]) -> str:
     parts.append(_BRAND_STYLE)
     if style_notes:
         parts.append(f"Art direction from the client: {style_notes}.")
-
-    parts.append(
-        "Typography must be crisp, correctly spelled and fully legible at small "
-        "sizes. Use ONLY the words given above — do not invent any other text, "
-        "specification, model number, price, percentage or claim. No lorem ipsum, "
-        "no placeholder text, no gibberish lettering, no hands, no people, "
-        "no competitor logos."
-    )
+    parts.append(_TEXT_RULE)
     return " ".join(parts)
 
 
@@ -335,12 +454,19 @@ def generate(
     model = str(spec.get("model") or config.DEFAULT_IMAGE_MODEL)
     prompt = build_prompt(spec)
 
+    # Several angles of the real product, not one. A single photo leaves the far
+    # side of the hardware to the model's imagination, which is where invented
+    # ports, extra lenses and wrong button counts come from.
+    references = spec.get("reference_image_urls")
+    if not references:
+        single = spec.get("reference_image_url")
+        references = [single] if single else []
+    references = [str(url) for url in references if url][:MAX_REFERENCE_IMAGES]
+
     content: Any = prompt
-    reference = spec.get("reference_image_url")
-    if reference:
-        content = [
-            {"type": "text", "text": prompt},
-            {"type": "image_url", "image_url": {"url": str(reference)}},
+    if references:
+        content = [{"type": "text", "text": prompt}] + [
+            {"type": "image_url", "image_url": {"url": url}} for url in references
         ]
 
     try:

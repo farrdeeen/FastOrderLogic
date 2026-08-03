@@ -63,7 +63,12 @@ DEFAULT_AGENT_MODEL = _env_str("MKT_DEFAULT_MODEL", "openai/gpt-4.1-mini")
 # A cheaper slug for the high-frequency, low-stakes agents.
 DEFAULT_LIGHT_MODEL = _env_str("MKT_LIGHT_MODEL", "openai/gpt-4o-mini")
 # Image generation for the Content Creator.
-DEFAULT_IMAGE_MODEL = _env_str("MKT_IMAGE_MODEL", "google/gemini-2.5-flash-image")
+# gemini-3-pro rather than the flash tier: a marketing creative is mostly
+# typography and layout, which is exactly where the cheap tier falls down —
+# merged callout rows, clipped labels, approximate lettering. It bills output
+# image tokens at $12/M against flash's $2.50/M, landing around ₹17 a creative,
+# which is the quality/spend trade the store asked for.
+DEFAULT_IMAGE_MODEL = _env_str("MKT_IMAGE_MODEL", "google/gemini-3-pro-image")
 
 # ── Pricing / conversion ──────────────────────────────────────────────────────
 # Agents bill per token like the chat agent. OpenRouter reports usage, and for

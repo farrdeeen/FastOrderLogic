@@ -168,15 +168,17 @@ def run_agent_now(
             detail=f"{agent_registry.display_name(agent_id)} is switched off",
         )
 
-    # Resolved now, not at run time, so the ids are stored alongside the products
-    # they meant. A product edited or hidden between queueing and running should
-    # not silently change what the agent was asked to work on.
+    # Validated now so a bad id fails at the click, not silently an hour later in
+    # the worker. Only the ids and a light row are stored: the ids are what pin
+    # the selection, and re-reading the full catalogue record at run time keeps
+    # mkt_work rows small instead of freezing every spec and benefit into each one.
     selected = products.by_ids(body.product_ids)
     if body.product_ids and not selected:
         raise HTTPException(
             status_code=400,
             detail="None of the selected products are in the visible catalogue.",
         )
+    selected_ids = [item["product_id"] for item in selected]
 
     work_id = store.create_work(
         kind=config.KIND_TASK,
@@ -185,7 +187,7 @@ def run_agent_now(
         status=config.STATUS_QUEUED,
         payload={"instruction": instruction, "summary": instruction[:200],
                  "requested_by": _actor(user), "source": "manual",
-                 "products": selected},
+                 "product_ids": selected_ids, "products": selected},
     )
     if not work_id:
         raise HTTPException(status_code=500, detail="Could not queue the task")
@@ -201,7 +203,9 @@ def run_agent_now(
     try:
         result = runtime.run_agent(
             agent_id, instruction, work_id=work_id, actor=_actor(user),
-            extra_context=products.as_context_block(selected),
+            # detail(), not the light rows: the agent can only write true copy if
+            # it can see the real key_benefits, use_cases and specifications.
+            extra_context=products.as_context_block(products.detail(selected_ids)),
         )
     except runtime.AgentError as exc:
         store.finish_work(work_id, status=config.STATUS_FAILED, error=str(exc))

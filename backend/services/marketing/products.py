@@ -26,10 +26,25 @@ That matters because a URL the image model cannot fetch does not fail loudly —
 silently drops the reference image and the render goes back to guessing from the
 product's name, which reads as "the AI drew the wrong product" rather than as a
 broken link.
+
+Two read shapes, deliberately:
+
+  search() / by_ids()  — light rows: name, brand, model, hero image. What the
+    picker grid and the agents' list_products tool need. Cheap enough to run for
+    every keystroke.
+  detail()             — everything the catalogue knows: the long description,
+    key_benefits, use_cases, compatible_with, industries, certifications, the
+    product_specifications key/values, and several photographs. Expensive (three
+    queries), so it runs only where it pays for itself: writing the agent's brief
+    and rendering the creative.
+
+Splitting them matters because detail() on 24 picker rows would ship ~10x the
+payload for data nothing on that screen displays.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -39,6 +54,17 @@ from database import SessionLocal
 from services.product_catalogue import public_product_image_url as _absolute
 
 logger = logging.getLogger(__name__)
+
+# The catalogue's list-shaped columns. Every one is stored as JSON *text*, and
+# some rows are double-encoded (a JSON string containing JSON), so parsing has to
+# tolerate both rather than assuming the column type.
+_LIST_COLUMNS = (
+    "key_benefits", "use_cases", "compatible_with", "industries", "certifications",
+)
+
+# How many photographs to hand the image model as references. More than three
+# stops improving fidelity and starts costing input tokens on every generation.
+MAX_REFERENCE_IMAGES = 3
 
 
 # The price/image joins mirror meta_datafeed_service._fetch_store_prices and
@@ -156,6 +182,130 @@ def find_one(reference: str) -> Optional[Dict[str, Any]]:
         db.close()
 
 
+def _parse_list(value: Any) -> List[str]:
+    """Read one of the catalogue's JSON list columns.
+
+    These arrive in three shapes depending on how the row was written: a real
+    list, a JSON string, or a JSON string that itself contains JSON. A plain
+    json.loads() therefore returns the *string* "[]" for a good many rows, which
+    is truthy and silently poisons anything counting them as populated.
+    """
+    if value is None:
+        return []
+    parsed: Any = value
+    for _ in range(2):
+        if isinstance(parsed, str):
+            try:
+                parsed = json.loads(parsed)
+            except (TypeError, ValueError):
+                return []
+        else:
+            break
+    if not isinstance(parsed, (list, tuple)):
+        return []
+    out = []
+    for item in parsed:
+        text_value = " ".join(str(item).split()).strip()
+        if text_value:
+            out.append(text_value)
+    return out
+
+
+_DETAIL_SQL = (
+    "SELECT p.product_id, p.name, p.model_number, p.brand, p.manufacturer, "
+    "       p.short_description, p.description, p.warranty_months, p.ribbon_text, "
+    "       p.key_benefits, p.use_cases, p.compatible_with, p.industries, "
+    "       p.certifications "
+    "FROM products p "
+    "WHERE COALESCE(p.is_visible, 1) = 1 AND p.product_id IN :ids"
+)
+
+
+def detail(product_ids: Sequence[Any]) -> List[Dict[str, Any]]:
+    """Everything the catalogue knows about these products, order preserved.
+
+    This is the record a creative is built from: the long description and
+    key_benefits give the agent real copy to work from instead of the product
+    name, and `images` gives the image model several angles of the actual
+    product so it renders the real thing rather than an approximation.
+    """
+    wanted: List[int] = []
+    for raw in product_ids or []:
+        try:
+            pid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if pid not in wanted:
+            wanted.append(pid)
+    if not wanted:
+        return []
+    wanted = wanted[:MAX_LIMIT]
+
+    db = SessionLocal()
+    try:
+        rows = db.execute(
+            text(_DETAIL_SQL).bindparams(bindparam("ids", expanding=True)),
+            {"ids": wanted},
+        ).mappings().all()
+
+        spec_rows = db.execute(
+            text(
+                "SELECT product_id, `key`, `value` FROM product_specifications "
+                "WHERE product_id IN :ids AND `key` IS NOT NULL AND `key` <> '' "
+                "ORDER BY spec_id"
+            ).bindparams(bindparam("ids", expanding=True)),
+            {"ids": wanted},
+        ).mappings().all()
+
+        image_rows = db.execute(
+            text(
+                "SELECT product_id, image_url FROM product_images "
+                "WHERE product_id IN :ids AND image_url IS NOT NULL AND image_url <> '' "
+                "ORDER BY product_id, image_id"
+            ).bindparams(bindparam("ids", expanding=True)),
+            {"ids": wanted},
+        ).mappings().all()
+    finally:
+        db.close()
+
+    specs: Dict[int, List[Dict[str, str]]] = {}
+    for row in spec_rows:
+        specs.setdefault(row["product_id"], []).append(
+            {"key": str(row["key"]).strip(), "value": str(row["value"] or "").strip()}
+        )
+
+    images: Dict[int, List[str]] = {}
+    for row in image_rows:
+        url = _absolute(row["image_url"] or "")
+        bucket = images.setdefault(row["product_id"], [])
+        if url and url not in bucket:
+            bucket.append(url)
+
+    found: Dict[int, Dict[str, Any]] = {}
+    for row in rows:
+        pid = row["product_id"]
+        record = {
+            "product_id": pid,
+            "name": row["name"],
+            "model": row["model_number"],
+            "brand": row["brand"] or row["manufacturer"],
+            "short_description": row["short_description"] or "",
+            "description": row["description"] or "",
+            "warranty_months": (row["warranty_months"] or "").strip()
+            if isinstance(row["warranty_months"], str) else row["warranty_months"],
+            "ribbon_text": (row["ribbon_text"] or "").strip()
+            if isinstance(row["ribbon_text"], str) else "",
+            "specifications": specs.get(pid, []),
+            "images": images.get(pid, []),
+            "image_url": (images.get(pid) or [""])[0],
+        }
+        for column in _LIST_COLUMNS:
+            record[column] = _parse_list(row[column])
+        found[pid] = record
+
+    return [found[pid] for pid in wanted if pid in found]
+
+
 def as_context_block(items: List[Dict[str, Any]]) -> str:
     """Render selected products as a system-prompt block for an agent run.
 
@@ -169,24 +319,55 @@ def as_context_block(items: List[Dict[str, Any]]) -> str:
         "The admin selected these catalogue products for this task. They are real "
         "and already verified — use them as given, and do not substitute or add "
         "others. Work only on these unless the instruction says otherwise.",
+        "Everything below is from the product database. It is the ONLY source you "
+        "may draw claims from: no benefit, use case, compatibility or specification "
+        "that is not written here may appear in your copy.",
     ]
     for item in items:
-        price = (
-            f"₹{item['price_inr']:,.0f}" if item.get("price_inr") is not None
-            else "price not set"
-        )
-        parts = [f"- [id {item['product_id']}] {item['name']}"]
+        head = [f"- [id {item['product_id']}] {item['name']}"]
         if item.get("model"):
-            parts.append(f"model {item['model']}")
+            head.append(f"model {item['model']}")
         if item.get("brand"):
-            parts.append(str(item["brand"]))
-        parts.append(price)
-        line = " · ".join(parts)
-        if item.get("short_description"):
-            line += f"\n    {str(item['short_description'])[:300]}"
-        lines.append(line)
+            head.append(str(item["brand"]))
+        if item.get("warranty_months"):
+            head.append(f"warranty {item['warranty_months']}")
+        lines.append(" · ".join(head))
+
+        summary = item.get("short_description") or item.get("description") or ""
+        if summary:
+            lines.append(f"    about: {str(summary)[:400]}")
+
+        for label, key, cap in (
+            ("key benefits", "key_benefits", 10),
+            ("use cases", "use_cases", 8),
+            ("works with", "compatible_with", 8),
+            ("industries", "industries", 6),
+            ("certifications", "certifications", 6),
+        ):
+            values = item.get(key) or []
+            if values:
+                lines.append(f"    {label}: {', '.join(values[:cap])}")
+
+        specs = item.get("specifications") or []
+        if specs:
+            rendered = "; ".join(
+                f"{s['key']}: {s['value']}" for s in specs[:14] if s.get("value")
+            )
+            if rendered:
+                lines.append(f"    specifications: {rendered}")
+
+        if item.get("price_inr") is not None:
+            # Available for the post CAPTION. The creative itself carries no price
+            # — a rendered price goes stale the moment the store changes it, and a
+            # wrong price on a published graphic cannot be quietly corrected.
+            lines.append(
+                f"    price (for the caption only, never on the creative): "
+                f"₹{item['price_inr']:,.0f}"
+            )
+
     lines.append(
-        "When you call create_creative for one of these, pass its product_id so "
-        "the real product photograph is used as the reference image."
+        "When you call create_creative, pass product_ids with the id(s) above so "
+        "the products' real photographs anchor the image. Select two products in "
+        "one creative only when the admin asked for a comparison or a series."
     )
     return "\n".join(lines)

@@ -12,7 +12,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Box, Paper, Stack, Typography, TextField, Chip, CircularProgress, Alert,
-  InputAdornment, IconButton,
+  InputAdornment, IconButton, Tooltip,
 } from "@mui/material";
 import {
   Search as SearchIcon, Check as CheckIcon, Close as ClearIcon,
@@ -82,9 +82,11 @@ export default function ProductPicker({ t, selected, onChange, max = 8 }) {
   const atLimit = selectedIds.size >= max;
 
   return (
-    <Box>
+    // minWidth:0 so the picker can shrink inside a dialog or flex parent rather
+    // than pushing its container wider than the viewport.
+    <Box sx={{ minWidth: 0, maxWidth: "100%", overflowX: "hidden" }}>
       <Stack direction="row" alignItems="center" spacing={1} mb={1}>
-        <Typography variant="subtitle2" sx={{ fontWeight: 700, flex: 1 }}>
+        <Typography variant="subtitle2" sx={{ fontWeight: 700, flex: 1, minWidth: 0 }}>
           Products for this task
         </Typography>
         {selectedIds.size > 0 && (
@@ -100,7 +102,8 @@ export default function ProductPicker({ t, selected, onChange, max = 8 }) {
 
       <Typography variant="caption" sx={{ color: t.sub, display: "block", mb: 1.5 }}>
         Optional. Picking products pins the agent to them — it works from their
-        real names, prices and photographs instead of choosing for itself.
+        real specifications, benefits and photographs instead of choosing for
+        itself. Two related products can share one creative, as a series.
       </Typography>
 
       <TextField
@@ -119,9 +122,11 @@ export default function ProductPicker({ t, selected, onChange, max = 8 }) {
       {error && <Alert severity="warning" sx={{ mt: 1.5 }}>{error}</Alert>}
 
       {chosen.length > 0 && (
-        <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap sx={{ mt: 1.5 }}>
+        <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap
+               sx={{ mt: 1.5, maxWidth: "100%" }}>
           {chosen.map((p) => (
             <Chip key={p.product_id} size="small" onDelete={() => toggle(p)}
+                  sx={{ maxWidth: "100%" }}
                   label={p.name?.length > 34 ? `${p.name.slice(0, 34)}…` : p.name} />
           ))}
         </Stack>
@@ -133,10 +138,17 @@ export default function ProductPicker({ t, selected, onChange, max = 8 }) {
         </Typography>
       )}
 
+      {/* minmax(0, 1fr) rather than 1fr: a grid item's default min-width is
+          `auto`, so the nowrap product name below — several are 90+ characters —
+          forces its track wider than a third of the row and the whole grid
+          overflows its container horizontally. */}
       <Box sx={{
-        mt: 1.5, maxHeight: 260, overflowY: "auto",
-        display: "grid", gap: 1,
-        gridTemplateColumns: { xs: "1fr 1fr", sm: "repeat(3, 1fr)" },
+        mt: 1.5, maxHeight: 300, overflowY: "auto", overflowX: "hidden",
+        display: "grid", gap: 1, pr: 0.5,
+        gridTemplateColumns: {
+          xs: "repeat(2, minmax(0, 1fr))",
+          sm: "repeat(3, minmax(0, 1fr))",
+        },
       }}>
         {!loading && rows.length === 0 && (
           <Typography variant="body2" sx={{ color: t.sub, gridColumn: "1 / -1" }}>
@@ -161,6 +173,9 @@ export default function ProductPicker({ t, selected, onChange, max = 8 }) {
                 borderWidth: isOn ? 2 : 1,
                 bgcolor: isOn ? "action.selected" : t.slot,
                 position: "relative",
+                // Belt-and-braces with minmax(0,1fr) above: keeps a long name
+                // inside the card no matter how the grid is sized.
+                minWidth: 0, overflow: "hidden",
                 "&:hover": { borderColor: isOn ? "primary.main" : t.sub },
               }}
             >
@@ -186,13 +201,19 @@ export default function ProductPicker({ t, selected, onChange, max = 8 }) {
                   <ProductIcon sx={{ color: t.sub }} />
                 )}
               </Box>
-              <Typography variant="caption" sx={{
-                fontWeight: 600, display: "block", lineHeight: 1.25,
-                overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
-              }}>
-                {p.name}
-              </Typography>
-              <Typography variant="caption" sx={{ color: t.sub }}>
+              {/* Two clamped lines beat one ellipsised one here: these names are
+                  long and front-loaded with the brand, so a single line truncates
+                  before it reaches the part that tells them apart. */}
+              <Tooltip title={p.name || ""}>
+                <Typography variant="caption" sx={{
+                  fontWeight: 600, display: "-webkit-box", lineHeight: 1.25,
+                  WebkitLineClamp: 2, WebkitBoxOrient: "vertical",
+                  overflow: "hidden", overflowWrap: "anywhere",
+                }}>
+                  {p.name}
+                </Typography>
+              </Tooltip>
+              <Typography variant="caption" sx={{ color: t.sub, display: "block" }}>
                 {p.price_inr != null ? rupees(p.price_inr) : "No price set"}
               </Typography>
             </Paper>
