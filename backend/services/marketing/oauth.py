@@ -60,9 +60,16 @@ CONFIG_ID = os.getenv("FACEBOOK_CONFIG_ID", "")
 # Scopes are declared by the Login-for-Business configuration (config_id), but
 # Facebook still wants them on the URL and they must not exceed what the config
 # grants. These are the three the publishing adapter needs.
+# Instagram is NOT a separate login. An IG Business account is reached through
+# the Facebook Page it is linked to, using that PAGE's access token — there is no
+# Instagram token to obtain. But Meta only reveals the link when
+# `instagram_basic` is granted: without it, instagram_business_account comes back
+# null on /me/accounts and the account looks unconnectable, which is what forces
+# people into hand-entering a token that then cannot parse.
 DEFAULT_SCOPES = os.getenv(
     "FACEBOOK_SCOPES",
-    "pages_show_list,pages_manage_posts,pages_read_engagement",
+    "pages_show_list,pages_manage_posts,pages_read_engagement,"
+    "instagram_basic,instagram_content_publish",
 )
 
 # Meta Ads rides the SAME app — same id, same secret, same redirect URI — just a

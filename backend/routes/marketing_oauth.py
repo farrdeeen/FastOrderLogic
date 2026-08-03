@@ -160,6 +160,35 @@ def facebook_callback(
         store.set_connection_status(conn_id, connections.STATUS_CONNECTED, None)
         saved += 1
 
+        # An Instagram Business account publishes with its linked PAGE's token —
+        # there is no separate Instagram credential to fetch or paste. So if this
+        # Page has one linked, create the Instagram connection here with the very
+        # same token. Without this the account has to be added by hand, and
+        # whatever gets typed into the token box produces
+        # "Cannot parse access token (code 190)" at publish time.
+        instagram = page.get("instagram") or {}
+        ig_id = instagram.get("id")
+        if not ig_id:
+            continue
+        ig_label = instagram.get("username") or f"{page['name']} (Instagram)"
+        ig_conn_id, ig_err = connections.save(
+            kind=config.CONN_INSTAGRAM,
+            label=ig_label,
+            account_ref=str(ig_id),
+            secret={"access_token": page["access_token"]},
+            conf={
+                "connected_via": "facebook_login",
+                "via_page_id": page["id"],
+                "via_page_name": page["name"],
+            },
+        )
+        if ig_conn_id and not ig_err:
+            store.set_connection_status(
+                ig_conn_id, connections.STATUS_CONNECTED, None)
+            saved += 1
+        else:
+            failed.append(f"{ig_label}: {ig_err}")
+
     if not saved:
         return RedirectResponse(
             _frontend_return_url(fb="error", reason="; ".join(failed)[:200] or "Could not save"),

@@ -130,6 +130,11 @@ def describe_kinds() -> List[Dict[str, Any]]:
 # ── read ──────────────────────────────────────────────────────────────────────
 
 
+def find_existing(kind: str, account_ref: str):
+    """The connection already stored for this account, if any."""
+    return store.find_connection(kind, (account_ref or "").strip())
+
+
 def public(conn: Dict[str, Any]) -> Dict[str, Any]:
     """A connection shaped for an API response — never carries the secret."""
     if not conn:
@@ -233,11 +238,26 @@ def save(
             except crypto.SecretsUnavailable as exc:
                 return None, str(exc)
 
+    conf = dict(conf or {})
+
+    # Carry the Live decision across a reconnect. Re-running the OAuth flow is a
+    # credential refresh for the SAME account (matched on kind+account_ref), not
+    # a change of mind about whether agents may use it — dropping it back to
+    # draft would silently stop scheduled posts with no visible cause. An
+    # explicit live_enabled in `conf` still wins.
+    if "live_enabled" not in conf:
+        prior = (
+            store.get_connection(connection_id) if connection_id
+            else (find_existing(kind, account_ref) if account_ref else None)
+        )
+        if prior and (prior.get("config") or {}).get("live_enabled"):
+            conf["live_enabled"] = True
+
     conn_id = store.upsert_connection(
         kind=kind,
         label=label.strip(),
         account_ref=(account_ref or "").strip() or None,
-        conf=conf or {},
+        conf=conf,
         secret_enc=secret_enc,
         status=STATUS_DISCONNECTED,
         connection_id=connection_id,
