@@ -75,7 +75,14 @@ KIND_SPECS: Dict[str, Dict[str, Any]] = {
         "secret_fields": ["access_token"],
         "agents": [config.AGENT_SOCIAL],
         "supports_live_toggle": True,
-        "docs": "Uses a long-lived Page access token.",
+        # Facebook Login for Business: the admin signs in and we mint a Page
+        # token server-side, so nobody has to hunt one down in Graph Explorer.
+        # Manual entry stays available as a fallback for when the app is not
+        # configured, or for a token issued out-of-band.
+        "oauth_provider": "facebook",
+        "oauth_start_path": "/marketing/oauth/facebook/start",
+        "docs": "Sign in with Facebook and pick your Page — a Page access token "
+                "is created for you. Manual token entry still works if you have one.",
     },
     config.CONN_YOUTUBE: {
         "label": "YouTube",

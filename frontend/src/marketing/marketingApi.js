@@ -202,3 +202,42 @@ export const PLATFORM_LABELS = {
   youtube: "YouTube",
   whatsapp: "WhatsApp",
 };
+
+// ── OAuth (Facebook Login for Business) ───────────────────────────────────────
+// The browser never sees the app secret or the code→token exchange; it only gets
+// a dialog URL to navigate to, and later a ?fb= flag on the way back.
+
+export async function getFacebookOauthStatus() {
+  const { data } = await api.get("/marketing/oauth/facebook/status");
+  return data;
+}
+
+export async function startFacebookOauth() {
+  const { data } = await api.get("/marketing/oauth/facebook/start");
+  return data;
+}
+
+// Reads the ?fb=… the backend appends when it redirects the browser back, and
+// strips it from the URL so a refresh doesn't replay the banner.
+export function consumeOauthResult() {
+  if (typeof window === "undefined") return null;
+  const params = new URLSearchParams(window.location.search);
+  const fb = params.get("fb");
+  if (!fb) return null;
+  const result = {
+    provider: "facebook",
+    status: fb,
+    pages: Number(params.get("pages") || 0),
+    reason: params.get("reason") || "",
+  };
+  params.delete("fb");
+  params.delete("pages");
+  params.delete("reason");
+  const qs = params.toString();
+  window.history.replaceState(
+    {},
+    "",
+    window.location.pathname + (qs ? `?${qs}` : "") + window.location.hash,
+  );
+  return result;
+}

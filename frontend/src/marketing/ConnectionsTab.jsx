@@ -16,13 +16,19 @@ import {
 import {
   Add as AddIcon, Delete as DeleteIcon, Bolt as TestIcon,
   Link as LinkIcon, LinkOff as UnlinkIcon, Refresh as RefreshIcon,
+  Facebook as FacebookIcon,
 } from "@mui/icons-material";
 import {
   listConnections, getConnectionKinds, saveConnection, testConnection,
-  setConnectionLive, deleteConnection,
+  setConnectionLive, deleteConnection, getFacebookOauthStatus,
+  startFacebookOauth, consumeOauthResult,
 } from "./marketingApi";
 
 const STATUS_COLOR = { connected: "success", error: "error", disconnected: "default" };
+
+// Facebook's own blue, so the button reads as "sign in with Facebook" rather
+// than as one more form control.
+const FB_BLUE = "#1877F2";
 
 export default function ConnectionsTab({ t }) {
   const [rows, setRows] = useState([]);
@@ -34,6 +40,8 @@ export default function ConnectionsTab({ t }) {
   const [dialogKind, setDialogKind] = useState(null);
   const [form, setForm] = useState({});
   const [busy, setBusy] = useState(false);
+  const [fbOauth, setFbOauth] = useState(null);
+  const [manualEntry, setManualEntry] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -52,7 +60,46 @@ export default function ConnectionsTab({ t }) {
 
   useEffect(() => {
     load();
+    // Whether the server can run Facebook Login at all. Best-effort: if it isn't
+    // configured we fall back to manual token entry rather than blocking.
+    getFacebookOauthStatus().then(setFbOauth).catch(() => setFbOauth(null));
   }, [load]);
+
+  // We come back from facebook.com as a full-page redirect, so the result
+  // arrives as a query string rather than a promise. Read it once, then strip it
+  // so a refresh doesn't replay the banner.
+  useEffect(() => {
+    const result = consumeOauthResult();
+    if (!result) return;
+    if (result.status === "connected") {
+      setNotice(
+        `Facebook connected — ${result.pages} Page${result.pages === 1 ? "" : "s"} ` +
+        "added. They start in draft mode; switch one to Live when you're ready " +
+        "for agents to post.",
+      );
+      load();
+    } else {
+      setError(`Facebook login failed: ${result.reason || "unknown error"}`);
+    }
+  }, [load]);
+
+  const connectFacebook = async () => {
+    setBusy(true);
+    try {
+      const { authorize_url: url } = await startFacebookOauth();
+      if (!url) throw new Error("No authorize URL returned");
+      // Full-page navigation rather than a popup: popups get blocked, and the
+      // backend redirects straight back here when it's done.
+      window.location.assign(url);
+    } catch (err) {
+      setError(
+        err?.response?.data?.detail ||
+          "Could not start Facebook login. Check FACEBOOK_APP_ID / " +
+          "FACEBOOK_APP_SECRET on the server.",
+      );
+      setBusy(false);
+    }
+  };
 
   const kindSpec = useMemo(
     () => kinds.find((k) => k.kind === dialogKind),
@@ -62,7 +109,14 @@ export default function ConnectionsTab({ t }) {
   const openDialog = (kind) => {
     setDialogKind(kind);
     setForm({ label: "", account_ref: "" });
+    setManualEntry(false);
   };
+
+  // An OAuth kind hides the manual token fields by default — the whole point is
+  // that nobody has to go and find a Page token by hand.
+  const oauthProvider = kindSpec?.oauth_provider;
+  const canOauth = oauthProvider === "facebook" && fbOauth?.configured;
+  const showManualFields = !oauthProvider || manualEntry || !fbOauth?.configured;
 
   const save = async () => {
     setBusy(true);
@@ -209,14 +263,31 @@ export default function ConnectionsTab({ t }) {
           Add a connection
         </Typography>
         <Stack direction="row" spacing={1.5} flexWrap="wrap" useFlexGap>
-          {kinds.map((k) => (
-            <Tooltip key={k.kind} title={k.docs || ""}>
-              <Button variant="outlined" startIcon={<AddIcon />}
-                      onClick={() => openDialog(k.kind)}>
-                {k.label}
-              </Button>
-            </Tooltip>
-          ))}
+          {kinds.map((k) => {
+            // Facebook gets its branded one-click button here too, so the common
+            // path doesn't require opening a dialog first.
+            if (k.oauth_provider === "facebook" && fbOauth?.configured) {
+              return (
+                <Tooltip key={k.kind} title="Sign in and pick your Pages">
+                  <Button variant="contained" disabled={busy}
+                          startIcon={<FacebookIcon />} onClick={connectFacebook}
+                          sx={{ bgcolor: FB_BLUE, textTransform: "none",
+                                fontWeight: 600,
+                                "&:hover": { bgcolor: "#166FE5" } }}>
+                    Continue with Facebook
+                  </Button>
+                </Tooltip>
+              );
+            }
+            return (
+              <Tooltip key={k.kind} title={k.docs || ""}>
+                <Button variant="outlined" startIcon={<AddIcon />}
+                        onClick={() => openDialog(k.kind)}>
+                  {k.label}
+                </Button>
+              </Tooltip>
+            );
+          })}
         </Stack>
       </Paper>
 
@@ -227,19 +298,64 @@ export default function ConnectionsTab({ t }) {
             {kindSpec?.summary} {kindSpec?.docs}
           </Typography>
           <Stack spacing={2} mt={1}>
-            <TextField label="Name" fullWidth value={form.label || ""}
-                       onChange={(e) => setForm({ ...form, label: e.target.value })}
-                       helperText="How you'll recognise it in this list." />
-            <TextField label={kindSpec?.account_label} fullWidth
-                       placeholder={kindSpec?.account_hint}
-                       value={form.account_ref || ""}
-                       onChange={(e) => setForm({ ...form, account_ref: e.target.value })} />
-            {(kindSpec?.secret_fields || []).map((f) => (
-              <TextField key={f} label={f.replace(/_/g, " ")} fullWidth type="password"
-                         value={form[f] || ""}
-                         onChange={(e) => setForm({ ...form, [f]: e.target.value })}
-                         helperText="Stored encrypted. Never shown again after saving." />
-            ))}
+            {/* ── Facebook Login for Business ── */}
+            {oauthProvider === "facebook" && (
+              <>
+                {canOauth ? (
+                  <Box>
+                    <Button
+                      fullWidth variant="contained" size="large" disabled={busy}
+                      startIcon={<FacebookIcon />} onClick={connectFacebook}
+                      sx={{ bgcolor: FB_BLUE, textTransform: "none", fontWeight: 700,
+                            py: 1.25, "&:hover": { bgcolor: "#166FE5" } }}
+                    >
+                      Continue with Facebook
+                    </Button>
+                    <Typography variant="caption"
+                                sx={{ color: t.sub, display: "block", mt: 1 }}>
+                      You'll sign in on facebook.com and choose which Pages to
+                      allow. We never see your password — a Page access token is
+                      created and stored encrypted on the server.
+                    </Typography>
+                  </Box>
+                ) : (
+                  <Alert severity="warning">
+                    <strong>Facebook Login isn't set up on the server.</strong>{" "}
+                    {fbOauth?.message ||
+                      "Add FACEBOOK_APP_ID and FACEBOOK_APP_SECRET to backend/.env and restart."}{" "}
+                    You can still paste a Page access token below.
+                  </Alert>
+                )}
+
+                {canOauth && (
+                  <Divider>
+                    <Button size="small" onClick={() => setManualEntry((v) => !v)}
+                            sx={{ textTransform: "none", color: t.sub }}>
+                      {manualEntry ? "hide manual entry" : "or paste a token manually"}
+                    </Button>
+                  </Divider>
+                )}
+              </>
+            )}
+
+            {showManualFields && (
+              <>
+                <TextField label="Name" fullWidth value={form.label || ""}
+                           onChange={(e) => setForm({ ...form, label: e.target.value })}
+                           helperText="How you'll recognise it in this list." />
+                <TextField label={kindSpec?.account_label} fullWidth
+                           placeholder={kindSpec?.account_hint}
+                           value={form.account_ref || ""}
+                           onChange={(e) => setForm({ ...form, account_ref: e.target.value })} />
+                {(kindSpec?.secret_fields || []).map((f) => (
+                  <TextField key={f} label={f.replace(/_/g, " ")} fullWidth type="password"
+                             value={form[f] || ""}
+                             onChange={(e) => setForm({ ...form, [f]: e.target.value })}
+                             helperText="Stored encrypted. Never shown again after saving." />
+                ))}
+              </>
+            )}
+
             {kindSpec?.supports_live_toggle && (
               <Alert severity="info">
                 This starts in draft mode. Agents can plan against it, but nothing
@@ -250,10 +366,12 @@ export default function ConnectionsTab({ t }) {
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setDialogKind(null)}>Cancel</Button>
-          <Button variant="contained" onClick={save}
-                  disabled={busy || !form.label || (!secretsConfigured && kindSpec?.secret_fields?.length)}>
-            Save
-          </Button>
+          {showManualFields && (
+            <Button variant="contained" onClick={save}
+                    disabled={busy || !form.label || (!secretsConfigured && kindSpec?.secret_fields?.length)}>
+              Save
+            </Button>
+          )}
         </DialogActions>
       </Dialog>
     </Stack>

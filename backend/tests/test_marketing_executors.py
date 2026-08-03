@@ -267,6 +267,73 @@ def run():
     except GraphError as exc:
         check("accepts a real public URL", False, str(exc))
 
+    print("\n── Facebook OAuth state (the callback's only protection) ──")
+    # The callback is a PUBLIC route — Facebook controls the request, so it can
+    # carry no Clerk token. The signed state is the entire gate, which makes
+    # these the security tests for that endpoint.
+    import base64 as _b64
+    import os as _os
+    import time as _time
+
+    _os.environ.setdefault("FACEBOOK_APP_ID", "123")
+    _os.environ.setdefault("FACEBOOK_APP_SECRET", "shh")
+    from services.marketing import config as _mc
+    from services.marketing import oauth
+
+    _mc.SECRET_KEY = "test-secret-key"
+
+    state = oauth.make_state("user_abc")
+    check("a state round-trips to the user who started the flow",
+          oauth.read_state(state)["u"] == "user_abc")
+
+    body, sig = state.split(".", 1)
+    try:
+        oauth.read_state(f"{body}.{'0' * 64}")
+        check("a forged signature is rejected", False, "accepted!")
+    except oauth.OAuthError:
+        check("a forged signature is rejected", True)
+
+    # Flip a byte of the payload but keep the original signature.
+    tampered_payload = json.dumps({"u": "attacker", "n": "x",
+                                   "exp": int(_time.time()) + 600}).encode()
+    tampered = (_b64.urlsafe_b64encode(tampered_payload).decode().rstrip("=")
+                + "." + sig)
+    try:
+        oauth.read_state(tampered)
+        check("a swapped payload is rejected", False, "accepted!")
+    except oauth.OAuthError:
+        check("a swapped payload is rejected", True)
+
+    expired_payload = json.dumps({"u": "u", "n": "n",
+                                  "exp": int(_time.time()) - 1}).encode()
+    expired = (_b64.urlsafe_b64encode(expired_payload).decode().rstrip("=")
+               + "." + oauth._sign(expired_payload))
+    try:
+        oauth.read_state(expired)
+        check("an expired state is rejected", False, "accepted!")
+    except oauth.OAuthError:
+        check("an expired state is rejected", True)
+
+    for junk in ("", "no-dot", "a.b.c.d"):
+        try:
+            oauth.read_state(junk)
+            check(f"junk state {junk!r} is rejected", False, "accepted!")
+        except oauth.OAuthError:
+            check(f"junk state {junk!r} is rejected", True)
+
+    check("two states for the same user differ (nonce)",
+          oauth.make_state("u") != oauth.make_state("u"))
+
+    _os.environ["FACEBOOK_REDIRECT_URI"] = "https://mtmdash.com/api/cb"
+    url = oauth.authorize_url("user_abc")
+    from urllib.parse import parse_qs, urlparse
+
+    q = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+    check("the dialog URL carries response_type=code", q.get("response_type") == "code")
+    check("…the redirect_uri exactly as configured",
+          q.get("redirect_uri") == "https://mtmdash.com/api/cb", str(q.get("redirect_uri")))
+    check("…and the app secret is NEVER in it", "shh" not in url and "client_secret" not in url)
+
     print(f"\n{'=' * 58}\n{PASS} passed, {len(FAIL)} failed")
     if FAIL:
         print("FAILED:", *FAIL, sep="\n  - ")
