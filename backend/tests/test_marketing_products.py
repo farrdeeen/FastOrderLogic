@@ -207,6 +207,81 @@ def run():
     check("an unmatched product yields no reference rather than a bad one",
           executors._reference_image({"product": "Nonexistent Thing"}) == "")
 
+    print("\n── The creative must be a designed graphic, not a bare photo ──")
+
+    from services.marketing.images import build_prompt
+
+    spec = {
+        "product": "DaSh Extension Cable", "product_brand": "DaSh",
+        "product_model": "EXT-5M", "product_price_inr": 499.0,
+        "product_description": "SMA male to female RF extension for GPS antennas.",
+        "headline": "Extend Your Antenna",
+        "subheadline": "5M and 10M lengths",
+        "features": ["Stable Signal", "Durable Build"],
+        "cta": "Order Now", "style_notes": "green and white",
+        "reference_image_url": "https://mtm-store.com/product_images/a.png",
+    }
+    poster = build_prompt(spec)
+
+    # The exact line that produced the bare product shot the team was shown.
+    check("the poster prompt does NOT forbid text",
+          "No text, no words, no letters" not in poster)
+    check("the headline is passed through for rendering",
+          '"Extend Your Antenna"' in poster)
+    check("the subheadline is rendered too",
+          '"5M and 10M lengths"' in poster)
+    check("feature labels become icon callouts",
+          '"Stable Signal"' in poster and '"Durable Build"' in poster)
+    check("the real catalogue price is rendered, formatted",
+          '"₹499"' in poster, poster)
+    check("the CTA is rendered", '"Order Now"' in poster)
+    check("the admin's art direction reaches the image model",
+          "green and white" in poster)
+    check("the reference photo still anchors the product",
+          "Do not redesign or restyle the product" in poster)
+    check("it asks for a finished graphic, not a photograph",
+          "not a bare photo" in poster)
+    check("and forbids inventing copy — the claims must stay true",
+          "do not invent any other text" in poster.lower())
+
+    # Without explicit features the description is the source, never the model's
+    # imagination.
+    from_desc = build_prompt({k: v for k, v in spec.items() if k != "features"})
+    check("with no feature list, the real description is the source material",
+          "inventing nothing" in from_desc
+          and "SMA male to female" in from_desc)
+
+    print("\n── 'photo' layout is still available for ad sets ──")
+
+    photo = build_prompt({**spec, "layout": "photo"})
+    check("photo layout still forbids all text",
+          "No text, no words, no letters" in photo)
+    check("photo layout does not render the headline",
+          '"Extend Your Antenna"' not in photo)
+    check("an unknown layout falls back to poster, not to silence",
+          build_prompt({**spec, "layout": "nonsense"}) == poster)
+    check("poster is the default when no layout is given",
+          build_prompt(spec) == poster)
+
+    print("\n── Copy hygiene ──")
+
+    messy = build_prompt({
+        "product": "X",
+        "features": ["  • Stable Signal  ", "", "A" * 200, "d", "e", "f"],
+    })
+    check("blank feature entries are dropped",
+          '""' not in messy)
+    check("bullet characters and padding are stripped",
+          '"Stable Signal"' in messy, messy)
+    check("an over-long label is truncated to what fits one callout row",
+          "A" * 23 not in messy and "A" * 22 in messy)
+    check("no more than 4 callouts are ever requested",
+          "list of exactly 4 feature callouts" in messy, messy)
+    check("the model is told not to merge or clip the labels",
+          "do not merge" in messy and "never clip" in messy)
+    check("a string of features is accepted, not just a list",
+          '"One"' in build_prompt({"product": "X", "features": "One; Two"}))
+
     print(f"\n{'=' * 58}\n{PASS} passed, {len(FAIL)} failed")
     if FAIL:
         print("FAILED:", *FAIL, sep="\n  - ")

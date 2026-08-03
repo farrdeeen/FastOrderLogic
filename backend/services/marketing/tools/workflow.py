@@ -61,6 +61,10 @@ def _create_creative(args: Dict[str, Any], ctx: ToolContext) -> Any:
     except (TypeError, ValueError):
         product_id = None
 
+    layout = str(args.get("layout") or "poster").lower()
+    if layout not in {"poster", "photo"}:
+        layout = "poster"
+
     work_id = store.create_work(
         kind=config.KIND_CREATIVE,
         agent=ctx.agent,
@@ -78,6 +82,14 @@ def _create_creative(args: Dict[str, Any], ctx: ToolContext) -> Any:
             "angle": args.get("angle"),
             "headline": args.get("headline"),
             "body": args.get("body"),
+            # The copy that gets rendered INTO the creative. Before these existed
+            # the image prompt had only the product name to work with, so every
+            # creative came back as a bare product shot.
+            "subheadline": args.get("subheadline"),
+            "features": args.get("features") or [],
+            "cta": args.get("cta"),
+            "style_notes": args.get("style_notes"),
+            "layout": layout,
             "summary": args.get("angle") or args.get("headline"),
         },
     )
@@ -94,7 +106,11 @@ register(Tool(
     description=(
         "Queue a postable creative for a real catalogue product — an image, or a "
         "video where video generation has been authorised. Call list_products first: "
-        "the product, its price and its features must come from there."
+        "the product, its price and its features must come from there.\n"
+        "You are writing the copy that gets RENDERED INTO the graphic, so write it "
+        "as finished marketing copy, not as a description of what to draw. Every "
+        "claim must come from the product's catalogue description — never invent a "
+        "specification, a model number or a percentage."
     ),
     parameters={
         "type": "object",
@@ -102,9 +118,28 @@ register(Tool(
             "product": {"type": "string", "description": "Product name or model number, exactly as list_products returned it."},
             "product_id": {"type": "integer", "description": "The product_id from list_products. Always pass it — it is what makes the generated image match the real product."},
             "format": {"type": "string", "enum": ["image", "video"], "description": "Defaults to image. Video costs far more."},
+            "layout": {
+                "type": "string",
+                "enum": ["poster", "photo"],
+                "description": (
+                    "'poster' (default) is a designed marketing graphic with the "
+                    "headline and features rendered on it — use it for social "
+                    "posts. 'photo' is a clean product shot with no text at all — "
+                    "use it for ad sets and catalogue images, where text on the "
+                    "creative reads as an ad and performs worse."
+                ),
+            },
             "angle": {"type": "string", "description": "The single message this creative makes, in one sentence."},
-            "headline": {"type": "string", "description": "Overlay headline, under 60 characters."},
-            "body": {"type": "string", "description": "Optional supporting line."},
+            "headline": {"type": "string", "description": "The big headline rendered on the creative. Under 45 characters. Defaults to the product name."},
+            "subheadline": {"type": "string", "description": "One short supporting line under the headline, under 90 characters."},
+            "features": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "2-4 very short benefit labels shown beside icons, e.g. ['Stable Signal', 'Durable Build']. Keep each under 22 characters — longer labels get clipped in the layout. Drawn from the catalogue description.",
+            },
+            "cta": {"type": "string", "description": "Optional short call to action, e.g. 'Order Now'."},
+            "style_notes": {"type": "string", "description": "Art direction the admin asked for — colours, mood, layout preferences. Pass their wording through."},
+            "body": {"type": "string", "description": "Optional longer supporting line, used for the post caption."},
         },
         "required": ["product"],
     },

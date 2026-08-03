@@ -103,7 +103,18 @@ def execute_creative(work: dict) -> Tuple[str, Optional[str]]:
 
     from . import images  # local import: Pillow/requests only needed on this path
 
-    spec = {**payload, "reference_image_url": _reference_image(payload)}
+    # The catalogue row is the source of every factual claim on the creative. It
+    # is resolved here rather than trusted from the agent's arguments so a
+    # hallucinated price or model number cannot reach the pixels.
+    item = _catalogue_item(payload)
+    spec = {
+        **payload,
+        "reference_image_url": _reference_image(payload, item),
+        "product_description": (item or {}).get("short_description") or "",
+        "product_brand": (item or {}).get("brand") or "",
+        "product_model": (item or {}).get("model") or "",
+        "product_price_inr": (item or {}).get("price_inr"),
+    }
 
     try:
         result = images.generate(spec, creative_id=work_id, work_id=work_id)
@@ -128,7 +139,27 @@ def execute_creative(work: dict) -> Tuple[str, Optional[str]]:
     return config.STATUS_DONE, None
 
 
-def _reference_image(payload: Dict[str, Any]) -> str:
+def _catalogue_item(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The catalogue row this creative is about, or None.
+
+    An explicit product_id wins; otherwise the free-text product name the agent
+    wrote is matched back to the catalogue. None is not fatal — the creative is
+    still generated, just without the real description, price or photograph.
+    """
+    from . import products
+
+    if payload.get("product_id"):
+        found = products.by_ids([payload["product_id"]])
+        if found:
+            return found[0]
+    if payload.get("product"):
+        return products.find_one(str(payload["product"]))
+    return None
+
+
+def _reference_image(
+    payload: Dict[str, Any], item: Optional[Dict[str, Any]] = None
+) -> str:
     """The real catalogue photograph to anchor the generated image to.
 
     images.build_prompt has always honoured `reference_image_url` — it switches
@@ -137,21 +168,13 @@ def _reference_image(payload: Dict[str, Any]) -> str:
     generated from the product's *name* alone, which is how you get a plausible
     photo of a machine the store does not sell.
 
-    An explicit product_id wins; otherwise the free-text product name is matched
-    back to the catalogue. Returning "" is fine — generation falls back to the
-    text-only path rather than failing.
+    Returning "" is fine — generation falls back to the text-only path rather
+    than failing.
     """
     if payload.get("reference_image_url"):
         return str(payload["reference_image_url"])
-
-    from . import products
-
-    item = None
-    if payload.get("product_id"):
-        found = products.by_ids([payload["product_id"]])
-        item = found[0] if found else None
-    if item is None and payload.get("product"):
-        item = products.find_one(str(payload["product"]))
+    if item is None:
+        item = _catalogue_item(payload)
     return (item or {}).get("image_url") or ""
 
 

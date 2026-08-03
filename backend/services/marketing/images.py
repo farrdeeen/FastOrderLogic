@@ -141,34 +141,172 @@ def _materialise(value: str, is_data_uri: bool, creative_id: str) -> Path:
     return _save_bytes(resp.content, mime, creative_id)
 
 
+LAYOUT_POSTER = "poster"
+LAYOUT_PHOTO = "photo"
+LAYOUTS = (LAYOUT_POSTER, LAYOUT_PHOTO)
+
+# Brand palette for the poster layout. mTm's storefront creatives are dark green
+# and white with a gold accent; naming it beats letting the model pick a colour
+# scheme afresh on every generation, which is what makes a feed look incoherent.
+_BRAND_STYLE = (
+    "Brand style: deep forest green and white with a gold/amber accent for "
+    "emphasised words. Clean, modern, high-contrast Indian e-commerce look."
+)
+
+_REFERENCE_RULE = (
+    "Match the product's real shape, colour and branding exactly as shown in the "
+    "reference image. Do not redesign or restyle the product."
+)
+
+
+def _clean_lines(value: Any, limit: int, width: int = 60) -> List[str]:
+    """Normalise a list-or-string field from the model into short display lines.
+
+    `width` is a layout constraint, not a data one: a label longer than the row
+    it sits in comes back clipped mid-word by the image model, which looks like a
+    rendering bug rather than a long label.
+    """
+    if isinstance(value, str):
+        items = [part for part in re.split(r"[\n;|]+", value)]
+    elif isinstance(value, (list, tuple)):
+        items = [str(part) for part in value]
+    else:
+        return []
+    out = []
+    for item in items:
+        text = " ".join(str(item).split()).strip(" -•*")
+        if text:
+            out.append(text[:width])
+        if len(out) >= limit:
+            break
+    return out
+
+
 def build_prompt(spec: Dict[str, Any]) -> str:
     """Turn a creative row's payload into an image prompt.
 
-    Text is deliberately NOT asked for. Image models render lettering badly and
-    inconsistently, and the reels feature already established that on-screen text
-    belongs in a compositing layer that stays editable and costs nothing
-    (services/reels/compositing.py). Headline and body are carried on the row for
-    that layer and for the post caption, not baked into the pixels.
+    Two layouts, because "a creative" means two different things here:
+
+      poster — a designed marketing graphic: headline, feature callouts, brand
+        colours, price badge. This is what a social post actually needs, and what
+        the team was expecting; it is the default.
+      photo  — a clean product shot on a plain background, no lettering. Still
+        wanted for ad sets and catalogue images, where a text-heavy creative
+        reads as an ad and performs worse.
+
+    This module used to hard-code the `photo` behaviour and end every prompt with
+    "no text, no words, no letters" — so every creative came back as a bare
+    product shot no matter what copy the agent had written. The headline, body and
+    angle were generated, stored, and then thrown away at render time.
+
+    Copy is never invented here. Every line comes from the agent (which wrote it
+    from the catalogue) or from the catalogue row itself, and the prompt says so —
+    an image model asked to fill in a spec sheet will happily draw a fake model
+    number.
     """
     product = str(spec.get("product") or "").strip()
     angle = str(spec.get("angle") or "").strip()
-    parts = [
-        f"Professional product marketing photograph of: {product}.",
-        "Clean modern commercial studio lighting, uncluttered background, "
-        "sharp focus on the product, shallow depth of field, photorealistic.",
-        "Square composition suitable for an Instagram feed post, with clear "
-        "empty space in the lower third where a caption can be placed later.",
-    ]
-    if angle:
-        parts.append(f"The image should convey: {angle}.")
-    if spec.get("reference_image_url"):
+    layout = str(spec.get("layout") or LAYOUT_POSTER).strip().lower()
+    if layout not in LAYOUTS:
+        layout = LAYOUT_POSTER
+
+    if layout == LAYOUT_PHOTO:
+        parts = [
+            f"Professional product marketing photograph of: {product}.",
+            "Clean modern commercial studio lighting, uncluttered background, "
+            "sharp focus on the product, shallow depth of field, photorealistic.",
+            "Square composition suitable for an Instagram feed post, with clear "
+            "empty space in the lower third where a caption can be placed later.",
+        ]
+        if angle:
+            parts.append(f"The image should convey: {angle}.")
+        if spec.get("reference_image_url"):
+            parts.append(_REFERENCE_RULE)
         parts.append(
-            "Match the product's real shape, colour and branding exactly as shown "
-            "in the reference image. Do not redesign or restyle the product."
+            "No text, no words, no letters, no numbers, no logos overlaid, "
+            "no watermarks, no hands, no people."
         )
+        return " ".join(parts)
+
+    headline = str(spec.get("headline") or "").strip() or product
+    subheadline = str(spec.get("subheadline") or spec.get("body") or "").strip()
+    # 22 chars is about what fits one line in a callout pill at feed size; longer
+    # labels came back visually clipped mid-word.
+    features = _clean_lines(spec.get("features"), 4, width=22)
+    cta = str(spec.get("cta") or "").strip()
+    brand = str(spec.get("product_brand") or "").strip()
+    model_no = str(spec.get("product_model") or "").strip()
+    description = str(spec.get("product_description") or "").strip()
+    style_notes = str(spec.get("style_notes") or "").strip()
+    price = spec.get("product_price_inr")
+
+    parts = [
+        "Design a square social-media marketing creative for an Indian "
+        "e-commerce brand — a finished promotional graphic, not a bare photo.",
+        f"Product: {product}.",
+    ]
+    if brand:
+        parts.append(f"Brand: {brand}.")
+    if model_no:
+        parts.append(f"Model number, render exactly as written: {model_no}.")
+
     parts.append(
-        "No text, no words, no letters, no numbers, no logos overlaid, "
-        "no watermarks, no hands, no people."
+        f'Headline, large and dominant at the top, render exactly: "{headline}".'
+    )
+    if subheadline:
+        parts.append(f'Supporting line under the headline, exactly: "{subheadline}".')
+
+    if features:
+        rendered = "; ".join(f'"{f}"' for f in features)
+        parts.append(
+            "Down one side, a vertical list of exactly "
+            f"{len(features)} feature callouts, each a small simple line-art icon "
+            f"beside its label. The {len(features)} labels, in order, verbatim: "
+            f"{rendered}. Render each label once, in its own row — do not merge "
+            "two labels into one row, do not repeat a label, and do not add a "
+            "callout that is not in this list. Size the rows to the longest label "
+            "so every label fits on one line in full; never clip, truncate or "
+            "abbreviate a label."
+        )
+    elif description:
+        # No explicit callouts: give the model the real description as source
+        # material rather than letting it invent selling points.
+        parts.append(
+            "Add two or three short benefit callouts with small line-art icons, "
+            "drawn strictly from this product description and inventing nothing: "
+            f'"{description[:400]}".'
+        )
+
+    parts.append(
+        "The product photograph is the hero: large, centred, sharply lit, "
+        "occupying the middle of the composition."
+    )
+    if spec.get("reference_image_url"):
+        parts.append(_REFERENCE_RULE)
+
+    if price is not None:
+        try:
+            parts.append(
+                "Include a small price badge reading exactly "
+                f'"₹{float(price):,.0f}".'
+            )
+        except (TypeError, ValueError):
+            pass
+    if cta:
+        parts.append(f'Call-to-action button or ribbon reading exactly: "{cta}".')
+    if angle:
+        parts.append(f"The creative should convey: {angle}.")
+
+    parts.append(_BRAND_STYLE)
+    if style_notes:
+        parts.append(f"Art direction from the client: {style_notes}.")
+
+    parts.append(
+        "Typography must be crisp, correctly spelled and fully legible at small "
+        "sizes. Use ONLY the words given above — do not invent any other text, "
+        "specification, model number, price, percentage or claim. No lorem ipsum, "
+        "no placeholder text, no gibberish lettering, no hands, no people, "
+        "no competitor logos."
     )
     return " ".join(parts)
 
