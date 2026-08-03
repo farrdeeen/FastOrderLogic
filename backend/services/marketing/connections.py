@@ -320,12 +320,94 @@ def test(connection_id: str) -> Tuple[bool, str]:
         store.set_connection_status(connection_id, STATUS_ERROR, "No credentials stored")
         return False, "No credentials stored for this connection"
 
+    if kind == config.CONN_FACEBOOK:
+        return _test_facebook_page(connection_id, conn)
+
     # Credentials are present but this kind has no live verifier yet. Mark it
     # connected so the row is usable, and say plainly that it is unverified.
     store.set_connection_status(connection_id, STATUS_CONNECTED, None)
     return True, (
         f"Credentials stored for {spec.get('label') or kind}. Not verified against "
         "the live API yet — that check arrives with this channel's adapter."
+    )
+
+
+def _test_facebook_page(connection_id: str, conn: dict) -> Tuple[bool, str]:
+    """Ask Facebook whether this token can actually post to this Page.
+
+    "The credentials are stored" is not the question anyone has — the question is
+    "will the agent's post go out?". Two things answer it, and both are checked
+    here rather than assumed:
+
+      • `tasks` on the Page must include CREATE_CONTENT. That is Facebook's own
+        statement of what this token may do, and it is what /{page_id}/photos
+        enforces.
+      • `pages_manage_posts` must be genuinely granted. Meta will happily show a
+        consent screen and then withhold an advanced permission that has not
+        passed App Review from anyone without a role on the app — so a
+        successful-looking connection can still be unable to post.
+    """
+    from .channels import meta_graph
+    from .channels.meta_graph import GraphError
+
+    page_id = str(conn.get("account_ref") or "").strip()
+    token = (secret_for(connection_id) or {}).get("access_token") or ""
+    if not page_id or not token:
+        store.set_connection_status(connection_id, STATUS_ERROR, "No Page ID or token")
+        return False, "This connection has no Page ID or stored token."
+
+    try:
+        page = meta_graph.get(
+            f"/{page_id}", token=token,
+            params={"fields": "id,name,tasks"}, context="facebook page check",
+        )
+    except GraphError as exc:
+        store.set_connection_status(connection_id, STATUS_ERROR, str(exc))
+        return False, str(exc)
+
+    tasks = [str(t).upper() for t in (page.get("tasks") or [])]
+    name = page.get("name") or page_id
+
+    if "CREATE_CONTENT" not in tasks:
+        message = (
+            f"Connected to “{name}”, but this token CANNOT post: Facebook reports "
+            f"tasks {tasks or '[]'} and publishing needs CREATE_CONTENT. Reconnect "
+            "and make sure the Page is ticked and 'Create posts' is allowed."
+        )
+        store.set_connection_status(connection_id, STATUS_ERROR, message)
+        return False, message
+
+    # Belt and braces: confirm the permission itself was granted, not merely asked
+    # for. Failure to read this is not fatal — tasks is the authoritative check —
+    # so a hiccup here must not mark a working Page as broken.
+    permission_note = ""
+    try:
+        perms = meta_graph.get(
+            "/me/permissions", token=token, context="facebook permissions"
+        )
+        granted = {
+            str(p.get("permission")) for p in (perms.get("data") or [])
+            if str(p.get("status")) == "granted"
+        }
+        if granted and "pages_manage_posts" not in granted:
+            message = (
+                f"Connected to “{name}”, but pages_manage_posts was NOT granted — "
+                "posts will be rejected. This usually means the permission has not "
+                "passed App Review and the account connecting it has no role on "
+                "the Meta app."
+            )
+            store.set_connection_status(connection_id, STATUS_ERROR, message)
+            return False, message
+        if granted:
+            permission_note = " pages_manage_posts is granted."
+    except GraphError:
+        permission_note = " (Could not read the permission list; the Page's own "
+        permission_note += "task list above is the authoritative check.)"
+
+    store.set_connection_status(connection_id, STATUS_CONNECTED, None)
+    return True, (
+        f"“{name}” can be posted to — Facebook confirms CREATE_CONTENT."
+        f"{permission_note} Switch it to Live when you want agents to publish."
     )
 
 
