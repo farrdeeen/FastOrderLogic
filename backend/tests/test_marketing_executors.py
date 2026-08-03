@@ -272,6 +272,7 @@ def run():
     # carry no Clerk token. The signed state is the entire gate, which makes
     # these the security tests for that endpoint.
     import base64 as _b64
+    import importlib
     import os as _os
     import time as _time
 
@@ -333,6 +334,27 @@ def run():
     check("…the redirect_uri exactly as configured",
           q.get("redirect_uri") == "https://mtmdash.com/api/cb", str(q.get("redirect_uri")))
     check("…and the app secret is NEVER in it", "shh" not in url and "client_secret" not in url)
+
+    # Login for Business: config_id already declares the permissions, so sending
+    # `scope` as well contradicts it and Meta rejects the whole request with a
+    # bare "Sorry, something went wrong." naming nothing. This cost a live
+    # debugging round trip; it must not come back.
+    _os.environ["FACEBOOK_CONFIG_ID"] = "2176448716641999"
+    importlib.reload(oauth)
+    _mc.SECRET_KEY = "test-secret-key"
+    q_biz = {k: v[0] for k, v in
+             parse_qs(urlparse(oauth.authorize_url("u")).query).items()}
+    check("with config_id: config_id IS sent", q_biz.get("config_id") == "2176448716641999")
+    check("with config_id: scope is NOT sent (they conflict)",
+          "scope" not in q_biz, str(sorted(q_biz)))
+
+    del _os.environ["FACEBOOK_CONFIG_ID"]
+    importlib.reload(oauth)
+    _mc.SECRET_KEY = "test-secret-key"
+    q_classic = {k: v[0] for k, v in
+                 parse_qs(urlparse(oauth.authorize_url("u")).query).items()}
+    check("without config_id: scope IS sent (classic Login still works)",
+          "scope" in q_classic and "config_id" not in q_classic, str(sorted(q_classic)))
 
     print(f"\n{'=' * 58}\n{PASS} passed, {len(FAIL)} failed")
     if FAIL:
