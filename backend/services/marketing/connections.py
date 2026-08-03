@@ -356,58 +356,48 @@ def _test_facebook_page(connection_id: str, conn: dict) -> Tuple[bool, str]:
         store.set_connection_status(connection_id, STATUS_ERROR, "No Page ID or token")
         return False, "This connection has no Page ID or stored token."
 
+    # NOTE: `tasks` is NOT a field on the Page node — asking for it there returns
+    # "(#100) Tried accessing nonexisting field (tasks)". It exists only on the
+    # /me/accounts edge, which needs the USER token we no longer hold once the
+    # login is finished. So the live call verifies the token, and the task list
+    # captured during OAuth (routes/marketing_oauth.py stores it on the
+    # connection) supplies the capability.
     try:
         page = meta_graph.get(
             f"/{page_id}", token=token,
-            params={"fields": "id,name,tasks"}, context="facebook page check",
+            params={"fields": "id,name"}, context="facebook page check",
         )
     except GraphError as exc:
         store.set_connection_status(connection_id, STATUS_ERROR, str(exc))
         return False, str(exc)
 
-    tasks = [str(t).upper() for t in (page.get("tasks") or [])]
     name = page.get("name") or page_id
+    tasks = [str(t).upper() for t in ((conn.get("config") or {}).get("tasks") or [])]
 
-    if "CREATE_CONTENT" not in tasks:
+    if tasks and "CREATE_CONTENT" not in tasks:
         message = (
-            f"Connected to “{name}”, but this token CANNOT post: Facebook reports "
-            f"tasks {tasks or '[]'} and publishing needs CREATE_CONTENT. Reconnect "
-            "and make sure the Page is ticked and 'Create posts' is allowed."
+            f"“{name}” is reachable, but this token CANNOT post: Facebook granted "
+            f"tasks {tasks} and publishing needs CREATE_CONTENT. Reconnect through "
+            "Continue with Facebook and allow 'Create posts' for this Page."
         )
         store.set_connection_status(connection_id, STATUS_ERROR, message)
         return False, message
 
-    # Belt and braces: confirm the permission itself was granted, not merely asked
-    # for. Failure to read this is not fatal — tasks is the authoritative check —
-    # so a hiccup here must not mark a working Page as broken.
-    permission_note = ""
-    try:
-        perms = meta_graph.get(
-            "/me/permissions", token=token, context="facebook permissions"
+    if tasks:
+        detail = "Facebook granted CREATE_CONTENT on this Page."
+    else:
+        # A manually pasted token carries no task list, so claiming it is verified
+        # would be a guess. Say what is actually known.
+        detail = (
+            "The token is valid, but this connection has no recorded task list "
+            "(it was entered by hand rather than through Continue with Facebook), "
+            "so posting rights could not be confirmed in advance."
         )
-        granted = {
-            str(p.get("permission")) for p in (perms.get("data") or [])
-            if str(p.get("status")) == "granted"
-        }
-        if granted and "pages_manage_posts" not in granted:
-            message = (
-                f"Connected to “{name}”, but pages_manage_posts was NOT granted — "
-                "posts will be rejected. This usually means the permission has not "
-                "passed App Review and the account connecting it has no role on "
-                "the Meta app."
-            )
-            store.set_connection_status(connection_id, STATUS_ERROR, message)
-            return False, message
-        if granted:
-            permission_note = " pages_manage_posts is granted."
-    except GraphError:
-        permission_note = " (Could not read the permission list; the Page's own "
-        permission_note += "task list above is the authoritative check.)"
 
     store.set_connection_status(connection_id, STATUS_CONNECTED, None)
     return True, (
-        f"“{name}” can be posted to — Facebook confirms CREATE_CONTENT."
-        f"{permission_note} Switch it to Live when you want agents to publish."
+        f"Connected to “{name}”. {detail} Switch it to Live when you want agents "
+        "to publish there."
     )
 
 
