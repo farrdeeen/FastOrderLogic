@@ -16,7 +16,7 @@ import {
 import {
   Groups as TeamIcon, AccountBalanceWallet as WalletIcon,
   Hub as ConnectionsIcon, Movie as MovieIcon, Palette as ContentIcon,
-  CalendarMonth as SocialIcon, Campaign as AdsIcon,
+  CalendarMonth as SocialIcon, Campaign as AdsIcon, Edit as ComposeIcon,
 } from "@mui/icons-material";
 import { useThemeController } from "../dashboard/theme";
 import ProductReelsPage from "../reels/ProductReelsPage";
@@ -26,6 +26,7 @@ import ConnectionsTab from "./ConnectionsTab";
 import ContentTab from "./ContentTab";
 import SocialTab from "./SocialTab";
 import AdsTab from "./AdsTab";
+import ComposeTab from "./ComposeTab";
 import { getMarketingConfig, listWork } from "./marketingApi";
 
 const makeMuiTheme = (dark) =>
@@ -61,6 +62,7 @@ const tokens = (dark) =>
 
 const TABS = [
   { id: "overview", label: "Team", icon: <TeamIcon fontSize="small" /> },
+  { id: "compose", label: "Compose", icon: <ComposeIcon fontSize="small" /> },
   { id: "content", label: "Content", icon: <ContentIcon fontSize="small" /> },
   { id: "social", label: "Social", icon: <SocialIcon fontSize="small" /> },
   { id: "ads", label: "Ads", icon: <AdsIcon fontSize="small" /> },
@@ -138,6 +140,7 @@ export default function MarketingPage() {
         </Tabs>
 
         {tab === "overview" && <OverviewTab t={t} />}
+        {tab === "compose" && <ComposeTab t={t} />}
         {tab === "content" && <ContentTab t={t} />}
         {tab === "social" && <SocialTab t={t} />}
         {tab === "ads" && <AdsTab t={t} />}

@@ -222,15 +222,19 @@ export async function startFacebookOauth() {
 export function consumeOauthResult() {
   if (typeof window === "undefined") return null;
   const params = new URLSearchParams(window.location.search);
-  const fb = params.get("fb");
-  if (!fb) return null;
+  // Both providers redirect back the same way, under their own flag, so the
+  // Connections tab handles one shape rather than two.
+  const provider = params.get("fb") ? "facebook" : params.get("google") ? "google" : null;
+  if (!provider) return null;
+  const status = params.get(provider === "facebook" ? "fb" : "google");
   const result = {
-    provider: "facebook",
-    status: fb,
+    provider,
+    status,
     pages: Number(params.get("pages") || 0),
     reason: params.get("reason") || "",
   };
   params.delete("fb");
+  params.delete("google");
   params.delete("pages");
   params.delete("reason");
   const qs = params.toString();
@@ -240,4 +244,57 @@ export function consumeOauthResult() {
     window.location.pathname + (qs ? `?${qs}` : "") + window.location.hash,
   );
   return result;
+}
+
+// ── Manual posting (Compose tab) ──────────────────────────────────────────────
+
+export async function getComposeTargets() {
+  const { data } = await api.get("/marketing/compose/targets");
+  return data;
+}
+
+export async function uploadComposeMedia(file, onProgress) {
+  const form = new FormData();
+  form.append("file", file);
+  const { data } = await api.post("/marketing/compose/upload", form, {
+    headers: { "Content-Type": "multipart/form-data" },
+    onUploadProgress: (e) => {
+      if (onProgress && e.total) onProgress(Math.round((e.loaded / e.total) * 100));
+    },
+  });
+  return data;
+}
+
+export async function publishNow(payload) {
+  const { data } = await api.post("/marketing/compose/publish", payload);
+  return data;
+}
+
+// ── Meta Ads / Google one-click connect ───────────────────────────────────────
+
+export async function startFacebookOauthFor(purpose) {
+  const { data } = await api.get("/marketing/oauth/facebook/start", {
+    params: { purpose },
+  });
+  return data;
+}
+
+export async function getGoogleOauthStatus() {
+  const { data } = await api.get("/marketing/oauth/google/status");
+  return data;
+}
+
+export async function saveGoogleCredentials(clientId, clientSecret) {
+  const { data } = await api.post("/marketing/oauth/google/credentials", {
+    client_id: clientId,
+    client_secret: clientSecret,
+  });
+  return data;
+}
+
+export async function startGoogleOauth(purpose) {
+  const { data } = await api.get("/marketing/oauth/google/start", {
+    params: { purpose },
+  });
+  return data;
 }

@@ -65,6 +65,22 @@ DEFAULT_SCOPES = os.getenv(
     "pages_show_list,pages_manage_posts,pages_read_engagement",
 )
 
+# Meta Ads rides the SAME app — same id, same secret, same redirect URI — just a
+# different set of scopes. That is what makes connecting an ad account
+# zero-configuration once Pages are working: nothing new to register anywhere.
+ADS_SCOPES = os.getenv(
+    "FACEBOOK_ADS_SCOPES", "ads_management,ads_read,business_management"
+)
+
+# What a login is FOR. Kept explicit rather than implied by scope strings so the
+# callback knows which kind of connection to create.
+PURPOSE_PAGES = "pages"
+PURPOSE_ADS = "ads"
+PURPOSES = {
+    PURPOSE_PAGES: DEFAULT_SCOPES,
+    PURPOSE_ADS: ADS_SCOPES,
+}
+
 STATE_TTL_SECONDS = int(os.getenv("FACEBOOK_STATE_TTL_SECONDS", "600"))
 
 
@@ -126,7 +142,7 @@ def _sign(payload: bytes) -> str:
     ).hexdigest()
 
 
-def make_state(user_id: str) -> str:
+def make_state(user_id: str, purpose: str = PURPOSE_PAGES) -> str:
     """A tamper-proof, time-limited state parameter.
 
     Carries who started the flow so the callback — which arrives with no session
@@ -135,6 +151,7 @@ def make_state(user_id: str) -> str:
     """
     payload = json.dumps({
         "u": str(user_id or "")[:64],
+        "p": purpose,
         "n": secrets.token_urlsafe(12),
         "exp": int(time.time()) + STATE_TTL_SECONDS,
     }, separators=(",", ":")).encode("utf-8")
@@ -167,19 +184,23 @@ def read_state(state: str) -> Dict[str, Any]:
 # ── the dialog URL ────────────────────────────────────────────────────────────
 
 
-def authorize_url(user_id: str, *, scopes: Optional[str] = None) -> str:
+def authorize_url(
+    user_id: str, *, purpose: str = PURPOSE_PAGES, scopes: Optional[str] = None
+) -> str:
     ok, why = is_configured()
     if not ok:
         raise OAuthError(why)
+    if purpose not in PURPOSES:
+        raise OAuthError(f"Unknown login purpose '{purpose}'.")
 
     params = {
         "client_id": APP_ID,
         "redirect_uri": redirect_uri(),
         "response_type": "code",
-        "state": make_state(user_id),
+        "state": make_state(user_id, purpose),
     }
 
-    if CONFIG_ID:
+    if CONFIG_ID and purpose == PURPOSE_PAGES:
         # Facebook Login for Business.
         #
         # Two non-obvious requirements, both of which produce the same bare
@@ -201,7 +222,10 @@ def authorize_url(user_id: str, *, scopes: Optional[str] = None) -> str:
         params["override_default_response_type"] = "true"
     else:
         # Classic Facebook Login, where the URL carries the permissions itself.
-        params["scope"] = scopes or DEFAULT_SCOPES
+        # Also the path every ADS login takes: the Pages configuration does not
+        # grant ad scopes, so reusing it here would silently return a token that
+        # cannot read an ad account.
+        params["scope"] = scopes or PURPOSES[purpose]
 
     return f"{DIALOG_URL}?{urlencode(params)}"
 
@@ -303,3 +327,52 @@ def complete_login(code: str) -> List[Dict[str, Any]]:
             "were not granted. Re-run the login and make sure the Page is ticked."
         )
     return pages
+
+
+def list_ad_accounts(user_token: str) -> List[Dict[str, Any]]:
+    """Ad accounts this user can manage.
+
+    Unlike Pages, ad accounts have no per-account token — every call uses the
+    user token, so that is what gets stored on the connection.
+    """
+    body = _graph_get(
+        "me/adaccounts",
+        {
+            "access_token": user_token,
+            "fields": "id,account_id,name,currency,account_status",
+            "limit": 100,
+        },
+        "listing your ad accounts",
+    )
+    accounts = []
+    for row in body.get("data") or []:
+        if not row.get("id"):
+            continue
+        accounts.append({
+            "id": str(row["id"]),                       # act_<digits>
+            "account_id": str(row.get("account_id") or ""),
+            "name": str(row.get("name") or row["id"]),
+            "currency": row.get("currency"),
+            # 1 = ACTIVE. Anything else cannot spend, which is worth surfacing
+            # before somebody authorises a budget against it.
+            "active": row.get("account_status") == 1,
+        })
+    return accounts
+
+
+def complete_ads_login(code: str) -> List[Dict[str, Any]]:
+    """Exchange the code and return the ad accounts, with the token to use."""
+    ok, why = is_configured()
+    if not ok:
+        raise OAuthError(why)
+    user_token = long_lived_token(exchange_code(code))
+    accounts = list_ad_accounts(user_token)
+    if not accounts:
+        raise OAuthError(
+            "That account manages no ad accounts, or the ads permissions were not "
+            "granted. Note ads_management usually requires Meta App Review unless "
+            "you have a role on the app."
+        )
+    for account in accounts:
+        account["access_token"] = user_token
+    return accounts

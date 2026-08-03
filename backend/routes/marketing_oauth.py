@@ -26,9 +26,10 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel
 
 from auth.clerk_auth import require_super_admin
-from services.marketing import config, connections, oauth, store
+from services.marketing import config, connections, google_oauth, oauth, store
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +56,7 @@ def _frontend_return_url(**params) -> str:
 
 
 @router.get("/facebook/start")
-def facebook_start(user=Depends(require_super_admin)):
+def facebook_start(purpose: str = "pages", user=Depends(require_super_admin)):
     """Return the Facebook dialog URL for the browser to navigate to.
 
     Returns the URL rather than redirecting, so the SPA can decide between a
@@ -64,7 +65,7 @@ def facebook_start(user=Depends(require_super_admin)):
     user_id = str((user or {}).get("sub") or (user or {}).get("user_id") or "")
     try:
         return {
-            "authorize_url": oauth.authorize_url(user_id),
+            "authorize_url": oauth.authorize_url(user_id, purpose=purpose),
             "redirect_uri": oauth.redirect_uri(),
             "config_id": oauth.CONFIG_ID or None,
             "scopes": oauth.DEFAULT_SCOPES,
@@ -119,12 +120,15 @@ def facebook_callback(
 
     # Verify BEFORE spending a token exchange on it.
     try:
-        oauth.read_state(state)
+        purpose = oauth.read_state(state).get("p") or oauth.PURPOSE_PAGES
     except oauth.OAuthError as exc:
         logger.warning("marketing oauth: rejected callback — %s", exc)
         return RedirectResponse(
             _frontend_return_url(fb="error", reason=str(exc)[:200]), status_code=302
         )
+
+    if purpose == oauth.PURPOSE_ADS:
+        return _finish_meta_ads(code)
 
     try:
         pages = oauth.complete_login(code)
@@ -165,4 +169,185 @@ def facebook_callback(
     logger.info("marketing oauth: connected %s Facebook Page(s)", saved)
     return RedirectResponse(
         _frontend_return_url(fb="connected", pages=saved), status_code=302
+    )
+
+
+def _finish_meta_ads(code: str):
+    """Store every ad account the login exposed. Same app, ads scopes."""
+    try:
+        accounts = oauth.complete_ads_login(code)
+    except oauth.OAuthError as exc:
+        logger.warning("marketing oauth: meta ads exchange failed — %s", exc)
+        return RedirectResponse(
+            _frontend_return_url(fb="error", reason=str(exc)[:200]), status_code=302
+        )
+
+    saved = 0
+    for account in accounts:
+        conn_id, err = connections.save(
+            kind=config.CONN_META_ADS,
+            label=account["name"],
+            account_ref=account["id"],
+            secret={"access_token": account["access_token"]},
+            conf={
+                "connected_via": "facebook_login",
+                "currency": account.get("currency"),
+                "account_active": account.get("active"),
+            },
+        )
+        if err or not conn_id:
+            continue
+        store.set_connection_status(conn_id, connections.STATUS_CONNECTED, None)
+        saved += 1
+
+    if not saved:
+        return RedirectResponse(
+            _frontend_return_url(fb="error", reason="Could not save the ad accounts"),
+            status_code=302,
+        )
+    logger.info("marketing oauth: connected %s Meta ad account(s)", saved)
+    return RedirectResponse(
+        _frontend_return_url(fb="connected", pages=saved), status_code=302
+    )
+
+
+# ── Google (YouTube + Google Ads) ─────────────────────────────────────────────
+
+
+@router.get("/google/status")
+def google_status(_=Depends(require_super_admin)):
+    ok, why = google_oauth.is_configured()
+    detail = {"configured": ok, "message": why}
+    try:
+        detail["redirect_uri"] = google_oauth.redirect_uri()
+    except google_oauth.GoogleOAuthError as exc:
+        detail["configured"] = False
+        detail["message"] = str(exc)
+        detail["redirect_uri"] = None
+    return detail
+
+
+class GoogleCredentials(BaseModel):
+    client_id: str
+    client_secret: str
+
+
+@router.post("/google/credentials")
+def save_google_credentials(
+    body: GoogleCredentials, _=Depends(require_super_admin)
+):
+    """Store the Google Cloud OAuth client once, encrypted.
+
+    This is what keeps Google out of backend/.env: the pair lives in
+    brain_config, encrypted, and connecting afterwards is a button.
+    """
+    ok, message = google_oauth.save_credentials(body.client_id, body.client_secret)
+    if not ok:
+        raise HTTPException(status_code=400, detail=message)
+    return {"ok": True, "message": message,
+            "redirect_uri": google_oauth.redirect_uri()}
+
+
+@router.delete("/google/credentials")
+def delete_google_credentials(_=Depends(require_super_admin)):
+    google_oauth.forget_credentials()
+    return {"ok": True}
+
+
+@router.get("/google/start")
+def google_start(purpose: str = "youtube", user=Depends(require_super_admin)):
+    user_id = str((user or {}).get("sub") or (user or {}).get("user_id") or "")
+    try:
+        return {
+            "authorize_url": google_oauth.authorize_url(user_id, purpose),
+            "redirect_uri": google_oauth.redirect_uri(),
+        }
+    except google_oauth.GoogleOAuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/google/callback")
+def google_callback(
+    code: Optional[str] = Query(None),
+    state: Optional[str] = Query(None),
+    error: Optional[str] = Query(None),
+):
+    """PUBLIC — Google controls this request, so the signed state is the gate."""
+    if error or not code or not state:
+        return RedirectResponse(
+            _frontend_return_url(google="error",
+                                 reason=(error or "Missing code or state")[:200]),
+            status_code=302,
+        )
+    try:
+        purpose = google_oauth.read_state(state).get("p")
+        tokens = google_oauth.exchange_code(code)
+    except google_oauth.GoogleOAuthError as exc:
+        logger.warning("marketing oauth: google failed — %s", exc)
+        return RedirectResponse(
+            _frontend_return_url(google="error", reason=str(exc)[:200]), status_code=302
+        )
+
+    creds = google_oauth.get_credentials()
+    # The refresh token is the durable half; the access token dies within the
+    # hour and every adapter re-mints one from the refresh token when it runs.
+    secret = {
+        "refresh_token": tokens.get("refresh_token"),
+        "client_id": creds.get("client_id"),
+        "client_secret": creds.get("client_secret"),
+    }
+
+    saved = 0
+    try:
+        if purpose == "youtube":
+            for channel in google_oauth.list_youtube_channels(tokens["access_token"]):
+                conn_id, err = connections.save(
+                    kind=config.CONN_YOUTUBE, label=channel["name"],
+                    account_ref=channel["id"], secret=secret,
+                    conf={"connected_via": "google_oauth"},
+                )
+                if conn_id and not err:
+                    store.set_connection_status(
+                        conn_id, connections.STATUS_CONNECTED, None)
+                    saved += 1
+        else:
+            customers = google_oauth.list_ads_customers(tokens["access_token"])
+            if not customers:
+                # No developer token yet, so the account list is unavailable.
+                # Still store the OAuth half — it is the slow part for the admin,
+                # and the developer token can be added to it later.
+                conn_id, err = connections.save(
+                    kind=config.CONN_GOOGLE_ADS, label="Google Ads (pending token)",
+                    account_ref="pending", secret=secret,
+                    conf={"connected_via": "google_oauth",
+                          "needs_developer_token": True},
+                )
+                if conn_id and not err:
+                    store.set_connection_status(
+                        conn_id, connections.STATUS_CONNECTED,
+                        "OAuth done. Add the Google Ads developer token to finish.")
+                    saved += 1
+            for customer in customers:
+                conn_id, err = connections.save(
+                    kind=config.CONN_GOOGLE_ADS, label=customer["name"],
+                    account_ref=customer["id"], secret=secret,
+                    conf={"connected_via": "google_oauth"},
+                )
+                if conn_id and not err:
+                    store.set_connection_status(
+                        conn_id, connections.STATUS_CONNECTED, None)
+                    saved += 1
+    except google_oauth.GoogleOAuthError as exc:
+        return RedirectResponse(
+            _frontend_return_url(google="error", reason=str(exc)[:200]), status_code=302
+        )
+
+    if not saved:
+        return RedirectResponse(
+            _frontend_return_url(google="error", reason="Nothing could be saved"),
+            status_code=302,
+        )
+    logger.info("marketing oauth: connected %s google account(s) for %s", saved, purpose)
+    return RedirectResponse(
+        _frontend_return_url(google="connected", pages=saved), status_code=302
     )

@@ -32,7 +32,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from auth.clerk_auth import require_super_admin
@@ -246,6 +246,72 @@ def whatsapp_templates(_=Depends(require_super_admin)):
             whatsapp_marketing.opted_in_numbers(whatsapp_marketing.MAX_AUDIENCE)
         ),
     }
+
+
+# ── Manual posting (the Compose tab) ──────────────────────────────────────────
+
+
+@router.get("/compose/targets")
+def compose_targets(_=Depends(require_super_admin)):
+    """Accounts a person can post to right now.
+
+    Includes accounts that are not Live: "Live" governs whether AGENTS may act,
+    and manual posting exists precisely to exercise a channel before agents are
+    let near it.
+    """
+    from services.marketing import manual_post
+
+    return {
+        "targets": manual_post.available_targets(),
+        "max_bytes": manual_post.MAX_BYTES,
+        "image_types": sorted(manual_post.IMAGE_TYPES),
+        "video_types": sorted(manual_post.VIDEO_TYPES),
+    }
+
+
+@router.post("/compose/upload")
+async def compose_upload(
+    file: UploadFile = File(...), _=Depends(require_super_admin)
+):
+    """Store a photo or video and return its public URL.
+
+    Uploading is separate from posting so the composer can show a preview, and
+    so a large video is transferred once even if the post is retried.
+    """
+    from services.marketing import manual_post
+
+    data = await file.read()
+    try:
+        return manual_post.save_upload(file.filename or "", file.content_type or "", data)
+    except manual_post.ManualPostError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class ComposeRequest(BaseModel):
+    connection_ids: List[str]
+    caption: str = ""
+    media_url: Optional[str] = None
+    media_kind: str = "none"
+    title: Optional[str] = None
+
+
+@router.post("/compose/publish")
+def compose_publish(body: ComposeRequest, user=Depends(require_super_admin)):
+    """Post now, to each selected account."""
+    from services.marketing import manual_post
+
+    try:
+        result = manual_post.publish(
+            connection_ids=body.connection_ids,
+            caption=body.caption,
+            media_url=body.media_url,
+            media_kind=body.media_kind or "none",
+            actor=_actor(user),
+            extra={"title": body.title} if body.title else None,
+        )
+    except manual_post.ManualPostError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return result
 
 
 @router.get("/models")

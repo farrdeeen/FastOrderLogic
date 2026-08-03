@@ -16,12 +16,13 @@ import {
 import {
   Add as AddIcon, Delete as DeleteIcon, Bolt as TestIcon,
   Link as LinkIcon, LinkOff as UnlinkIcon, Refresh as RefreshIcon,
-  Facebook as FacebookIcon,
+  Facebook as FacebookIcon, Google as GoogleIcon,
 } from "@mui/icons-material";
 import {
   listConnections, getConnectionKinds, saveConnection, testConnection,
   setConnectionLive, deleteConnection, getFacebookOauthStatus,
-  startFacebookOauth, consumeOauthResult,
+  startFacebookOauth, startFacebookOauthFor, consumeOauthResult,
+  getGoogleOauthStatus, saveGoogleCredentials, startGoogleOauth,
 } from "./marketingApi";
 
 const STATUS_COLOR = { connected: "success", error: "error", disconnected: "default" };
@@ -29,6 +30,7 @@ const STATUS_COLOR = { connected: "success", error: "error", disconnected: "defa
 // Facebook's own blue, so the button reads as "sign in with Facebook" rather
 // than as one more form control.
 const FB_BLUE = "#1877F2";
+const G_BLUE = "#1A73E8";
 
 export default function ConnectionsTab({ t }) {
   const [rows, setRows] = useState([]);
@@ -41,6 +43,8 @@ export default function ConnectionsTab({ t }) {
   const [form, setForm] = useState({});
   const [busy, setBusy] = useState(false);
   const [fbOauth, setFbOauth] = useState(null);
+  const [googleOauth, setGoogleOauth] = useState(null);
+  const [googleForm, setGoogleForm] = useState(null); // {client_id, client_secret}
   const [manualEntry, setManualEntry] = useState(false);
 
   const load = useCallback(async () => {
@@ -63,6 +67,7 @@ export default function ConnectionsTab({ t }) {
     // Whether the server can run Facebook Login at all. Best-effort: if it isn't
     // configured we fall back to manual token entry rather than blocking.
     getFacebookOauthStatus().then(setFbOauth).catch(() => setFbOauth(null));
+    getGoogleOauthStatus().then(setGoogleOauth).catch(() => setGoogleOauth(null));
   }, [load]);
 
   // We come back from facebook.com as a full-page redirect, so the result
@@ -73,20 +78,24 @@ export default function ConnectionsTab({ t }) {
     if (!result) return;
     if (result.status === "connected") {
       setNotice(
-        `Facebook connected — ${result.pages} Page${result.pages === 1 ? "" : "s"} ` +
-        "added. They start in draft mode; switch one to Live when you're ready " +
-        "for agents to post.",
+        `Connected — ${result.pages} account${result.pages === 1 ? "" : "s"} added. ` +
+        "They start in draft mode; switch one to Live when you're ready for agents " +
+        "to act on it.",
       );
       load();
     } else {
-      setError(`Facebook login failed: ${result.reason || "unknown error"}`);
+      const who = result.provider === "google" ? "Google" : "Facebook";
+      setError(`${who} sign-in failed: ${result.reason || "unknown error"}`);
     }
   }, [load]);
 
-  const connectFacebook = async () => {
+  const connectFacebook = async (purpose = "pages") => {
     setBusy(true);
     try {
-      const { authorize_url: url } = await startFacebookOauth();
+      const { authorize_url: url } =
+        purpose === "pages"
+          ? await startFacebookOauth()
+          : await startFacebookOauthFor(purpose);
       if (!url) throw new Error("No authorize URL returned");
       // Full-page navigation rather than a popup: popups get blocked, and the
       // backend redirects straight back here when it's done.
@@ -97,6 +106,32 @@ export default function ConnectionsTab({ t }) {
           "Could not start Facebook login. Check FACEBOOK_APP_ID / " +
           "FACEBOOK_APP_SECRET on the server.",
       );
+      setBusy(false);
+    }
+  };
+
+  const connectGoogle = async (purpose) => {
+    setBusy(true);
+    try {
+      const { authorize_url: url } = await startGoogleOauth(purpose);
+      if (!url) throw new Error("No authorize URL returned");
+      window.location.assign(url);
+    } catch (err) {
+      setError(err?.response?.data?.detail || "Could not start Google sign-in.");
+      setBusy(false);
+    }
+  };
+
+  const submitGoogleCredentials = async () => {
+    setBusy(true);
+    try {
+      await saveGoogleCredentials(googleForm.client_id, googleForm.client_secret);
+      setGoogleForm(null);
+      setNotice("Google credentials saved — connecting is one click from now on.");
+      setGoogleOauth(await getGoogleOauthStatus());
+    } catch (err) {
+      setError(err?.response?.data?.detail || "Could not save the credentials.");
+    } finally {
       setBusy(false);
     }
   };
@@ -264,17 +299,59 @@ export default function ConnectionsTab({ t }) {
         </Typography>
         <Stack direction="row" spacing={1.5} flexWrap="wrap" useFlexGap>
           {kinds.map((k) => {
-            // Facebook gets its branded one-click button here too, so the common
-            // path doesn't require opening a dialog first.
-            if (k.oauth_provider === "facebook" && fbOauth?.configured) {
+            // One-click sign-in wherever we can do it, falling back to the
+            // manual dialog when the provider isn't set up on the server.
+            if (k.kind === "facebook" && fbOauth?.configured) {
               return (
                 <Tooltip key={k.kind} title="Sign in and pick your Pages">
                   <Button variant="contained" disabled={busy}
-                          startIcon={<FacebookIcon />} onClick={connectFacebook}
+                          startIcon={<FacebookIcon />}
+                          onClick={() => connectFacebook("pages")}
                           sx={{ bgcolor: FB_BLUE, textTransform: "none",
-                                fontWeight: 600,
-                                "&:hover": { bgcolor: "#166FE5" } }}>
+                                fontWeight: 600, "&:hover": { bgcolor: "#166FE5" } }}>
                     Continue with Facebook
+                  </Button>
+                </Tooltip>
+              );
+            }
+            // Meta Ads rides the SAME app as Pages — nothing extra to configure,
+            // so it is one click the moment Facebook login works.
+            if (k.kind === "meta_ads" && fbOauth?.configured) {
+              return (
+                <Tooltip key={k.kind} title="Same Facebook app — no extra setup">
+                  <Button variant="contained" disabled={busy}
+                          startIcon={<FacebookIcon />}
+                          onClick={() => connectFacebook("ads")}
+                          sx={{ bgcolor: FB_BLUE, textTransform: "none",
+                                fontWeight: 600, "&:hover": { bgcolor: "#166FE5" } }}>
+                    Connect Meta Ads
+                  </Button>
+                </Tooltip>
+              );
+            }
+            if (k.kind === "youtube" || k.kind === "google_ads") {
+              const purpose = k.kind === "youtube" ? "youtube" : "google_ads";
+              const ready = googleOauth?.configured;
+              return (
+                <Tooltip
+                  key={k.kind}
+                  title={ready ? "Sign in with Google"
+                               : "Needs a Google OAuth client — one-time setup"}
+                >
+                  <Button
+                    variant={ready ? "contained" : "outlined"}
+                    disabled={busy}
+                    startIcon={<GoogleIcon />}
+                    onClick={() =>
+                      ready
+                        ? connectGoogle(purpose)
+                        : setGoogleForm({ client_id: "", client_secret: "" })
+                    }
+                    sx={ready ? { bgcolor: G_BLUE, textTransform: "none",
+                                  fontWeight: 600, "&:hover": { bgcolor: "#1669D8" } }
+                              : { textTransform: "none" }}
+                  >
+                    {ready ? `Connect ${k.label}` : `Set up ${k.label}`}
                   </Button>
                 </Tooltip>
               );
@@ -289,6 +366,14 @@ export default function ConnectionsTab({ t }) {
             );
           })}
         </Stack>
+
+        {googleOauth && !googleOauth.configured && (
+          <Typography variant="caption" sx={{ color: t.sub, display: "block", mt: 1.5 }}>
+            YouTube and Google Ads need a Google OAuth client — Google issues no
+            anonymous ones. You enter it here once (stored encrypted on the
+            server, not in a config file) and it's one click after that.
+          </Typography>
+        )}
       </Paper>
 
       <Dialog open={!!dialogKind} onClose={() => setDialogKind(null)} fullWidth maxWidth="sm">
@@ -372,6 +457,50 @@ export default function ConnectionsTab({ t }) {
               Save
             </Button>
           )}
+        </DialogActions>
+      </Dialog>
+
+      {/* One-time Google OAuth client entry. Kept out of .env deliberately: the
+          pair is stored encrypted server-side so setup never needs a redeploy. */}
+      <Dialog open={!!googleForm} onClose={() => setGoogleForm(null)} fullWidth maxWidth="sm">
+        <DialogTitle>Set up Google (YouTube &amp; Google Ads)</DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" sx={{ color: t.sub, mb: 2 }}>
+            Google requires an OAuth client from your own Cloud project — there is
+            no anonymous option. Create one at{" "}
+            <strong>console.cloud.google.com → APIs &amp; Services → Credentials →
+            OAuth client ID → Web application</strong>, then paste it below. You do
+            this once.
+          </Typography>
+          {googleOauth?.redirect_uri && (
+            <Alert severity="info" sx={{ mb: 2 }}>
+              Add this as an <strong>Authorised redirect URI</strong> on that client,
+              exactly:<br />
+              <code style={{ wordBreak: "break-all" }}>{googleOauth.redirect_uri}</code>
+            </Alert>
+          )}
+          <Stack spacing={2} mt={1}>
+            <TextField label="Client ID" fullWidth
+                       placeholder="1234-abc.apps.googleusercontent.com"
+                       value={googleForm?.client_id || ""}
+                       onChange={(e) => setGoogleForm({ ...googleForm, client_id: e.target.value })} />
+            <TextField label="Client secret" fullWidth type="password"
+                       value={googleForm?.client_secret || ""}
+                       onChange={(e) => setGoogleForm({ ...googleForm, client_secret: e.target.value })}
+                       helperText="Stored encrypted on the server. Never shown again." />
+            <Alert severity="warning">
+              Google Ads additionally needs a <strong>developer token</strong>,
+              which Google approves separately and can take weeks. YouTube works
+              as soon as this is saved.
+            </Alert>
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setGoogleForm(null)}>Cancel</Button>
+          <Button variant="contained" onClick={submitGoogleCredentials}
+                  disabled={busy || !googleForm?.client_id || !googleForm?.client_secret}>
+            Save
+          </Button>
         </DialogActions>
       </Dialog>
     </Stack>
