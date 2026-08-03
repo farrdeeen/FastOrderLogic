@@ -12,6 +12,7 @@ Endpoints
     POST   /marketing/agents/{id}/reset         — back to shipped defaults
     POST   /marketing/agents/{id}/run           — run one agent now, ad hoc
     GET    /marketing/models                    — OpenRouter text-model catalogue
+    GET    /marketing/products                  — catalogue, for the product picker
     GET    /marketing/wallet                    — spend, ceiling, breakdown
     PUT    /marketing/wallet                    — ceiling, kill switch, caps
     GET    /marketing/work                      — the board
@@ -42,6 +43,7 @@ from services.marketing import (
     connections,
     crypto,
     manager,
+    products,
     runtime,
     store,
     wallet,
@@ -122,9 +124,27 @@ def reset_agent(agent_id: str, _=Depends(require_super_admin)):
     return {"agent": agent_id, "config": agent_registry.reset_agent(agent_id)}
 
 
+@router.get("/products")
+def list_catalogue_products(
+    query: str = "", limit: int = 24, _=Depends(require_super_admin)
+):
+    """The catalogue the admin picks from when briefing an agent.
+
+    Reads services/marketing/products.py — the same module behind the agents'
+    `list_products` tool, so what a human can select is exactly what the agent
+    can see.
+    """
+    return {"products": products.search(query, limit=limit)}
+
+
 class AgentRunRequest(BaseModel):
     instruction: str
     run_now: bool = False
+    # Products the admin picked in the UI. Resolved server-side against the
+    # catalogue rather than trusted from the browser: the whole point of the
+    # picker is that the agent works from verified products, so accepting names
+    # or prices from the client would give that away.
+    product_ids: List[int] = []
 
 
 @router.post("/agents/{agent_id}/run")
@@ -148,19 +168,31 @@ def run_agent_now(
             detail=f"{agent_registry.display_name(agent_id)} is switched off",
         )
 
+    # Resolved now, not at run time, so the ids are stored alongside the products
+    # they meant. A product edited or hidden between queueing and running should
+    # not silently change what the agent was asked to work on.
+    selected = products.by_ids(body.product_ids)
+    if body.product_ids and not selected:
+        raise HTTPException(
+            status_code=400,
+            detail="None of the selected products are in the visible catalogue.",
+        )
+
     work_id = store.create_work(
         kind=config.KIND_TASK,
         agent=agent_id,
         title=instruction[:200],
         status=config.STATUS_QUEUED,
         payload={"instruction": instruction, "summary": instruction[:200],
-                 "requested_by": _actor(user), "source": "manual"},
+                 "requested_by": _actor(user), "source": "manual",
+                 "products": selected},
     )
     if not work_id:
         raise HTTPException(status_code=500, detail="Could not queue the task")
 
     if not body.run_now:
         return {"work_id": work_id, "status": config.STATUS_QUEUED,
+                "products": selected,
                 "message": "Queued — the worker will pick it up shortly."}
 
     if not store.claim_work(work_id, "inline"):
@@ -168,7 +200,8 @@ def run_agent_now(
                 "message": "The worker claimed it first; watch the board."}
     try:
         result = runtime.run_agent(
-            agent_id, instruction, work_id=work_id, actor=_actor(user)
+            agent_id, instruction, work_id=work_id, actor=_actor(user),
+            extra_context=products.as_context_block(selected),
         )
     except runtime.AgentError as exc:
         store.finish_work(work_id, status=config.STATUS_FAILED, error=str(exc))

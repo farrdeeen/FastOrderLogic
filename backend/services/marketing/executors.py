@@ -40,6 +40,31 @@ _ADS_CONN = {
 }
 
 
+def effective_payload(work: dict) -> Dict[str, Any]:
+    """The row's payload as an executor should read it.
+
+    Two shapes reach here and they are not the same. An agent on 'auto' calls a
+    tool that writes its fields flat (`{"product": …, "format": …}`). An agent on
+    'approve' never reaches the tool at all: the gate in tools/dispatch captures
+    the call and stores it as `{"tool": …, "arguments": {"product": …}}`, because
+    the UI renders those arguments for the human deciding on it.
+
+    Executors used to read only the flat shape, so every creative, post and
+    campaign that went through an approval — which is the *default* for three of
+    the four agents — arrived with its product, format and caption missing, and
+    generated against empty strings.
+
+    Flattening on read rather than changing what the gate stores keeps the
+    approval UI and the stored history untouched. Arguments win over the outer
+    keys: they are what the human actually approved.
+    """
+    payload = work.get("payload") or {}
+    arguments = payload.get("arguments")
+    if isinstance(arguments, dict):
+        return {**payload, **arguments}
+    return payload
+
+
 def _first_live_connection(kind: str) -> Tuple[Optional[dict], str]:
     """The first connection of `kind` that agents are actually allowed to use.
 
@@ -70,7 +95,7 @@ def execute_creative(work: dict) -> Tuple[str, Optional[str]]:
     own spend ledger.
     """
     work_id = work["id"]
-    payload = work.get("payload") or {}
+    payload = effective_payload(work)
     fmt = str(payload.get("format") or "image").lower()
 
     if fmt == "video":
@@ -78,8 +103,10 @@ def execute_creative(work: dict) -> Tuple[str, Optional[str]]:
 
     from . import images  # local import: Pillow/requests only needed on this path
 
+    spec = {**payload, "reference_image_url": _reference_image(payload)}
+
     try:
-        result = images.generate(payload, creative_id=work_id, work_id=work_id)
+        result = images.generate(spec, creative_id=work_id, work_id=work_id)
     except images.ImageError as exc:
         # A wallet halt or a rate limit is not a defect in the creative — it goes
         # back on the queue and runs when the admin resumes. The raise site says
@@ -94,14 +121,44 @@ def execute_creative(work: dict) -> Tuple[str, Optional[str]]:
         "asset_path": result["path"],
         "image_model": result["model"],
         "image_prompt": result["prompt"],
+        # Recorded so the Content tab can show what the render was anchored to —
+        # "which real product is this?" is the first question about any creative.
+        "reference_image_url": spec["reference_image_url"],
     })
     return config.STATUS_DONE, None
+
+
+def _reference_image(payload: Dict[str, Any]) -> str:
+    """The real catalogue photograph to anchor the generated image to.
+
+    images.build_prompt has always honoured `reference_image_url` — it switches
+    the request to a multimodal one and tells the model to match the product's
+    actual shape, colour and branding. Nothing ever set it, so every creative was
+    generated from the product's *name* alone, which is how you get a plausible
+    photo of a machine the store does not sell.
+
+    An explicit product_id wins; otherwise the free-text product name is matched
+    back to the catalogue. Returning "" is fine — generation falls back to the
+    text-only path rather than failing.
+    """
+    if payload.get("reference_image_url"):
+        return str(payload["reference_image_url"])
+
+    from . import products
+
+    item = None
+    if payload.get("product_id"):
+        found = products.by_ids([payload["product_id"]])
+        item = found[0] if found else None
+    if item is None and payload.get("product"):
+        item = products.find_one(str(payload["product"]))
+    return (item or {}).get("image_url") or ""
 
 
 def _execute_video_creative(work: dict) -> Tuple[str, Optional[str]]:
     """Hand a video creative to the reels pipeline and track it by reel id."""
     work_id = work["id"]
-    payload = work.get("payload") or {}
+    payload = effective_payload(work)
 
     existing = payload.get("reel_id")
     if existing:
@@ -149,7 +206,7 @@ def execute_post(work: dict) -> Tuple[str, Optional[str]]:
     and only the outstanding ones are attempted.
     """
     work_id = work["id"]
-    payload = work.get("payload") or {}
+    payload = effective_payload(work)
     platforms = [p for p in (payload.get("platforms") or []) if p in _PLATFORM_CONN]
     if not platforms:
         return config.STATUS_FAILED, "No valid platforms on this post."
@@ -236,7 +293,7 @@ def execute_campaign(work: dict) -> Tuple[str, Optional[str]]:
     admin can apply by hand — not an error.
     """
     work_id = work["id"]
-    payload = work.get("payload") or {}
+    payload = effective_payload(work)
     platform = str(payload.get("platform") or "").lower()
     if platform not in _ADS_CONN:
         return config.STATUS_FAILED, f"Unknown ad platform '{platform}'."
@@ -286,7 +343,7 @@ def execute_campaign(work: dict) -> Tuple[str, Optional[str]]:
 def execute_campaign_adjustment(work: dict) -> Tuple[str, Optional[str]]:
     """Pause, resume or lower the budget on an existing campaign."""
     work_id = work["id"]
-    payload = work.get("payload") or {}
+    payload = effective_payload(work)
     action = str(payload.get("action") or "").lower()
     campaign_id = str(payload.get("campaign_id") or "")
 
@@ -343,5 +400,5 @@ EXECUTORS = {
 def is_campaign_adjustment(work: dict) -> bool:
     """A task row carrying an action+campaign_id is an adjustment, not an
     instruction for the agent runtime."""
-    payload = work.get("payload") or {}
+    payload = effective_payload(work)
     return bool(payload.get("action") and payload.get("campaign_id"))

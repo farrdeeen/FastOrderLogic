@@ -19,11 +19,7 @@ import json
 import logging
 from typing import Any, Dict, List
 
-from sqlalchemy import text
-
-from database import SessionLocal
-
-from .. import config, store, wallet
+from .. import config, products, store, wallet
 from . import Tool, ToolContext, register
 
 logger = logging.getLogger(__name__)
@@ -112,58 +108,20 @@ register(Tool(
 def _list_products(args: Dict[str, Any], ctx: ToolContext) -> Any:
     """Visible catalogue products with their store price and hero image.
 
-    Price and image come from product_colors / product_images via exactly the
-    joins services/meta_datafeed_service.py uses (_fetch_store_prices,
-    _fetch_product_images) — the catalogue we already publish to Meta. Hidden
-    products are excluded: an agent must never build a campaign around something
-    the store has taken off sale.
+    The query itself lives in services/marketing/products.py, which the admin's
+    product picker also reads. Sharing it is deliberate: if the picker and this
+    tool could disagree about what is in the catalogue, an admin could hand the
+    agent a product the agent then insists does not exist.
     """
     query = str(args.get("query") or "").strip()
-    limit = max(1, min(int(args.get("limit") or 15), 50))
-    sql = (
-        "SELECT p.product_id, p.name, p.model_number, p.brand, p.short_description, "
-        "       pc.price, pi.image_url "
-        "FROM products p "
-        "LEFT JOIN (SELECT product_id, "
-        "                  MIN(COALESCE(NULLIF(price,0), NULLIF(original_price,0))) AS price "
-        "           FROM product_colors "
-        "           WHERE product_id IS NOT NULL AND (price > 0 OR original_price > 0) "
-        "           GROUP BY product_id) pc ON pc.product_id = p.product_id "
-        "LEFT JOIN (SELECT pim.product_id, pim.image_url FROM product_images pim "
-        "           JOIN (SELECT product_id, MIN(image_id) AS image_id FROM product_images "
-        "                 WHERE image_url IS NOT NULL AND image_url <> '' "
-        "                 GROUP BY product_id) f ON f.image_id = pim.image_id) pi "
-        "       ON pi.product_id = p.product_id "
-        "WHERE COALESCE(p.is_visible, 1) = 1 AND p.name IS NOT NULL AND p.name <> ''"
-    )
-    params: Dict[str, Any] = {"limit": limit}
-    if query:
-        sql += " AND (p.name LIKE :q OR p.model_number LIKE :q OR p.brand LIKE :q)"
-        params["q"] = f"%{query}%"
-    sql += " ORDER BY COALESCE(p.preference, 0) DESC, p.name ASC LIMIT :limit"
-    db = SessionLocal()
-    try:
-        rows = db.execute(text(sql), params).mappings().all()
-    finally:
-        db.close()
+    rows = products.search(query, limit=int(args.get("limit") or 15))
     if not rows:
         return (
             f"No visible products matched '{query}'. Do not invent one — try a "
             "different search term, or work from the top-selling items in the "
             "sales overview."
         )
-    return [
-        {
-            "product_id": r["product_id"],
-            "name": r["name"],
-            "model": r["model_number"],
-            "brand": r["brand"],
-            "short_description": r["short_description"],
-            "price_inr": float(r["price"]) if r["price"] is not None else None,
-            "image_url": r["image_url"],
-        }
-        for r in rows
-    ]
+    return rows
 
 
 register(Tool(

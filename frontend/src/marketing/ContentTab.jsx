@@ -9,14 +9,16 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Box, Paper, Typography, Stack, Chip, Button, Alert, CircularProgress,
-  Dialog, DialogContent, IconButton, Tooltip,
+  Dialog, DialogContent, IconButton, Tooltip, TextField, Divider, Collapse,
 } from "@mui/material";
 import {
   Check as ApproveIcon, Close as RejectIcon, Refresh as RefreshIcon,
   Image as ImageIcon, Movie as VideoIcon, OpenInFull as ExpandIcon,
+  AutoAwesome as BriefIcon, ExpandMore as ChevronIcon,
 } from "@mui/icons-material";
+import ProductPicker from "./ProductPicker";
 import {
-  listWork, approveWork, rejectWork, resolveMediaUrl,
+  listWork, approveWork, rejectWork, resolveMediaUrl, runAgent,
   STATUS_LABELS, statusColor,
 } from "./marketingApi";
 
@@ -25,7 +27,13 @@ export default function ContentTab({ t }) {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [preview, setPreview] = useState(null);
+
+  // The brief panel: which products to design around, and what to say about them.
+  const [briefOpen, setBriefOpen] = useState(false);
+  const [briefProducts, setBriefProducts] = useState([]);
+  const [briefText, setBriefText] = useState("");
 
   const load = useCallback(async () => {
     try {
@@ -55,6 +63,33 @@ export default function ContentTab({ t }) {
     }
   };
 
+  const submitBrief = async () => {
+    if (!briefProducts.length) return;
+    const instruction =
+      briefText.trim() ||
+      // A selection with no words is still a complete instruction — the products
+      // are the brief. Spelling that out beats making the reader type a sentence
+      // whose only job is to repeat what they just clicked.
+      "Design a postable creative for each of the selected products.";
+    const count = briefProducts.length;
+    setBusy(true);
+    try {
+      await runAgent("content", instruction, false, briefProducts);
+      setBriefProducts([]);
+      setBriefText("");
+      setBriefOpen(false);
+      setNotice(
+        `Briefed the Content Creator on ${count} product${count > 1 ? "s" : ""}. ` +
+          "Its proposals will appear above for approval.",
+      );
+      await load();
+    } catch (err) {
+      setError(err?.response?.data?.detail || "Could not brief the Content Creator.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const pending = useMemo(
     () => rows.filter((r) => r.status === "pending_approval"),
     [rows],
@@ -71,6 +106,58 @@ export default function ContentTab({ t }) {
   return (
     <Stack spacing={2.5}>
       {error && <Alert severity="error" onClose={() => setError("")}>{error}</Alert>}
+      {notice && <Alert severity="success" onClose={() => setNotice("")}>{notice}</Alert>}
+
+      {/* ── Brief the Content Creator ── */}
+      <Paper variant="outlined" sx={{ p: 2.5, borderColor: t.border, bgcolor: t.card }}>
+        <Stack direction="row" alignItems="center" spacing={1}
+               sx={{ cursor: "pointer" }} onClick={() => setBriefOpen((o) => !o)}>
+          <BriefIcon fontSize="small" color="primary" />
+          <Box sx={{ flex: 1, minWidth: 0 }}>
+            <Typography variant="h6" sx={{ fontWeight: 700 }}>
+              Design content for specific products
+            </Typography>
+            <Typography variant="body2" sx={{ color: t.sub }}>
+              Choose the products yourself and the Content Creator works from their
+              real photographs — instead of picking for itself.
+            </Typography>
+          </Box>
+          {briefProducts.length > 0 && (
+            <Chip size="small" color="primary" label={briefProducts.length} />
+          )}
+          <ChevronIcon
+            fontSize="small"
+            sx={{
+              color: t.sub,
+              transform: briefOpen ? "rotate(180deg)" : "none",
+              transition: "transform 150ms",
+            }}
+          />
+        </Stack>
+
+        <Collapse in={briefOpen}>
+          <Divider sx={{ my: 2 }} />
+          <ProductPicker t={t} selected={briefProducts} onChange={setBriefProducts} />
+          <TextField
+            fullWidth multiline minRows={2} sx={{ mt: 2.5 }}
+            label="Anything specific? (optional)"
+            value={briefText} onChange={(e) => setBriefText(e.target.value)}
+            placeholder="e.g. Lead on the speed, aimed at shop owners. One image each."
+          />
+          <Stack direction="row" spacing={1.5} mt={2}>
+            <Button variant="contained" startIcon={<BriefIcon />}
+                    disabled={busy || briefProducts.length === 0}
+                    onClick={submitBrief}>
+              {busy ? "Sending…" : "Brief the Content Creator"}
+            </Button>
+            {briefProducts.length === 0 && (
+              <Typography variant="caption" sx={{ color: t.sub, alignSelf: "center" }}>
+                Pick at least one product.
+              </Typography>
+            )}
+          </Stack>
+        </Collapse>
+      </Paper>
 
       {pending.length > 0 && (
         <Paper variant="outlined" sx={{ p: 2.5, borderColor: t.border, bgcolor: t.card }}>
@@ -135,7 +222,8 @@ export default function ContentTab({ t }) {
 
         {made.length === 0 ? (
           <Typography variant="body2" sx={{ color: t.sub }}>
-            Nothing made yet. Give the Content Creator a task from the Team tab.
+            Nothing made yet. Pick some products above, or give the Content Creator
+            a task from the Team tab.
           </Typography>
         ) : (
           <Box sx={{
@@ -191,6 +279,18 @@ export default function ContentTab({ t }) {
                         {r.title}
                       </Typography>
                     </Tooltip>
+                    {/* Whether the render was anchored to the real catalogue photo
+                        is the first thing to check before publishing it. */}
+                    {p.reference_image_url && (
+                      <Stack direction="row" spacing={0.5} alignItems="center" mt={0.5}>
+                        <Box component="img" src={resolveMediaUrl(p.reference_image_url)}
+                             alt="" sx={{ width: 18, height: 18, objectFit: "contain",
+                                          borderRadius: 0.5, border: `1px solid ${t.border}` }} />
+                        <Typography variant="caption" sx={{ color: t.sub }}>
+                          Matched to the real product photo
+                        </Typography>
+                      </Stack>
+                    )}
                     {r.error && (
                       <Typography variant="caption" color="error" display="block">
                         {r.error}

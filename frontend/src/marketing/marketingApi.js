@@ -27,10 +27,14 @@ export async function resetAgent(agentId) {
   return data.config;
 }
 
-export async function runAgent(agentId, instruction, runNow = false) {
+// `productIds` narrows the task to specific catalogue items. Only the ids travel:
+// the server re-reads the name, price and image itself, so the agent's facts come
+// from the catalogue rather than from whatever the browser happened to be showing.
+export async function runAgent(agentId, instruction, runNow = false, productIds = []) {
   const { data } = await api.post(`/marketing/agents/${agentId}/run`, {
     instruction,
     run_now: runNow,
+    product_ids: productIds,
   });
   return data;
 }
@@ -43,6 +47,16 @@ export async function runDailyReview() {
 export async function listModels() {
   const { data } = await api.get("/marketing/models");
   return data.models || [];
+}
+
+// The catalogue the agents themselves see — same server-side query as their
+// list_products tool, so a product that can be picked here can always be found
+// by the agent it is handed to.
+export async function listProducts(query = "", limit = 24) {
+  const { data } = await api.get("/marketing/products", {
+    params: { query, limit },
+  });
+  return data.products || [];
 }
 
 // ── Wallet ────────────────────────────────────────────────────────────────────

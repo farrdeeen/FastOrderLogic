@@ -50,12 +50,18 @@ CHAT_ENDPOINT = "/chat/completions"
 MODELS_ENDPOINT = "/models"
 CREDITS_ENDPOINT = "/credits"
 
-# Nous Hermes is the house default: open weights, strong native tool-calling,
-# which is exactly what the agent loop leans on. Every agent can be pointed at a
-# different slug from the UI (brain_config['mkt_agents']); this is only the seed.
-DEFAULT_AGENT_MODEL = _env_str("MKT_DEFAULT_MODEL", "nousresearch/hermes-4-405b")
+# The house default must be a slug OpenRouter will actually route a TOOL call to.
+# Nous Hermes was the original choice — the weights do tool-call well — but no
+# OpenRouter provider currently exposes `tools` for hermes-4-*, so every agent run
+# came back 404 "No endpoints found that support tool use" before its first hop.
+# Tool support, not raw quality, is the binding constraint here: an agent whose
+# model cannot call tools has no way to read the catalogue or queue any work.
+# See agents.RETIRED_MODELS, which walks stored configs off the dead slugs.
+# Every agent can still be pointed anywhere from the UI (brain_config['mkt_agents']);
+# this is only the seed.
+DEFAULT_AGENT_MODEL = _env_str("MKT_DEFAULT_MODEL", "openai/gpt-4.1-mini")
 # A cheaper slug for the high-frequency, low-stakes agents.
-DEFAULT_LIGHT_MODEL = _env_str("MKT_LIGHT_MODEL", "nousresearch/hermes-4-70b")
+DEFAULT_LIGHT_MODEL = _env_str("MKT_LIGHT_MODEL", "openai/gpt-4o-mini")
 # Image generation for the Content Creator.
 DEFAULT_IMAGE_MODEL = _env_str("MKT_IMAGE_MODEL", "google/gemini-2.5-flash-image")
 

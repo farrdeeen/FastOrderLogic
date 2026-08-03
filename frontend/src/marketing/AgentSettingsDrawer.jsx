@@ -176,8 +176,13 @@ export default function AgentSettingsDrawer({ agent, open, onClose, onSaved, t }
               loadingModels
                 ? "Loading the OpenRouter catalogue…"
                 : selectedModel && !selectedModel.supports_tools
-                ? "⚠ This model does not support tool calling, so the agent cannot use its tools."
-                : "Nous Hermes models are listed first — they are the house default for tool calling."
+                ? "⚠ This model cannot call tools on OpenRouter, so this agent will fail every run."
+                : !selectedModel && form.model && models.length > 0
+                // A saved slug that isn't in the tool-capable list at all is the
+                // shape the Hermes outage took: the picker showed nothing wrong
+                // because the value simply wasn't among the options.
+                ? `⚠ "${form.model}" is not in OpenRouter's tool-capable list. Pick one below.`
+                : "Only models that can call tools are listed — an agent that cannot call tools cannot read the catalogue or queue work."
             }
             InputProps={
               loadingModels

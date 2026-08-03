@@ -124,6 +124,25 @@ _AGENT_SPECS: List[Dict[str, Any]] = [
 
 _SPEC_BY_ID = {spec["id"]: spec for spec in _AGENT_SPECS}
 
+# Slugs that can no longer serve a tool call on OpenRouter. A stored config
+# pointing at one of these is walked forward to the current default.
+#
+# Changing the seed in config.py is NOT enough on its own: _clamp() writes the
+# fully-resolved config back on every update, so an agent whose model was ever
+# saved from the UI carries an explicit slug and would never see a new default.
+# That is exactly how three of the four agents ended up pinned to hermes-4 and
+# failing every run with 404 "No endpoints found that support tool use", while
+# the untouched fourth would have silently recovered.
+#
+# Mapping rather than dropping the value keeps the size relationship: the big
+# model falls forward to the big default, the light one to the light default.
+RETIRED_MODELS = {
+    "nousresearch/hermes-4-405b": config.DEFAULT_AGENT_MODEL,
+    "nousresearch/hermes-4-70b": config.DEFAULT_LIGHT_MODEL,
+    "nousresearch/hermes-3-llama-3.1-405b": config.DEFAULT_AGENT_MODEL,
+    "nousresearch/hermes-3-llama-3.1-70b": config.DEFAULT_LIGHT_MODEL,
+}
+
 # The knobs the UI exposes per agent, with their clamps.
 _NUMERIC_FIELDS = {
     # key: (min, max)
@@ -161,7 +180,10 @@ def _clamp(agent_id: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
 
     model = str(cfg.get("model") or "").strip()
     if model:
-        out["model"] = model[:120]
+        # A retired slug is treated like any other unusable stored value: replaced,
+        # not honoured. Same reasoning as the autonomy clamp below — the runtime
+        # must never be handed a model it cannot run a tool loop on.
+        out["model"] = RETIRED_MODELS.get(model, model)[:120]
 
     autonomy = str(cfg.get("autonomy") or "").strip().lower()
     if autonomy in config.AUTONOMY_LEVELS:

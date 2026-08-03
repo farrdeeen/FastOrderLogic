@@ -18,6 +18,7 @@ import {
   GppGood as ShieldIcon, PowerSettingsNew as OffIcon,
 } from "@mui/icons-material";
 import AgentSettingsDrawer from "./AgentSettingsDrawer";
+import ProductPicker from "./ProductPicker";
 import {
   listAgents, listWork, approveWork, rejectWork, runAgent, runDailyReview,
   AUTONOMY_LABELS, STATUS_LABELS, KIND_LABELS, statusColor, rupees,
@@ -39,6 +40,7 @@ export default function OverviewTab({ t }) {
   const [busy, setBusy] = useState(false);
   const [askAgent, setAskAgent] = useState(null);
   const [instruction, setInstruction] = useState("");
+  const [taskProducts, setTaskProducts] = useState([]);
 
   const load = useCallback(async () => {
     try {
@@ -83,15 +85,25 @@ export default function OverviewTab({ t }) {
     }
   };
 
+  const openTaskDialog = (agent) => {
+    setAskAgent(agent);
+    setInstruction("");
+    setTaskProducts([]);
+  };
+
   const submitInstruction = async () => {
     if (!instruction.trim()) return;
     const agentId = askAgent.id;
-    setAskAgent(null);
     const text = instruction;
+    const productIds = taskProducts;
+    setAskAgent(null);
     setInstruction("");
+    setTaskProducts([]);
     await act(
-      () => runAgent(agentId, text, false),
-      "Queued. The agent will pick it up within a minute.",
+      () => runAgent(agentId, text, false, productIds),
+      productIds.length
+        ? `Queued with ${productIds.length} product${productIds.length > 1 ? "s" : ""}. The agent will pick it up within a minute.`
+        : "Queued. The agent will pick it up within a minute.",
     );
   };
 
@@ -155,7 +167,7 @@ export default function OverviewTab({ t }) {
 
                 <Button fullWidth size="small" variant="outlined" sx={{ mt: 1.5 }}
                         startIcon={<RunIcon />} disabled={!a.enabled || busy}
-                        onClick={() => { setAskAgent(a); setInstruction(""); }}>
+                        onClick={() => openTaskDialog(a)}>
                   Give it a task
                 </Button>
               </Paper>
@@ -320,6 +332,10 @@ export default function OverviewTab({ t }) {
             value={instruction} onChange={(e) => setInstruction(e.target.value)}
             placeholder="e.g. Plan next week's Instagram posts around our best-selling scanner."
           />
+
+          <Divider sx={{ my: 2.5 }} />
+
+          <ProductPicker t={t} selected={taskProducts} onChange={setTaskProducts} />
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setAskAgent(null)}>Cancel</Button>

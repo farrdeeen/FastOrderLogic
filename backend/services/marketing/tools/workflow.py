@@ -55,6 +55,12 @@ def _create_creative(args: Dict[str, Any], ctx: ToolContext) -> Any:
     if fmt not in {"image", "video"}:
         return "format must be 'image' or 'video'."
 
+    product_id = args.get("product_id")
+    try:
+        product_id = int(product_id) if product_id not in (None, "") else None
+    except (TypeError, ValueError):
+        product_id = None
+
     work_id = store.create_work(
         kind=config.KIND_CREATIVE,
         agent=ctx.agent,
@@ -63,6 +69,11 @@ def _create_creative(args: Dict[str, Any], ctx: ToolContext) -> Any:
         parent_id=ctx.work_id,
         payload={
             "product": product,
+            # Carried so the executor can pull the real catalogue photograph as
+            # the image model's reference. The name alone is ambiguous; the id is
+            # not, and a creative that renders an invented-looking product is
+            # worse than no creative at all.
+            "product_id": product_id,
             "format": fmt,
             "angle": args.get("angle"),
             "headline": args.get("headline"),
@@ -89,6 +100,7 @@ register(Tool(
         "type": "object",
         "properties": {
             "product": {"type": "string", "description": "Product name or model number, exactly as list_products returned it."},
+            "product_id": {"type": "integer", "description": "The product_id from list_products. Always pass it — it is what makes the generated image match the real product."},
             "format": {"type": "string", "enum": ["image", "video"], "description": "Defaults to image. Video costs far more."},
             "angle": {"type": "string", "description": "The single message this creative makes, in one sentence."},
             "headline": {"type": "string", "description": "Overlay headline, under 60 characters."},

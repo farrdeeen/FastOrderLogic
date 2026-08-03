@@ -137,6 +137,17 @@ def _post_completion(model: str, messages: List[dict], tool_schemas: List[dict])
         raise AgentError("OpenRouter rate-limited this run. It will be retried.",
                          transient=True)
     if resp.status_code >= 400:
+        # OpenRouter answers 404 "No endpoints found that support tool use" when
+        # the chosen slug has no provider that accepts `tools`. The raw body sends
+        # the reader after the tool it happens to name ("try disabling
+        # get_sales_overview"), which is the wrong fix — the tools are fine, the
+        # model cannot call any of them. Say what actually has to change.
+        if resp.status_code == 404 and "support tool use" in resp.text:
+            raise AgentError(
+                f"'{model}' cannot call tools on OpenRouter, so this agent has no "
+                "way to read the catalogue or queue work. Pick a tool-capable "
+                "model in the agent's settings (the picker lists only those)."
+            )
         raise AgentError(
             f"OpenRouter returned HTTP {resp.status_code}: {resp.text[:300]}"
         )
