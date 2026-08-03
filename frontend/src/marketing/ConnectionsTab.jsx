@@ -389,10 +389,12 @@ export default function ConnectionsTab({ t }) {
 
         {fbOauth?.configured && (
           <Typography variant="caption" sx={{ color: t.sub, display: "block", mt: 1.5 }}>
-            Instagram signs in through its linked Facebook Page. It needs the{" "}
-            <strong>Instagram</strong> product added to your Meta app (App
-            dashboard → Add product → Instagram) — without it Meta rejects the
-            sign-in with “Invalid Scopes”. Facebook and Meta Ads are unaffected.
+            Instagram signs in through its linked Facebook Page, so your Meta app
+            needs <strong>Instagram API setup with Facebook Login</strong> (App
+            dashboard → Add product → Instagram → that setup specifically). Picking
+            the other one, <em>Instagram API setup with Instagram Login</em>, uses
+            different permission names and Meta rejects the sign-in with “Invalid
+            Scopes”. Facebook and Meta Ads are unaffected either way.
           </Typography>
         )}
 
