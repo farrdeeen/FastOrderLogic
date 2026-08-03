@@ -180,12 +180,25 @@ def authorize_url(user_id: str, *, scopes: Optional[str] = None) -> str:
     }
 
     if CONFIG_ID:
-        # Facebook Login for Business. The configuration already declares which
-        # permissions and assets to ask for, so `scope` must NOT also be sent —
-        # the two contradict each other and Meta rejects the whole request with
-        # a bare "Sorry, something went wrong." that names nothing. Sending only
-        # config_id is what the Login-for-Business flow expects.
+        # Facebook Login for Business.
+        #
+        # Two non-obvious requirements, both of which produce the same bare
+        # "Sorry, something went wrong." with nothing in any log:
+        #
+        # 1. `scope` must NOT be sent. The configuration already declares which
+        #    permissions and assets to request, so a scope alongside it
+        #    contradicts the configuration.
+        #
+        # 2. `override_default_response_type=true` accompanies response_type=code
+        #    in Meta's documented Login-for-Business flow: without it the
+        #    configuration's own default response type is what applies. Sent for
+        #    correctness — note it is NOT confirmed to fix the generic dialog
+        #    error, because Facebook does not evaluate config_id until after the
+        #    user authenticates (a deliberately invalid config_id is accepted
+        #    identically before login), so that failure cannot be reproduced or
+        #    ruled out from outside a logged-in session.
         params["config_id"] = CONFIG_ID
+        params["override_default_response_type"] = "true"
     else:
         # Classic Facebook Login, where the URL carries the permissions itself.
         params["scope"] = scopes or DEFAULT_SCOPES
