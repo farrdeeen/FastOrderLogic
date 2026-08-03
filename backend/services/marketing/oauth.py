@@ -60,14 +60,28 @@ CONFIG_ID = os.getenv("FACEBOOK_CONFIG_ID", "")
 # Scopes are declared by the Login-for-Business configuration (config_id), but
 # Facebook still wants them on the URL and they must not exceed what the config
 # grants. These are the three the publishing adapter needs.
-# Instagram is NOT a separate login. An IG Business account is reached through
-# the Facebook Page it is linked to, using that PAGE's access token — there is no
-# Instagram token to obtain. But Meta only reveals the link when
-# `instagram_basic` is granted: without it, instagram_business_account comes back
-# null on /me/accounts and the account looks unconnectable, which is what forces
-# people into hand-entering a token that then cannot parse.
+# Pages only. These are known-good against the live app.
+#
+# The Instagram scopes are deliberately NOT here. Meta validates the scope list
+# as a whole: one permission the app cannot grant rejects the ENTIRE dialog with
+# "Invalid Scopes", so folding Instagram in here took working Facebook login
+# down with it. They live on their own purpose below, so a missing Instagram
+# product can only ever break Instagram.
 DEFAULT_SCOPES = os.getenv(
     "FACEBOOK_SCOPES",
+    "pages_show_list,pages_manage_posts,pages_read_engagement",
+)
+
+# Instagram is NOT a separate login: an IG Business account is reached through
+# the Facebook Page it is linked to, using that PAGE's token. But Meta only
+# reveals the link when instagram_basic is granted — without it,
+# instagram_business_account is omitted from /me/accounts entirely.
+#
+# These permissions only exist for an app that has the **Instagram** product
+# added (App dashboard → Add product → Instagram). Without it Meta reports
+# "Invalid Scopes" and refuses the dialog.
+INSTAGRAM_SCOPES = os.getenv(
+    "FACEBOOK_INSTAGRAM_SCOPES",
     "pages_show_list,pages_manage_posts,pages_read_engagement,"
     "instagram_basic,instagram_content_publish",
 )
@@ -83,9 +97,11 @@ ADS_SCOPES = os.getenv(
 # callback knows which kind of connection to create.
 PURPOSE_PAGES = "pages"
 PURPOSE_ADS = "ads"
+PURPOSE_INSTAGRAM = "instagram"
 PURPOSES = {
     PURPOSE_PAGES: DEFAULT_SCOPES,
     PURPOSE_ADS: ADS_SCOPES,
+    PURPOSE_INSTAGRAM: INSTAGRAM_SCOPES,
 }
 
 STATE_TTL_SECONDS = int(os.getenv("FACEBOOK_STATE_TTL_SECONDS", "600"))

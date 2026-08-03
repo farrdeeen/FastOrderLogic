@@ -348,7 +348,30 @@ def run():
     check("with config_id: scope is NOT sent (they conflict)",
           "scope" not in q_biz, str(sorted(q_biz)))
 
+    # Instagram scopes must NEVER ride on the pages login. Meta validates the
+    # scope list as a whole, so one permission the app cannot grant rejects the
+    # ENTIRE dialog with "Invalid Scopes" — folding Instagram into the pages
+    # scopes took working Facebook login down with it on the live app.
     del _os.environ["FACEBOOK_CONFIG_ID"]
+    importlib.reload(oauth)
+    _mc.SECRET_KEY = "test-secret-key"
+    scopes = {
+        p: {k: v[0] for k, v in
+            parse_qs(urlparse(oauth.authorize_url("u", purpose=p)).query).items()}.get("scope", "")
+        for p in ("pages", "instagram", "ads")
+    }
+    check("pages login carries NO instagram scopes",
+          "instagram" not in scopes["pages"], scopes["pages"])
+    check("…and no ads scopes either", "ads_" not in scopes["pages"], scopes["pages"])
+    check("instagram login DOES carry them",
+          "instagram_basic" in scopes["instagram"]
+          and "instagram_content_publish" in scopes["instagram"], scopes["instagram"])
+    check("instagram login also keeps the pages scopes (IG posts via the Page)",
+          "pages_show_list" in scopes["instagram"], scopes["instagram"])
+    check("ads login carries only ads scopes",
+          "ads_management" in scopes["ads"] and "pages_manage_posts" not in scopes["ads"],
+          scopes["ads"])
+
     importlib.reload(oauth)
     _mc.SECRET_KEY = "test-secret-key"
     q_classic = {k: v[0] for k, v in

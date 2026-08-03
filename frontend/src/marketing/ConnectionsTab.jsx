@@ -22,7 +22,7 @@ import {
 import {
   listConnections, getConnectionKinds, saveConnection, testConnection,
   setConnectionLive, deleteConnection, getFacebookOauthStatus,
-  startFacebookOauth, startFacebookOauthFor, consumeOauthResult,
+  startFacebookOauthFor, consumeOauthResult,
   getGoogleOauthStatus, saveGoogleCredentials, startGoogleOauth,
 } from "./marketingApi";
 
@@ -96,10 +96,7 @@ export default function ConnectionsTab({ t }) {
   const connectFacebook = async (purpose = "pages") => {
     setBusy(true);
     try {
-      const { authorize_url: url } =
-        purpose === "pages"
-          ? await startFacebookOauth()
-          : await startFacebookOauthFor(purpose);
+      const { authorize_url: url } = await startFacebookOauthFor(purpose);
       if (!url) throw new Error("No authorize URL returned");
       // Full-page navigation rather than a popup: popups get blocked, and the
       // backend redirects straight back here when it's done.
@@ -329,7 +326,7 @@ export default function ConnectionsTab({ t }) {
                          title="Instagram connects through its linked Facebook Page — this signs you in and links both">
                   <Button variant="contained" disabled={busy}
                           startIcon={<InstagramIcon />}
-                          onClick={() => connectFacebook("pages")}
+                          onClick={() => connectFacebook("instagram")}
                           sx={{ background: IG_GRADIENT, textTransform: "none",
                                 fontWeight: 600, color: "#fff" }}>
                     Connect Instagram
@@ -389,6 +386,15 @@ export default function ConnectionsTab({ t }) {
             );
           })}
         </Stack>
+
+        {fbOauth?.configured && (
+          <Typography variant="caption" sx={{ color: t.sub, display: "block", mt: 1.5 }}>
+            Instagram signs in through its linked Facebook Page. It needs the{" "}
+            <strong>Instagram</strong> product added to your Meta app (App
+            dashboard → Add product → Instagram) — without it Meta rejects the
+            sign-in with “Invalid Scopes”. Facebook and Meta Ads are unaffected.
+          </Typography>
+        )}
 
         {googleOauth && !googleOauth.configured && (
           <Typography variant="caption" sx={{ color: t.sub, display: "block", mt: 1.5 }}>
