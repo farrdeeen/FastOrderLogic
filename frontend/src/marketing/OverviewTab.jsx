@@ -15,7 +15,7 @@
 // The Manager's report section was removed outright: it restated numbers the
 // dashboard already owns, and nobody read it here.
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Box, Paper, Typography, Stack, Alert, CircularProgress, Chip, Button,
 } from "@mui/material";
@@ -71,14 +71,27 @@ export default function OverviewTab({ t }) {
     [work],
   );
 
-  // The scene needs room to breathe but must not swallow a phone screen whole.
-  const sceneHeight = useMemo(() => {
-    if (typeof window === "undefined") return 380;
-    const w = window.innerWidth;
-    if (w < 600) return 460; // taller, because the spine wraps into a column
-    if (w < 1100) return 380;
-    return 420;
-  }, []);
+  // Fill whatever is left of the viewport rather than a fixed height. A fixed
+  // 420px left most of a desktop screen empty below the panel — and the scene is
+  // the whole page now, so empty space under it is just wasted page.
+  const panelRef = useRef(null);
+  const [sceneHeight, setSceneHeight] = useState(420);
+  useEffect(() => {
+    const fit = () => {
+      const top = panelRef.current?.getBoundingClientRect().top ?? 0;
+      const isPhone = window.innerWidth < 600;
+      // Leave a small gutter so the panel does not touch the bottom edge.
+      const available = window.innerHeight - top - (isPhone ? 12 : 24);
+      setSceneHeight(Math.max(isPhone ? 420 : 340, Math.round(available)));
+    };
+    fit();
+    window.addEventListener("resize", fit);
+    return () => window.removeEventListener("resize", fit);
+    // Deliberately NOT a ResizeObserver on the panel: this effect sets the
+    // panel's own height, so observing it would feed straight back into itself.
+    // The header above it only reflows when the pending chip appears or goes,
+    // which is exactly what the dependency covers.
+  }, [loading, pendingCount]);
 
   if (loading) {
     return <Stack alignItems="center" py={6}><CircularProgress /></Stack>;
@@ -103,7 +116,7 @@ export default function OverviewTab({ t }) {
         </Button>
       </Stack>
 
-      <Paper variant="outlined" sx={{
+      <Paper ref={panelRef} variant="outlined" sx={{
         borderColor: t.border, overflow: "hidden", position: "relative",
         background: dark
           ? "radial-gradient(120% 120% at 50% 0%, #16203a 0%, #0a0f1e 70%)"
