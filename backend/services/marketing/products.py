@@ -51,6 +51,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from sqlalchemy import bindparam, text
 
 from database import SessionLocal
+from services.product_catalogue import _STORE_URL
 from services.product_catalogue import public_product_image_url as _absolute
 
 logger = logging.getLogger(__name__)
@@ -212,13 +213,26 @@ def _parse_list(value: Any) -> List[str]:
 
 
 _DETAIL_SQL = (
-    "SELECT p.product_id, p.name, p.model_number, p.brand, p.manufacturer, "
+    "SELECT p.product_id, p.name, p.slug, p.model_number, p.brand, p.manufacturer, "
     "       p.short_description, p.description, p.warranty_months, p.ribbon_text, "
     "       p.key_benefits, p.use_cases, p.compatible_with, p.industries, "
     "       p.certifications "
     "FROM products p "
     "WHERE COALESCE(p.is_visible, 1) = 1 AND p.product_id IN :ids"
 )
+
+
+def product_url(slug: Any, name: Any = "") -> str:
+    """The storefront page for a product — what a caption's "order here" links to.
+
+    Falls back to the shop index rather than guessing a slug: a caption carrying a
+    404 is worse than one carrying a generic link, and the agent cannot tell the
+    difference from the text alone.
+    """
+    slug = str(slug or "").strip().strip("/")
+    if slug:
+        return f"{_STORE_URL}/shop/{slug}"
+    return f"{_STORE_URL}/shop"
 
 
 def detail(product_ids: Sequence[Any]) -> List[Dict[str, Any]]:
@@ -287,6 +301,8 @@ def detail(product_ids: Sequence[Any]) -> List[Dict[str, Any]]:
         record = {
             "product_id": pid,
             "name": row["name"],
+            "slug": row["slug"],
+            "product_url": product_url(row["slug"], row["name"]),
             "model": row["model_number"],
             "brand": row["brand"] or row["manufacturer"],
             "short_description": row["short_description"] or "",
@@ -355,6 +371,9 @@ def as_context_block(items: List[Dict[str, Any]]) -> str:
             )
             if rendered:
                 lines.append(f"    specifications: {rendered}")
+
+        if item.get("product_url"):
+            lines.append(f"    order link (put this in the caption): {item['product_url']}")
 
         if item.get("price_inr") is not None:
             # Available for the post CAPTION. The creative itself carries no price

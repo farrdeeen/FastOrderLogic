@@ -17,6 +17,7 @@ import {
   AutoAwesome as BriefIcon, ExpandMore as ChevronIcon,
 } from "@mui/icons-material";
 import ProductPicker from "./ProductPicker";
+import useMarketingLive from "./useMarketingLive";
 import {
   listWork, approveWork, rejectWork, resolveMediaUrl, runAgent,
   STATUS_LABELS, statusColor,
@@ -50,6 +51,10 @@ export default function ContentTab({ t }) {
   useEffect(() => {
     load();
   }, [load]);
+
+  // Refresh the moment an agent finishes, instead of waiting for the reader
+  // to hit Refresh. Shared socket; falls back to polling.
+  useMarketingLive(() => { load(); });
 
   const act = async (fn) => {
     setBusy(true);

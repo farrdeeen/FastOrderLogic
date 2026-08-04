@@ -118,11 +118,25 @@ _DDL = (
         KEY idx_mkt_conn_kind (kind, status)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
+    # ── Board version, so every worker can see that something moved ───────────
+    # One row. Bumped by every write to mkt_work. A dashboard cannot be told to
+    # refresh by the worker that did the work, because the browser is holding a
+    # socket to a *different* gunicorn worker; a counter in MySQL is the one
+    # thing all of them can see. Exactly the mechanism routes/wholesale_pricing.py
+    # uses for price edits, and for the same reason.
+    """
+    CREATE TABLE IF NOT EXISTS mkt_meta (
+        id         TINYINT      NOT NULL DEFAULT 1,
+        version    BIGINT       NOT NULL DEFAULT 0,
+        updated_at DATETIME     NOT NULL,
+        PRIMARY KEY (id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
 )
 
 
 def ensure_schema() -> bool:
-    """Create the three tables if absent. Idempotent, once per process, locked.
+    """Create the tables if absent. Idempotent, once per process, locked.
 
     Returns False (and logs) when the database is unreachable so callers degrade
     instead of crashing the app — same contract as brain_db.ensure_schema().
@@ -203,6 +217,66 @@ def _row_to_conn(row, *, include_secret: bool = False) -> Dict[str, Any]:
 # ── mkt_work ──────────────────────────────────────────────────────────────────
 
 
+# ── Board version ─────────────────────────────────────────────────────────────
+
+
+def board_version() -> int:
+    """The current board version. 0 when the table is unreachable or empty."""
+    if not ensure_schema():
+        return 0
+    try:
+        db = SessionLocal()
+        try:
+            row = db.execute(
+                text("SELECT version FROM mkt_meta WHERE id = 1")
+            ).first()
+            return int(row[0]) if row else 0
+        finally:
+            db.close()
+    except Exception:
+        return 0
+
+
+def _bump_version() -> int:
+    """Move the board version on. Called after any write to mkt_work.
+
+    Deliberately swallows its own failures: a version bump exists to make a
+    dashboard refresh sooner, and losing one must never turn a successful write
+    into a failed one. The worst case is a client that refreshes on its next
+    poll instead of instantly.
+    """
+    try:
+        db = SessionLocal()
+        try:
+            db.execute(
+                text(
+                    "INSERT INTO mkt_meta (id, version, updated_at) "
+                    "VALUES (1, 1, :ts) "
+                    "ON DUPLICATE KEY UPDATE version = version + 1, updated_at = :ts"
+                ),
+                {"ts": now()},
+            )
+            db.commit()
+            row = db.execute(text("SELECT version FROM mkt_meta WHERE id = 1")).first()
+            version = int(row[0]) if row else 0
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.debug("marketing: version bump failed (non-fatal): %s", exc)
+        return 0
+
+    # Ring this worker's own websocket clients with no delay. Other workers see
+    # the counter move and ring theirs. Imported late: routes import store, so a
+    # module-level import here would be circular.
+    try:
+        from routes.marketing import notify_board_change
+
+        notify_board_change(version)
+    except Exception:  # pragma: no cover - notification is best-effort
+        pass
+    return version
+
+
 def create_work(
     *,
     kind: str,
@@ -248,6 +322,7 @@ def create_work(
             db.commit()
         finally:
             db.close()
+        _bump_version()
         return work_id
     except IntegrityError:
         # A caller-supplied id that already exists. This is the idempotency
@@ -357,6 +432,7 @@ def update_work(work_id: str, **fields: Any) -> bool:
             db.commit()
         finally:
             db.close()
+        _bump_version()
         return True
     except Exception as exc:
         logger.warning("marketing: update_work(%s) failed: %s", work_id, exc)

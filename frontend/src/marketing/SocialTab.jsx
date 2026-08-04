@@ -17,7 +17,10 @@ import {
   Check as ApproveIcon, Close as RejectIcon, Refresh as RefreshIcon,
   Schedule as ScheduleIcon, Launch as LaunchIcon,
   CheckCircle as OkIcon, ErrorOutline as FailIcon,
+  Visibility as PreviewIcon,
 } from "@mui/icons-material";
+import useMarketingLive from "./useMarketingLive";
+import PostPreviewDialog from "./PostPreviewDialog";
 import {
   listWork, approveWork, rejectWork, getWhatsappTemplates, resolveMediaUrl,
   STATUS_LABELS, statusColor, PLATFORM_LABELS,
@@ -49,6 +52,12 @@ export default function SocialTab({ t }) {
     // Best-effort: WhatsApp isn't always connected, and that's not an error here.
     getWhatsappTemplates().then(setWa).catch(() => setWa(null));
   }, [load]);
+
+  // Refresh the moment an agent finishes, instead of waiting for the reader
+  // to hit Refresh. Shared socket; falls back to polling.
+  useMarketingLive(() => { load(); });
+
+  const [preview, setPreview] = useState(null);
 
   const act = async (fn) => {
     setBusy(true);
@@ -141,7 +150,13 @@ export default function SocialTab({ t }) {
 
           {r.status === "pending_approval" && (
             <Stack direction="row" spacing={1} alignItems="flex-start">
-              <Button size="small" variant="contained" color="success"
+              {/* Preview leads: a caption is most of a post, and approving from a
+                  one-line summary is approving something you have not read. */}
+              <Button size="small" variant="contained" startIcon={<PreviewIcon />}
+                      disabled={busy} onClick={() => setPreview(r)}>
+                Preview
+              </Button>
+              <Button size="small" variant="outlined" color="success"
                       startIcon={<ApproveIcon />} disabled={busy}
                       onClick={() => act(() => approveWork(r.id))}>
                 Approve
@@ -213,6 +228,20 @@ export default function SocialTab({ t }) {
           </Stack>
         )}
       </Paper>
+      <PostPreviewDialog
+        open={!!preview}
+        work={preview}
+        assetUrl={preview?.payload?.image_url || ""}
+        t={t}
+        busy={busy}
+        onClose={() => setPreview(null)}
+        onChanged={load}
+        onApprove={async (w) => {
+          setPreview(null);
+          await act(() => approveWork(w.id));
+        }}
+      />
+
     </Stack>
   );
 }

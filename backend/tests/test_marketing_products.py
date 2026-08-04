@@ -488,9 +488,49 @@ def run():
     check("the hop budget has headroom for find-then-act tasks",
           mcfg.MAX_TOOL_HOPS >= 12, str(mcfg.MAX_TOOL_HOPS))
 
-    print("\n── The Ad Agent must say what it is advertising ──")
+    print("\n── Captions carry what a caption edit and a language switch need ──")
 
     from services.marketing.tools import ToolContext, get as get_tool
+    import services.marketing.tools.workflow as wf2
+    post_rows: dict = {}
+    wf2.store.create_work = lambda **kw: (
+        post_rows.setdefault(f"p{len(post_rows)}", kw), f"p{len(post_rows) - 1}"
+    )[1]
+    wf2.store.get_work = lambda wid: {
+        "id": wid, "status": "done",
+        "payload": {"image_url": "https://x/y.jpg"},
+    }
+
+    post_tool = get_tool("schedule_post")
+    post_tool.handler({
+        "platforms": ["instagram", "facebook"],
+        "caption": "📽️ अब हर दीवार बनेगी आपका पर्सनल थिएटर!",
+        "language": "HI",
+        "hashtags": ["#DaShProjector", "HomeTheater", "  "],
+        "creative_id": "c1",
+    }, ToolContext(agent="social"))
+    saved = list(post_rows.values())[-1]["payload"]
+    check("the caption's language is recorded, lowercased",
+          saved["language"] == "hi", str(saved.get("language")))
+    check("hashtags are stored without their leading '#'",
+          saved["hashtags"] == ["DaShProjector", "HomeTheater"],
+          str(saved.get("hashtags")))
+    check("a caption with no language recorded still defaults to a value",
+          "language" in saved)
+
+    check("the tool asks for a long, structured caption, not a label",
+          "THE CAPTION IS THE POST" in post_tool.description)
+    check("…and spells out the hashtag and order-link parts",
+          "hashtags" in post_tool.description and "Order now" in post_tool.description)
+    check("…and forbids a price in the caption",
+          "Never state a price" in post_tool.description)
+
+    check("products carry the storefront link a caption needs",
+          products.product_url("dash-projector").endswith("/shop/dash-projector"))
+    check("a product with no slug falls back to the shop, not a 404",
+          products.product_url("").endswith("/shop"))
+
+    print("\n── The Ad Agent must say what it is advertising ──")
 
     campaign_rows: dict = {}
 

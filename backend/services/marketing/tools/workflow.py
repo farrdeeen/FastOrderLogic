@@ -245,6 +245,14 @@ def _schedule_post(args: Dict[str, Any], ctx: ToolContext) -> Any:
         payload={
             "platforms": platforms,
             "caption": caption,
+            # Recorded so the preview can offer "show me this in Marathi" without
+            # having to guess what it is already written in.
+            "language": str(args.get("language") or "").strip().lower()[:8] or "en",
+            "hashtags": [
+                str(tag).lstrip("#").strip()
+                for tag in (args.get("hashtags") or [])
+                if str(tag).strip()
+            ][:20],
             "creative_id": creative_id,
             "summary": caption[:200],
         },
@@ -263,7 +271,21 @@ register(Tool(
         "soon as it is processed.\n"
         "To post an existing creative: call list_work with kind='creative', take the "
         "newest row with ready_to_post=true, and pass its id as creative_id. Do this "
-        "in one search — do not keep re-listing the board with different filters."
+        "in one search — do not keep re-listing the board with different filters.\n"
+        "\n"
+        "THE CAPTION IS THE POST. Write it long and search-friendly, in this shape:\n"
+        "  1. an emoji hook line that makes someone stop scrolling;\n"
+        "  2. two or three sentences naming the product in full and who it is for;\n"
+        "  3. a '✨ Key features:' block of 4-6 ✅ bullets, taken from the product's "
+        "key_benefits and specifications — never invented;\n"
+        "  4. one line on a real use case from use_cases;\n"
+        "  5. '🛒 Order now:' followed by the product's order link exactly as given;\n"
+        "  6. a delivery line (🚚 fast delivery across India);\n"
+        "  7. 12-18 hashtags on the last line — product, category, brand, use case "
+        "and location terms, mixing English and the caption's own language.\n"
+        "Write it in the language the audience reads: Hindi or Hinglish for consumer "
+        "products, English for B2B and government/banking hardware, unless told "
+        "otherwise. Never state a price."
     ),
     parameters={
         "type": "object",
@@ -272,7 +294,32 @@ register(Tool(
                 "type": "array", "items": {"type": "string", "enum": _PLATFORMS},
                 "description": "Where to publish.",
             },
-            "caption": {"type": "string", "description": "The caption text."},
+            "caption": {
+                "type": "string",
+                "description": (
+                    "The full caption, written to the seven-part shape in this "
+                    "tool's description. Aim for 120-250 words plus the hashtag "
+                    "line — a two-line caption wastes the post."
+                ),
+            },
+            "language": {
+                "type": "string",
+                "description": (
+                    "ISO code the caption is written in: 'en', 'hi', 'mr', 'ta', "
+                    "'bn', 'te'… Use 'hi' when the caption is Devanagari Hindi and "
+                    "'en' for English or Hinglish. Recorded so a human can ask for "
+                    "the caption in another language before approving."
+                ),
+            },
+            "hashtags": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "12-18 hashtags without the '#'. Mix product, category, brand, "
+                    "use-case and location terms, and include the caption's own "
+                    "language as well as English."
+                ),
+            },
             "creative_id": {"type": "string", "description": "id of a creative from list_work."},
             "scheduled_for": {"type": "string", "description": "UTC ISO-8601, e.g. 2026-08-05T09:30:00."},
             "title": {"type": "string", "description": "Short label for the calendar."},

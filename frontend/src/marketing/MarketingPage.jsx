@@ -9,7 +9,7 @@
 // Follows the reels page's styling convention: a local ThemeProvider plus a
 // `tokens()` object for the handful of colours MUI doesn't cover.
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Box, Tabs, Tab, ThemeProvider, createTheme, Stack, Chip, Alert,
 } from "@mui/material";
@@ -27,6 +27,7 @@ import ContentTab from "./ContentTab";
 import SocialTab from "./SocialTab";
 import AdsTab from "./AdsTab";
 import ComposeTab from "./ComposeTab";
+import useMarketingLive from "./useMarketingLive";
 import { getMarketingConfig, listWork } from "./marketingApi";
 
 const makeMuiTheme = (dark) =>
@@ -84,22 +85,23 @@ export default function MarketingPage() {
     getMarketingConfig().then(setConfig).catch(() => setConfig(null));
   }, []);
 
-  // Poll only the approval count, not the whole board — an item nobody notices is
-  // an agent that looks broken, so the badge has to stay current even when the
-  // reader is on another sub-tab.
+  // Only the approval count, not the whole board — an item nobody notices is an
+  // agent that looks broken, so the badge has to stay current even when the
+  // reader is on another sub-tab. The 30s timer is now just a backstop: the live
+  // subscription below moves it the moment anything is queued for approval.
+  const refreshBadge = useCallback(() => {
+    listWork({ status: "pending_approval", limit: 1 })
+      .then((d) => setPendingCount(d.pending_approval || 0))
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
-    let alive = true;
-    const tick = () =>
-      listWork({ status: "pending_approval", limit: 1 })
-        .then((d) => alive && setPendingCount(d.pending_approval || 0))
-        .catch(() => {});
-    tick();
-    const id = setInterval(tick, 30000);
-    return () => {
-      alive = false;
-      clearInterval(id);
-    };
-  }, [tab]);
+    refreshBadge();
+    const id = setInterval(refreshBadge, 30000);
+    return () => clearInterval(id);
+  }, [refreshBadge, tab]);
+
+  useMarketingLive(refreshBadge);
 
   return (
     <ThemeProvider theme={theme}>

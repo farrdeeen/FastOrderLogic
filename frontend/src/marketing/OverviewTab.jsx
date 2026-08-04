@@ -16,13 +16,27 @@ import {
   Settings as SettingsIcon, PlayArrow as RunIcon, Refresh as RefreshIcon,
   Check as ApproveIcon, Close as RejectIcon, Bolt as BoltIcon,
   GppGood as ShieldIcon, PowerSettingsNew as OffIcon,
+  Visibility as PreviewIcon, SensorsOutlined as LiveIcon,
 } from "@mui/icons-material";
+import { useThemeController } from "../dashboard/theme";
 import AgentSettingsDrawer from "./AgentSettingsDrawer";
 import ProductPicker from "./ProductPicker";
+import PostPreviewDialog from "./PostPreviewDialog";
+import AgentConstellation from "./AgentConstellation";
+import useMarketingLive from "./useMarketingLive";
 import {
   listAgents, listWork, approveWork, rejectWork, runAgent, runDailyReview,
   AUTONOMY_LABELS, STATUS_LABELS, KIND_LABELS, statusColor, rupees,
 } from "./marketingApi";
+
+// Must match AGENT_COLOR in AgentConstellation.jsx — the legend below the scene
+// is only useful if the dots are the same colours as the nodes.
+const AGENT_DOT = {
+  manager: "#8b5cf6",
+  social: "#38bdf8",
+  content: "#f59e0b",
+  ads: "#f43f5e",
+};
 
 const AUTONOMY_CHIP = {
   approve: { color: "info", icon: <ShieldIcon sx={{ fontSize: 14 }} /> },
@@ -31,6 +45,7 @@ const AUTONOMY_CHIP = {
 };
 
 export default function OverviewTab({ t }) {
+  const { dark } = useThemeController();
   const [agents, setAgents] = useState([]);
   const [work, setWork] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -41,6 +56,7 @@ export default function OverviewTab({ t }) {
   const [askAgent, setAskAgent] = useState(null);
   const [instruction, setInstruction] = useState("");
   const [taskProducts, setTaskProducts] = useState([]);
+  const [preview, setPreview] = useState(null);
 
   const load = useCallback(async () => {
     try {
@@ -58,6 +74,10 @@ export default function OverviewTab({ t }) {
   useEffect(() => {
     load();
   }, [load]);
+
+  // Refresh the moment an agent finishes, instead of waiting for the reader
+  // to hit Refresh. Shared socket; falls back to polling.
+  useMarketingLive(() => { load(); });
 
   const pending = useMemo(
     () => work.filter((w) => w.status === "pending_approval"),
@@ -122,8 +142,37 @@ export default function OverviewTab({ t }) {
           <Typography variant="h6" sx={{ fontWeight: 700, flex: 1 }}>
             Your marketing team
           </Typography>
+          <Chip size="small" variant="outlined" icon={<LiveIcon sx={{ fontSize: 14 }} />}
+                label="Live" sx={{ mr: 1 }} />
           <Button size="small" startIcon={<RefreshIcon />} onClick={load}>Refresh</Button>
         </Stack>
+
+        {/* The constellation carries the relationships the cards below cannot:
+            who delegates to whom, and who is working right now. The cards stay
+            because they carry the words — this is the picture, not a replacement. */}
+        <Paper variant="outlined" sx={{
+          mb: 2, borderColor: t.border, overflow: "hidden",
+          background: dark
+            ? "radial-gradient(120% 120% at 50% 0%, #16203a 0%, #0a0f1e 70%)"
+            : "radial-gradient(120% 120% at 50% 0%, #f4f7ff 0%, #ffffff 70%)",
+        }}>
+          <AgentConstellation agents={agents} work={work} dark={dark} height={280} />
+          <Stack direction="row" spacing={2} flexWrap="wrap" useFlexGap
+                 sx={{ px: 2, pb: 1.5, mt: -1 }}>
+            {agents.map((a) => (
+              <Stack key={a.id} direction="row" spacing={0.75} alignItems="center">
+                <Box sx={{
+                  width: 9, height: 9, borderRadius: "50%",
+                  bgcolor: AGENT_DOT[a.id] || "#94a3b8",
+                  opacity: a.enabled ? 1 : 0.35,
+                }} />
+                <Typography variant="caption" sx={{ color: t.sub }}>
+                  {a.name}
+                </Typography>
+              </Stack>
+            ))}
+          </Stack>
+        </Paper>
         <Box sx={{
           display: "grid", gap: 2,
           gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr", lg: "repeat(4, 1fr)" },
@@ -212,7 +261,16 @@ export default function OverviewTab({ t }) {
                     )}
                   </Box>
                   <Stack direction="row" spacing={1}>
-                    <Button size="small" variant="contained" color="success"
+                    {/* Posts and creatives are worth looking at before signing
+                        off; campaigns and tasks have nothing visual to show. */}
+                    {(w.kind === "post" || w.kind === "creative") && (
+                      <Button size="small" variant="contained"
+                              startIcon={<PreviewIcon />} disabled={busy}
+                              onClick={() => setPreview(w)}>
+                        Preview
+                      </Button>
+                    )}
+                    <Button size="small" variant="outlined" color="success"
                             startIcon={<ApproveIcon />} disabled={busy}
                             onClick={() => act(() => approveWork(w.id), "Approved.")}>
                       Approve
@@ -309,6 +367,20 @@ export default function OverviewTab({ t }) {
           </Stack>
         )}
       </Paper>
+
+      <PostPreviewDialog
+        open={!!preview}
+        work={preview}
+        assetUrl={preview?.payload?.image_url || ""}
+        t={t}
+        busy={busy}
+        onClose={() => setPreview(null)}
+        onChanged={load}
+        onApprove={async (w) => {
+          setPreview(null);
+          await act(() => approveWork(w.id), "Approved.");
+        }}
+      />
 
       <AgentSettingsDrawer
         agent={editing} open={!!editing} t={t}

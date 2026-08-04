@@ -17,6 +17,7 @@ import {
   Refresh as RefreshIcon,
 } from "@mui/icons-material";
 import { getWallet, updateWallet, rupees } from "./marketingApi";
+import useMarketingLive from "./useMarketingLive";
 
 const SPENDER_LABELS = {
   manager: "Top Manager",
@@ -56,6 +57,10 @@ export default function WalletTab({ t }) {
   useEffect(() => {
     load();
   }, [load]);
+
+  // Refresh the moment an agent finishes, instead of waiting for the reader
+  // to hit Refresh. Shared socket; falls back to polling.
+  useMarketingLive(() => { load(); });
 
   const patch = async (body, message) => {
     setBusy(true);

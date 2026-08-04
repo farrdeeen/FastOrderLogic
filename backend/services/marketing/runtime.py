@@ -302,6 +302,60 @@ def run_agent(
     return run
 
 
+def rewrite_caption(caption: str, language_name: str) -> str:
+    """Rewrite one caption in another language, keeping everything that is not prose.
+
+    Used by the post preview's language switch, so it is a single completion with
+    no tools — the copy already exists and every fact in it was checked when it
+    was written. Re-running the agent would risk changing the claims as well as
+    the language.
+
+    Hashtags, emoji, the product name and the order URL are held fixed: they are
+    identifiers, not sentences, and a translated hashtag reaches nobody while a
+    translated URL 404s.
+    """
+    system = (
+        "You rewrite Indian e-commerce social captions from one language into "
+        "another. Keep the meaning, the structure, the line breaks, the emoji and "
+        "the ✅ bullet markers exactly as they are.\n"
+        "Do NOT translate: product names, model numbers, brand names, URLs, or "
+        "hashtags — reproduce those characters for character. You may ADD a few "
+        "hashtags in the target language, but keep every original one.\n"
+        "Do not add a price, a claim or a fact that is not already in the text. "
+        "Return only the rewritten caption, with no preamble or explanation."
+    )
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": f"Rewrite this caption in {language_name}:\n\n{caption}"},
+    ]
+    model = agent_registry.model_for(config.AGENT_SOCIAL)
+
+    # Billed to the Social Media Manager, because this is its copy being reworked
+    # and the wallet should show it under the agent whose output it is.
+    try:
+        wallet.guard(config.AGENT_SOCIAL)
+    except wallet.WalletHalted as exc:
+        raise AgentError(str(exc), transient=True) from exc
+
+    data = _post_completion(model, messages, [])
+    wallet.record_llm_usage(
+        agent=config.AGENT_SOCIAL, model=model, usage=data.get("usage") or {},
+        work_id=None, reported_cost_usd=(data.get("usage") or {}).get("cost"),
+    )
+    choices = data.get("choices") or []
+    message = (choices[0].get("message") if choices else {}) or {}
+    content = message.get("content") or ""
+    if isinstance(content, list):
+        content = "\n".join(
+            str(part.get("text") or "") if isinstance(part, dict) else str(part)
+            for part in content
+        )
+    rewritten = str(content).strip()
+    if not rewritten:
+        raise AgentError(f"{model} returned an empty caption.")
+    return rewritten
+
+
 def _run_cost(run: AgentRun) -> float:
     """What this run cost, from the tokens it actually used."""
     usd = (

@@ -30,10 +30,15 @@ Endpoints
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import Any, Dict, List, Optional
+import os
+from typing import Any, Dict, List, Optional, Set
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import (
+    APIRouter, Depends, File, HTTPException, UploadFile, WebSocket,
+    WebSocketDisconnect,
+)
 from pydantic import BaseModel
 
 from auth.clerk_auth import require_super_admin
@@ -60,6 +65,142 @@ router = APIRouter(
 
 def _actor(user: dict) -> str:
     return str((user or {}).get("sub") or (user or {}).get("user_id") or "")[:64]
+
+
+# ── Live board updates ────────────────────────────────────────────────────────
+# The Marketing tab used to need a manual refresh to see an agent finish, which
+# makes a working agent look broken. Pushing the change is not as simple as
+# broadcasting from whoever did the work: the backend runs several gunicorn
+# workers, and the browser is holding a socket to one of them while the agent ran
+# in another. A counter in MySQL is the only thing all of them can see.
+#
+#   1. every mkt_work write bumps mkt_meta.version (services/marketing/store.py);
+#   2. the writing worker rings its own clients immediately (0 ms);
+#   3. a watcher on every other worker notices the counter move and rings theirs;
+#   4. a client whose websocket cannot connect falls back to polling /version.
+#
+# Step 4 is not hypothetical — the Apache vhost needs an explicit ProxyPass for
+# each websocket path, and until one is added for this route every client takes
+# the polling path. It stays correct either way, just less instant.
+#
+# The socket is unauthenticated and carries ONLY a version number, exactly like
+# the orders and wholesale-price hubs, so it leaks nothing. Clients refetch the
+# board through the authenticated REST endpoints.
+
+BOARD_WATCH_SECONDS = max(
+    0.5, float(os.getenv("MKT_BOARD_WATCH_SECONDS", "2") or 2)
+)
+
+# No router-level auth here: a browser websocket cannot send a bearer header, and
+# there is nothing on this socket worth protecting.
+ws_router = APIRouter(prefix="/marketing", tags=["Marketing"])
+
+
+class BoardHub:
+    def __init__(self) -> None:
+        self.clients: Set[WebSocket] = set()
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
+        # Highest version this worker has already announced, so the watcher does
+        # not re-broadcast a change its own request path just pushed.
+        self.last_seen: int = 0
+
+    async def connect(self, websocket: WebSocket) -> None:
+        await websocket.accept()
+        self.loop = asyncio.get_running_loop()
+        self.clients.add(websocket)
+        await websocket.send_json(
+            {"type": "marketing_connected", "version": self.last_seen}
+        )
+
+    def disconnect(self, websocket: WebSocket) -> None:
+        self.clients.discard(websocket)
+
+    async def broadcast(self, payload: dict) -> None:
+        dead = []
+        for websocket in list(self.clients):
+            try:
+                await websocket.send_json(payload)
+            except Exception:
+                dead.append(websocket)
+        for websocket in dead:
+            self.disconnect(websocket)
+
+
+board_hub = BoardHub()
+
+
+def notify_board_change(version: int) -> None:
+    """Ring this worker's clients now. Other workers pick it up from the counter.
+
+    Called from services/marketing/store.py on every write, which runs in the
+    worker's thread pool rather than the event loop — hence run_coroutine_threadsafe.
+    """
+    if version > board_hub.last_seen:
+        board_hub.last_seen = version
+    if not board_hub.clients:
+        return
+    loop = board_hub.loop
+    if loop and loop.is_running():
+        asyncio.run_coroutine_threadsafe(
+            board_hub.broadcast({"type": "marketing_changed", "version": version}),
+            loop,
+        )
+
+
+async def _watch_board_version() -> None:
+    """Notice work done on other workers and ring this worker's clients.
+
+    Only probes while someone is connected, so an idle worker costs nothing.
+    """
+    while True:
+        try:
+            await asyncio.sleep(BOARD_WATCH_SECONDS)
+            if not board_hub.clients:
+                continue
+            version = await asyncio.to_thread(store.board_version)
+            if version > board_hub.last_seen:
+                board_hub.last_seen = version
+                await board_hub.broadcast(
+                    {"type": "marketing_changed", "version": version}
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # pragma: no cover - the watcher must never die
+            logger.warning("marketing: board watcher error: %s", exc)
+
+
+_BOARD_WATCHER: Optional[asyncio.Task] = None
+
+
+def start_marketing_board_watcher() -> None:
+    global _BOARD_WATCHER
+    if _BOARD_WATCHER and not _BOARD_WATCHER.done():
+        return
+    try:
+        _BOARD_WATCHER = asyncio.get_event_loop().create_task(_watch_board_version())
+        logger.info("marketing: board watcher started (%.1fs)", BOARD_WATCH_SECONDS)
+    except RuntimeError:
+        logger.warning("marketing: no running loop — board watcher not started")
+
+
+@ws_router.websocket("/ws")
+async def marketing_ws(websocket: WebSocket):
+    await board_hub.connect(websocket)
+    try:
+        while True:
+            # Nothing is expected from the client; this keeps the socket open and
+            # gives us a clean disconnect signal.
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        board_hub.disconnect(websocket)
+    except Exception:
+        board_hub.disconnect(websocket)
+
+
+@router.get("/version")
+def get_board_version(_=Depends(require_super_admin)):
+    """Polling fallback for clients that cannot hold a websocket."""
+    return {"version": store.board_version()}
 
 
 # ── Config ────────────────────────────────────────────────────────────────────
@@ -447,6 +588,108 @@ def approve_work(work_id: str, user=Depends(require_super_admin)):
         "work_id": work_id,
         "status": config.STATUS_APPROVED,
         "scheduled_for": scheduled,
+    }
+
+
+class CaptionUpdate(BaseModel):
+    caption: str
+    language: Optional[str] = None
+
+
+@router.put("/work/{work_id}/caption")
+def update_caption(work_id: str, body: CaptionUpdate, _=Depends(require_super_admin)):
+    """Edit a post's caption before it is approved.
+
+    Only while the item is still awaiting sign-off. Once approved it is on its way
+    to a real audience, and quietly rewriting it after the fact would mean the
+    caption a human approved is not the one that published.
+
+    Writes into `arguments` when the row came through the approval gate, because
+    that is where the executor reads it from — see executors.effective_payload.
+    """
+    work = store.get_work(work_id)
+    if not work:
+        raise HTTPException(status_code=404, detail="Not found")
+    if work.get("status") != config.STATUS_PENDING_APPROVAL:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This item is '{work.get('status')}', not awaiting approval — its "
+                "caption can no longer be changed."
+            ),
+        )
+    caption = (body.caption or "").strip()
+    if not caption:
+        raise HTTPException(status_code=400, detail="The caption cannot be empty")
+
+    payload = dict(work.get("payload") or {})
+    patch: Dict[str, Any] = {"summary": caption[:200]}
+    language = (body.language or "").strip().lower()[:8]
+    if isinstance(payload.get("arguments"), dict):
+        arguments = dict(payload["arguments"])
+        arguments["caption"] = caption
+        if language:
+            arguments["language"] = language
+        patch["arguments"] = arguments
+    else:
+        patch["caption"] = caption
+        if language:
+            patch["language"] = language
+
+    if not store.merge_payload(work_id, patch):
+        raise HTTPException(status_code=500, detail="Could not save the caption")
+    return {"work_id": work_id, "caption": caption, "language": language or None}
+
+
+class TranslateRequest(BaseModel):
+    text: str
+    language: str
+
+
+@router.post("/caption/translate")
+def translate_caption(body: TranslateRequest, _=Depends(require_super_admin)):
+    """Rewrite a caption in another language, for the preview's language switch.
+
+    Rewrite rather than translate: a caption is marketing copy, so hashtags,
+    emoji, the product name and the order link have to survive intact while the
+    prose moves language. A literal translation mangles all four.
+    """
+    from services import language as language_service
+
+    text_value = (body.text or "").strip()
+    if not text_value:
+        raise HTTPException(status_code=400, detail="Nothing to translate")
+
+    code = (body.language or "").strip().lower()
+    name = language_service.NAMES.get(code)
+    if not name:
+        raise HTTPException(
+            status_code=400, detail=f"Unsupported language code '{body.language}'"
+        )
+
+    try:
+        rewritten = runtime.rewrite_caption(text_value, name)
+    except runtime.AgentError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"caption": rewritten, "language": code, "language_name": name}
+
+
+@router.get("/caption/languages")
+def caption_languages(_=Depends(require_super_admin)):
+    """The languages the caption switch offers.
+
+    Sourced from services/language.py so this list cannot drift from the one the
+    chat agent already detects and answers in.
+    """
+    from services import language as language_service
+
+    return {
+        "languages": [
+            {"code": code, "name": name}
+            for code, name in sorted(
+                language_service.NAMES.items(), key=lambda kv: kv[1]
+            )
+        ]
     }
 
 

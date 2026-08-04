@@ -52,6 +52,28 @@ export async function listModels() {
 // The catalogue the agents themselves see — same server-side query as their
 // list_products tool, so a product that can be picked here can always be found
 // by the agent it is handed to.
+// ── Live board updates ────────────────────────────────────────────────────────
+// The socket carries only a version number, so it is unauthenticated (same as the
+// orders and wholesale-price hubs). Clients refetch through the authenticated
+// endpoints below.
+
+export function getMarketingWsUrl() {
+  const base = api.defaults.baseURL || window.location.origin;
+  const url = new URL(base, window.location.origin);
+  const rootPath = url.pathname.replace(/\/$/, "");
+  url.pathname = `${rootPath}/marketing/ws`;
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.search = "";
+  return url.toString();
+}
+
+// Fallback for clients whose websocket cannot connect — which is every client
+// until the Apache vhost gets a ProxyPass for /api/marketing/ws.
+export async function getMarketingVersion() {
+  const { data } = await api.get("/marketing/version");
+  return data.version ?? 0;
+}
+
 export async function listProducts(query = "", limit = 24) {
   const { data } = await api.get("/marketing/products", {
     params: { query, limit },
@@ -86,6 +108,29 @@ export async function getWork(workId) {
 export async function approveWork(workId) {
   const { data } = await api.post(`/marketing/work/${workId}/approve`);
   return data;
+}
+
+// Caption editing, only while the item is still awaiting approval — after that
+// it is on its way to a real audience.
+export async function updateCaption(workId, caption, language) {
+  const { data } = await api.put(`/marketing/work/${workId}/caption`, {
+    caption,
+    language,
+  });
+  return data;
+}
+
+export async function translateCaption(text, language) {
+  const { data } = await api.post("/marketing/caption/translate", {
+    text,
+    language,
+  });
+  return data;
+}
+
+export async function getCaptionLanguages() {
+  const { data } = await api.get("/marketing/caption/languages");
+  return data.languages || [];
 }
 
 export async function rejectWork(workId, reason) {
