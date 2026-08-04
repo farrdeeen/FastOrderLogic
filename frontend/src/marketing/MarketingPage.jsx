@@ -105,7 +105,11 @@ export default function MarketingPage() {
 
   return (
     <ThemeProvider theme={theme}>
-      <Box sx={{ width: "100%", maxWidth: 1180, mx: "auto", color: t.text }}>
+      {/* Full bleed. The 1180px cap left a wide screen with empty gutters either
+          side, which the constellation felt worst — it is a horizontal scene and
+          was being squeezed into the middle of the display. */}
+      <Box sx={{ width: "100%", maxWidth: "100%", mx: "auto", color: t.text,
+                 px: { xs: 0, sm: 0.5 } }}>
         {config && !config.openrouter_configured && (
           <Alert severity="error" sx={{ mb: 2 }}>
             <strong>OPENROUTER_API_KEY is not set on the server.</strong> No agent

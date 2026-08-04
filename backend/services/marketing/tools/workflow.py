@@ -84,6 +84,14 @@ def _create_creative(args: Dict[str, Any], ctx: ToolContext) -> Any:
     if not isinstance(per_product, (list, tuple)):
         per_product = []
 
+    raw_post_to = args.get("then_post_to")
+    if isinstance(raw_post_to, str):
+        raw_post_to = [raw_post_to]
+    then_post_to = [
+        p for p in (str(x).lower().strip() for x in (raw_post_to or []))
+        if p in _PLATFORMS
+    ]
+
     work_id = store.create_work(
         kind=config.KIND_CREATIVE,
         agent=ctx.agent,
@@ -110,6 +118,11 @@ def _create_creative(args: Dict[str, Any], ctx: ToolContext) -> Any:
             "cta": args.get("cta"),
             "style_notes": args.get("style_notes"),
             "layout": layout,
+            # Where this should go once it exists. The Content Creator cannot post
+            # — but the chain used to simply stop here, so a brief that said
+            # "create and post" produced a creative nobody ever published. The
+            # executor hands it to the Social Media Manager when the asset lands.
+            "then_post_to": then_post_to,
             "summary": args.get("angle") or args.get("headline"),
         },
     )
@@ -183,6 +196,19 @@ register(Tool(
             },
             "cta": {"type": "string", "description": "Optional short call to action, e.g. 'Order Now'."},
             "style_notes": {"type": "string", "description": "Art direction the admin asked for — colours, mood, layout preferences. Pass their wording through."},
+            "then_post_to": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["instagram", "facebook", "youtube", "whatsapp"]},
+                "description": (
+                    "Platforms this creative should be POSTED to once it has been "
+                    "generated. Set this whenever the brief asks for a post, a "
+                    "campaign or anything published — you cannot post yourself, and "
+                    "without it the creative is made and then simply sits there. "
+                    "The Social Media Manager is handed the finished asset and "
+                    "writes the caption. Leave empty only for a creative that is "
+                    "explicitly just an asset."
+                ),
+            },
             "body": {"type": "string", "description": "Optional longer supporting line, used for the post caption."},
         },
         "required": ["product"],

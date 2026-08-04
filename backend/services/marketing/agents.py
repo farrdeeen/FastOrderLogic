@@ -57,6 +57,11 @@ _AGENT_SPECS: List[Dict[str, Any]] = [
             "unavailable rather than estimating it.\n"
             "If the data suggests work for another agent, delegate it with a specific, "
             "single-sentence instruction. Do not delegate vague busywork.\n"
+            "When the goal is to get something published, delegate to the Content "
+            "Creator and say explicitly which platforms it must be posted to — it "
+            "carries that through, and the finished creative is then handed to the "
+            "Social Media Manager automatically. Delegating to Social first does "
+            "not work: there is nothing to post until the creative exists.\n"
             "Never invent a metric you did not read from a tool."
         ),
     },
@@ -112,6 +117,11 @@ _AGENT_SPECS: List[Dict[str, Any]] = [
             "art direction through in style_notes.\n"
             "Use the 'poster' layout for social posts and 'photo' only when a "
             "clean, text-free product shot is what is wanted.\n"
+            "If the brief mentions posting, publishing, a campaign or a platform "
+            "by name, you MUST pass then_post_to with those platforms. You cannot "
+            "post yourself; that field is what hands the finished creative to the "
+            "Social Media Manager. Without it the creative is made and then sits "
+            "there, and the job the admin asked for is not done.\n"
             "Prefer one honest claim over three vague ones. The audience is shop "
             "owners and small businesses, not consumers."
         ),

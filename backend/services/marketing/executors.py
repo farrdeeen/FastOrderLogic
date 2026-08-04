@@ -129,7 +129,70 @@ def execute_creative(work: dict) -> Tuple[str, Optional[str]]:
         "reference_image_url": (spec.get("reference_image_urls") or [""])[0],
         "reference_image_urls": spec.get("reference_image_urls") or [],
     })
+    _handoff_to_social(work_id, payload)
     return config.STATUS_DONE, None
+
+
+def _handoff_to_social(creative_id: str, payload: Dict[str, Any]) -> None:
+    """Ask the Social Media Manager to post a creative that has just been made.
+
+    This is the step the chain was missing. A brief of "announce X on Instagram
+    and Facebook" produced: manager delegates → Content Creator makes the
+    creative → and stop. Nothing ever told Social to post it, so a finished,
+    approved creative sat on the board indefinitely and the run looked complete
+    from every angle except the one that mattered.
+
+    Queued as an ordinary task, so it goes through the same worker, the same
+    autonomy gate and the same approval queue as anything else — this closes a
+    gap in the workflow, it does not open a hole in the safety model. If Social
+    is set to 'needs approval' the post still stops for a human; the difference
+    is that it now gets written at all.
+    """
+    # Re-validated here rather than trusted: the tool filters these on the way in,
+    # but a row can also be hand-edited or arrive from an older schema, and a task
+    # to publish to "nonsense" would sit in the queue failing forever.
+    raw = payload.get("then_post_to") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    platforms = [
+        p for p in (str(x).lower().strip() for x in raw) if p in _PLATFORM_CONN
+    ]
+    if not platforms:
+        return
+
+    product = str(payload.get("product") or "").strip()
+    label = product or "the new creative"
+    instruction = (
+        f"Post creative {creative_id} to {', '.join(platforms)}. It is finished "
+        "and its image is ready — pass its id as creative_id to schedule_post, do "
+        "not create a new creative and do not search the board for a different "
+        f"one. Write the caption for {label} to the full structure in the "
+        "schedule_post description, using that product's real key_benefits and "
+        "use_cases."
+    )
+    new_id = store.create_work(
+        kind=config.KIND_TASK,
+        agent=config.AGENT_SOCIAL,
+        title=f"Post: {label}"[:200],
+        status=config.STATUS_QUEUED,
+        parent_id=creative_id,
+        payload={
+            "instruction": instruction,
+            "summary": f"Post {label} to {', '.join(platforms)}",
+            # Handed over explicitly so the agent does not have to go looking —
+            # the search is what burned its whole hop budget the first time.
+            "creative_id": creative_id,
+            "platforms": platforms,
+            "product_ids": payload.get("product_ids") or [],
+            "delegated_by": "content",
+            "source": "creative_handoff",
+        },
+    )
+    if new_id:
+        logger.info(
+            "marketing: creative %s handed to social for %s (task %s)",
+            creative_id, ", ".join(platforms), new_id,
+        )
 
 
 """How many products one creative may combine. Two fit as stacked panels the way

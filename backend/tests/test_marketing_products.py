@@ -488,6 +488,47 @@ def run():
     check("the hop budget has headroom for find-then-act tasks",
           mcfg.MAX_TOOL_HOPS >= 12, str(mcfg.MAX_TOOL_HOPS))
 
+    print("\n── A finished creative must reach the Social agent by itself ──")
+
+    # The chain used to stop dead at the creative. On 04 Aug 2026 the Top Manager
+    # was asked to announce a product on Instagram and Facebook: it delegated,
+    # the Content Creator made the creative, the creative was approved and
+    # rendered — and no social row was ever created, so nothing was published.
+    handed = {}
+    real_create = store.create_work
+    store.create_work = lambda **kw: (handed.update({"row": kw}), "s1")[1]
+    executors.store = store
+
+    executors._handoff_to_social("c-42", {
+        "then_post_to": ["instagram", "facebook"],
+        "product": "Epson PLQ-35 Passbook Printer",
+        "product_ids": [77],
+    })
+    row = handed.get("row")
+    check("a creative asking to be posted queues a social task", bool(row))
+    check("…addressed to the Social Media Manager, not whoever made it",
+          row["agent"] == "social", str(row.get("agent")))
+    check("…carrying the creative id, so it need not search for it",
+          row["payload"]["creative_id"] == "c-42")
+    check("…and the platforms it must go to",
+          row["payload"]["platforms"] == ["instagram", "facebook"])
+    check("…and the products, so the caption can use their real benefits",
+          row["payload"]["product_ids"] == [77])
+    check("…as a QUEUED task, so it still passes the autonomy gate",
+          row["status"] == "queued", str(row.get("status")))
+    check("the instruction pins it to that creative, not a new one",
+          "do not create a new creative" in row["payload"]["instruction"])
+
+    handed.clear()
+    executors._handoff_to_social("c-43", {"then_post_to": [], "product": "X"})
+    check("a creative that was NOT meant to be posted queues nothing", not handed)
+
+    handed.clear()
+    executors._handoff_to_social("c-44", {"then_post_to": ["nonsense"], "product": "X"})
+    check("an unknown platform is not silently posted anywhere", not handed)
+
+    store.create_work = real_create
+
     print("\n── Captions carry what a caption edit and a language switch need ──")
 
     from services.marketing.tools import ToolContext, get as get_tool

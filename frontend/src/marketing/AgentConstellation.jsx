@@ -19,7 +19,7 @@
 // RAF loop — because this component remounts on every tab switch and a leaked
 // WebGL context is only ~16 contexts away from the browser refusing new ones.
 
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 
 // Brand-ish hues per agent, kept stable so the same agent is always the same
@@ -33,6 +33,33 @@ const AGENT_COLOR = {
 const FALLBACK_COLOR = 0x94a3b8;
 
 const ACTIVE_STATUSES = new Set(["queued", "running", "scheduled", "approved"]);
+
+/** A text sprite, so the constellation labels itself instead of needing a legend. */
+function makeLabelTexture(text, subtitle, dark, align = "center") {
+  const w = 512;
+  const h = 160;
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  ctx.textAlign = align;
+  ctx.textBaseline = "middle";
+
+  ctx.font = "600 46px system-ui, -apple-system, Segoe UI, sans-serif";
+  ctx.fillStyle = dark ? "#e9eef8" : "#1e293b";
+  const x = align === "left" ? 8 : w / 2;
+  ctx.fillText(text, x, subtitle ? h / 2 - 22 : h / 2);
+
+  if (subtitle) {
+    ctx.font = "400 34px system-ui, -apple-system, Segoe UI, sans-serif";
+    ctx.fillStyle = dark ? "#aab6cf" : "#64748b";
+    ctx.fillText(subtitle, x, h / 2 + 30);
+  }
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.needsUpdate = true;
+  return texture;
+}
 
 /** A radial-gradient sprite used as an additive halo behind each node. */
 function makeGlowTexture() {
@@ -54,21 +81,57 @@ function makeGlowTexture() {
   return texture;
 }
 
-export default function AgentConstellation({ agents, work, dark, height = 300 }) {
+export default function AgentConstellation({
+  agents, work, dark, height = 300, onSelect,
+}) {
   const mountRef = useRef(null);
   // Live data is handed to the render loop through a ref so new props never tear
   // down and rebuild the scene — rebuilding on every poll would strobe.
-  const dataRef = useRef({ agents: [], work: [] });
+  const dataRef = useRef({ agents: [], busy: {}, pending: {}, edges: [] });
+  // Same reason: the click handler changes identity every render, and rebuilding
+  // the whole WebGL scene on every parent render would be catastrophic.
+  const selectRef = useRef(onSelect);
+  selectRef.current = onSelect;
+
+  // Only the *layout mode* triggers a rebuild, not every pixel of resize —
+  // onResize below handles ordinary width changes without touching the scene.
+  //
+  // This one measurement decides the orientation, and the scene effect reads it
+  // rather than measuring again. They used to measure separately: the scene fell
+  // back to a 600px default when clientWidth was still 0 on first layout, so on a
+  // phone it built the wide layout while this said "tall", and the nodes ended up
+  // in a row off both edges of the screen.
+  const [layoutKey, setLayoutKey] = useState(null);
+  useEffect(() => {
+    const measure = () => {
+      const w = mountRef.current?.clientWidth || 0;
+      if (!w) return; // not laid out yet — the observer fires again when it is
+      setLayoutKey(w / height < 1.25 ? "tall" : "wide");
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    if (mountRef.current) observer.observe(mountRef.current);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [height]);
 
   const model = useMemo(() => {
     const list = (agents || []).filter(Boolean);
     const byId = new Map(list.map((a) => [a.id, a]));
 
-    // Count what is genuinely in flight per agent — that is what "busy" means.
+    // Count what is genuinely in flight per agent — that is what "busy" means —
+    // and separately what is stopped waiting for a human, which is the thing a
+    // reader most needs to notice.
     const busy = {};
+    const pending = {};
     for (const w of work || []) {
       if (ACTIVE_STATUSES.has(w.status)) {
         busy[w.agent] = (busy[w.agent] || 0) + 1;
+      } else if (w.status === "pending_approval") {
+        pending[w.agent] = (pending[w.agent] || 0) + 1;
       }
     }
 
@@ -88,14 +151,16 @@ export default function AgentConstellation({ agents, work, dark, height = 300 })
       edges.set(key, existing);
     }
 
-    return { agents: list, busy, edges: [...edges.values()] };
+    return { agents: list, busy, pending, edges: [...edges.values()] };
   }, [agents, work]);
 
   dataRef.current = model;
 
   useEffect(() => {
     const mount = mountRef.current;
-    if (!mount) return undefined;
+    // Wait for the first real measurement — building the scene against a guessed
+    // width is what put the phone layout in a row.
+    if (!mount || !layoutKey) return undefined;
 
     let renderer;
     try {
@@ -137,28 +202,46 @@ export default function AgentConstellation({ agents, work, dark, height = 300 })
     const visibleHeight =
       2 * Math.tan((camera.fov * Math.PI) / 360) * camera.position.z;
     const visibleWidth = visibleHeight * camera.aspect;
-    const span = Math.min(visibleWidth * 0.74, 15);
-    const RY = visibleHeight * 0.22;
 
     const ORDER = ["manager", "content", "social", "ads"];
     const list = [...dataRef.current.agents].sort(
       (a, b) => ORDER.indexOf(a.id) - ORDER.indexOf(b.id),
     );
 
+    // On a phone the panel is taller than it is wide, so the spine runs down it
+    // instead of across. Four nodes side by side on a 375px screen are too small
+    // to read and far too small to tap.
+    const vertical = layoutKey === "tall";
     const positions = new Map();
     const lastIndex = Math.max(list.length - 1, 1);
-    list.forEach((a, i) => {
-      const ratio = list.length === 1 ? 0.5 : i / lastIndex;
-      positions.set(
-        a.id,
-        new THREE.Vector3(
-          -span / 2 + span * ratio,
-          // Gentle stagger so the row is a constellation, not a shelf.
-          Math.sin(i * 1.9) * RY,
-          Math.cos(i * 1.3) * 0.5,
-        ),
-      );
-    });
+
+    if (vertical) {
+      // A straight column, not a staggered one. There is no room to stagger on a
+      // phone: any horizontal offset pushes a node under its neighbour's label.
+      const span = visibleHeight * 0.78;
+      list.forEach((a, i) => {
+        const ratio = list.length === 1 ? 0.5 : i / lastIndex;
+        positions.set(
+          a.id,
+          new THREE.Vector3(-visibleWidth * 0.30, span / 2 - span * ratio, 0),
+        );
+      });
+    } else {
+      const span = Math.min(visibleWidth * 0.74, 15);
+      const RY = visibleHeight * 0.22;
+      list.forEach((a, i) => {
+        const ratio = list.length === 1 ? 0.5 : i / lastIndex;
+        positions.set(
+          a.id,
+          new THREE.Vector3(
+            -span / 2 + span * ratio,
+            // Gentle stagger so the row is a constellation, not a shelf.
+            Math.sin(i * 1.9) * RY,
+            Math.cos(i * 1.3) * 0.5,
+          ),
+        );
+      });
+    }
 
     // ── Depth: a faint particle field so the nodes sit in space, not on a wall ─
     const starCount = 220;
@@ -224,6 +307,11 @@ export default function AgentConstellation({ agents, work, dark, height = 300 })
     const glowTexture = track(makeGlowTexture());
     const nodeGeometry = track(new THREE.IcosahedronGeometry(0.52, 1));
     const ringGeometry = track(new THREE.TorusGeometry(0.86, 0.018, 8, 64));
+    // On a phone the column is tall and narrow, so everything shrinks together —
+    // node, ring, halo and label — rather than the node filling the width and
+    // pushing its own label out of the panel.
+    const sizeFactor = vertical ? 0.62 : 1;
+
     const nodes = list.map((agent) => {
       const home = positions.get(agent.id) || new THREE.Vector3();
       const colour = AGENT_COLOR[agent.id] || FALLBACK_COLOR;
@@ -243,7 +331,7 @@ export default function AgentConstellation({ agents, work, dark, height = 300 })
         }),
       );
       const mesh = new THREE.Mesh(nodeGeometry, material);
-      const scale = agent.id === "manager" ? 1.22 : 1;
+      const scale = (agent.id === "manager" ? 1.22 : 1) * sizeFactor;
       mesh.scale.setScalar(scale);
       mesh.position.copy(home);
       scene.add(mesh);
@@ -275,8 +363,44 @@ export default function AgentConstellation({ agents, work, dark, height = 300 })
       glow.scale.setScalar(scale * 3.4);
       scene.add(glow);
 
+      // The name sits under the node. With the cards gone this is the only thing
+      // telling the reader which agent they are about to click.
+      const pending = dataRef.current.pending[agent.id] || 0;
+      const subtitle = !enabled
+        ? "switched off"
+        : pending > 0
+        ? `${pending} awaiting you`
+        : inFlight > 0
+        ? `${inFlight} in progress`
+        : "idle";
+      const labelTexture = track(
+        makeLabelTexture(agent.name, subtitle, dark, vertical ? "left" : "center"),
+      );
+      const labelMaterial = track(
+        new THREE.SpriteMaterial({
+          map: labelTexture,
+          transparent: true,
+          depthWrite: false,
+          opacity: enabled ? 1 : 0.55,
+        }),
+      );
+      const label = new THREE.Sprite(labelMaterial);
+      // In a column the free space is horizontal, so the label sits beside the
+      // node. Stacked underneath it landed on the next node down — four labels
+      // and four nodes do not both fit in one narrow strip.
+      const labelWidth = vertical ? 2.7 : 3.1;
+      label.scale.set(labelWidth, labelWidth * 0.3125, 1);
+      if (vertical) {
+        label.center.set(0, 0.5);
+        label.position.set(home.x + 0.78 * scale, home.y, home.z);
+      } else {
+        label.center.set(0.5, 1);
+        label.position.set(home.x, home.y - 1.24 * scale, home.z);
+      }
+      scene.add(label);
+
       return {
-        agent, mesh, ring, ringMaterial, glow, glowMaterial,
+        agent, mesh, ring, ringMaterial, glow, glowMaterial, label, vertical,
         home, inFlight, scale, enabled,
       };
     });
@@ -300,6 +424,9 @@ export default function AgentConstellation({ agents, work, dark, height = 300 })
         node.mesh.position.y = node.home.y + Math.sin(time * 0.9 + i) * 0.055;
         node.ring.position.y = node.mesh.position.y;
         node.glow.position.y = node.mesh.position.y;
+        node.label.position.y = node.vertical
+          ? node.mesh.position.y
+          : node.mesh.position.y - 1.24 * node.scale;
         if (node.inFlight > 0) {
           // Breathe the halo in time with the ring, so "working" is legible from
           // across the room rather than only on close inspection.
@@ -339,10 +466,53 @@ export default function AgentConstellation({ agents, work, dark, height = 300 })
     };
     window.addEventListener("resize", onResize);
 
+    // ── Picking ──────────────────────────────────────────────────────────────
+    // Raycast against a generous invisible hit sphere per node rather than the
+    // node mesh: the visible icosahedron is small, and on a phone a fingertip
+    // that has to land on it exactly is a control nobody can use.
+    const hitGeometry = track(new THREE.SphereGeometry(1.05, 12, 12));
+    const hitMaterial = track(
+      new THREE.MeshBasicMaterial({ visible: false, depthWrite: false }),
+    );
+    const targets = nodes.map((node) => {
+      const hit = new THREE.Mesh(hitGeometry, hitMaterial);
+      hit.position.copy(node.home);
+      hit.scale.setScalar(node.scale);
+      hit.userData.agentId = node.agent.id;
+      scene.add(hit);
+      return hit;
+    });
+
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+
+    const pick = (event) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      const point = event.changedTouches?.[0] || event;
+      pointer.x = ((point.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((point.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      return raycaster.intersectObjects(targets, false)[0]?.object.userData.agentId;
+    };
+
+    const onPointerDown = (event) => {
+      const id = pick(event);
+      if (id) selectRef.current?.(id);
+    };
+    const onPointerMove = (event) => {
+      renderer.domElement.style.cursor = pick(event) ? "pointer" : "default";
+    };
+    renderer.domElement.addEventListener("pointerdown", onPointerDown);
+    renderer.domElement.addEventListener("pointermove", onPointerMove);
+    // Let a vertical swipe scroll the page instead of being eaten by the canvas.
+    renderer.domElement.style.touchAction = "pan-y";
+
     return () => {
       cancelAnimationFrame(raf);
       window.removeEventListener("resize", onResize);
       document.removeEventListener("visibilitychange", onVisibility);
+      renderer.domElement.removeEventListener("pointerdown", onPointerDown);
+      renderer.domElement.removeEventListener("pointermove", onPointerMove);
       disposables.forEach((d) => d.dispose?.());
       renderer.dispose();
       if (renderer.domElement.parentNode === mount) {
@@ -354,9 +524,14 @@ export default function AgentConstellation({ agents, work, dark, height = 300 })
   }, [
     dark,
     height,
+    // Crossing the portrait/landscape threshold changes the whole layout, so the
+    // scene has to be rebuilt rather than just resized.
+    layoutKey,
     model.agents.length,
     model.edges.map((e) => `${e.from}->${e.to}:${e.live}`).join("|"),
-    model.agents.map((a) => `${a.id}:${a.enabled}:${model.busy[a.id] || 0}`).join("|"),
+    model.agents
+      .map((a) => `${a.id}:${a.enabled}:${model.busy[a.id] || 0}:${model.pending[a.id] || 0}`)
+      .join("|"),
   ]);
 
   return <div ref={mountRef} style={{ width: "100%", height }} aria-hidden="true" />;
