@@ -85,7 +85,7 @@ _AGENT_SPECS: List[Dict[str, Any]] = [
         "name": "Content Creator",
         "emoji": "🎨",
         "summary": "Makes the postable creatives — images always, video when authorised.",
-        "default_model": config.DEFAULT_AGENT_MODEL,
+        "default_model": config.DEFAULT_CONTENT_MODEL,
         "default_autonomy": config.AUTONOMY_APPROVE,
         "default_prompt": (
             "You are the Content Creator for mTm, an Indian retailer selling "

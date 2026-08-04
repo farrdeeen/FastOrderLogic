@@ -35,32 +35,42 @@ def _seconds_until_next_run(hour: int) -> float:
     return max(60.0, (target - now).total_seconds())
 
 
-def _already_queued_today() -> bool:
-    """True if some worker already queued today's review.
+def _run_date() -> datetime:
+    """The date this review belongs to, in the clock the schedule is set in.
 
-    The uniqueness check is by title + day rather than a DB constraint, because
-    an admin may also trigger a review by hand and that one should not be
-    suppressed — only the automatic duplicate is.
+    MANAGER_HOUR is server-local, so the day boundary must be local too.
+    store.now() is naive UTC; in IST (UTC+5:30) a review scheduled before 05:30
+    local falls on the previous UTC day, so a UTC-derived date would label — and
+    key — the run as yesterday's.
     """
-    start = store.now().replace(hour=0, minute=0, second=0, microsecond=0)
-    for row in store.list_work(
-        kind=config.KIND_TASK, agent=config.AGENT_MANAGER, since=start, limit=50
-    ):
-        if str(row.get("title") or "").startswith(DAILY_TASK_PREFIX):
-            return True
-    return False
+    return datetime.now()
 
 
 def queue_daily_review(*, force: bool = False) -> Optional[str]:
-    """Put today's review on the board. Returns the work id, or None if skipped."""
+    """Put today's review on the board. Returns the work id, or None if skipped.
+
+    The scheduler runs inside every gunicorn worker, so this is called once per
+    worker at the same instant. It used to guard with a read ("has anyone queued
+    today's yet?") followed by an insert, which is a plain time-of-check race:
+    on 04 Aug 2026 both workers read an empty board at 09:00:00 and both inserted,
+    and the store got two identical daily reports.
+
+    The fix is to let the database arbitrate. The scheduled run derives its id
+    from the date, so the second worker's INSERT collides on the primary key and
+    returns None. A forced run (the admin's "Run one now") keeps a random id, so
+    an admin can still ask for a second review the same day — which is the reason
+    the original check deliberately exempted manual runs.
+    """
     if not agent_registry.is_enabled(config.AGENT_MANAGER):
         logger.info("marketing manager: Top Manager is switched off — skipping")
         return None
-    if not force and _already_queued_today():
-        return None
 
-    today = store.now().strftime("%d %b %Y")
-    return store.create_work(
+    run_date = _run_date()
+    today = run_date.strftime("%d %b %Y")
+    work_id = None if force else f"daily-review-{run_date.strftime('%Y-%m-%d')}"
+
+    created = store.create_work(
+        work_id=work_id,
         kind=config.KIND_TASK,
         agent=config.AGENT_MANAGER,
         title=f"{DAILY_TASK_PREFIX} — {today}",
@@ -77,9 +87,14 @@ def queue_daily_review(*, force: bool = False) -> Optional[str]:
                 "justified by a number you actually read."
             ),
             "summary": f"Top Manager daily review for {today}",
-            "source": "scheduler",
+            "source": "manual" if force else "scheduler",
         },
     )
+    if created is None and not force:
+        # Expected on every worker but the first: the row for today already
+        # exists. Not a failure, and specifically not something to retry.
+        logger.info("marketing manager: today's review is already on the board")
+    return created
 
 
 async def _loop() -> None:

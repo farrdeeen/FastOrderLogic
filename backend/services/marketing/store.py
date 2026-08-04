@@ -39,6 +39,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from database import SessionLocal
 
@@ -213,11 +214,19 @@ def create_work(
     external_ref: Optional[str] = None,
     connection_id: Optional[str] = None,
     scheduled_for: Optional[datetime] = None,
+    work_id: Optional[str] = None,
 ) -> Optional[str]:
-    """Insert one work row and return its id (None if the DB is unreachable)."""
+    """Insert one work row and return its id (None if the DB is unreachable).
+
+    Passing `work_id` makes the insert idempotent: `id` is the primary key, so a
+    caller that derives a deterministic id ("this thing, today") gets exactly-once
+    creation across every gunicorn worker for free — the loser's INSERT fails on
+    the duplicate key rather than racing. See manager.queue_daily_review, where a
+    check-then-insert produced two identical reports.
+    """
     if not ensure_schema():
         return None
-    work_id = new_id()
+    work_id = work_id or new_id()
     ts = now()
     try:
         db = SessionLocal()
@@ -240,6 +249,13 @@ def create_work(
         finally:
             db.close()
         return work_id
+    except IntegrityError:
+        # A caller-supplied id that already exists. This is the idempotency
+        # mechanism working, not a fault — see the docstring — so it must not log
+        # at warning level every time the schedule fires.
+        logger.info("marketing: work %s already exists — not creating it twice",
+                    work_id)
+        return None
     except Exception as exc:
         logger.warning("marketing: create_work failed: %s", exc)
         return None

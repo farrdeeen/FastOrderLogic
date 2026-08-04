@@ -287,6 +287,37 @@ def _propose_campaign(args: Dict[str, Any], ctx: ToolContext) -> Any:
     if not objective:
         return "An objective is required (e.g. 'website purchases', 'lead generation')."
 
+    # Which catalogue products the campaign actually advertises. Without this a
+    # proposal reads "Meta, ₹500/day, website purchases" and nobody approving it
+    # can tell what is being sold — and nothing downstream can build a product
+    # ad set or check that the creatives match the products.
+    raw_ids = args.get("product_ids")
+    if raw_ids in (None, ""):
+        raw_ids = []
+    elif not isinstance(raw_ids, (list, tuple)):
+        raw_ids = [raw_ids]
+    product_ids = []
+    for value in raw_ids:
+        try:
+            pid = int(value)
+        except (TypeError, ValueError):
+            continue
+        if pid not in product_ids:
+            product_ids.append(pid)
+
+    products_label = ""
+    if product_ids:
+        from .. import products as catalogue
+
+        found = catalogue.by_ids(product_ids)
+        if not found:
+            return (
+                "None of those product_ids are in the visible catalogue. Call "
+                "list_products and use the ids it returned."
+            )
+        product_ids = [item["product_id"] for item in found]
+        products_label = ", ".join(str(item["name"]) for item in found)
+
     work_id = store.create_work(
         kind=config.KIND_CAMPAIGN,
         agent=ctx.agent,
@@ -298,9 +329,14 @@ def _propose_campaign(args: Dict[str, Any], ctx: ToolContext) -> Any:
             "objective": objective,
             "daily_budget_inr": budget,
             "audience": args.get("audience"),
+            "product_ids": product_ids,
+            "products_label": products_label,
             "creative_ids": args.get("creative_ids") or [],
             "rationale": args.get("rationale"),
-            "summary": f"{platform} · ₹{budget:.0f}/day · {objective}",
+            "summary": (
+                f"{platform} · ₹{budget:.0f}/day · {objective}"
+                + (f" · {products_label}" if products_label else "")
+            ),
         },
     )
     if not work_id:
@@ -326,11 +362,21 @@ register(Tool(
             "objective": {"type": "string", "description": "What the campaign optimises for."},
             "daily_budget_inr": {"type": "number", "description": "Daily budget in rupees."},
             "audience": {"type": "string", "description": "Who it targets, in a sentence."},
+            "product_ids": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": (
+                    "The product_id(s) from list_products that this campaign "
+                    "advertises. Always pass them — a budget proposal that does not "
+                    "say which products it is selling cannot be judged, and the "
+                    "admin briefing you may have picked the products already."
+                ),
+            },
             "creative_ids": {"type": "array", "items": {"type": "string"}},
             "name": {"type": "string"},
             "rationale": {"type": "string", "description": "Why this is worth running, citing numbers you read."},
         },
-        "required": ["platform", "objective", "daily_budget_inr"],
+        "required": ["platform", "objective", "daily_budget_inr", "product_ids"],
     },
     handler=_propose_campaign,
     agents=(config.AGENT_ADS,),

@@ -62,6 +62,11 @@ CREDITS_ENDPOINT = "/credits"
 DEFAULT_AGENT_MODEL = _env_str("MKT_DEFAULT_MODEL", "openai/gpt-4.1-mini")
 # A cheaper slug for the high-frequency, low-stakes agents.
 DEFAULT_LIGHT_MODEL = _env_str("MKT_LIGHT_MODEL", "openai/gpt-4o-mini")
+# The Content Creator writes the copy that gets printed onto the artwork, so its
+# output is read directly by customers rather than summarised — worth the better
+# model. Gemini 3 Pro, matching the image side (gemini-3-pro-image below), and
+# tool-capable, which is the hard requirement for any agent model.
+DEFAULT_CONTENT_MODEL = _env_str("MKT_CONTENT_MODEL", "google/gemini-3.1-pro-preview")
 # Image generation for the Content Creator.
 # gemini-3-pro rather than the flash tier: a marketing creative is mostly
 # typography and layout, which is exactly where the cheap tier falls down —

@@ -85,7 +85,7 @@ db_stub.SessionLocal = lambda: None
 sys.modules["database"] = db_stub
 
 from services.marketing import agents, config as mcfg  # noqa: E402
-from services.marketing import executors, products  # noqa: E402
+from services.marketing import executors, products, store  # noqa: E402
 
 
 def run():
@@ -440,6 +440,92 @@ def run():
           "never merge two labels" in messy and "never clip" in messy)
     check("a string of features is accepted, not just a list",
           '"One"' in build_prompt({"product": "X", "features": "One; Two"}))
+
+    print("\n── The Ad Agent must say what it is advertising ──")
+
+    from services.marketing.tools import ToolContext, get as get_tool
+
+    campaign_rows: dict = {}
+
+    def _cap_create(**kw):
+        wid = f"c{len(campaign_rows)}"
+        campaign_rows[wid] = kw
+        return wid
+
+    import services.marketing.tools.workflow as wf
+    real_wf_create = wf.store.create_work
+    wf.store.create_work = _cap_create
+    products.by_ids = lambda ids: [by_id[i] for i in ids if i in by_id]
+
+    tool = get_tool("propose_campaign")
+    ctx = ToolContext(agent="ads")
+    check("product_ids is a REQUIRED argument on propose_campaign",
+          "product_ids" in tool.parameters["required"])
+
+    tool.handler({"platform": "meta", "objective": "leads",
+                  "daily_budget_inr": 500, "product_ids": [7]}, ctx)
+    row = campaign_rows["c0"]["payload"]
+    check("the campaign records which products it advertises",
+          row["product_ids"] == [7], str(row["product_ids"]))
+    check("…and names them, so an approver can read the proposal",
+          row["products_label"] == "Mix 2000", row["products_label"])
+    check("the summary carries the product, not just budget and objective",
+          "Mix 2000" in row["summary"], row["summary"])
+
+    refused = tool.handler({"platform": "meta", "objective": "leads",
+                            "daily_budget_inr": 500, "product_ids": [4242]}, ctx)
+    check("an id that is not in the catalogue is refused, not silently dropped",
+          "None of those product_ids are in the visible catalogue" in str(refused),
+          str(refused))
+    check("…and no campaign row was written for it", len(campaign_rows) == 1)
+
+    wf.store.create_work = real_wf_create
+
+    print("\n── The daily review must be queued once, not once per worker ──")
+
+    from datetime import datetime
+    from services.marketing import manager
+
+    # The scheduler runs inside every gunicorn worker. On 04 Aug 2026 two workers
+    # both read an empty board at 09:00:00 and both inserted, so the store got two
+    # identical daily reports. The database, not a prior read, has to arbitrate.
+    created: dict = {}
+
+    def _fake_create(**kw):
+        wid = kw.get("work_id") or f"random-{len(created)}"
+        if wid in created:
+            return None          # primary-key collision, as MySQL would
+        created[wid] = kw
+        return wid
+
+    real_create, real_enabled = store.create_work, agents.is_enabled
+    store.create_work = _fake_create
+    manager.store = store
+    agents.is_enabled = lambda a: True
+    manager.agent_registry = agents
+
+    first = manager.queue_daily_review()
+    second = manager.queue_daily_review()
+    check("the first worker queues today's review", bool(first))
+    check("the second worker gets None instead of a duplicate", second is None)
+    check("exactly one row exists", len(created) == 1)
+    check("the id is derived from the date, so it is stable across workers",
+          first == f"daily-review-{datetime.now().strftime('%Y-%m-%d')}", str(first))
+
+    manual = manager.queue_daily_review(force=True)
+    check("an admin can still force a second review the same day", bool(manual))
+    check("…and it does NOT reuse the deterministic id",
+          manual != first and not str(manual).startswith("daily-review-"))
+    check("the forced row is marked manual, not scheduler",
+          created[manual]["payload"]["source"] == "manual")
+    check("the scheduled row is still marked scheduler",
+          created[first]["payload"]["source"] == "scheduler")
+
+    agents.is_enabled = lambda a: False
+    check("a switched-off Top Manager queues nothing at all",
+          manager.queue_daily_review() is None)
+
+    store.create_work, agents.is_enabled = real_create, real_enabled
 
     print(f"\n{'=' * 58}\n{PASS} passed, {len(FAIL)} failed")
     if FAIL:

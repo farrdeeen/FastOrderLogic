@@ -14,13 +14,16 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Box, Paper, Typography, Stack, Chip, Button, Alert, CircularProgress,
   Table, TableBody, TableCell, TableHead, TableRow, Tooltip, Divider,
+  TextField, Collapse,
 } from "@mui/material";
 import {
   Check as ApproveIcon, Close as RejectIcon, Refresh as RefreshIcon,
   TrendingUp as RoasIcon, CloudSync as SyncIcon,
+  Campaign as BriefIcon, ExpandMore as ChevronIcon,
 } from "@mui/icons-material";
+import ProductPicker from "./ProductPicker";
 import {
-  listWork, approveWork, rejectWork, getRoas, refreshInsights,
+  listWork, approveWork, rejectWork, getRoas, refreshInsights, runAgent,
   STATUS_LABELS, statusColor, rupees,
 } from "./marketingApi";
 
@@ -32,6 +35,11 @@ export default function AdsTab({ t }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+
+  // Briefing the Ad Agent: which products to advertise, and any direction.
+  const [briefOpen, setBriefOpen] = useState(false);
+  const [briefProducts, setBriefProducts] = useState([]);
+  const [briefText, setBriefText] = useState("");
 
   const load = useCallback(async () => {
     try {
@@ -97,6 +105,30 @@ export default function AdsTab({ t }) {
     [rows],
   );
 
+  const submitBrief = async () => {
+    if (!briefProducts.length) return;
+    const instruction =
+      briefText.trim() ||
+      "Propose an ad campaign for the selected products, with a daily budget you can justify from the numbers.";
+    const count = briefProducts.length;
+    setBusy(true);
+    try {
+      await runAgent("ads", instruction, false, briefProducts);
+      setBriefProducts([]);
+      setBriefText("");
+      setBriefOpen(false);
+      setNotice(
+        `Briefed the Ad Agent on ${count} product${count > 1 ? "s" : ""}. ` +
+          "Its proposal will appear below for budget authorisation.",
+      );
+      await load();
+    } catch (err) {
+      setError(err?.response?.data?.detail || "Could not brief the Ad Agent.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (loading) {
     return <Stack alignItems="center" py={6}><CircularProgress /></Stack>;
   }
@@ -105,6 +137,57 @@ export default function AdsTab({ t }) {
     <Stack spacing={2.5}>
       {error && <Alert severity="error" onClose={() => setError("")}>{error}</Alert>}
       {notice && <Alert severity="success" onClose={() => setNotice("")}>{notice}</Alert>}
+
+      {/* ── Brief the Ad Agent ── */}
+      <Paper variant="outlined" sx={{ p: 2.5, borderColor: t.border, bgcolor: t.card }}>
+        <Stack direction="row" alignItems="center" spacing={1}
+               sx={{ cursor: "pointer" }} onClick={() => setBriefOpen((o) => !o)}>
+          <BriefIcon fontSize="small" color="primary" />
+          <Box sx={{ flex: 1, minWidth: 0 }}>
+            <Typography variant="h6" sx={{ fontWeight: 700 }}>
+              Advertise specific products
+            </Typography>
+            <Typography variant="body2" sx={{ color: t.sub }}>
+              Choose what to run ads for. Nothing spends until you authorise the
+              budget below.
+            </Typography>
+          </Box>
+          {briefProducts.length > 0 && (
+            <Chip size="small" color="primary" label={briefProducts.length} />
+          )}
+          <ChevronIcon
+            fontSize="small"
+            sx={{
+              color: t.sub,
+              transform: briefOpen ? "rotate(180deg)" : "none",
+              transition: "transform 150ms",
+            }}
+          />
+        </Stack>
+
+        <Collapse in={briefOpen}>
+          <Divider sx={{ my: 2 }} />
+          <ProductPicker t={t} selected={briefProducts} onChange={setBriefProducts} />
+          <TextField
+            fullWidth multiline minRows={2} sx={{ mt: 2.5 }}
+            label="Budget, audience or objective (optional)"
+            value={briefText} onChange={(e) => setBriefText(e.target.value)}
+            placeholder="e.g. ₹500/day on Meta, shop owners in Delhi NCR, optimise for leads."
+          />
+          <Stack direction="row" spacing={1.5} mt={2}>
+            <Button variant="contained" startIcon={<BriefIcon />}
+                    disabled={busy || briefProducts.length === 0}
+                    onClick={submitBrief}>
+              {busy ? "Sending…" : "Brief the Ad Agent"}
+            </Button>
+            {briefProducts.length === 0 && (
+              <Typography variant="caption" sx={{ color: t.sub, alignSelf: "center" }}>
+                Pick at least one product.
+              </Typography>
+            )}
+          </Stack>
+        </Collapse>
+      </Paper>
 
       {/* ── ROAS ── */}
       <Paper variant="outlined" sx={{ p: 2.5, borderColor: t.border, bgcolor: t.card }}>
