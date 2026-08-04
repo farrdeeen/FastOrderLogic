@@ -179,10 +179,24 @@ register(Tool(
 
 
 def _summarise_work(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One board row as an agent needs to read it.
+
+    Two things this has to get right, both learned from the Social Media Manager
+    failing to post a finished creative:
+
+    1. Anything held for approval stores its fields under `arguments` (see
+       tools/__init__._queue_for_approval), so reading the payload flat returned
+       summary=None and the row described itself as nothing at all.
+    2. A creative is only postable once its asset exists. Without `image_url` on
+       the row the agent cannot distinguish "queued, no picture yet" from "ready
+       to post", so it cannot act on either.
+    """
+    from ..executors import effective_payload
+
     out = []
     for row in rows:
-        payload = row.get("payload") or {}
-        out.append({
+        payload = effective_payload(row)
+        item = {
             "id": row.get("id"),
             "kind": row.get("kind"),
             "agent": row.get("agent"),
@@ -190,8 +204,21 @@ def _summarise_work(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "status": row.get("status"),
             "scheduled_for": str(row.get("scheduled_for") or "") or None,
             "created_at": str(row.get("created_at") or ""),
-            "summary": payload.get("summary") or payload.get("instruction") or None,
-        })
+            "summary": (
+                payload.get("summary")
+                or payload.get("angle")
+                or payload.get("headline")
+                or payload.get("caption")
+                or payload.get("instruction")
+                or None
+            ),
+        }
+        if row.get("kind") == config.KIND_CREATIVE:
+            asset = payload.get("image_url") or payload.get("video_url") or ""
+            item["product"] = payload.get("product") or None
+            item["asset_url"] = asset or None
+            item["ready_to_post"] = bool(asset) and row.get("status") == config.STATUS_DONE
+        out.append(item)
     return out
 
 
@@ -218,7 +245,11 @@ register(Tool(
     description=(
         "List items on the marketing board — tasks, creatives, posts, campaigns, "
         "metrics and reports — optionally filtered by kind, status or agent. Use it "
-        "to see what already exists before creating something new."
+        "to see what already exists before creating something new.\n"
+        "To find a creative you can post, call it once with kind='creative' and no "
+        "status filter, then take the newest row with ready_to_post=true; that row's "
+        "id is the creative_id for schedule_post. A creative that is not yet 'done' "
+        "has no image, so it cannot be posted."
     ),
     parameters={
         "type": "object",

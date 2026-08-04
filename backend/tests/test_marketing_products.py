@@ -441,6 +441,53 @@ def run():
     check("a string of features is accepted, not just a list",
           '"One"' in build_prompt({"product": "X", "features": "One; Two"}))
 
+    print("\n── A finished creative must be findable and postable ──")
+
+    # The real production row (492161a8, 04 Aug 2026). The Social Media Manager
+    # was asked to post it, called list_work eight times, and stopped without ever
+    # reaching schedule_post — because every row it got back described nothing.
+    from services.marketing.tools import _subject_of
+    from services.marketing.tools.analytics import _summarise_work
+
+    gated_creative = {
+        "id": "492161a8", "kind": "creative", "agent": "content", "status": "done",
+        "title": "Creative awaiting approval", "created_at": "2026-08-04 08:33:53",
+        "payload": {
+            "tool": "create_creative",
+            "arguments": {"product": "Mantra Iris Scanner MIS100V2",
+                          "angle": "Fast, secure Aadhaar authentication."},
+            "image_url": "https://mtmdash.com/media/marketing/creatives/x.jpg",
+        },
+    }
+    seen = _summarise_work([gated_creative])[0]
+    check("an approved creative no longer summarises itself as nothing",
+          seen["summary"] == "Fast, secure Aadhaar authentication.", str(seen["summary"]))
+    check("the agent can tell WHICH product it is",
+          seen["product"] == "Mantra Iris Scanner MIS100V2")
+    check("the generated asset is exposed, so 'is there a picture?' is answerable",
+          seen["asset_url"].endswith("x.jpg"))
+    check("ready_to_post is true only when done AND an asset exists",
+          seen["ready_to_post"] is True)
+
+    not_done = {**gated_creative, "status": "queued"}
+    check("a creative still generating is not advertised as postable",
+          _summarise_work([not_done])[0]["ready_to_post"] is False)
+    no_asset = {**gated_creative, "payload": {"arguments": {"product": "X"}}}
+    check("…nor is a done row whose image failed to generate",
+          _summarise_work([no_asset])[0]["ready_to_post"] is False)
+
+    check("a gated row's title now names its subject, not just its kind",
+          _subject_of({"product": "Mantra Iris Scanner MIS100V2"})
+          == "Mantra Iris Scanner MIS100V2")
+    check("…falling back through name/caption for non-creative tools",
+          _subject_of({"caption": "Diwali offer is live"}) == "Diwali offer is live"
+          and _subject_of({"objective": "leads"}) == "leads")
+    check("no usable subject leaves the plain title rather than an empty suffix",
+          _subject_of({"format": "image"}) == "")
+
+    check("the hop budget has headroom for find-then-act tasks",
+          mcfg.MAX_TOOL_HOPS >= 12, str(mcfg.MAX_TOOL_HOPS))
+
     print("\n── The Ad Agent must say what it is advertising ──")
 
     from services.marketing.tools import ToolContext, get as get_tool

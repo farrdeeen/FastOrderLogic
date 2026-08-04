@@ -111,9 +111,27 @@ def _truncate(value: Any) -> str:
     return value[:limit] + f"\n…[truncated at {limit} characters]"
 
 
+def _subject_of(args: Dict[str, Any]) -> str:
+    """What a gated call is *about*, for the row's title.
+
+    Without this every held creative is titled "Creative awaiting approval" —
+    identical for all of them. That is unreadable on the Content tab, and it also
+    starved the Social Media Manager: asked to post the latest creative, it found
+    a row whose title named no product, could not tell which creative it was, and
+    burned its whole hop budget searching instead of posting.
+    """
+    for key in ("product", "name", "title", "objective", "caption"):
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return " ".join(value.split())[:120]
+    return ""
+
+
 def _queue_for_approval(tool: Tool, args: Dict[str, Any], ctx: ToolContext) -> str:
     """Turn a blocked outward call into a reviewable row and tell the model."""
-    title = tool.approval_title or f"{tool.name} (awaiting approval)"
+    base = tool.approval_title or f"{tool.name} (awaiting approval)"
+    subject = _subject_of(args)
+    title = f"{base}: {subject}" if subject else base
     work_id = store.create_work(
         kind=tool.creates_kind or config.KIND_TASK,
         agent=ctx.agent,

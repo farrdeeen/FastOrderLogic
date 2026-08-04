@@ -92,7 +92,14 @@ DEFAULT_AGENT_DAILY_CAP_INR = _env_float("MKT_AGENT_DAILY_CAP_INR", 0.0)
 # How many model→tool→model round trips one agent run may take before we stop.
 # A runaway loop is the other way (besides an unguarded model) that an agent
 # burns money, so this is a hard stop, not a suggestion.
-MAX_TOOL_HOPS = _env_int("MKT_MAX_TOOL_HOPS", 8)
+#
+# Raised from 8 after the Social Media Manager was asked to post a finished
+# creative, spent every hop calling list_work with filters that matched nothing,
+# and stopped without ever reaching schedule_post. The discoverability problem
+# behind that is fixed separately (see tools/analytics._summarise_work); this is
+# headroom so a multi-step "find it, then act on it" task is not a coin flip.
+# wallet.guard() still runs before every hop, so the ceiling remains the real cap.
+MAX_TOOL_HOPS = _env_int("MKT_MAX_TOOL_HOPS", 12)
 HTTP_TIMEOUT_SECONDS = _env_int("MKT_HTTP_TIMEOUT_SECONDS", 120)
 MAX_TOOL_RESULT_CHARS = _env_int("MKT_MAX_TOOL_RESULT_CHARS", 12000)
 

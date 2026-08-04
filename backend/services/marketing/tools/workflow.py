@@ -214,11 +214,26 @@ def _schedule_post(args: Dict[str, Any], ctx: ToolContext) -> Any:
 
     when = _parse_when(args.get("scheduled_for"))
     creative_id = args.get("creative_id")
-    if creative_id and not store.get_work(str(creative_id)):
-        return (
-            f"No creative found with id {creative_id}. Call list_work with "
-            "kind='creative' to see what exists."
-        )
+    if creative_id:
+        creative = store.get_work(str(creative_id))
+        if not creative:
+            return (
+                f"No creative found with id {creative_id}. Call list_work with "
+                "kind='creative' to see what exists."
+            )
+        # A post whose creative has no asset publishes as a bare caption, which is
+        # not what anyone asked for. Say so here rather than letting the channel
+        # adapter discover it at publish time.
+        from ..executors import effective_payload
+
+        cp = effective_payload(creative)
+        if not (cp.get("image_url") or cp.get("video_url")):
+            return (
+                f"Creative {creative_id} has no image yet (status "
+                f"'{creative.get('status')}'), so there is nothing to post. Wait "
+                "for it to reach 'done', or pick a creative with "
+                "ready_to_post=true from list_work."
+            )
 
     work_id = store.create_work(
         kind=config.KIND_POST,
@@ -245,7 +260,10 @@ register(Tool(
     description=(
         "Put a post on the calendar for one or more platforms, optionally attached to "
         "an existing creative. Times are UTC ISO-8601. Omit the time to publish as "
-        "soon as it is processed."
+        "soon as it is processed.\n"
+        "To post an existing creative: call list_work with kind='creative', take the "
+        "newest row with ready_to_post=true, and pass its id as creative_id. Do this "
+        "in one search — do not keep re-listing the board with different filters."
     ),
     parameters={
         "type": "object",
