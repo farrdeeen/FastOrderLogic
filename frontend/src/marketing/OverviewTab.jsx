@@ -72,25 +72,53 @@ export default function OverviewTab({ t }) {
   );
 
   // Fill whatever is left of the viewport rather than a fixed height. A fixed
-  // 420px left most of a desktop screen empty below the panel — and the scene is
-  // the whole page now, so empty space under it is just wasted page.
+  // panel left most of a desktop screen empty below it, and the scene IS the page
+  // now, so space under it is just wasted page.
+  //
+  // Measured across a few animation frames rather than once. A single read right
+  // after the loading spinner is replaced can land before the tab strip and
+  // header above have settled, and a too-early read makes the panel collapse to
+  // its floor — which is exactly what it did. Taking the largest sane answer over
+  // the first few frames is stable without needing to know the shell's layout.
   const panelRef = useRef(null);
-  const [sceneHeight, setSceneHeight] = useState(420);
+  const [sceneHeight, setSceneHeight] = useState(480);
   useEffect(() => {
-    const fit = () => {
-      const top = panelRef.current?.getBoundingClientRect().top ?? 0;
+    let frame = 0;
+    let raf = 0;
+
+    const read = () => {
+      const el = panelRef.current;
+      if (!el) return 0;
+      const top = el.getBoundingClientRect().top;
+      const viewport = document.documentElement.clientHeight || window.innerHeight;
       const isPhone = window.innerWidth < 600;
-      // Leave a small gutter so the panel does not touch the bottom edge.
-      const available = window.innerHeight - top - (isPhone ? 12 : 24);
-      setSceneHeight(Math.max(isPhone ? 420 : 340, Math.round(available)));
+      // A small gutter so the panel does not butt against the bottom edge.
+      return Math.round(viewport - top - (isPhone ? 12 : 20));
     };
-    fit();
-    window.addEventListener("resize", fit);
-    return () => window.removeEventListener("resize", fit);
-    // Deliberately NOT a ResizeObserver on the panel: this effect sets the
-    // panel's own height, so observing it would feed straight back into itself.
-    // The header above it only reflows when the pending chip appears or goes,
-    // which is exactly what the dependency covers.
+
+    const settle = () => {
+      const next = read();
+      if (next > 0) {
+        setSceneHeight((current) => (next > current + 2 ? next : current));
+      }
+      frame += 1;
+      if (frame < 6) raf = requestAnimationFrame(settle);
+    };
+    raf = requestAnimationFrame(settle);
+
+    // A resize is a fresh start: the window may have got SHORTER, so this one
+    // replaces the height outright instead of only growing it.
+    const onResize = () => {
+      const next = read();
+      if (next > 0) setSceneHeight(Math.max(window.innerWidth < 600 ? 420 : 340, next));
+    };
+    window.addEventListener("resize", onResize);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("resize", onResize);
+    };
+    // Deliberately NOT a ResizeObserver on the panel: this effect sets that
+    // panel's height, so observing it would feed straight back into itself.
   }, [loading, pendingCount]);
 
   if (loading) {
