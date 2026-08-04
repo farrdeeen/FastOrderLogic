@@ -11,7 +11,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
-  Box, Drawer, Stack, Typography, IconButton, Tabs, Tab, TextField, Button,
+  Box, Dialog, Stack, Typography, IconButton, Tabs, Tab, TextField, Button,
   Alert, Chip, Divider, Switch, FormControlLabel, ToggleButton, MenuItem,
   ToggleButtonGroup, InputAdornment, CircularProgress, Tooltip,
 } from "@mui/material";
@@ -111,20 +111,32 @@ export default function AgentControlDrawer({
   const selectedModel = models.find((m) => m.id === form.model);
 
   return (
-    <Drawer
-      anchor="right"
+    <Dialog
       open={open}
       onClose={onClose}
+      fullScreen
+      // A centred lightbox rather than a side panel. A drawer put the controls
+      // against one edge while the constellation you clicked stayed visible and
+      // half-covered behind it; filling the tab keeps attention on the one agent
+      // being worked on, and behaves identically on a phone and a desktop instead
+      // of being two different layouts to keep in step.
+      //
+      // Below the preview dialog's z-index on purpose: previewing a post from in
+      // here must land ON TOP of these controls, not behind them.
+      sx={{ zIndex: (theme) => theme.zIndex.modal }}
       PaperProps={{
         sx: {
-          // Full width on a phone, a panel on a desktop.
-          width: { xs: "100%", sm: 520 },
           bgcolor: t.card,
           backgroundImage: "none",
+          m: { xs: 0, sm: 3 },
+          width: { xs: "100%", sm: "calc(100% - 48px)" },
+          maxWidth: { sm: 900 },
+          height: { xs: "100%", sm: "calc(100% - 48px)" },
+          borderRadius: { xs: 0, sm: 2 },
         },
       }}
     >
-      <Box sx={{ p: { xs: 2, sm: 3 } }}>
+      <Box sx={{ p: { xs: 2, sm: 3 }, overflowY: "auto" }}>
         <Stack direction="row" alignItems="flex-start" spacing={1.5} mb={1}>
           <Typography sx={{ fontSize: 30, lineHeight: 1 }}>{agent.emoji}</Typography>
           <Box sx={{ flex: 1, minWidth: 0 }}>
@@ -310,6 +322,6 @@ export default function AgentControlDrawer({
           </Stack>
         )}
       </Box>
-    </Drawer>
+    </Dialog>
   );
 }

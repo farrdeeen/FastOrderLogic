@@ -488,6 +488,33 @@ def run():
     check("the hop budget has headroom for find-then-act tasks",
           mcfg.MAX_TOOL_HOPS >= 12, str(mcfg.MAX_TOOL_HOPS))
 
+    print("\n── One clock: IST, everywhere ──")
+
+    from datetime import datetime, timedelta, timezone
+    from services.marketing.tools.workflow import _parse_when
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    drift = abs((store.now() - datetime.now(ist).replace(tzinfo=None)).total_seconds())
+    check("store.now() is IST, not UTC", drift < 5, f"{drift:.0f}s off")
+
+    # All three spellings of the same instant must land on the same stored value.
+    # Stripping the offset (the old behaviour) shifted a +05:30 post by 5h30m.
+    same = {
+        _parse_when("2026-08-06T09:30:00+05:30"),
+        _parse_when("2026-08-06T09:30:00"),
+        _parse_when("2026-08-06T04:00:00Z"),
+    }
+    check("+05:30, bare and Z all resolve to one instant",
+          len(same) == 1, str(same))
+    check("…and that instant is 09:30 IST, the time a human meant",
+          next(iter(same)).hour == 9 and next(iter(same)).minute == 30)
+    check("a bare timestamp is read as IST, not UTC",
+          _parse_when("2026-08-06T09:30:00").hour == 9)
+    check("junk is refused rather than scheduled at a guessed time",
+          _parse_when("not a time") is None and _parse_when("") is None)
+    check("to_ist leaves a naive value alone",
+          store.to_ist(datetime(2026, 8, 6, 9, 30)) == datetime(2026, 8, 6, 9, 30))
+
     print("\n── A finished creative must reach the Social agent by itself ──")
 
     # The chain used to stop dead at the creative. On 04 Aug 2026 the Top Manager

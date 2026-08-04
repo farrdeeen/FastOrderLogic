@@ -150,7 +150,12 @@ export default function PostPreviewDialog({
   const otherLangs = languages.filter((l) => !COMMON.includes(l.code));
 
   return (
-    <Dialog open={open} onClose={onClose} fullWidth maxWidth="md" scroll="paper">
+    <Dialog
+      open={open} onClose={onClose} fullWidth maxWidth="md" scroll="paper"
+      // Above the agent lightbox: this is opened FROM it, so it has to sit on
+      // top rather than behind the thing that launched it.
+      sx={{ zIndex: (theme) => theme.zIndex.modal + 10 }}
+    >
       <DialogTitle sx={{ pr: 6 }}>
         <Stack direction="row" alignItems="center" spacing={1} flexWrap="wrap" useFlexGap>
           <Typography variant="h6" sx={{ fontWeight: 700 }}>

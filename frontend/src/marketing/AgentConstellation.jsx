@@ -306,6 +306,7 @@ export default function AgentConstellation({
     // examples/jsm chain for one effect.
     const glowTexture = track(makeGlowTexture());
     const nodeGeometry = track(new THREE.IcosahedronGeometry(0.52, 1));
+    const orbiterGeometry = track(new THREE.SphereGeometry(0.062, 10, 10));
     const ringGeometry = track(new THREE.TorusGeometry(0.86, 0.018, 8, 64));
     // On a phone the column is tall and narrow, so everything shrinks together —
     // node, ring, halo and label — rather than the node filling the width and
@@ -399,9 +400,26 @@ export default function AgentConstellation({
       }
       scene.add(label);
 
+      // A busy agent gets orbiting motes — motion that reads as "working" from
+      // across the room, where a slow opacity pulse alone did not. An idle one
+      // gets none, so idle and busy are different in KIND, not just in degree.
+      const orbiters = [];
+      if (enabled && inFlight > 0) {
+        const count = Math.min(inFlight, 3);
+        for (let k = 0; k < count; k += 1) {
+          const orbMaterial = track(
+            new THREE.MeshBasicMaterial({ color: colour, transparent: true, opacity: 0.9 }),
+          );
+          const orb = new THREE.Mesh(orbiterGeometry, orbMaterial);
+          orb.scale.setScalar(scale);
+          scene.add(orb);
+          orbiters.push({ mesh: orb, phase: (Math.PI * 2 * k) / count });
+        }
+      }
+
       return {
         agent, mesh, ring, ringMaterial, glow, glowMaterial, label, vertical,
-        home, inFlight, scale, enabled,
+        home, inFlight, scale, enabled, orbiters, colour,
       };
     });
 
@@ -436,13 +454,35 @@ export default function AgentConstellation({
         node.mesh.rotation.y = time * (node.enabled ? 0.36 : 0.08) + i;
         node.mesh.rotation.x = Math.sin(time * 0.4 + i) * 0.16;
 
-        // The ring pulses only when the agent actually has work in flight.
         if (node.inFlight > 0) {
+          // Working: a quick ring pulse, a faster spin, and motes in orbit.
           const pulse = 1 + Math.sin(time * 2.6 + i) * 0.06;
           node.ring.scale.setScalar(node.scale * pulse);
           node.ringMaterial.opacity = 0.35 + Math.abs(Math.sin(time * 2.6 + i)) * 0.4;
+          node.ring.rotation.z = time * 0.85 + i;
+          node.orbiters.forEach((orb, k) => {
+            const a = time * 1.5 + orb.phase;
+            const r = 0.95 * node.scale;
+            orb.mesh.position.set(
+              node.mesh.position.x + Math.cos(a) * r,
+              node.mesh.position.y + Math.sin(a) * r * 0.55,
+              node.home.z + Math.sin(a) * 0.45,
+            );
+            // Fade as it passes behind, so the orbit reads as three-dimensional.
+            orb.mesh.material.opacity = 0.45 + (Math.sin(a) + 1) * 0.3;
+            void k;
+          });
+        } else if (node.enabled) {
+          // Idle but alive: a slow breath, roughly one cycle every five seconds.
+          const breath = 1 + Math.sin(time * 0.62 + i) * 0.035;
+          node.ring.scale.setScalar(node.scale * breath);
+          node.ringMaterial.opacity =
+            (dark ? 0.14 : 0.2) + Math.abs(Math.sin(time * 0.62 + i)) * 0.14;
+          node.glowMaterial.opacity = 0.24 + Math.abs(Math.sin(time * 0.62 + i)) * 0.12;
+          node.ring.rotation.z = time * 0.12 + i;
+        } else {
+          node.ring.rotation.z = time * 0.05 + i;
         }
-        node.ring.rotation.z = time * 0.25 + i;
       });
 
       pulses.forEach((p) => {
@@ -454,6 +494,7 @@ export default function AgentConstellation({
         p.mesh.material.opacity = fade;
       });
 
+      stars.rotation.z = time * 0.012;
       renderer.render(scene, camera);
     };
     tick();

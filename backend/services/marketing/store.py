@@ -24,9 +24,9 @@ Provisioning copies services/brain_db.py's locked ensure_schema(), not
 services/reels/store.py's unlocked one: two gunicorn workers booting together
 would otherwise race on the DDL.
 
-Time: every datetime written here is UTC (datetime.utcnow), and every comparison
+Time: every datetime written here is naive IST (see now()), and every comparison
 is done against a Python-supplied value rather than MySQL's NOW(), so there is
-exactly one clock in play regardless of the server's timezone.
+exactly one clock in play — the one the store, the server and the audience share.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ import json
 import logging
 import threading
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
 from sqlalchemy import text
@@ -168,9 +168,32 @@ def ensure_schema() -> bool:
 # ── small helpers ─────────────────────────────────────────────────────────────
 
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
 def now() -> datetime:
-    """The suite's single clock. UTC, naive — matches services/reels/store.py."""
-    return datetime.utcnow()
+    """The suite's single clock: India Standard Time, naive.
+
+    It used to be naive UTC, which was fine while nothing compared a stored time
+    against a human-chosen one. Scheduling breaks that: an agent told to post at
+    09:30 means 09:30 in Delhi, MANAGER_HOUR is server-local, and MySQL's NOW()
+    is server-local too — so a UTC `created_at` sat 5h30m in the "past" against
+    every one of them. A post scheduled for tomorrow morning would have gone out
+    the previous evening.
+
+    IST rather than UTC because every consumer is Indian: the store, the server's
+    own clock, the admin reading the board, and the audience being posted to.
+    Naive rather than aware to stay compatible with the DATETIME columns already
+    written, and with services/reels/store.py.
+    """
+    return datetime.now(IST).replace(tzinfo=None)
+
+
+def to_ist(value: datetime) -> datetime:
+    """Any datetime, aware or naive, as naive IST. Naive input is assumed IST."""
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(IST).replace(tzinfo=None)
 
 
 def new_id() -> str:

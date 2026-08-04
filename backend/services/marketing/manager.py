@@ -38,10 +38,9 @@ def _seconds_until_next_run(hour: int) -> float:
 def _run_date() -> datetime:
     """The date this review belongs to, in the clock the schedule is set in.
 
-    MANAGER_HOUR is server-local, so the day boundary must be local too.
-    store.now() is naive UTC; in IST (UTC+5:30) a review scheduled before 05:30
-    local falls on the previous UTC day, so a UTC-derived date would label — and
-    key — the run as yesterday's.
+    MANAGER_HOUR is server-local and store.now() is now naive IST, so both agree.
+    This stays on datetime.now() rather than store.now() so the schedule follows
+    the machine the cron-style loop actually sleeps against.
     """
     return datetime.now()
 

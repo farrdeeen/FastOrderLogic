@@ -31,7 +31,14 @@ logger = logging.getLogger(__name__)
 
 
 def _parse_when(value: Any) -> Any:
-    """Accept an ISO timestamp from the model; None means 'as soon as approved'."""
+    """Accept an ISO timestamp from the model; None means 'as soon as approved'.
+
+    Everything in this suite runs on naive IST (store.now()), so an offset-aware
+    timestamp is converted rather than merely stripped. Stripping the offset was
+    the old behaviour and it silently shifted a "09:30+05:30" post by 5h30m.
+    A bare timestamp is taken as IST, which is what an agent writing for an
+    Indian store means by it.
+    """
     if not value:
         return None
     raw = str(value).strip().replace("Z", "+00:00")
@@ -39,10 +46,7 @@ def _parse_when(value: Any) -> Any:
         parsed = datetime.fromisoformat(raw)
     except ValueError:
         return None
-    # store.now() is naive UTC; strip any offset so the two are comparable.
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(tz=None).replace(tzinfo=None)
-    return parsed
+    return store.to_ist(parsed)
 
 
 # ── Content Creator ───────────────────────────────────────────────────────────
@@ -285,7 +289,7 @@ def _schedule_post(args: Dict[str, Any], ctx: ToolContext) -> Any:
     )
     if not work_id:
         return "Could not schedule the post (database unavailable)."
-    timing = f"for {when.isoformat()} UTC" if when else "to go out as soon as it is processed"
+    timing = f"for {when.isoformat()} IST" if when else "to go out as soon as it is processed"
     return f"Post {work_id} scheduled {timing} on {', '.join(platforms)}."
 
 
@@ -293,7 +297,8 @@ register(Tool(
     name="schedule_post",
     description=(
         "Put a post on the calendar for one or more platforms, optionally attached to "
-        "an existing creative. Times are UTC ISO-8601. Omit the time to publish as "
+        "an existing creative. Times are India Standard Time, ISO-8601. Omit the time "
+        "to publish as "
         "soon as it is processed.\n"
         "To post an existing creative: call list_work with kind='creative', take the "
         "newest row with ready_to_post=true, and pass its id as creative_id. Do this "
@@ -347,7 +352,7 @@ register(Tool(
                 ),
             },
             "creative_id": {"type": "string", "description": "id of a creative from list_work."},
-            "scheduled_for": {"type": "string", "description": "UTC ISO-8601, e.g. 2026-08-05T09:30:00."},
+            "scheduled_for": {"type": "string", "description": "ISO-8601 in India Standard Time, e.g. 2026-08-06T09:30:00. Schedule for Indian business hours."},
             "title": {"type": "string", "description": "Short label for the calendar."},
         },
         "required": ["platforms", "caption"],
