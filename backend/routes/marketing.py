@@ -393,6 +393,19 @@ def get_roas(days: int = 30, _=Depends(require_super_admin)):
     return insights.compute_roas(max(1, min(int(days or 30), 365)))
 
 
+@router.get("/ads/metrics")
+def ads_metrics(days: int = 30, _=Depends(require_super_admin)):
+    """Meta and Google account performance, for the Team tab and the Ad Agent.
+
+    Reported per platform even when a platform is missing or not live, because
+    "Google is not connected" and "Google spent nothing" look identical if the
+    absent one is simply left out, and they need different actions.
+    """
+    from services.marketing import insights
+
+    return insights.account_metrics(max(1, min(int(days or 30), 365)))
+
+
 @router.post("/insights/refresh")
 def refresh_insights(days: int = 7, _=Depends(require_super_admin)):
     """Pull ad metrics now instead of waiting for the daily run.

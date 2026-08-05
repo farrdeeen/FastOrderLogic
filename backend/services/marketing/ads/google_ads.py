@@ -264,6 +264,42 @@ class GoogleAdsAdapter(AdAdapter):
             out.append(insight)
         return out
 
+    def fetch_account_metrics(self, days: int = 30) -> Dict[str, Any]:
+        """Account totals for the window, summed from the customer report.
+
+        Google has no "account level" switch the way Meta does; you select
+        without `segments.date` and it aggregates, but the rows still come back
+        per campaign, so they are summed here. `metrics.impressions` on the
+        `customer` resource covers campaigns that no longer exist too, which is
+        what makes this a real account history rather than a sum of live ones.
+        """
+        window = "LAST_7_DAYS" if days <= 7 else (
+            "LAST_30_DAYS" if days <= 30 else "LAST_90_DAYS"
+        )
+        rows = self._search(
+            "SELECT metrics.cost_micros, metrics.impressions, metrics.clicks, "
+            "metrics.conversions FROM customer "
+            f"WHERE segments.date DURING {window}"
+        )
+        spend = impressions = clicks = 0.0
+        conversions = 0.0
+        for row in rows:
+            metrics = row.get("metrics") or {}
+            spend += micros_to_rupees(metrics.get("costMicros"))
+            impressions += float(metrics.get("impressions") or 0)
+            clicks += float(metrics.get("clicks") or 0)
+            conversions += float(metrics.get("conversions") or 0)
+        return self.normalise_account({
+            "spend_inr": spend,
+            "impressions": int(impressions),
+            # Google reports unique reach only on video/display campaigns and not
+            # in this report, so it is left unset rather than filled with
+            # impressions — which would make frequency read as a flat 1.0.
+            "reach": 0,
+            "clicks": int(clicks),
+            "conversions": conversions,
+        }, "google", days)
+
 
 def _first_resource(body: Dict[str, Any]) -> str:
     for result in body.get("results") or []:

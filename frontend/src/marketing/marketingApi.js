@@ -252,6 +252,13 @@ export async function getRoas(days = 30) {
   return data;
 }
 
+// Account-level Meta/Google performance. Available before any campaign of ours
+// exists, which is when a budget is hardest to justify.
+export async function getAdMetrics(days = 30) {
+  const { data } = await api.get("/marketing/ads/metrics", { params: { days } });
+  return data;
+}
+
 export async function refreshInsights(days = 7) {
   const { data } = await api.post("/marketing/insights/refresh", null, {
     params: { days },

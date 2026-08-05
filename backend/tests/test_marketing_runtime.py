@@ -222,6 +222,57 @@ def run():
                          {"campaign_id": "nope", "action": "pause"}, ctx("ads"))
     check("an unknown campaign id is reported", "no campaign found" in res.lower(), res)
 
+    print("\n── Social is fed by the handoff, not by a parallel delegation ──")
+
+    # Observed live on 2026-08-05: given one product task the Top Manager
+    # delegated to Content AND to Social in the same run. Social went looking for
+    # a creative that was still sitting unapproved, found none, and scheduled a
+    # post against the PRODUCT id — a post with no image, queued for a human to
+    # approve. The branches ran in parallel and the second could not succeed,
+    # because its input did not exist yet.
+    import services.marketing.tools.workflow as wf
+
+    _rows.clear()
+    set_autonomy("manager", mcfg.AUTONOMY_AUTO)
+    set_autonomy("social", mcfg.AUTONOMY_APPROVE)
+    set_autonomy("content", mcfg.AUTONOMY_APPROVE)
+
+    real_ready = wf._ready_to_post_creative
+    wf._ready_to_post_creative = lambda: None
+    refused = tools.dispatch(
+        "delegate", {"agent": "social", "instruction": "Post the new creative."},
+        ctx("manager"),
+    )
+    check("delegating to Social with no finished creative is refused",
+          "no finished creative" in refused.lower(), refused[:100])
+    check("…and no task row was created for it",
+          not [r for r in _rows.values() if r.get("agent") == "social"], str(_rows))
+    check("…the Manager is pointed at Content instead",
+          "Content Creator" in refused)
+    check("…and told the posting step is automatic",
+          "automatically" in refused)
+
+    # Content is never blocked — it is the branch that has to run first.
+    _rows.clear()
+    ok = tools.dispatch(
+        "delegate", {"agent": "content", "instruction": "Make a creative for X."},
+        ctx("manager"),
+    )
+    check("delegating to the Content Creator still works",
+          "Delegated to" in ok, ok[:100])
+
+    # Once a creative is actually ready, Social is a legitimate target again —
+    # an admin may want a second post of an existing asset.
+    _rows.clear()
+    wf._ready_to_post_creative = lambda: {"id": "c1"}
+    allowed = tools.dispatch(
+        "delegate", {"agent": "social", "instruction": "Post creative c1."},
+        ctx("manager"),
+    )
+    check("…and Social is allowed once a finished creative exists",
+          "Delegated to" in allowed, allowed[:100])
+    wf._ready_to_post_creative = real_ready
+
     print("\n── Failure shape ──")
     boom = tools.Tool(
         name="_probe_boom", description="d", parameters={"type": "object", "properties": {}},

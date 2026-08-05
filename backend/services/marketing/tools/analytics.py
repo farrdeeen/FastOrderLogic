@@ -361,3 +361,49 @@ register(Tool(
     handler=_get_campaign_metrics,
     agents=(config.AGENT_MANAGER, config.AGENT_ADS),
 ))
+
+
+def _get_ad_account_metrics(args: Dict[str, Any], ctx: ToolContext) -> Any:
+    from .. import insights
+
+    data = insights.account_metrics(int(args.get("days") or 30))
+    if not data.get("has_data"):
+        data["_note"] = (
+            "No account has spent anything in this window, so there are no "
+            "benchmarks to design against. Say so plainly and base the proposal "
+            "on the product and the audience instead of inventing a CPM. Do not "
+            "quote a cost-per-click or a reach figure you did not read here."
+        )
+    else:
+        data["_note"] = (
+            "These are ACCOUNT-level platform figures for the window, covering "
+            "everything ever run on the account — not just campaigns this agent "
+            "created. Use cpm_inr to turn a rupee budget into an expected "
+            "impression count, and ctr_pct and cpc_inr to sanity-check whether "
+            "the objective you are proposing is affordable. 'conversions' is the "
+            "platform's own count, not orders confirmed in our database."
+        )
+    return data
+
+
+register(Tool(
+    name="get_ad_account_metrics",
+    description=(
+        "Account-level performance on Meta and Google for the last N days: spend, "
+        "impressions, reach, clicks, CTR, CPC, CPM and the platform's conversion "
+        "count. Use this BEFORE proposing a campaign — it is what turns a budget "
+        "into a defensible expectation ('₹500/day at this account's CPM buys "
+        "roughly N impressions') instead of a number picked from nowhere. Unlike "
+        "get_campaign_metrics this is available even when no campaign of ours has "
+        "ever run, which is exactly when the first proposal is being written."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "days": {"type": "integer", "description": "Look-back window (1-365, default 30)."}
+        },
+        "required": [],
+    },
+    handler=_get_ad_account_metrics,
+    agents=(config.AGENT_MANAGER, config.AGENT_ADS),
+))

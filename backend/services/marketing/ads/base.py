@@ -88,6 +88,52 @@ class AdAdapter:
     def fetch_insights(self, days: int = 7) -> List[Dict[str, Any]]:
         raise NotImplementedError
 
+    def fetch_account_metrics(self, days: int = 30) -> Dict[str, Any]:
+        """Whole-account performance for the window, not split by campaign.
+
+        Separate from fetch_insights because it answers a different question and
+        is available when that one is not. fetch_insights returns rows for OUR
+        campaigns; with none launched it is empty, which is exactly the state the
+        Ad Agent is in when it most needs numbers — designing its first campaign.
+
+        The account has history regardless (anything ever run on it), and its
+        CPM, CTR and CPC are the benchmarks a budget should be reasoned from:
+        "₹500/day at this account's ₹180 CPM buys roughly 2,800 impressions" is a
+        proposal grounded in something. Without it the agent picks a budget from
+        nowhere.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def normalise_account(row: Dict[str, Any], platform: str, days: int) -> Dict[str, Any]:
+        """One shape for account metrics regardless of platform.
+
+        Every derived figure guards its own denominator. A brand-new ad account
+        legitimately reports zero impressions, and a division there would take
+        down the whole metrics panel over an account that simply has no history.
+        """
+        spend = float(row.get("spend_inr") or 0)
+        impressions = int(row.get("impressions") or 0)
+        clicks = int(row.get("clicks") or 0)
+        reach = int(row.get("reach") or 0)
+        conversions = float(row.get("conversions") or 0)
+        return {
+            "platform": platform,
+            "days": days,
+            "spend_inr": round(spend, 2),
+            "impressions": impressions,
+            "reach": reach,
+            "clicks": clicks,
+            "conversions": conversions,
+            "ctr_pct": round(clicks / impressions * 100, 2) if impressions else None,
+            "cpc_inr": round(spend / clicks, 2) if clicks else None,
+            # Cost per thousand impressions — the figure that turns a rupee
+            # budget into an expected audience size.
+            "cpm_inr": round(spend / impressions * 1000, 2) if impressions else None,
+            "platform_cpa_inr": round(spend / conversions, 2) if conversions else None,
+            "frequency": round(impressions / reach, 2) if reach else None,
+        }
+
     # ── shared helpers ────────────────────────────────────────────────────────
 
     @staticmethod

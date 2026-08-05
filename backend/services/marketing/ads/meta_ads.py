@@ -213,6 +213,38 @@ class MetaAdsAdapter(AdAdapter):
             out.append(insight)
         return out
 
+    def fetch_account_metrics(self, days: int = 30) -> Dict[str, Any]:
+        """Account totals for the window — no campaign breakdown, no time split.
+
+        Deliberately NOT `time_increment: 1` here: this is one cumulative row by
+        design, and it never reaches the ledger (insights.ingest_platform is what
+        writes spend, and it reads fetch_insights). Reporting only.
+        """
+        preset = "last_7d" if days <= 7 else ("last_30d" if days <= 30 else "last_90d")
+        body = meta_graph.get(
+            f"/{self.account_ref}/insights",
+            token=self.token,
+            params={
+                "level": "account",
+                "date_preset": preset,
+                # reach and frequency are account-level facts Meta will not give
+                # at campaign level in the same call, and reach is what makes
+                # "how many people did we actually get in front of" answerable.
+                "fields": "spend,impressions,reach,clicks,frequency,actions",
+                "limit": 1,
+            },
+            context="meta account insights",
+        )
+        rows = body.get("data") or []
+        row = rows[0] if rows else {}
+        return self.normalise_account({
+            "spend_inr": row.get("spend"),
+            "impressions": row.get("impressions"),
+            "reach": row.get("reach"),
+            "clicks": row.get("clicks"),
+            "conversions": _conversions(row.get("actions")),
+        }, "meta", days)
+
 
 def _optimisation_for(objective: str) -> str:
     return {

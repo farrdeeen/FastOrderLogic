@@ -327,6 +327,41 @@ def run():
     url, kind = executors._resolve_media({})
     check("no creative and no media → none", url is None and kind == "none")
 
+    print("\n── Account metrics: the benchmark a budget is reasoned from ──")
+
+    from services.marketing.ads.base import AdAdapter
+
+    # Every derived figure guards its own denominator. A brand-new ad account
+    # legitimately reports zero impressions, and a division there would blank the
+    # whole panel over an account that simply has no history yet.
+    empty = AdAdapter.normalise_account({}, "meta", 30)
+    check("an account with no history yields no ratios, not a crash",
+          empty["cpm_inr"] is None and empty["ctr_pct"] is None
+          and empty["cpc_inr"] is None and empty["frequency"] is None,
+          str(empty))
+    check("…and its raw counts are zero rather than absent",
+          empty["impressions"] == 0 and empty["spend_inr"] == 0)
+
+    real = AdAdapter.normalise_account({
+        "spend_inr": 900, "impressions": 5000, "reach": 2500,
+        "clicks": 100, "conversions": 4,
+    }, "meta", 30)
+    check("CPM is per THOUSAND impressions, not per impression",
+          real["cpm_inr"] == 180.0, str(real["cpm_inr"]))
+    check("CTR is clicks over impressions as a percentage",
+          real["ctr_pct"] == 2.0, str(real["ctr_pct"]))
+    check("CPC is spend over clicks", real["cpc_inr"] == 9.0, str(real["cpc_inr"]))
+    check("frequency is impressions over reach",
+          real["frequency"] == 2.0, str(real["frequency"]))
+    check("the platform's own conversion count is named as such",
+          real["platform_cpa_inr"] == 225.0, str(real["platform_cpa_inr"]))
+
+    # ₹500/day at a ₹180 CPM is ~2,780 impressions — the arithmetic the Ad Agent
+    # is meant to do rather than guessing a budget.
+    check("CPM turns a rupee budget into an expected impression count",
+          round(500 / real["cpm_inr"] * 1000) == 2778,
+          str(round(500 / real["cpm_inr"] * 1000)))
+
     print("\n── ROAS: withhold the ratio when it would be meaningless ──")
     import routes.dashboard as dash
 

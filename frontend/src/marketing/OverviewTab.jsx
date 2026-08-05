@@ -26,6 +26,7 @@ import {
 import { useThemeController } from "../dashboard/theme";
 import AgentConstellation from "./AgentConstellation";
 import AgentControlDrawer from "./AgentControlDrawer";
+import AdMetricsStrip from "./AdMetricsStrip";
 import PostPreviewDialog from "./PostPreviewDialog";
 import useMarketingLive from "./useMarketingLive";
 import { listAgents, listWork, approveWork } from "./marketingApi";
@@ -170,6 +171,10 @@ export default function OverviewTab({ t }) {
           </Typography>
         </Stack>
       </Paper>
+
+      {/* The Ad Agent's evidence, where the team lives. Someone authorising a
+          budget can see the CPM it was reasoned from. */}
+      <AdMetricsStrip t={t} />
 
       {agents.length === 0 && (
         <Alert severity="warning">

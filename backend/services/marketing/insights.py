@@ -130,6 +130,80 @@ def ingest_all(days: int = 7) -> Dict[str, Any]:
     return summary
 
 
+def account_metrics(days: int = 30) -> Dict[str, Any]:
+    """Account-level performance for every connected ad platform.
+
+    Answers the question the Ad Agent has BEFORE it has run anything: what does
+    reaching people on this account actually cost? fetch_insights covers our own
+    campaigns and is empty until one exists, which is precisely when a budget
+    proposal is being invented out of nothing.
+
+    Every platform is reported, including ones that are connected but not live
+    and ones that failed — a panel that silently omits Google is
+    indistinguishable from a Google account with no spend, and those need
+    different actions from the reader.
+    """
+    days = max(1, min(int(days or 30), 365))
+    platforms: List[Dict[str, Any]] = []
+
+    for platform, conn_kind in _ADS_CONN.items():
+        rows = store.list_connections(conn_kind, status=connections.STATUS_CONNECTED)
+        if not rows:
+            platforms.append({
+                "platform": platform, "days": days, "connected": False,
+                "live": False,
+                "note": f"No {platform} ad account is connected. Add one in Connections.",
+            })
+            continue
+
+        for conn in rows:
+            ok, why = connections.usable(conn["id"], require_live=True)
+            entry: Dict[str, Any] = {
+                "platform": platform,
+                "days": days,
+                "connected": True,
+                "live": ok,
+                "label": conn.get("label"),
+                "account_ref": conn.get("account_ref"),
+            }
+            if not ok:
+                entry["note"] = why
+                platforms.append(entry)
+                continue
+            try:
+                from .ads import adapter_for
+
+                entry.update(adapter_for(platform, conn).fetch_account_metrics(days))
+            except Exception as exc:  # noqa: BLE001 — one platform must not blank the panel
+                logger.warning("marketing insights: %s account metrics failed — %s",
+                               platform, exc)
+                entry["note"] = str(exc)[:400]
+            platforms.append(entry)
+
+    # Combined, so a reader gets one answer to "what are we spending and what is
+    # it buying" without adding two platforms up by eye.
+    live = [p for p in platforms if p.get("live") and p.get("impressions") is not None]
+    spend = sum(float(p.get("spend_inr") or 0) for p in live)
+    impressions = sum(int(p.get("impressions") or 0) for p in live)
+    clicks = sum(int(p.get("clicks") or 0) for p in live)
+    conversions = sum(float(p.get("conversions") or 0) for p in live)
+
+    return {
+        "days": days,
+        "platforms": platforms,
+        "combined": {
+            "spend_inr": round(spend, 2),
+            "impressions": impressions,
+            "clicks": clicks,
+            "conversions": conversions,
+            "ctr_pct": round(clicks / impressions * 100, 2) if impressions else None,
+            "cpc_inr": round(spend / clicks, 2) if clicks else None,
+            "cpm_inr": round(spend / impressions * 1000, 2) if impressions else None,
+        },
+        "has_data": impressions > 0 or spend > 0,
+    }
+
+
 # ── ROAS ──────────────────────────────────────────────────────────────────────
 
 

@@ -728,6 +728,18 @@ register(Tool(
 # ── Top Manager ───────────────────────────────────────────────────────────────
 
 
+def _ready_to_post_creative() -> Optional[dict]:
+    """The newest creative that has actually been generated, or None."""
+    from ..executors import effective_payload
+
+    for row in store.list_work(kind=config.KIND_CREATIVE,
+                               status=config.STATUS_DONE, limit=50):
+        cp = effective_payload(row)
+        if cp.get("image_url") or cp.get("video_url"):
+            return row
+    return None
+
+
 def _delegate(args: Dict[str, Any], ctx: ToolContext) -> Any:
     target = str(args.get("agent") or "").lower().strip()
     if target not in config.AGENT_IDS:
@@ -738,6 +750,30 @@ def _delegate(args: Dict[str, Any], ctx: ToolContext) -> Any:
         return (
             f"{agent_registry.display_name(target)} is switched off, so it will not "
             "pick this up. Mention it in your report instead."
+        )
+
+    # Social is fed by the creative handoff, not by delegation running alongside
+    # the Content Creator.
+    #
+    # Observed live on 2026-08-05: given one product task the Top Manager
+    # delegated to Content AND to Social in the same run. Social went looking for
+    # a creative that was still sitting unapproved, found none, and scheduled a
+    # post against the PRODUCT id instead — a post with no image, queued for a
+    # human to approve. The two branches ran in parallel and the second one could
+    # not possibly succeed, because its input did not exist yet.
+    #
+    # Refused in code rather than discouraged in the charter: the charters are
+    # admin-editable and the stored ones do not mention the handoff at all.
+    # executors._handoff_to_social queues the posting task the moment a creative
+    # finishes, so nothing is lost by declining here.
+    if target == config.AGENT_SOCIAL and not _ready_to_post_creative():
+        return (
+            "There is no finished creative to post yet, so the Social Media "
+            "Manager has nothing to work from — delegating to it now produces a "
+            "post with no image. Delegate to the Content Creator instead. Every "
+            "creative it finishes is handed to the Social Media Manager "
+            "automatically and posted, so you do not need to delegate the posting "
+            "step at all."
         )
 
     instruction = str(args.get("instruction") or "").strip()
