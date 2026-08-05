@@ -130,6 +130,45 @@ def ingest_all(days: int = 7) -> Dict[str, Any]:
     return summary
 
 
+def _not_connected_reason(platform: str) -> str:
+    """Which step is actually outstanding, not just "not connected".
+
+    Google is two steps and they look like one from the Connections screen. The
+    OAuth client id/secret are entered once and stored in brain_config; that is
+    what lights up the "Sign in with Google" button. Pressing that button is a
+    SECOND action, and it is what creates the mkt_connections row this reads.
+
+    An admin who has done the first can reasonably believe Google is connected —
+    it was reported that way — so saying "no account is connected" is true and
+    useless. Name the step that is missing.
+    """
+    if platform != "google":
+        return (
+            "No Meta ad account is connected. Connections → Meta Ads → sign in "
+            "with Facebook."
+        )
+
+    try:
+        from . import google_oauth
+
+        configured, _ = google_oauth.is_configured()
+    except Exception:  # noqa: BLE001 — diagnosing must not raise
+        configured = False
+
+    if not configured:
+        return (
+            "Google is not set up. It needs an OAuth client (client id + secret) "
+            "from your own Google Cloud project — Connections → Google Ads."
+        )
+    return (
+        "The Google OAuth client is saved, but nobody has completed the sign-in "
+        "yet — press 'Sign in with Google' on Google Ads in Connections. Note "
+        "that reading Google Ads data also needs a developer token, which Google "
+        "issues after a review that takes weeks; the sign-in works without it, "
+        "but metrics stay empty until it is granted."
+    )
+
+
 def account_metrics(days: int = 30) -> Dict[str, Any]:
     """Account-level performance for every connected ad platform.
 
@@ -152,7 +191,7 @@ def account_metrics(days: int = 30) -> Dict[str, Any]:
             platforms.append({
                 "platform": platform, "days": days, "connected": False,
                 "live": False,
-                "note": f"No {platform} ad account is connected. Add one in Connections.",
+                "note": _not_connected_reason(platform),
             })
             continue
 
@@ -170,6 +209,21 @@ def account_metrics(days: int = 30) -> Dict[str, Any]:
                 entry["note"] = why
                 platforms.append(entry)
                 continue
+
+            # The OAuth callback stores a placeholder row when it cannot yet
+            # enumerate the ad accounts, so the admin's sign-in is not thrown
+            # away while Google reviews the developer token. Querying it would
+            # fail with a raw API error that says nothing about the real cause.
+            conf = conn.get("config") or {}
+            if conf.get("needs_developer_token") or conn.get("account_ref") == "pending":
+                entry["note"] = (
+                    "Signed in, but Google Ads has not issued a developer token "
+                    "for this project yet, so no account data can be read. "
+                    "Metrics start arriving once Google approves it."
+                )
+                platforms.append(entry)
+                continue
+
             try:
                 from .ads import adapter_for
 
