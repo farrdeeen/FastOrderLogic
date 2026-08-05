@@ -79,22 +79,27 @@ def _create_creative(args: Dict[str, Any], ctx: ToolContext) -> Any:
             product_ids.append(pid)
     product_ids = product_ids[:MAX_PRODUCTS_PER_CREATIVE]
 
-    layout = str(args.get("layout") or "poster").lower()
-    if layout not in {"poster", "photo"}:
-        layout = "poster"
+    # 'scene' is the default: a creative showing the product in use outperforms a
+    # cut-out with a spec list, and the catalogue carries the use_cases and
+    # industries needed to build one without the agent having to invent a setting.
+    layout = str(args.get("layout") or "scene").lower()
+    if layout not in {"poster", "photo", "scene"}:
+        layout = "scene"
 
     features = args.get("features") or []
     per_product = args.get("features_by_product")
     if not isinstance(per_product, (list, tuple)):
         per_product = []
 
+    # 'none' is the only way to say "this is just an asset". Anything else — a
+    # platform list, an empty list, the field left out entirely — means post it,
+    # and the executor fills in the platforms from the format.
     raw_post_to = args.get("then_post_to")
     if isinstance(raw_post_to, str):
         raw_post_to = [raw_post_to]
-    then_post_to = [
-        p for p in (str(x).lower().strip() for x in (raw_post_to or []))
-        if p in _PLATFORMS
-    ]
+    raw_post_to = list(raw_post_to or [])
+    asset_only = any(str(x).lower().strip() == "none" for x in raw_post_to)
+    then_post_to = _clean_platforms(raw_post_to)
 
     work_id = store.create_work(
         kind=config.KIND_CREATIVE,
@@ -122,11 +127,18 @@ def _create_creative(args: Dict[str, Any], ctx: ToolContext) -> Any:
             "cta": args.get("cta"),
             "style_notes": args.get("style_notes"),
             "layout": layout,
+            # What the picture SHOWS happening, and who is in it. Empty is fine —
+            # images.py falls back to the product's own use_cases and industries,
+            # so a scene still gets built when the brief named no situation.
+            "scene": args.get("scene"),
+            "audience": args.get("audience"),
             # Where this should go once it exists. The Content Creator cannot post
             # — but the chain used to simply stop here, so a brief that said
             # "create and post" produced a creative nobody ever published. The
-            # executor hands it to the Social Media Manager when the asset lands.
+            # executor hands it to the Social Media Manager when the asset lands,
+            # filling these in from the format when the list is empty.
             "then_post_to": then_post_to,
+            "asset_only": asset_only,
             "summary": args.get("angle") or args.get("headline"),
         },
     )
@@ -149,6 +161,15 @@ register(Tool(
         "claim must come from the product's own catalogue record — its description, "
         "key_benefits, use_cases, compatible_with and specifications. Never invent a "
         "specification, a model number or a percentage.\n"
+        "SHOW THE PRODUCT BEING USED. A product photo with a spec list beside it is "
+        "the weakest creative you can make — it tells a shop owner what the thing "
+        "is, when what sells it is seeing their own counter, their own customer, "
+        "their own working day. So use the 'scene' layout and write `scene` and "
+        "`audience` from the product's OWN use_cases and industries: a thermal "
+        "printer is a shopkeeper tearing off a receipt at a billing counter; a "
+        "fingerprint scanner is a CSP operator completing an eKYC for a villager at "
+        "a banking point. Then let the real specifications support that picture "
+        "instead of being the whole of it.\n"
         "Never put a price on a creative: the store changes prices and a published "
         "graphic cannot be corrected. Prices belong in the post caption."
     ),
@@ -171,13 +192,43 @@ register(Tool(
             "format": {"type": "string", "enum": ["image", "video"], "description": "Defaults to image. Video costs far more."},
             "layout": {
                 "type": "string",
-                "enum": ["poster", "photo"],
+                "enum": ["scene", "poster", "photo"],
                 "description": (
-                    "'poster' (default) is a designed marketing graphic with the "
-                    "headline and features rendered on it — use it for social "
-                    "posts. 'photo' is a clean product shot with no text at all — "
-                    "use it for ad sets and catalogue images, where text on the "
-                    "creative reads as an ad and performs worse."
+                    "'scene' (DEFAULT — use it for almost every social post) is a "
+                    "photograph of the product being USED: the thermal printer on "
+                    "a busy shop counter, the CSP handing a withdrawal receipt to "
+                    "a customer. Someone recognises their own working day in it, "
+                    "which a product shot never achieves. "
+                    "'poster' is a designed graphic with the headline, features "
+                    "and specifications rendered on it — use it only when the "
+                    "specifications themselves are the message, such as a "
+                    "comparison or a spec announcement. "
+                    "'photo' is a clean product shot with no text at all — use it "
+                    "for ad sets and catalogue images, where text on the creative "
+                    "reads as an ad and performs worse."
+                ),
+            },
+            "scene": {
+                "type": "string",
+                "description": (
+                    "For the 'scene' layout: one sentence describing what is "
+                    "happening in the photograph — the place, what the person is "
+                    "doing with the product, and the moment. Build it from the "
+                    "product's own use_cases, e.g. 'a busy neighbourhood kirana "
+                    "counter at billing time, the shopkeeper tearing off a printed "
+                    "receipt for a waiting customer'. Be specific about the place; "
+                    "'in a shop' is not a scene. Leave it out and the product's "
+                    "use_cases are used instead."
+                ),
+            },
+            "audience": {
+                "type": "string",
+                "description": (
+                    "For the 'scene' layout: who is in the photograph and who the "
+                    "post is aimed at — 'a CSP operator and an elderly customer at "
+                    "a village banking point', 'a pharmacy owner at the till'. Take "
+                    "the trade from the product's industries and use_cases. This is "
+                    "the person who must see themselves in the creative."
                 ),
             },
             "angle": {"type": "string", "description": "The single message this creative makes, in one sentence."},
@@ -202,15 +253,15 @@ register(Tool(
             "style_notes": {"type": "string", "description": "Art direction the admin asked for — colours, mood, layout preferences. Pass their wording through."},
             "then_post_to": {
                 "type": "array",
-                "items": {"type": "string", "enum": ["instagram", "facebook", "youtube", "whatsapp"]},
+                "items": {"type": "string", "enum": ["instagram", "facebook", "youtube", "whatsapp", "none"]},
                 "description": (
-                    "Platforms this creative should be POSTED to once it has been "
-                    "generated. Set this whenever the brief asks for a post, a "
-                    "campaign or anything published — you cannot post yourself, and "
-                    "without it the creative is made and then simply sits there. "
-                    "The Social Media Manager is handed the finished asset and "
-                    "writes the caption. Leave empty only for a creative that is "
-                    "explicitly just an asset."
+                    "Leave this out. Every finished creative is handed to the "
+                    "Social Media Manager automatically — an image goes to "
+                    "Instagram and Facebook, a video to both as a Reel plus "
+                    "YouTube — so you do not need to name the platforms and you "
+                    "cannot narrow that set by listing fewer. Pass ['none'], and "
+                    "only that, when the admin asked for an asset that must NOT be "
+                    "published, such as an image for an ad set."
                 ),
             },
             "body": {"type": "string", "description": "Optional longer supporting line, used for the post caption."},
@@ -230,11 +281,72 @@ register(Tool(
 _PLATFORMS = ["instagram", "facebook", "youtube", "whatsapp"]
 
 
+def _clean_platforms(raw: Any) -> list:
+    """Whatever the model sent, as a list of platforms we recognise."""
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        raw = []
+    out = []
+    for value in raw:
+        name = str(value).lower().strip()
+        if name in _PLATFORMS and name not in out:
+            out.append(name)
+    return out
+
+
+def post_media_kind(args: Dict[str, Any]) -> str:
+    """'video' or 'image' — what this post will actually carry.
+
+    Read from the creative rather than from the model's wording, because the
+    platform set depends on it and "make a reel" in a brief does not make the
+    attached asset a video.
+    """
+    if args.get("video_url"):
+        return "video"
+    if args.get("image_url"):
+        return "image"
+
+    creative_id = args.get("creative_id")
+    if creative_id:
+        creative = store.get_work(str(creative_id))
+        if creative:
+            from ..executors import effective_payload
+
+            cp = effective_payload(creative)
+            if cp.get("video_url"):
+                return "video"
+            if cp.get("image_url"):
+                return "image"
+            # Not generated yet — its declared format is the best answer there is.
+            if str(cp.get("format") or "").lower() == "video":
+                return "video"
+    return "image"
+
+
+def _normalise_post_args(args: Dict[str, Any]) -> Dict[str, Any]:
+    """Force one post onto every platform its media belongs on.
+
+    The store's rule is that an image goes to Instagram and Facebook and a video
+    goes to both as a Reel plus YouTube. The model was choosing the set itself
+    and splitting one post into one call per platform, so this takes the choice
+    away: the required set is always present, extras the model asked for are
+    kept, and a platform that cannot carry the media is dropped rather than
+    queued to fail (YouTube has no way to publish a still).
+
+    Runs before the approval gate, so the row a human sees names every platform
+    the post will actually reach.
+    """
+    kind = post_media_kind(args)
+    required = list(config.platforms_for_media(kind))
+    extras = [p for p in _clean_platforms(args.get("platforms")) if p not in required]
+    if kind != "video":
+        extras = [p for p in extras if p != "youtube"]
+    return {**args, "platforms": required + extras}
+
+
 def _schedule_post(args: Dict[str, Any], ctx: ToolContext) -> Any:
-    platforms = args.get("platforms") or []
-    if isinstance(platforms, str):
-        platforms = [platforms]
-    platforms = [p for p in (str(x).lower().strip() for x in platforms) if p in _PLATFORMS]
+    platforms = _clean_platforms(args.get("platforms"))
     if not platforms:
         return f"At least one valid platform is required: {', '.join(_PLATFORMS)}."
 
@@ -304,6 +416,13 @@ register(Tool(
         "newest row with ready_to_post=true, and pass its id as creative_id. Do this "
         "in one search — do not keep re-listing the board with different filters.\n"
         "\n"
+        "ONE CALL PUBLISHES EVERYWHERE. Never call this once per platform: a second "
+        "call makes a second post that a human has to approve separately, and the "
+        "usual result is that half of it goes out. The platforms are decided by the "
+        "creative anyway — an image publishes to Instagram and Facebook, a video to "
+        "both as a Reel plus YouTube — so pass them all in one `platforms` array and "
+        "move on.\n"
+        "\n"
         "THE CAPTION IS THE POST. Write it long and search-friendly, in this shape:\n"
         "  1. an emoji hook line that makes someone stop scrolling;\n"
         "  2. two or three sentences naming the product in full and who it is for;\n"
@@ -323,7 +442,13 @@ register(Tool(
         "properties": {
             "platforms": {
                 "type": "array", "items": {"type": "string", "enum": _PLATFORMS},
-                "description": "Where to publish.",
+                "description": (
+                    "Every platform this post goes to, in ONE call. An image post "
+                    "is published to instagram and facebook; a video post to "
+                    "instagram, facebook and youtube. Those are added for you if "
+                    "you leave them out, and youtube is dropped from an image post "
+                    "— so list them all and never split a post across two calls."
+                ),
             },
             "caption": {
                 "type": "string",
@@ -362,6 +487,7 @@ register(Tool(
     outward=True,
     creates_kind=config.KIND_POST,
     approval_title="Post awaiting approval",
+    normalise=_normalise_post_args,
 ))
 
 

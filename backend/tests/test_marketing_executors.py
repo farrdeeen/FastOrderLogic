@@ -214,6 +214,106 @@ def run():
     check("instagram (already ok) is not re-attempted",
           "instagram" not in published, str(published))
 
+    print("\n── Post executor: one creative is never posted twice ──")
+
+    # Every platform is connected and live for the rest of this section —
+    # otherwise nothing is ever attempted and "was it attempted?" passes for the
+    # wrong reason.
+    real_live_conn = executors._first_live_connection
+    executors._first_live_connection = lambda kind: ({"id": f"conn-{kind}"}, "")
+
+    # The Social Media Manager's failure mode is a post row PER PLATFORM for one
+    # creative. Each row carries its own `results` and cannot see the other's, so
+    # approving both posted the same product twice everywhere they overlapped.
+    _rows.clear()
+    crid2 = _create(kind=mcfg.KIND_CREATIVE, agent="content", status=mcfg.STATUS_DONE,
+                    payload={"image_url": "https://mtmdash.com/media/a.png"})
+    _create(kind=mcfg.KIND_POST, agent="social", status=mcfg.STATUS_DONE,
+            payload={"platforms": ["facebook"], "caption": "hi", "creative_id": crid2,
+                     "results": {"facebook": {"ok": True, "external_ref": "fb1"}}})
+    twin = _create(kind=mcfg.KIND_POST, agent="social", status=mcfg.STATUS_APPROVED,
+                   payload={"platforms": ["instagram", "facebook"], "caption": "hi",
+                            "creative_id": crid2})
+    published.clear()
+    executors.execute_post(_rows[twin])
+    check("a platform a sibling row already published is skipped",
+          "facebook" not in published, str(published))
+    check("…and the skip records the post it points at",
+          (_rows[twin]["payload"]["results"]["facebook"] or {}).get("external_ref") == "fb1",
+          str(_rows[twin]["payload"]["results"].get("facebook")))
+
+    print("\n── Post executor: the platform set comes from the media, not the row ──")
+    _rows.clear()
+    crid3 = _create(kind=mcfg.KIND_CREATIVE, agent="content", status=mcfg.STATUS_DONE,
+                    payload={"image_url": "https://mtmdash.com/media/a.png"})
+    half = _create(kind=mcfg.KIND_POST, agent="social", status=mcfg.STATUS_APPROVED,
+                   payload={"platforms": ["facebook"], "caption": "hi",
+                            "creative_id": crid3})
+    published.clear()
+    executors.execute_post(_rows[half])
+    check("a row queued for facebook alone still reaches instagram",
+          sorted(published) == ["facebook", "instagram"], str(published))
+
+    _rows.clear()
+    crid4 = _create(kind=mcfg.KIND_CREATIVE, agent="content", status=mcfg.STATUS_DONE,
+                    payload={"video_url": "https://mtmdash.com/media/a.mp4"})
+    vpost = _create(kind=mcfg.KIND_POST, agent="social", status=mcfg.STATUS_APPROVED,
+                    payload={"platforms": ["instagram"], "caption": "hi",
+                             "creative_id": crid4})
+    published.clear()
+    executors.execute_post(_rows[vpost])
+    check("a video row reaches both Reels and YouTube",
+          sorted(published) == ["facebook", "instagram", "youtube"], str(published))
+
+    executors._first_live_connection = real_live_conn
+
+    print("\n── Facebook: a video publishes as a REEL, not a plain video post ──")
+    from services.marketing.channels import facebook as fb
+
+    calls: list = []
+
+    def _fake_graph_post(path, *, token, data=None, context="", **kw):
+        calls.append((path, dict(data or {})))
+        if str(data.get("upload_phase")) == "start":
+            return {"video_id": "reel-9"}
+        return {"success": True}
+
+    class _FakeUpload:
+        status_code = 200
+        text = "{}"
+
+        @staticmethod
+        def json():
+            return {"success": True}
+
+    fb.meta_graph.post = _fake_graph_post
+    fb.requests.post = lambda url, headers=None, timeout=None: (
+        calls.append(("UPLOAD", {"url": url, "file_url": (headers or {}).get("file_url"),
+                                 "auth": (headers or {}).get("Authorization", "")})),
+        _FakeUpload,
+    )[1]
+
+    out = fb.publish(connection={"account_ref": "page1", "label": "P"},
+                     secret={"access_token": "T"}, caption="hello",
+                     media_url="https://mtmdash.com/media/a.mp4", media_kind="video")
+    paths = [c[0] for c in calls]
+    check("it goes to /video_reels, never /videos",
+          any("video_reels" in p for p in paths) and not any(p.endswith("/videos") for p in paths),
+          str(paths))
+    check("…in three phases, start before finish",
+          [c[1].get("upload_phase") for c in calls if c[0] != "UPLOAD"] == ["start", "finish"],
+          str([c[1].get("upload_phase") for c in calls if c[0] != "UPLOAD"]))
+    check("…the bytes are transferred between them",
+          paths[1] == "UPLOAD", str(paths))
+    check("…the upload host gets OAuth auth, not Bearer",
+          calls[1][1]["auth"].startswith("OAuth "), calls[1][1]["auth"][:12])
+    check("…and the reel is PUBLISHED, not left as a draft",
+          calls[2][1].get("video_state") == "PUBLISHED", str(calls[2][1]))
+    check("the permalink is a reel URL",
+          out["permalink"].endswith("/reel/reel-9"), out["permalink"])
+
+    fb.meta_graph.post = _fake_graph_post  # left stubbed; nothing below uses it
+
     print("\n── Post executor: media resolution follows creative_id ──")
     _rows.clear()
     crid = _create(kind=mcfg.KIND_CREATIVE, agent="content", status=mcfg.STATUS_DONE,

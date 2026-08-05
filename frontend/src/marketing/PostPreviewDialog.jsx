@@ -39,6 +39,12 @@ const PLATFORM_ICON = {
 // what the reader reaches for most.
 const COMMON = ["en", "hi", "mr", "bn", "ta", "te", "gu", "kn", "ml", "pa"];
 
+// This dialog is lifted above the agent lightbox it is opened from. A Select's
+// menu portals at the plain modal z-index, so it lands *under* this dialog
+// unless it is lifted further — these two move together.
+const DIALOG_Z = 10;
+const MENU_Z = 20;
+
 /**
  * `work` is a pending mkt_work row (post or creative). `assetUrl` is resolved by
  * the caller because only it knows how to find a creative's image.
@@ -154,7 +160,7 @@ export default function PostPreviewDialog({
       open={open} onClose={onClose} fullWidth maxWidth="md" scroll="paper"
       // Above the agent lightbox: this is opened FROM it, so it has to sit on
       // top rather than behind the thing that launched it.
-      sx={{ zIndex: (theme) => theme.zIndex.modal + 10 }}
+      sx={{ zIndex: (theme) => theme.zIndex.modal + DIALOG_Z }}
     >
       <DialogTitle sx={{ pr: 6 }}>
         <Stack direction="row" alignItems="center" spacing={1} flexWrap="wrap" useFlexGap>
@@ -266,6 +272,13 @@ export default function PostPreviewDialog({
               disabled={translating || !caption.trim()}
               onChange={(e) => switchLanguage(e.target.value)}
               helperText="Rewrites the caption, keeping hashtags, links and the product name intact."
+              SelectProps={{
+                MenuProps: {
+                  sx: { zIndex: (theme) => theme.zIndex.modal + MENU_Z },
+                  // 22 languages is taller than most screens; cap it and scroll.
+                  PaperProps: { sx: { maxHeight: 360 } },
+                },
+              }}
             >
               {commonLangs.map((l) => (
                 <MenuItem key={l.code} value={l.code}>{l.name}</MenuItem>

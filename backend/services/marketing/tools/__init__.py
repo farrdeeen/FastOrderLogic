@@ -57,6 +57,16 @@ class Tool:
     # What lands in mkt_work when the gate intercepts an outward call.
     creates_kind: Optional[str] = None
     approval_title: Optional[str] = None
+    # House rules applied to the model's arguments before anything else sees
+    # them — the approval gate included.
+    #
+    # It has to run here rather than inside the handler, because for an agent on
+    # 'approve' the handler never runs at all: dispatch intercepts the call and
+    # the RAW arguments become the pending row (see _queue_for_approval). Three
+    # of the four agents default to 'approve', so a rule enforced only in the
+    # handler is a rule that is off by default — which is how a post the admin
+    # approved for two platforms went out on one.
+    normalise: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None
 
 
 _REGISTRY: Dict[str, Tool] = {}
@@ -171,16 +181,23 @@ def dispatch(name: str, args: Dict[str, Any], ctx: ToolContext) -> str:
             "Delegate to the agent that owns it instead."
         )
 
+    args = dict(args or {})
+    if tool.normalise is not None:
+        try:
+            args = tool.normalise(args)
+        except Exception:  # noqa: BLE001 — a house rule must never break the run
+            logger.exception("marketing: normalise failed for %s", name)
+
     # ── the gate ──
     if tool.outward and agent_registry.requires_approval(ctx.agent):
         logger.info(
             "marketing: gated %s for %s (autonomy=%s)",
             name, ctx.agent, agent_registry.autonomy_for(ctx.agent),
         )
-        return _queue_for_approval(tool, args or {}, ctx)
+        return _queue_for_approval(tool, args, ctx)
 
     try:
-        return _truncate(tool.handler(args or {}, ctx))
+        return _truncate(tool.handler(args, ctx))
     except Exception as exc:  # noqa: BLE001
         logger.warning("marketing: tool %s failed: %s", name, exc, exc_info=True)
         return f"Tool '{name}' failed: {exc}"

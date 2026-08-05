@@ -279,8 +279,37 @@ def detail(product_ids: Sequence[Any]) -> List[Dict[str, Any]]:
             ).bindparams(bindparam("ids", expanding=True)),
             {"ids": wanted},
         ).mappings().all()
+
+        # Categories come from two places and a product can be in both: the
+        # products.category_id column and the product_categories join table. A
+        # UNION rather than either one alone — 79 visible products carry the
+        # column and 84 appear in the join, so reading only one loses rows.
+        #
+        # This matters because the category is sometimes MORE reliable than the
+        # product's own use_cases. The Raivens GPS 8.0 lists "Vehicle Tracking,
+        # Fleet Management" but sits in CSP Bank Hardware, and it is sold for
+        # Aadhaar/AEPS geotagging at a bank counter.
+        category_rows = db.execute(
+            text(
+                "SELECT p.product_id, c.name FROM products p "
+                "JOIN categories c ON c.category_id = p.category_id "
+                "WHERE p.product_id IN :ids "
+                "UNION "
+                "SELECT pc.product_id, c.name FROM product_categories pc "
+                "JOIN categories c ON c.category_id = pc.category_id "
+                "WHERE pc.product_id IN :ids"
+            ).bindparams(bindparam("ids", expanding=True)),
+            {"ids": wanted},
+        ).fetchall()
     finally:
         db.close()
+
+    categories: Dict[int, List[str]] = {}
+    for pid, cname in category_rows:
+        name = " ".join(str(cname or "").split()).strip()
+        bucket = categories.setdefault(pid, [])
+        if name and name not in bucket:
+            bucket.append(name)
 
     specs: Dict[int, List[Dict[str, str]]] = {}
     for row in spec_rows:
@@ -312,6 +341,7 @@ def detail(product_ids: Sequence[Any]) -> List[Dict[str, Any]]:
             "ribbon_text": (row["ribbon_text"] or "").strip()
             if isinstance(row["ribbon_text"], str) else "",
             "specifications": specs.get(pid, []),
+            "categories": categories.get(pid, []),
             "images": images.get(pid, []),
             "image_url": (images.get(pid) or [""])[0],
         }
@@ -354,6 +384,7 @@ def as_context_block(items: List[Dict[str, Any]]) -> str:
             lines.append(f"    about: {str(summary)[:400]}")
 
         for label, key, cap in (
+            ("category", "categories", 4),
             ("key benefits", "key_benefits", 10),
             ("use cases", "use_cases", 8),
             ("works with", "compatible_with", 8),

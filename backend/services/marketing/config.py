@@ -70,10 +70,22 @@ DEFAULT_CONTENT_MODEL = _env_str("MKT_CONTENT_MODEL", "google/gemini-3.1-pro-pre
 # Image generation for the Content Creator.
 # gemini-3-pro rather than the flash tier: a marketing creative is mostly
 # typography and layout, which is exactly where the cheap tier falls down —
-# merged callout rows, clipped labels, approximate lettering. It bills output
-# image tokens at $12/M against flash's $2.50/M, landing around ₹17 a creative,
-# which is the quality/spend trade the store asked for.
+# merged callout rows, clipped labels, approximate lettering. That is the
+# quality/spend trade the store asked for.
 DEFAULT_IMAGE_MODEL = _env_str("MKT_IMAGE_MODEL", "google/gemini-3-pro-image")
+
+# What one creative actually costs, measured rather than guessed: four real
+# generations on 2026-08-05 reported $0.1403, $0.1452, $0.1413 and $0.1496 —
+# ₹12.34 to ₹13.16, mean ₹12.68. Each returns ~1120 output image tokens, so the
+# figure barely moves with prompt length; it is effectively a flat per-image
+# charge.
+#
+# Used for two things: the estimate shown before an admin approves a creative,
+# and the wallet fallback when OpenRouter does not report a cost of its own.
+# That fallback used to be the ordinary per-token text rate, which valued an
+# image at ₹0.27 — 46x under — so a run of images could have emptied the wallet
+# while the ceiling reported almost nothing spent.
+IMAGE_COST_USD = _env_float("MKT_IMAGE_COST_USD", 0.144)
 
 # ── Pricing / conversion ──────────────────────────────────────────────────────
 # Agents bill per token like the chat agent. OpenRouter reports usage, and for
@@ -184,6 +196,34 @@ CONNECTION_KINDS = (
     CONN_META_ADS, CONN_GOOGLE_ADS, CONN_INSTAGRAM, CONN_FACEBOOK,
     CONN_YOUTUBE, CONN_MCP, CONN_WHATSAPP,
 )
+
+
+# ── Publishing policy ─────────────────────────────────────────────────────────
+# Where a finished creative goes out, decided by what the creative IS.
+#
+# This used to be the model's choice, and the model got it wrong in both
+# directions: asked to post one creative "on instagram and facebook" it made two
+# separate schedule_post calls, one per platform, which became two near-identical
+# approval rows — the admin approved one, rejected the other as a duplicate, and
+# the product went out on Facebook only. Left to a prompt it will keep happening,
+# because "post this to both" and "post this to each" are the same sentence to a
+# language model.
+#
+# So the platform set is derived, not asked for. An image belongs on the two feed
+# platforms; a video is a Reel on both and a video on YouTube. An agent may still
+# ADD a platform (WhatsApp), but it cannot subtract one, and it cannot send an
+# image to YouTube — see tools/workflow._normalise_post_args.
+PLATFORMS_FOR_IMAGE = ("instagram", "facebook")
+PLATFORMS_FOR_VIDEO = ("instagram", "facebook", "youtube")
+
+
+def platforms_for_media(media_kind: str) -> tuple:
+    """The platforms a post carrying `media_kind` must go out on."""
+    return (
+        PLATFORMS_FOR_VIDEO
+        if str(media_kind or "").lower() == "video"
+        else PLATFORMS_FOR_IMAGE
+    )
 
 
 def usd_to_inr(usd: float) -> float:

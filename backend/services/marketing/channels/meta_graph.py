@@ -7,7 +7,7 @@ Meta Ads.
 Conventions follow services/whatsapp_service.py, which has been talking to Graph
 in production for a while: bearer token, versioned base URL, and Graph's habit of
 returning HTTP 200 with an `error` object rather than a status code you can
-branch on. That last one is why `_raise_for_graph_error` exists and why every
+branch on. That last one is why `raise_for_graph_error` exists and why every
 call in this package goes through `call()` — a naïve `resp.raise_for_status()`
 silently treats a rejected post as a success.
 
@@ -43,7 +43,14 @@ class GraphError(RuntimeError):
     ("The user is not an admin of the page") and paraphrasing loses that."""
 
 
-def _raise_for_graph_error(body: Any, context: str) -> None:
+def raise_for_graph_error(body: Any, context: str) -> None:
+    """Turn Graph's in-body error object into a GraphError.
+
+    Public because the Reels upload host (rupload.facebook.com) reports failures
+    in exactly this shape but cannot go through `call()` — it takes a different
+    Authorization header — and re-implementing the check there would be a second
+    place for "HTTP 200 means success" to creep back in.
+    """
     if not isinstance(body, dict):
         return
     err = body.get("error")
@@ -98,7 +105,7 @@ def call(
         return {}
 
     # Graph reports failures in the body even on a 200, so check that first.
-    _raise_for_graph_error(body, label)
+    raise_for_graph_error(body, label)
     if resp.status_code >= 400:
         raise GraphError(f"{label}: HTTP {resp.status_code} — {str(body)[:300]}")
     return body if isinstance(body, dict) else {"data": body}

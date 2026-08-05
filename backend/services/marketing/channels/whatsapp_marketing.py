@@ -134,7 +134,7 @@ def _send_template(
     except Exception as exc:  # noqa: BLE001
         raise GraphError(f"whatsapp send to {phone}: {exc}") from exc
 
-    meta_graph._raise_for_graph_error(body, f"whatsapp send to {phone}")
+    meta_graph.raise_for_graph_error(body, f"whatsapp send to {phone}")
     messages = body.get("messages") or []
     return str(messages[0].get("id")) if messages else ""
 

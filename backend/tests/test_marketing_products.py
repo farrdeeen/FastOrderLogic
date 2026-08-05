@@ -304,6 +304,9 @@ def run():
         "features": ["Stable Signal", "Durable Build"],
         "cta": "Order Now", "style_notes": "green and white",
         "reference_image_urls": ["https://mtm-store.com/product_images/a.png"],
+        # Explicit: 'scene' is the default now, and this block is about the
+        # spec-forward poster.
+        "layout": "poster",
     }
     poster = build_prompt(spec)
 
@@ -341,7 +344,7 @@ def run():
     check("with no agent feature list, the catalogue's key_benefits are used",
           '"Stable Signal"' in from_benefits)
 
-    bare = build_prompt({"products": [
+    bare = build_prompt({"layout": "poster", "products": [
         {"name": "X", "short_description": "SMA male to female RF extension."}]})
     check("with neither, the real description is the source material",
           "invent nothing" in bare and "SMA male to female" in bare)
@@ -352,6 +355,7 @@ def run():
 
     two = build_prompt({
         "headline": "DaSh Camera Series",
+        "layout": "poster",
         "products": [
             {"name": "V380 Pro WiFi Camera", "brand": "DaSh",
              "features": ["Night Vision", "Two-Way Audio"]},
@@ -410,6 +414,227 @@ def run():
     check("short labels are preferred over trimming longer ones",
           _clean_lines_probe() == ["Short One", "Short Two", "Short Three"])
 
+    print("\n── The default creative shows the product BEING USED ──")
+
+    # The Dash iSH58 creative that prompted this: a bare printer on a white
+    # sweep with a fake receipt of gibberish hanging out of it. It said what the
+    # object was and nothing about why a shop owner would want one. The
+    # catalogue already knew the answer — use_cases led with "Bank CSP receipt
+    # printing" and "Counter billing operations" — and none of it reached the
+    # image model.
+    printer = {
+        "name": "Dash iSH58 Thermal Receipt Printer", "brand": "DaSh",
+        "model": "iSH58",
+        "use_cases": ["Bank CSP receipt printing", "Retail billing",
+                      "Counter billing operations"],
+        "industries": ["Banking and financial services", "Retail stores"],
+        "key_benefits": ["Ink-free thermal printing", "Clear receipt output"],
+        "specifications": [
+            {"key": "Model", "value": "Dash58 Thermal Receipt Printer"},
+            {"key": "USB Sand", "value": "Yes"},
+            {"key": "Version", "value": "N1.2LBUQ"},
+            {"key": "Print Speed", "value": "70mm/s(Max)"},
+            {"key": "Interface", "value": "USB & Bluetooth"},
+        ],
+    }
+    auto = build_prompt({
+        "products": [printer], "headline": "Receipts in seconds",
+        "reference_image_urls": ["https://mtm-store.com/product_images/p.png"],
+    })
+
+    check("a creative with no layout given is now a split usage creative",
+          "square split-panel marketing creative" in auto, auto[:120])
+    check("…product clean on the left, the same product in use on the right",
+          "The left panel" in auto and "The right panel" in auto
+          and "same physical product appears in both panels" in auto)
+    check("…the usage half is a real photograph, not a studio shot",
+          "not a studio shot and not a cut-out" in auto)
+    check("…and the copy stays off it entirely",
+          "RIGHT panel carries NO text of any kind" in auto)
+    check("both compositing rules are sent, one per panel",
+          "cut out onto the clean background" in auto
+          and "sit physically IN the scene" in auto)
+    check("the catalogue's use_cases become the setting the agent never wrote",
+          "Bank CSP receipt printing" in auto and "Counter billing operations" in auto)
+    check("…and its industries decide who is in the frame",
+          "Banking and financial services" in auto)
+    check("people are wanted in a scene, unlike every other layout",
+          "hands interacting with the product are wanted" in auto)
+    check("the product is still held to the reference photographs",
+          "Do not redesign, restyle, simplify, embellish or invent" in auto)
+    check("…and its branding may not be approximated into lookalike letters",
+          "Never approximate a brand name" in auto)
+    check("a screen may show an icon but never words or numerals",
+          "NO words and NO numerals anywhere on it" in auto)
+
+    # The gibberish receipt is a rendering failure the prompt can actually
+    # prevent, and a printer is the worst case: printed output is the point.
+    check("printed output and screens must be blank or blurred, never invented",
+          "must be shown BLANK" in auto and "unreadable is correct, fake is not" in auto)
+    check("the use_case words are context, not text to render",
+          "Do not render any of those words as text" in auto)
+
+    check("real specifications reach the creative",
+          '"Print Speed: 70mm/s(Max)"' in auto, auto)
+    check("…while catalogue junk rows do not",
+          "USB Sand" not in auto and "N1.2LBUQ" not in auto)
+    check("…and the model/brand rows are not repeated as specifications",
+          '"Model: Dash58 Thermal Receipt Printer"' not in auto)
+    check("still no price anywhere on a scene",
+          "never render a price" in auto.lower())
+
+    # A written scene must win over the catalogue fallback.
+    written = build_prompt({
+        "products": [printer], "layout": "scene",
+        "scene": "a village CSP counter, the operator handing over a withdrawal receipt",
+        "audience": "a Bank Mitra operator and an elderly customer",
+    })
+    check("an agent-written scene is used verbatim",
+          "handing over a withdrawal receipt" in written)
+    check("…and its audience too",
+          "a Bank Mitra operator and an elderly customer" in written)
+    check("…replacing the 'choose it yourself' fallback",
+          "The setting is not specified" not in written)
+
+    # A long catalogue value is shortened at a separator rather than dropped —
+    # "Resolution: 500 DPI" is the best spec the scanner has.
+    long_spec = build_prompt({"products": [{
+        "name": "Scanner",
+        "specifications": [{"key": "Resolution", "value": "500 DPI / 256 Gray Level"}],
+    }]})
+    check("a multi-part spec value is cut at the separator, not thrown away",
+          '"Resolution: 500 DPI"' in long_spec, long_spec)
+
+    # A scene has one hero doing one job; two products is a series comparison.
+    series = build_prompt({
+        "layout": "scene", "headline": "Series",
+        "products": [{"name": "A"}, {"name": "B"}],
+    })
+    check("two products fall back to the poster's panels, not one muddled scene",
+          "products together as a series" in series
+          and "square split-panel marketing creative" not in series)
+
+    print("\n── CSP Bank Hardware is always shot at a CSP counter ──")
+
+    # Everything in this category is sold to Bank Customer Service Point
+    # operators and to nobody else, so the setting is a property of the category
+    # rather than of the individual product record.
+    #
+    # This is not a nicety. The Raivens GPS 8.0 is in CSP Bank Hardware and its
+    # use_cases read "Vehicle Tracking, Fleet Management, GIS Mapping" — so it was
+    # rendered as a device on a truck driver's dashboard, while its own
+    # description says "banking-grade geotagging, deployed in BOB, SBI, BOI, CBI
+    # & UPGB Bank". The category knew what the use_cases had drifted away from.
+    gps = {
+        "name": "Raivens USB GPS Receiver GPS 8.0",
+        "categories": ["CSP Bank Hardware"],
+        "use_cases": ["Vehicle Tracking", "Fleet Management", "GIS Mapping"],
+        "industries": ["Transportation", "Logistics"],
+        "key_benefits": ["Fast satellite acquisition"],
+    }
+    csp = build_prompt({"products": [gps], "headline": "H"})
+
+    check("a CSP-category product is placed at a CSP counter",
+          "CSP / Bank Mitra shop" in csp, csp[:200])
+    check("…and the misleading use_cases no longer choose the setting",
+          "The right panel's setting is not specified" not in csp
+          and "Vehicle Tracking" not in csp)
+    check("…the cast is the operator and the customer, not 'Transportation'",
+          "the CSP operator and the customer being served" in csp
+          and "sells into Transportation" not in csp)
+    check("…and the wrong settings are ruled out by name",
+          "Do NOT place this product in a corporate office" in csp
+          and "a vehicle" in csp)
+
+    # An agent that writes a scene still gets to choose the moment, but not the
+    # place — writing "a truck cab" for CSP hardware is the error being corrected.
+    forced = build_prompt({
+        "products": [gps], "headline": "H",
+        "scene": "a driver checking a route from the cab of a lorry",
+    })
+    check("an agent-written scene is kept as the moment…",
+          "checking a route" in forced)
+    check("…but the CSP counter still wins where they conflict",
+          "the CSP shop wins" in forced and "CSP / Bank Mitra shop" in forced)
+
+    # Only this category. A power bank must not end up behind a bank counter.
+    ordinary = build_prompt({"products": [{
+        "name": "Power bank", "categories": ["Mobile Accessories"],
+        "use_cases": ["daily commuting"],
+    }]})
+    check("a product outside the category is untouched by the rule",
+          "CSP / Bank Mitra shop" not in ordinary
+          and "daily commuting" in ordinary)
+    check("…and a product with no category at all still works",
+          "CSP" not in build_prompt({"products": [{"name": "X",
+                                                   "use_cases": ["office use"]}]}))
+
+    print("\n── One image is a flat charge, and the ledger must say so ──")
+
+    # Four real generations on 2026-08-05 reported $0.1403, $0.1452, $0.1413 and
+    # $0.1496 — a flat per-image charge, not a per-token one.
+    check("the shipped estimate matches what an image actually costs",
+          0.13 <= mcfg.IMAGE_COST_USD <= 0.16, str(mcfg.IMAGE_COST_USD))
+    check("…which is about ₹12-13 a creative",
+          12.0 <= mcfg.usd_to_inr(mcfg.IMAGE_COST_USD) <= 14.0,
+          str(mcfg.usd_to_inr(mcfg.IMAGE_COST_USD)))
+
+    # The fallback ran only when OpenRouter reported no cost — and priced the
+    # image at the text token rate, $0.003 against a real $0.144. The wallet
+    # ceiling is what stops a runaway agent; one fed 2% of true spend stops
+    # nothing.
+    fat = images._estimate_cost({"prompt_tokens": 1806, "completion_tokens": 1640})
+    check("the fallback no longer prices an image as if it were text",
+          fat == mcfg.IMAGE_COST_USD, str(fat))
+    check("…and a call reporting no usage at all still costs the full amount",
+          images._estimate_cost({}) == mcfg.IMAGE_COST_USD)
+    check("…so the estimate never lands under the real charge",
+          images._estimate_cost({"prompt_tokens": 99999}) >= 0.13)
+
+    print("\n── The prompt is the admin's to correct before it is spent ──")
+
+    # Approving a creative is the moment the money goes, and the faults that
+    # survive the rules — an invented serial on a label, a setting that does not
+    # suit the product — are legible in the instruction and invisible in a
+    # summary. So the approval card shows the prompt and lets it be rewritten.
+    mine = "Photograph the receiver on a workshop bench, label turned away from camera."
+    check("an admin-written prompt is used verbatim, not merged",
+          build_prompt({"products": [printer], "image_prompt_override": mine}) == mine)
+    check("…and it wins over everything the builder would have said",
+          "split-panel" not in build_prompt(
+              {"products": [printer], "image_prompt_override": mine}))
+    check("clearing the override falls back to the built prompt, not to nothing",
+          build_prompt({"products": [printer], "image_prompt_override": "   "})
+          == build_prompt({"products": [printer]}))
+
+    # The layout instructions are for the model, not for the canvas. A Raivens
+    # creative came back with "LEFT PANEL (40%)" and "RIGHT PANEL (60%)" typeset
+    # across the bottom of the artwork.
+    check("the model is told the layout words are never to be rendered",
+          "may appear as text in the image" in auto)
+
+    # A stock-photo look was the complaint about the first split creative.
+    check("the usage half is shot as candid documentary, not as an advertisement",
+          "CANDID DOCUMENTARY" in auto
+          and "must not look like stock photography" in auto)
+    check("…and the product panel is designed rather than a flat colour field",
+          "not a product dropped on a flat colour field" in auto
+          and "radial glow" in auto)
+
+    # One unfetchable reference URL 400s the whole generation, so a single oddly
+    # named catalogue photo used to take the entire creative down with it. Live
+    # catalogue: 6 .avif and 1 uppercase .JPEG, across products 15, 88, 109, 136.
+    check("an uppercase .JPEG is refused — the check upstream is case-sensitive",
+          not images._fetchable("https://x/y/RAIVENS.JPEG"))
+    check("…as is .avif, which the image API genuinely cannot read",
+          not images._fetchable("https://x/y/a.avif"))
+    check("ordinary extensions are still fetched",
+          all(images._fetchable(f"https://x/y/a{e}")
+              for e in (".png", ".jpg", ".jpeg", ".webp", ".gif")))
+    check("a query string does not hide the extension",
+          images._fetchable("https://x/y/a.png?v=2")
+          and not images._fetchable("https://x/y/a.avif?v=2"))
+
     print("\n── 'photo' layout is still available for ad sets ──")
 
     photo = build_prompt({**spec, "layout": "photo"})
@@ -417,15 +642,15 @@ def run():
           "No text, no words, no letters" in photo)
     check("photo layout does not render the headline",
           '"Extend Your Antenna"' not in photo)
-    check("an unknown layout falls back to poster, not to silence",
-          build_prompt({**spec, "layout": "nonsense"}) == poster)
-    check("poster is the default when no layout is given",
-          build_prompt(spec) == poster)
+    check("an unknown layout falls back to a real one, not to silence",
+          build_prompt({**spec, "layout": "nonsense"})
+          == build_prompt({**spec, "layout": "scene"}))
 
     print("\n── Copy hygiene ──")
 
     messy = build_prompt({
         "product": "X",
+        "layout": "poster",
         "features": ["  • Stable Signal  ", "", "A" * 200, "d", "e", "f"],
     })
     check("blank feature entries are dropped",
@@ -439,7 +664,8 @@ def run():
     check("the model is told not to merge or clip the labels",
           "never merge two labels" in messy and "never clip" in messy)
     check("a string of features is accepted, not just a list",
-          '"One"' in build_prompt({"product": "X", "features": "One; Two"}))
+          '"One"' in build_prompt({"product": "X", "layout": "poster",
+                                   "features": "One; Two"}))
 
     print("\n── A finished creative must be findable and postable ──")
 
@@ -523,14 +749,16 @@ def run():
     # rendered — and no social row was ever created, so nothing was published.
     handed = {}
     real_create = store.create_work
+    real_merge = store.merge_payload
     store.create_work = lambda **kw: (handed.update({"row": kw}), "s1")[1]
+    store.merge_payload = lambda wid, patch: True
     executors.store = store
 
     executors._handoff_to_social("c-42", {
         "then_post_to": ["instagram", "facebook"],
         "product": "Epson PLQ-35 Passbook Printer",
         "product_ids": [77],
-    })
+    }, media_kind="image")
     row = handed.get("row")
     check("a creative asking to be posted queues a social task", bool(row))
     check("…addressed to the Social Media Manager, not whoever made it",
@@ -546,15 +774,61 @@ def run():
     check("the instruction pins it to that creative, not a new one",
           "do not create a new creative" in row["payload"]["instruction"])
 
+    # The handoff used to be opt-in, which made the whole chain depend on a model
+    # remembering an optional argument. On 05 Aug 2026 the Top Manager delegated
+    # "develop new creative assets for the upcoming ad campaigns" — no platform
+    # named — so then_post_to came back empty, the creative rendered, went to
+    # 'done', and NOTHING was ever queued for approval or posted. No row carried
+    # an error, so the board looked healthy. Posting is now the default.
     handed.clear()
-    executors._handoff_to_social("c-43", {"then_post_to": [], "product": "X"})
-    check("a creative that was NOT meant to be posted queues nothing", not handed)
+    executors._handoff_to_social("c-43", {"product": "X"}, media_kind="image")
+    row = handed.get("row")
+    check("a creative with no platforms named is still posted, not left to rot",
+          bool(row))
+    check("…to both feeds, because that is what an image post is",
+          row and row["payload"]["platforms"] == ["instagram", "facebook"],
+          str(row and row["payload"]["platforms"]))
 
     handed.clear()
-    executors._handoff_to_social("c-44", {"then_post_to": ["nonsense"], "product": "X"})
-    check("an unknown platform is not silently posted anywhere", not handed)
+    executors._handoff_to_social("c-44", {"then_post_to": ["nonsense"], "product": "X"},
+                                 media_kind="image")
+    row = handed.get("row")
+    check("an unknown platform is not silently posted anywhere",
+          row and "nonsense" not in row["payload"]["platforms"],
+          str(row and row["payload"]["platforms"]))
+
+    # A video is a Reel on both Meta surfaces plus a YouTube upload. This path did
+    # not hand off AT ALL before — only the image branch called the handoff, so a
+    # finished reel sat on the board exactly the way the image case did.
+    handed.clear()
+    executors._handoff_to_social("c-45", {"product": "X"}, media_kind="video")
+    row = handed.get("row")
+    check("a finished video goes to both Reels and YouTube",
+          row and row["payload"]["platforms"] == ["instagram", "facebook", "youtube"],
+          str(row and row["payload"]["platforms"]))
+
+    # YouTube cannot publish a still, so asking for it on an image post is a
+    # guaranteed failure that would sit in the queue being retried.
+    handed.clear()
+    executors._handoff_to_social("c-46", {"then_post_to": ["youtube"], "product": "X"},
+                                 media_kind="image")
+    row = handed.get("row")
+    check("…but youtube is dropped from an image post rather than queued to fail",
+          row and "youtube" not in row["payload"]["platforms"],
+          str(row and row["payload"]["platforms"]))
+
+    handed.clear()
+    executors._handoff_to_social("c-47", {"asset_only": True, "product": "X"},
+                                 media_kind="image")
+    check("an asset the admin asked NOT to publish queues nothing", not handed)
+
+    handed.clear()
+    executors._handoff_to_social("c-48", {"handoff_task_id": "s0", "product": "X"},
+                                 media_kind="image")
+    check("a re-run of the same creative does not queue a second post", not handed)
 
     store.create_work = real_create
+    store.merge_payload = real_merge
 
     print("\n── Captions carry what a caption edit and a language switch need ──")
 
@@ -592,6 +866,67 @@ def run():
           "hashtags" in post_tool.description and "Order now" in post_tool.description)
     check("…and forbids a price in the caption",
           "Never state a price" in post_tool.description)
+
+    print("\n── One creative is one post, on every platform it belongs on ──")
+
+    # On 05 Aug 2026 the Social Media Manager was told to post one creative "on
+    # instagram and facebook". It called schedule_post TWICE — platforms
+    # ["instagram"] and platforms ["facebook"] — producing two near-identical
+    # approval rows. The admin approved one and rejected the other as a
+    # duplicate, so the product went out on Facebook alone. The platform set is
+    # no longer the model's to choose.
+    from services.marketing.tools import dispatch
+
+    wf2.store.get_work = lambda wid: {
+        "id": wid, "status": "done",
+        "payload": {"video_url" if wid == "vid" else "image_url": "https://x/y"},
+    }
+
+    one = post_tool.normalise({"platforms": ["facebook"], "creative_id": "c1"})
+    check("a post asking for one feed is widened to both",
+          one["platforms"] == ["instagram", "facebook"], str(one["platforms"]))
+
+    vid = post_tool.normalise({"platforms": ["facebook"], "creative_id": "vid"})
+    check("a video post carries both Reels and YouTube",
+          vid["platforms"] == ["instagram", "facebook", "youtube"], str(vid["platforms"]))
+
+    still = post_tool.normalise({"platforms": ["youtube"], "creative_id": "c1"})
+    check("youtube is dropped from an image post — it cannot publish a still",
+          "youtube" not in still["platforms"], str(still["platforms"]))
+
+    extra = post_tool.normalise({"platforms": ["whatsapp"], "creative_id": "c1"})
+    check("an extra platform the agent asked for is kept, not discarded",
+          extra["platforms"] == ["instagram", "facebook", "whatsapp"],
+          str(extra["platforms"]))
+
+    none_asked = post_tool.normalise({"creative_id": "c1"})
+    check("a post naming no platform at all still reaches both feeds",
+          none_asked["platforms"] == ["instagram", "facebook"],
+          str(none_asked["platforms"]))
+
+    # The one that actually mattered. Social defaults to 'approve', and on that
+    # path the handler NEVER RUNS — dispatch intercepts the call and the raw
+    # arguments become the pending row. A rule enforced only inside the handler
+    # was a rule that was off by default.
+    _config.clear()
+    stub.set_json("mkt_agents", {"social": {"autonomy": "approve", "enabled": True}})
+    agents._invalidate()
+
+    gated: dict = {}
+    import services.marketing.tools as tools_pkg
+    real_tools_create = tools_pkg.store.create_work
+    tools_pkg.store.create_work = lambda **kw: (gated.update({"row": kw}), "g1")[1]
+
+    reply = dispatch("schedule_post",
+                     {"platforms": ["facebook"], "caption": "hi", "creative_id": "c1"},
+                     ToolContext(agent="social"))
+    held = gated.get("row")
+    check("a gated post is still held for a human", "Queued for approval" in reply)
+    check("…and the row the human sees names BOTH platforms, not the one asked for",
+          held and held["payload"]["arguments"]["platforms"] == ["instagram", "facebook"],
+          str(held and held["payload"]["arguments"].get("platforms")))
+
+    tools_pkg.store.create_work = real_tools_create
 
     check("products carry the storefront link a caption needs",
           products.product_url("dash-projector").endswith("/shop/dash-projector"))

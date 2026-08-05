@@ -133,6 +133,21 @@ export async function getCaptionLanguages() {
   return data.languages || [];
 }
 
+// The instruction a creative will be rendered from. Readable at any time;
+// writable only while it is still pending, which is also the only moment
+// editing it changes anything — after approval the picture is already being made.
+export async function getImagePrompt(workId) {
+  const { data } = await api.get(`/marketing/work/${workId}/image-prompt`);
+  return data;
+}
+
+export async function updateImagePrompt(workId, prompt) {
+  const { data } = await api.put(`/marketing/work/${workId}/image-prompt`, {
+    prompt,
+  });
+  return data;
+}
+
 export async function rejectWork(workId, reason) {
   const { data } = await api.post(`/marketing/work/${workId}/reject`, { reason });
   return data;

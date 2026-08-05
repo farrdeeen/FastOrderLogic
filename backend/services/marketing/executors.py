@@ -129,11 +129,13 @@ def execute_creative(work: dict) -> Tuple[str, Optional[str]]:
         "reference_image_url": (spec.get("reference_image_urls") or [""])[0],
         "reference_image_urls": spec.get("reference_image_urls") or [],
     })
-    _handoff_to_social(work_id, payload)
+    _handoff_to_social(work_id, payload, media_kind="image")
     return config.STATUS_DONE, None
 
 
-def _handoff_to_social(creative_id: str, payload: Dict[str, Any]) -> None:
+def _handoff_to_social(
+    creative_id: str, payload: Dict[str, Any], *, media_kind: str,
+) -> None:
     """Ask the Social Media Manager to post a creative that has just been made.
 
     This is the step the chain was missing. A brief of "announce X on Instagram
@@ -147,28 +149,52 @@ def _handoff_to_social(creative_id: str, payload: Dict[str, Any]) -> None:
     gap in the workflow, it does not open a hole in the safety model. If Social
     is set to 'needs approval' the post still stops for a human; the difference
     is that it now gets written at all.
+
+    The handoff is now unconditional. It used to fire only when the agent had
+    filled in `then_post_to`, which made the entire chain depend on a language
+    model remembering an optional argument — and when the Manager's brief named
+    no platform ("develop new creative assets for the upcoming campaigns"), it
+    did not. The creative generated, went to 'done', and nothing was ever posted
+    or even queued for approval, with no error on any row to say so. A creative
+    exists in order to be published, so publishing it is the default and
+    `asset_only` is the way to opt out.
     """
+    if payload.get("asset_only"):
+        return
+    # Fired once. A row that is re-queued by hand (or by a stale-claim reclaim
+    # after a restart) must not produce a second post of the same creative.
+    if payload.get("handoff_task_id"):
+        return
+
     # Re-validated here rather than trusted: the tool filters these on the way in,
     # but a row can also be hand-edited or arrive from an older schema, and a task
     # to publish to "nonsense" would sit in the queue failing forever.
     raw = payload.get("then_post_to") or []
     if isinstance(raw, str):
         raw = [raw]
-    platforms = [
+    asked = [
         p for p in (str(x).lower().strip() for x in raw) if p in _PLATFORM_CONN
     ]
-    if not platforms:
-        return
+    # The store's rule for this media kind always applies — both feeds for an
+    # image, both Reels plus YouTube for a video. The agent may add to that set
+    # but not narrow it, and YouTube is dropped from a still because there is no
+    # way to publish one there.
+    platforms = list(config.platforms_for_media(media_kind))
+    platforms += [
+        p for p in asked
+        if p not in platforms and not (p == "youtube" and media_kind != "video")
+    ]
 
     product = str(payload.get("product") or "").strip()
     label = product or "the new creative"
+    asset_word = "video" if media_kind == "video" else "image"
     instruction = (
-        f"Post creative {creative_id} to {', '.join(platforms)}. It is finished "
-        "and its image is ready — pass its id as creative_id to schedule_post, do "
-        "not create a new creative and do not search the board for a different "
-        f"one. Write the caption for {label} to the full structure in the "
-        "schedule_post description, using that product's real key_benefits and "
-        "use_cases."
+        f"Post creative {creative_id} to {', '.join(platforms)} — all of them, in "
+        "ONE schedule_post call, not one call per platform. It is finished and "
+        f"its {asset_word} is ready: pass its id as creative_id, do not create a "
+        "new creative and do not search the board for a different one. Write the "
+        f"caption for {label} to the full structure in the schedule_post "
+        "description, using that product's real key_benefits and use_cases."
     )
     new_id = store.create_work(
         kind=config.KIND_TASK,
@@ -189,9 +215,11 @@ def _handoff_to_social(creative_id: str, payload: Dict[str, Any]) -> None:
         },
     )
     if new_id:
+        # Written back so a re-run of this row cannot queue the same post twice.
+        store.merge_payload(creative_id, {"handoff_task_id": new_id})
         logger.info(
-            "marketing: creative %s handed to social for %s (task %s)",
-            creative_id, ", ".join(platforms), new_id,
+            "marketing: creative %s (%s) handed to social for %s (task %s)",
+            creative_id, media_kind, ", ".join(platforms), new_id,
         )
 
 
@@ -303,7 +331,7 @@ def _execute_video_creative(work: dict) -> Tuple[str, Optional[str]]:
 
     existing = payload.get("reel_id")
     if existing:
-        return _poll_reel(work_id, existing)
+        return _poll_reel(work_id, existing, payload)
 
     # A reel needs source photographs, which an agent cannot invent — they are
     # uploaded by a human on the Product Reels tab. Say so plainly rather than
@@ -315,7 +343,9 @@ def _execute_video_creative(work: dict) -> Tuple[str, Optional[str]]:
     )
 
 
-def _poll_reel(work_id: str, reel_id: str) -> Tuple[str, Optional[str]]:
+def _poll_reel(
+    work_id: str, reel_id: str, payload: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, Optional[str]]:
     try:
         from services.reels import store as reel_store
 
@@ -328,6 +358,10 @@ def _poll_reel(work_id: str, reel_id: str) -> Tuple[str, Optional[str]]:
     status = str(reel.get("status") or "")
     if status == "ready":
         store.merge_payload(work_id, {"video_url": reel.get("final_video_url")})
+        # The video path used to end here, so a finished reel never reached the
+        # Social Media Manager at all — only the image path handed off. A video
+        # goes out as a Reel on Instagram and Facebook and as a video on YouTube.
+        _handoff_to_social(work_id, payload or {}, media_kind="video")
         return config.STATUS_DONE, None
     if status in {"failed", "halted"}:
         return config.STATUS_FAILED, reel.get("error") or f"Reel {status}."
@@ -339,28 +373,58 @@ def _poll_reel(work_id: str, reel_id: str) -> Tuple[str, Optional[str]]:
 
 
 def execute_post(work: dict) -> Tuple[str, Optional[str]]:
-    """Publish one post to every platform it names.
+    """Publish one post to every platform its media belongs on.
 
     Platforms are independent: Instagram failing must not stop the Facebook post
     from going out, and a platform that already succeeded must never be published
     twice if the row is retried. Per-platform results are recorded on the row,
     and only the outstanding ones are attempted.
+
+    The set itself is derived from the asset rather than read off the row — see
+    config.platforms_for_media. tools/workflow applies the same rule when the
+    post is written, so this is load-bearing only for rows queued before that
+    existed, rows written by hand, and any future caller that reaches the
+    executor another way.
     """
     work_id = work["id"]
     payload = effective_payload(work)
-    platforms = [p for p in (payload.get("platforms") or []) if p in _PLATFORM_CONN]
-    if not platforms:
-        return config.STATUS_FAILED, "No valid platforms on this post."
 
     caption = str(payload.get("caption") or "").strip()
     media_url, media_kind = _resolve_media(payload)
+    asked = [p for p in (payload.get("platforms") or []) if p in _PLATFORM_CONN]
+
+    if media_kind == "none":
+        # No asset resolved, so there is no media to derive a set from. Publish
+        # only where the agent asked — forcing a text-only post onto Instagram,
+        # which has no such thing, would fail every time.
+        platforms = asked
+    else:
+        platforms = list(config.platforms_for_media(media_kind))
+        platforms += [
+            p for p in asked
+            if p not in platforms and not (p == "youtube" and media_kind != "video")
+        ]
+    if not platforms:
+        return config.STATUS_FAILED, "No valid platforms on this post."
 
     results: Dict[str, Any] = dict(payload.get("results") or {})
+    elsewhere = _published_elsewhere(payload.get("creative_id"), work_id)
     from .channels import publish_to
 
     for platform in platforms:
         if (results.get(platform) or {}).get("ok"):
             continue  # already published on an earlier attempt — never repeat
+        if platform in elsewhere:
+            # A sibling row already put this exact creative on this platform.
+            # Two rows for one creative is what the model's post-per-platform
+            # habit produced; approving both must not post the product twice.
+            results[platform] = {
+                "ok": True, "skipped": True, "platform": platform,
+                **elsewhere[platform],
+            }
+            logger.info("marketing: %s already published %s — skipping on %s",
+                        platform, payload.get("creative_id"), work_id)
+            continue
 
         conn, reason = _first_live_connection(_PLATFORM_CONN[platform])
         if not conn:
@@ -403,6 +467,40 @@ def execute_post(work: dict) -> Tuple[str, Optional[str]]:
     return config.STATUS_QUEUED, "; ".join(
         f"{p}: {(results[p] or {}).get('error')}" for p in failed
     )
+
+
+def _published_elsewhere(creative_id: Any, work_id: str) -> Dict[str, Dict[str, Any]]:
+    """Platforms another post row has already published this same creative to.
+
+    The Social Media Manager's failure mode is making one post row per platform
+    for a single creative, so a creative can have siblings on the board. Once
+    two rows exist, each carries its own `results` and neither can see the
+    other's — approve both and the product is posted twice on every platform
+    they share.
+
+    Keyed by platform, valued with that row's external_ref and permalink so the
+    skip is recorded with the real post it points at rather than a bare flag.
+    """
+    if not creative_id:
+        return {}
+    found: Dict[str, Dict[str, Any]] = {}
+    for row in store.list_work(kind=config.KIND_POST, limit=100):
+        if row.get("id") == work_id:
+            continue
+        row_payload = effective_payload(row)
+        if str(row_payload.get("creative_id") or "") != str(creative_id):
+            continue
+        for platform, outcome in (row_payload.get("results") or {}).items():
+            if not isinstance(outcome, dict) or not outcome.get("ok"):
+                continue
+            if outcome.get("skipped"):
+                continue  # itself a skip — don't chain one skip off another
+            found.setdefault(platform, {
+                "external_ref": outcome.get("external_ref"),
+                "permalink": outcome.get("permalink"),
+                "published_by": row.get("id"),
+            })
+    return found
 
 
 def _resolve_media(payload: dict) -> Tuple[Optional[str], str]:

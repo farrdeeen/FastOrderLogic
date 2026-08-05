@@ -705,6 +705,34 @@ def total_spend_inr(
         return 0.0
 
 
+def spend_for_work(work_id: str) -> float:
+    """What one work row has actually cost, in rupees.
+
+    The ledger is the only honest answer for a creative: its payload records the
+    model and the prompt but not the charge, which lands in mkt_wallet_events
+    keyed by work_id. Used to show a generated creative what it really cost
+    beside what it was estimated at.
+    """
+    if not ensure_schema() or not work_id:
+        return 0.0
+    try:
+        db = SessionLocal()
+        try:
+            value = db.execute(
+                text(
+                    "SELECT COALESCE(SUM(cost_inr), 0) FROM mkt_wallet_events "
+                    "WHERE work_id = :wid"
+                ),
+                {"wid": str(work_id)},
+            ).scalar()
+        finally:
+            db.close()
+        return float(value or 0)
+    except Exception as exc:
+        logger.warning("marketing: spend_for_work failed: %s", exc)
+        return 0.0
+
+
 def spend_breakdown(since: Optional[datetime] = None) -> List[Dict[str, Any]]:
     """Spend grouped by agent and kind — what the Wallet tab renders."""
     if not ensure_schema():

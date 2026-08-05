@@ -17,13 +17,14 @@ import {
   AutoAwesome as BriefIcon, ExpandMore as ChevronIcon,
 } from "@mui/icons-material";
 import ProductPicker from "./ProductPicker";
+import CreativePromptEditor from "./CreativePromptEditor";
 import useMarketingLive from "./useMarketingLive";
 import {
   listWork, approveWork, rejectWork, resolveMediaUrl, runAgent,
   STATUS_LABELS, statusColor,
 } from "./marketingApi";
 
-export default function ContentTab({ t }) {
+export default function ContentTab({ t, config }) {
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -198,10 +199,16 @@ export default function ContentTab({ t }) {
                       )}
                     </Box>
                     <Stack direction="row" spacing={1}>
+                      {/* The price is on the button that spends it. Approving is
+                          the charge, so it should not take a second click to
+                          find out what the charge is. */}
                       <Button size="small" variant="contained" color="success"
                               startIcon={<ApproveIcon />} disabled={busy}
                               onClick={() => act(() => approveWork(r.id))}>
                         Approve &amp; generate
+                        {args.format !== "video" && config?.image_cost_inr
+                          ? ` · ~₹${config.image_cost_inr.toFixed(2)}`
+                          : ""}
                       </Button>
                       <Button size="small" variant="outlined" color="error"
                               startIcon={<RejectIcon />} disabled={busy}
@@ -210,6 +217,11 @@ export default function ContentTab({ t }) {
                       </Button>
                     </Stack>
                   </Stack>
+
+                  {/* The instruction this will actually be drawn from. Approving
+                      is the moment the money goes, so the prompt has to be
+                      readable — and fixable — on the same card as the button. */}
+                  <CreativePromptEditor workId={r.id} t={t} onSaved={load} />
                 </Paper>
               );
             })}

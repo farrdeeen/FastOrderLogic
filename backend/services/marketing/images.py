@@ -143,12 +143,31 @@ def _materialise(value: str, is_data_uri: bool, creative_id: str) -> Path:
 
 LAYOUT_POSTER = "poster"
 LAYOUT_PHOTO = "photo"
-LAYOUTS = (LAYOUT_POSTER, LAYOUT_PHOTO)
+LAYOUT_SCENE = "scene"
+LAYOUTS = (LAYOUT_POSTER, LAYOUT_PHOTO, LAYOUT_SCENE)
 
 # Upper bound on reference photographs sent with one generation: up to three per
 # product across at most two products. Past three per product the fidelity stops
 # improving and every extra image is billed as input on every run.
 MAX_REFERENCE_IMAGES = 6
+
+# Extensions the image API will fetch, matched EXACTLY — the check upstream is
+# case-sensitive, so a file served as `.JPEG` is refused even though JPEG is a
+# listed format. One unusable reference URL fails the whole request with HTTP
+# 400, so a single oddly-named catalogue photo took the entire creative down
+# rather than costing it one reference.
+#
+# Live catalogue at the time of writing: 410 images across visible products, of
+# which 6 `.avif` (genuinely unsupported) and 1 `.JPEG` (case) were rejected —
+# affecting product ids 15, 88, 109 and 136. Small, but those four products
+# could not have a creative generated at all.
+_FETCHABLE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+
+
+def _fetchable(url: str) -> bool:
+    """Whether the image API will accept this reference URL."""
+    path = str(url).split("?", 1)[0].split("#", 1)[0]
+    return path.endswith(_FETCHABLE_EXTENSIONS)
 
 # Brand palette for the poster layout. mTm's storefront creatives are dark green
 # and white with a gold accent; naming it beats letting the model pick a colour
@@ -161,19 +180,101 @@ _BRAND_STYLE = (
 # The single most important constraint. The reference photographs are of real
 # hardware the store actually ships; a creative that "improves" the product is
 # worse than useless, because a customer receives the unimproved one.
-_REFERENCE_RULE = (
+_REFERENCE_FIDELITY = (
     "The attached photographs are the REAL products. Reproduce each product's "
     "exact shape, proportions, colour, materials, buttons, ports, lens count, "
     "antennas and printed branding precisely as photographed. Do not redesign, "
     "restyle, simplify, embellish or invent any part of the hardware, and do not "
-    "substitute a similar-looking product. You may relight, rescale, rotate "
-    "slightly and cut the product out onto the new background — nothing more. "
+    "substitute a similar-looking product. "
     # Catalogue photography is shot for a product page, so a good number of the
     # reference images are packaging shots. Reproduced faithfully, they put a
     # cardboard box in the middle of the creative.
     "Show ONLY the device itself: exclude the retail box, packaging, printed "
     "inserts, chargers, cables and accessories visible in the photographs, unless "
     "the product being advertised is itself a cable or an accessory."
+)
+
+_REFERENCE_RULE = (
+    _REFERENCE_FIDELITY
+    + " You may relight, rescale and rotate it slightly and cut it out onto the "
+    "new background — nothing more."
+)
+
+# Same fidelity, opposite compositing instruction. A scene wants the device
+# standing in the room — lit by that room, casting a real shadow on a real
+# counter. Telling the model to cut it out (which is right for a poster) is what
+# produces a product floating unconvincingly in front of a photograph.
+_REFERENCE_RULE_SCENE = (
+    _REFERENCE_FIDELITY
+    + " The device must sit physically IN the scene rather than be pasted onto "
+    "it: resting on the real surface, lit by that room's own light, casting a "
+    "correct contact shadow, at a size and angle that make sense for where it is. "
+    "Its identity is fixed by the photographs; only its lighting, angle and scale "
+    "may change to fit the scene."
+)
+
+# What a scene creative is FOR. A cut-out on a flat background says what a product
+# is; a shopkeeper handing over a receipt says what it does for you, which is the
+# thing a buyer is actually deciding about. The catalogue already knows the answer
+# — every product carries use_cases and industries — so the setting is looked up
+# rather than imagined.
+_SCENE_RULE = (
+    "This is a real-world usage photograph, not a studio shot and not a cut-out on "
+    "a flat background. Show the product actually being USED, in the setting "
+    "described above, by the people who use it. Build a believable Indian scene: "
+    "real surfaces and real locations of whatever kind that setting calls for — a "
+    "shop counter, a bank branch, an office desk, a train, a kitchen, a street — "
+    "with natural light for the time and place, ordinary clothing and ordinary "
+    "props. People must look natural and be doing something purposeful with the "
+    "product — not posing beside it and not looking at the camera. Faces may be "
+    "partially out of frame; hands interacting with the product are wanted. "
+    # The V380 shop scene came back reading as stock photography: everyone
+    # arranged, everything tidy, every face lit. What makes a photograph look
+    # real is the mess — so ask for the mess by name rather than asking for
+    # "commercial editorial", which is what produced the posed version.
+    "Shoot it as CANDID DOCUMENTARY photography, as if the photographer walked in "
+    "and took one frame without anyone arranging themselves. It must not look "
+    "like stock photography or an advertisement: nobody posed, nobody centred for "
+    "the camera, no perfect symmetry, no one smiling at nothing. Include the "
+    "ordinary imperfections of a real place — worn and scuffed surfaces, cables "
+    "and clutter where they really accumulate, uneven and patchy lighting, a "
+    "cropped shoulder or a passer-by half in frame, slight motion blur on a moving "
+    "hand. Real people with real skin texture and everyday clothing that has been "
+    "worn before. Natural available light with its own colour cast, not an evenly "
+    "lit set. Shot on a fast prime lens: shallow depth of field with the product "
+    "sharp and the background falling off softly, with the faint grain and slight "
+    "imperfection of an actual photograph."
+)
+
+# The failure this exists to stop is visible on the Dash iSH58 creative: the model
+# printed a receipt covered in invented gibberish lettering. Anything the product
+# itself prints or displays is exactly where a generator invents text.
+_SCENE_TEXT_RULE = (
+    "Any surface the product itself prints or displays — receipt paper, a screen, "
+    "a label, a printout, a display panel — must be shown BLANK, or motion-blurred, "
+    "or angled away from the camera, or too small and out of focus to read. Never "
+    "render invented lettering, fake receipt lines, placeholder numbers or gibberish "
+    "text on it: unreadable is correct, fake is not. "
+    # Tightened after a generated commuter scene came back with "Bi. Cheget" under
+    # the phone's charging ring: the model had obeyed "no paragraphs" and then
+    # written two small fake words anyway. A wordless icon is what was wanted.
+    "A screen may show a simple wordless graphic — a charging ring, a battery "
+    "icon, a progress arc — but NO words and NO numerals anywhere on it. "
+    # And an approximated logo is worse than none: a smeared "QUANTRON" reads as a
+    # counterfeit of the store's own product.
+    "The product's own printed branding must be reproduced exactly as it appears "
+    "in the reference photographs, or left off the visible face entirely. Never "
+    "approximate a brand name into similar-looking letterforms. "
+    # The Raivens receiver carries a printed spec-and-serial sticker. Asked to
+    # reproduce the device faithfully, the model reproduced the STICKER as
+    # invented characters — "Sonckt: 3300CINSPPKFPAO6" — which reads as a
+    # counterfeit label on the store's own product.
+    "The same applies to any label, sticker, nameplate, barcode, QR code or "
+    "serial block printed on the device: copy it exactly from the reference "
+    "photographs, or turn it away from the camera, or let it fall out of focus. "
+    "Never fill one in with invented characters or a made-up serial number. "
+    "The same applies to shop signage, posters and packaging in the background — "
+    "keep them blank or blurred. No competitor logos, no watermarks."
 )
 
 _TEXT_RULE = (
@@ -187,6 +288,18 @@ _TEXT_RULE = (
     "model number, price, percentage, rating, offer or claim. Never render a price "
     "or a currency symbol anywhere on the creative. No lorem ipsum, no placeholder "
     "text, no gibberish lettering, no hands, no people, no competitor logos."
+)
+
+# The same discipline for a scene, minus the ban on people — a usage photograph
+# with nobody in it is the studio shot we are trying to get away from.
+_OVERLAY_TEXT_RULE = (
+    "The copy sits on its own clean panel background, never scattered across a "
+    "photograph, never over a face and never over the product itself. Keep it "
+    "to the words given above, spelled exactly, fully inside the canvas with a "
+    "clear margin, and legible at feed size — set it smaller or use fewer words "
+    "rather than letting anything clip or run off an edge. Invent no other text, "
+    "specification, model number, price, percentage, rating, offer or claim, and "
+    "never render a price or a currency symbol anywhere."
 )
 
 
@@ -244,14 +357,140 @@ def _clean_lines(value: Any, limit: int, width: int = 60) -> List[str]:
     return out
 
 
+# Specification keys that say nothing to a buyer on a creative. Model and brand
+# are already the headline; the rest are catalogue bookkeeping.
+_SPEC_SKIP_KEYS = {
+    "model", "brand", "name", "product name", "product type", "manufacturer",
+    "series", "version", "sku", "part number", "hsn", "hsn code", "ean", "upc",
+    "country of origin", "material", "colour", "color",
+}
+_SPEC_SKIP_VALUES = {"yes", "no", "na", "n/a", "-", "--", "true", "false", "none"}
+
+# An opaque catalogue token like "N1.2LBUQ": no space and no lowercase letter.
+# Real specification values read as language or as measurements — "USB 2.0",
+# "500 DPI / 256 Gray Level", "70mm/s(Max)" — and all of them carry one or the
+# other. This is what keeps "Version: N1.2LBUQ" off a published creative.
+_OPAQUE_CODE = re.compile(r"^[^a-z\s]+$")
+
+
+def _spec_lines(item: Dict[str, Any], limit: int, width: int = 30) -> List[str]:
+    """The product's real specifications as short "Key: Value" labels.
+
+    product_specifications is the most concrete thing the catalogue holds — "Print
+    Speed: 70mm/s(Max)", "Resolution: 500 DPI" — and it was the one rich field
+    build_prompt never read. A creative carrying two real specs is worth more to a
+    shop owner than three adjectives, and because every value is looked up, none of
+    them can be invented.
+
+    It is filtered, not just read. These rows are maintained for a product page,
+    where a junk row is merely noise; on a creative it is published noise. The live
+    catalogue's iSH58 rows include "USB Sand: Yes" and "Version: N1.2LBUQ", which
+    would otherwise have been rendered onto the artwork as headline specifications.
+
+    Specs whose label is long are skipped rather than trimmed: half a
+    specification is worse than none, since the reader cannot tell it was cut.
+    """
+    out: List[str] = []
+    for entry in item.get("specifications") or []:
+        if not isinstance(entry, dict):
+            continue
+        key = " ".join(str(entry.get("key") or "").split()).strip(" :")
+        value = " ".join(str(entry.get("value") or "").split()).strip()
+        if not key or not value:
+            continue
+        if key.lower() in _SPEC_SKIP_KEYS or value.lower() in _SPEC_SKIP_VALUES:
+            continue
+        if _OPAQUE_CODE.match(value):
+            continue
+
+        label = f"{key}: {value}"
+        if len(label) > width:
+            # Catalogue values are often several facts in one cell —
+            # "500 DPI / 256 Gray Level", "ANSI-378, ISO 19794-2". Keeping the
+            # first is a complete, true specification; skipping the row loses the
+            # best one this product has, which is how "Resolution: 500 DPI" ended
+            # up dropped in favour of "Platen Area: 16 x 18 mm".
+            head = re.split(r"\s*[/,;|]\s*", value, 1)[0].strip()
+            label = f"{key}: {head}"
+        if len(label) > width or label in out:
+            continue
+        out.append(label)
+        if len(out) >= limit:
+            break
+    return out
+
+
+# Categories whose setting is decided by the category, not by the product's own
+# use_cases. Everything in CSP Bank Hardware is sold to one buyer doing one job —
+# a Bank Customer Service Point operator serving villagers — and that is the
+# scene, whatever the individual product record happens to say.
+#
+# This exists because use_cases is written per product and drifts from what the
+# store actually sells the thing FOR. The Raivens GPS 8.0 sits in this category
+# and its use_cases read "Vehicle Tracking, Fleet Management, GIS Mapping", so it
+# was rendered as a truck driver's dashboard device — while its own description
+# says "banking-grade geotagging, deployed in BOB, SBI, BOI, CBI & UPGB Bank".
+# The category knew; the use_cases did not.
+_CSP_SCENE = (
+    "This product is Bank CSP hardware — it is sold to Customer Service Point "
+    "operators, Bank Mitras and CSC/kiosk operators, and to nobody else. The "
+    "setting is therefore fixed: a small Indian CSP / Bank Mitra shop. A modest "
+    "counter in a village or small-town high street, the operator on one side "
+    "behind a laptop or desktop, an ordinary customer on the other side being "
+    "served — an Aadhaar authentication, an AEPS cash withdrawal, a passbook "
+    "being updated, a receipt handed across. Bank signage and scheme posters on "
+    "the wall behind, a cash drawer, a queue of one or two people waiting, "
+    "everyday clothing, a ceiling fan, daylight from the shopfront. Do NOT place "
+    "this product in a corporate office, a modern retail chain, a warehouse, a "
+    "vehicle or a home: it belongs at a CSP counter."
+)
+
+_CATEGORY_SCENES = {
+    "csp bank hardware": _CSP_SCENE,
+}
+
+
+def _category_scene(items: List[Dict[str, Any]]) -> str:
+    """A setting fixed by the product's category, or '' if none applies."""
+    for item in items or []:
+        for name in item.get("categories") or []:
+            rule = _CATEGORY_SCENES.get(" ".join(str(name).lower().split()))
+            if rule:
+                return rule
+    return ""
+
+
+def _scene_brief(spec: Dict[str, Any], items: List[Dict[str, Any]]) -> Tuple[str, str]:
+    """Where this product is used, and by whom — as the agent wrote it.
+
+    Deliberately no synthesised fallback. An earlier version stitched a sentence
+    out of the catalogue lists and produced "a working bank csp receipt printing",
+    which is worse than saying nothing: the model renders the grammar it is given.
+    When these come back empty, _build_scene_prompt hands over the real use_cases
+    and industries lists and lets the image model pick the most photographable
+    one — the data is descriptive enough for that (this product's use_cases
+    include "Bank CSP receipt printing" and "Counter billing operations").
+    """
+    return (
+        " ".join(str(spec.get("scene") or "").split()).strip(),
+        " ".join(str(spec.get("audience") or "").split()).strip(),
+    )
+
+
 def build_prompt(spec: Dict[str, Any]) -> str:
     """Turn a creative row's payload into an image prompt.
 
-    Two layouts, because "a creative" means two different things here:
+    Three layouts, because "a creative" means three different things here:
 
+      scene  — a split panel: the product clean and focused on the left, and on
+        the right a photograph of it being used, in the setting the catalogue
+        says it is used in, by the people who use it — the thermal printer on a
+        shop counter, the CSP handing over a withdrawal receipt. The default,
+        because a buyer needs both halves: what the thing is, and what it does
+        for them.
       poster — a designed marketing graphic: headline, per-product feature
-        callouts, a benefit strip, brand colours. What a social post actually
-        needs; the default.
+        callouts, real specification rows, a benefit strip, brand colours. For
+        when the specifications ARE the message.
       photo  — a clean product shot on a plain background, no lettering. Still
         wanted for ad sets and catalogue images, where a text-heavy creative
         reads as an ad and performs worse.
@@ -273,6 +512,15 @@ def build_prompt(spec: Dict[str, Any]) -> str:
     rendered price goes stale the moment the store changes it, and a published
     graphic cannot be quietly corrected.
     """
+    # An admin who read the prompt in the approval preview and rewrote it gets
+    # exactly what they wrote. This is the point of showing it at all: the
+    # residual faults in a render — an invented serial on a label, a wrong
+    # setting — are visible in the instruction before any money is spent, and
+    # the person reviewing is the one who can see them.
+    override = str(spec.get("image_prompt_override") or "").strip()
+    if override:
+        return override
+
     items = spec.get("products") or []
     if not items:
         # Single-product row written before `products` existed, or an agent that
@@ -286,10 +534,20 @@ def build_prompt(spec: Dict[str, Any]) -> str:
         }]
 
     angle = str(spec.get("angle") or "").strip()
-    layout = str(spec.get("layout") or LAYOUT_POSTER).strip().lower()
+    layout = str(spec.get("layout") or LAYOUT_SCENE).strip().lower()
     if layout not in LAYOUTS:
-        layout = LAYOUT_POSTER
+        layout = LAYOUT_SCENE
     has_reference = bool(spec.get("reference_image_urls") or spec.get("reference_image_url"))
+
+    # A usage photograph has one hero doing one job. Two products in one frame is
+    # a series comparison, which is what the poster layout's stacked panels are
+    # for — a scene cannot show both being used without becoming a picture of
+    # neither, so the layout is corrected rather than obeyed.
+    if layout == LAYOUT_SCENE and len(items) > 1:
+        layout = LAYOUT_POSTER
+
+    if layout == LAYOUT_SCENE:
+        return _build_scene_prompt(spec, items, angle, has_reference)
 
     if layout == LAYOUT_PHOTO:
         names = ", ".join(str(i.get("name") or "") for i in items if i.get("name"))
@@ -397,6 +655,21 @@ def build_prompt(spec: Dict[str, Any]) -> str:
             f"icon-and-label pairs, labels verbatim: {rendered}."
         )
 
+    # The catalogue's real product_specifications rows. These were never sent to
+    # the image model, so a "spec-forward" poster carried adjectives where it
+    # could have carried "Print Speed: 90mm/sec" — the thing a shop owner is
+    # actually comparing. Looked up, so none of it can be invented.
+    if not multi:
+        spec_rows = _spec_lines(items[0], 4, width=30)
+        if spec_rows:
+            parts.append(
+                "Include a small specifications block, set apart from the feature "
+                f"callouts, listing exactly these {len(spec_rows)} rows verbatim: "
+                + "; ".join(f'"{s}"' for s in spec_rows)
+                + ". Set them smaller than the feature labels — they are supporting "
+                "detail, not the headline."
+            )
+
     compat = _clean_lines(items[0].get("compatible_with"), 4, width=24)
     if compat and not multi:
         parts.append(
@@ -427,6 +700,231 @@ def build_prompt(spec: Dict[str, Any]) -> str:
     if style_notes:
         parts.append(f"Art direction from the client: {style_notes}.")
     parts.append(_TEXT_RULE)
+    return " ".join(parts)
+
+
+def _build_scene_prompt(
+    spec: Dict[str, Any],
+    items: List[Dict[str, Any]],
+    angle: str,
+    has_reference: bool,
+) -> str:
+    """Two panels: the product on the left, the product doing its job on the right.
+
+    The poster layout answers "what is this?" — a cut-out, a headline and a row of
+    feature labels. That is a catalogue page, and it is what every creative looked
+    like. A shop owner scrolling past does not need the object identified; they
+    need to see their own counter, their own customer, their own working day.
+
+    A full-bleed usage photograph went too far the other way: it showed the
+    situation beautifully and left the buyer squinting at a device half-hidden
+    behind a hand. The split gives each question its own half — the left panel is
+    "what you get", clean and unambiguous; the right is "what it does for you".
+    Both are needed, and neither has to compromise for the other.
+
+    All the copy lives in the left panel with the product, so the usage photograph
+    stays completely clean.
+
+    Everything factual still comes from the catalogue: the setting from the
+    product's CATEGORY where the store has fixed one (see _CATEGORY_SCENES) and
+    otherwise from use_cases, the audience from industries, the callouts from
+    key_benefits and the real product_specifications rows. Nothing here invents a
+    claim, and the product itself is held to the same reference rule as every
+    other layout — a scene is no licence to redraw the hardware.
+    """
+    first = items[0] if items else {}
+    name = str(first.get("name") or spec.get("product") or "").strip()
+    headline = str(spec.get("headline") or "").strip()
+    subheadline = str(spec.get("subheadline") or "").strip()
+    cta = str(spec.get("cta") or "").strip()
+    style_notes = str(spec.get("style_notes") or "").strip()
+    scene, audience = _scene_brief(spec, items)
+
+    parts = [
+        "Create a square split-panel marketing creative for an Indian "
+        "consumer-electronics brand, divided by one clean vertical edge into two "
+        "panels that must read as two distinct images, never blended into each "
+        "other and never repeated.",
+        # Said before the panels are described, because the description is where
+        # the leak came from: a Raivens creative came back with "LEFT PANEL (40%)"
+        # and "RIGHT PANEL (60%)" typeset across the bottom of the artwork. The
+        # model read the structural headings as copy to set.
+        "Everything that follows about panels, sides, widths and percentages is "
+        "INSTRUCTION describing how to build the picture. None of those words — "
+        "not 'panel', not 'left', not 'right', not any percentage — may appear as "
+        "text in the image. The only words to render are the ones explicitly "
+        "quoted later as copy.",
+        "The left panel, about 40% of the width: a designed product panel, not a "
+        "product dropped on a flat colour field. Build a considered background in "
+        "the brand colours — a deep rich gradient with a soft radial glow behind "
+        "the product so it lifts off the surface, plus restrained geometric "
+        "accents: a large soft arc or concentric rings echoing the product's "
+        "shape, a faint grid or subtle texture, and one thin gold accent line. "
+        "Light the product like premium studio product photography — a key light, "
+        "a rim light along one edge to separate it from the background, and a soft "
+        "reflection or contact shadow beneath. It should look like the hero panel "
+        "of a well-made brand advertisement. Keep it uncluttered and keep the "
+        "product unmistakably dominant: no people, no environment, and nothing "
+        "decorative crossing in front of the product.",
+        "The right panel, the remaining 60%: a photorealistic scene of that same "
+        "product actually being USED, edge to edge, full bleed. This is the 'what "
+        "it does for you' side.",
+        "The same physical product appears in both panels and must be identical in "
+        "both — same model, same colour, same details.",
+    ]
+
+    bits = [f'The product is "{name}"']
+    if first.get("brand"):
+        bits.append(f'brand "{str(first["brand"]).strip()}"')
+    if first.get("model"):
+        bits.append(f'model "{str(first["model"]).strip()}"')
+    parts.append(" · ".join(bits) + ".")
+
+    # The situations the catalogue says this product is for. Given as the list the
+    # frame must plausibly depict, never as text to render.
+    situations = _clean_lines(first.get("use_cases"), 6, width=40)
+    trades = _clean_lines(first.get("industries"), 4, width=40)
+
+    # The category wins. It is a statement about who the store sells this to,
+    # which is a steadier fact than a per-product use_cases list, and an agent
+    # that wrote the wrong setting is exactly what this is here to correct.
+    fixed = _category_scene(items)
+    if fixed:
+        parts.append(fixed)
+        if scene:
+            parts.append(
+                f"Within that CSP counter setting, the specific moment to show: "
+                f"{scene.rstrip('.')}. If that conflicts with a CSP shop, the CSP "
+                "shop wins and the moment is adapted to it."
+            )
+    elif scene:
+        parts.append(f"The right panel's setting: {scene}.")
+    elif situations:
+        parts.append(
+            "The right panel's setting is not specified, so choose it: this "
+            "product is really used for " + ", ".join(situations)
+            + ". Pick the single most visually specific of those and build that "
+            "whole panel around that one moment."
+        )
+
+    if fixed:
+        # Its audience is settled by the same fact; industries would only muddy it
+        # (this category's products list "Transportation", "Logistics", "Retail").
+        parts.append(
+            "The people in the right panel: the CSP operator and the customer "
+            "being served."
+        )
+    elif audience:
+        parts.append(f"The people in the right panel: {audience}.")
+    elif trades:
+        # `industries` is not reliably the cast. For trade hardware it names the
+        # user ("Banking and financial services" → the CSP operator); for a
+        # consumer product it names the SALES CHANNEL ("Mobile accessories",
+        # "wholesale distribution"), and nobody in the photograph works there.
+        # So it is given as market context and the cast is taken from the
+        # situation, which is true either way.
+        parts.append(
+            "This product sells into " + ", ".join(trades)
+            + " — that is the market, not necessarily who is in the picture. Cast "
+            "whoever would really be holding it in the situation above, and dress "
+            "and equip them for it."
+        )
+    parts.append(
+        "Show them mid-task: hands on the product, actually doing the thing it is "
+        "for, at the moment it is useful. Some products are not held while in use "
+        "— a mounted camera, a fixed display — and for those show the person in "
+        "the moment the product serves them instead, with the product clearly "
+        "present and working in the frame."
+    )
+
+    if situations:
+        parts.append(
+            "That panel must plainly read as one of those situations to someone "
+            "who lives it: the location, the props and what the person is doing "
+            "all have to fit. Do not render any of those words as text."
+        )
+    if angle:
+        parts.append(f"The moment to capture: {angle.rstrip('.')}.")
+
+    parts.append(_SCENE_RULE)
+
+    parts.append(
+        "In the right panel the product must still be findable at a glance: "
+        "sharply focused and unobstructed, and large enough that someone scrolling "
+        "can see what is being advertised. The environment supports it, never "
+        "hides it."
+    )
+    if has_reference:
+        # Both compositing rules, scoped — the left panel wants the clean cut-out,
+        # the right wants the device sitting physically in the room. Sending only
+        # one of them makes the other panel wrong.
+        parts.append(_REFERENCE_FIDELITY)
+        parts.append(
+            "In the LEFT panel the product is cut out onto the clean background: "
+            "relit, rescaled and slightly rotated if needed, nothing more. "
+            "In the RIGHT panel it must sit physically IN the scene instead — "
+            "mounted or resting where it really would be, lit by that place's own "
+            "light, casting a correct contact shadow, at a believable size. Its "
+            "identity is fixed by the photographs in both panels; only lighting, "
+            "angle and scale may change."
+        )
+
+    # All the copy lives in the left panel, with the product. That keeps the usage
+    # photograph completely clean — text over a scene competes with the thing the
+    # scene is there to show, and it is also where overlay text was landing on top
+    # of a face.
+    overlay: List[str] = []
+    if headline:
+        overlay.append(f'a headline reading exactly "{headline}"')
+    if subheadline:
+        overlay.append(f'one supporting line reading exactly "{subheadline}"')
+
+    # 34, matching the spec labels below. At 24 the catalogue's own key_benefits
+    # came back chopped — "High-sensitivity GPS", "Accurate real-time", "Fast
+    # satellite" — which reads as a rendering fault rather than as short labels.
+    # The left panel is a full column, so it has the width.
+    callouts = _clean_lines(spec.get("features"), 3, width=34)
+    if not callouts:
+        callouts = _clean_lines(first.get("key_benefits"), 3, width=34)
+    # 34, not 30: the V380 camera's "Camera Design: Dual Lens Camera" is 31
+    # characters, so a 30 limit dropped the product's single biggest
+    # differentiator and promoted "Live View: Supported" in its place. The left
+    # panel is a column of its own, so it has room for the extra few characters.
+    specs = _spec_lines(first, 3, width=34)
+    # Real specification rows are the more concrete of the two, so they lead when
+    # both exist — "Print Speed: 90mm/sec" outranks "Fast Printing".
+    labels = specs or callouts
+    if labels:
+        overlay.append(
+            f"a row of exactly {len(labels)} short labels, verbatim: "
+            + "; ".join(f'"{l}"' for l in labels)
+        )
+    if cta:
+        overlay.append(f'a small call-to-action reading exactly "{cta}"')
+
+    if overlay:
+        parts.append(
+            "ALL of the text goes in the LEFT panel, stacked below the product, "
+            "on that panel's own clean background: "
+            + "; ".join(overlay)
+            + ". The RIGHT panel carries NO text of any kind — no headline, no "
+            "labels, no logo, nothing over the photograph."
+        )
+
+    parts.append(_BRAND_STYLE)
+    if style_notes:
+        parts.append(f"Art direction from the client: {style_notes}.")
+    parts.append(_SCENE_TEXT_RULE)
+    if overlay:
+        parts.append(_OVERLAY_TEXT_RULE)
+    parts.append(
+        "Square composition suitable for an Instagram feed post. Both panels "
+        "photorealistic — no illustration, no 3D render look, and nothing that "
+        "reads as AI-generated: no waxy skin, no impossible reflections, no "
+        "extra fingers, no melted lettering, no duplicated faces in a crowd. One "
+        "vertical split only: never a grid, never a third panel, never a repeated "
+        "copy of either image."
+    )
     return " ".join(parts)
 
 
@@ -461,7 +959,26 @@ def generate(
     if not references:
         single = spec.get("reference_image_url")
         references = [single] if single else []
-    references = [str(url) for url in references if url][:MAX_REFERENCE_IMAGES]
+    references = [str(url) for url in references if url]
+
+    # Drop what the API cannot fetch rather than letting it 400 the whole call.
+    # Losing one angle costs a little fidelity; losing the request costs the
+    # creative. Logged, because a product whose photographs ALL get dropped
+    # silently goes back to being rendered from its name.
+    usable = [url for url in references if _fetchable(url)]
+    if len(usable) != len(references):
+        dropped = [url for url in references if url not in usable]
+        logger.warning(
+            "marketing: %d reference image(s) not fetchable by the image API and "
+            "were skipped for %s: %s",
+            len(dropped), creative_id, ", ".join(dropped[:3]),
+        )
+        if not usable:
+            logger.warning(
+                "marketing: creative %s has NO usable reference photograph — the "
+                "render will be drawn from the product name alone", creative_id,
+            )
+    references = usable[:MAX_REFERENCE_IMAGES]
 
     content: Any = prompt
     if references:
@@ -530,13 +1047,16 @@ def generate(
 
 
 def _estimate_cost(usage: dict) -> float:
-    """Fallback when OpenRouter does not report a cost for the image call."""
-    try:
-        tokens = int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
-    except (TypeError, ValueError):
-        tokens = 0
-    if tokens:
-        return tokens / 1_000_000 * config.FALLBACK_COST_OUT_PER_M
-    # A typical image call bills flat rather than per token; a small non-zero
-    # figure keeps the ceiling meaningful instead of letting images look free.
-    return 0.04
+    """Fallback when OpenRouter does not report a cost for the image call.
+
+    Flat per image, NOT per token. This used to price the call at the ordinary
+    text rate — 3446 tokens × $0.90/M — which came to $0.003 against a real
+    $0.144: forty-six times under. The image is the output here, and it bills as
+    one, so a token count is simply the wrong unit. Under-counting it in the
+    ledger is the dangerous direction: the wallet ceiling is what stops a runaway
+    agent, and a ceiling fed 2% of the true spend does not stop anything.
+
+    `usage` is still accepted so the signature matches the text path and so a
+    future model that genuinely bills per token can be handled here.
+    """
+    return config.IMAGE_COST_USD

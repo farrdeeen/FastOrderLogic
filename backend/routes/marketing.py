@@ -18,6 +18,8 @@ Endpoints
     GET    /marketing/work                      — the board
     GET    /marketing/work/{id}                 — one item
     POST   /marketing/work/{id}/approve         — release a gated action
+    GET    /marketing/work/{id}/image-prompt    — the prompt a creative will render from
+    PUT    /marketing/work/{id}/image-prompt    — edit it before approving
     POST   /marketing/work/{id}/reject          — decline it
     DELETE /marketing/work/{id}                 — remove an item
     GET    /marketing/connections               — accounts + MCP servers
@@ -216,6 +218,10 @@ def marketing_config(_=Depends(require_super_admin)):
         "work_statuses": list(config.WORK_STATUSES),
         "connection_kinds": connections.describe_kinds(),
         "default_model": config.DEFAULT_AGENT_MODEL,
+        "image_model": config.DEFAULT_IMAGE_MODEL,
+        # So the Content tab can price "Approve & generate" without asking per
+        # row — an image is a flat charge, so one number serves every card.
+        "image_cost_inr": round(config.usd_to_inr(config.IMAGE_COST_USD), 2),
         "max_tool_hops": config.MAX_TOOL_HOPS,
         "secrets_configured": crypto.available(),
         "openrouter_configured": bool(config.OPENROUTER_API_KEY),
@@ -639,6 +645,123 @@ def update_caption(work_id: str, body: CaptionUpdate, _=Depends(require_super_ad
     if not store.merge_payload(work_id, patch):
         raise HTTPException(status_code=500, detail="Could not save the caption")
     return {"work_id": work_id, "caption": caption, "language": language or None}
+
+
+class ImagePromptUpdate(BaseModel):
+    prompt: str
+
+
+def _creative_prompt_state(work: dict) -> Dict[str, Any]:
+    """The prompt a creative will render from, plus the one it would build itself.
+
+    For a creative that has already generated, `image_prompt` on the row is the
+    historical record of what produced the picture. For one still awaiting
+    approval nothing exists yet, so it is built here through exactly the path the
+    executor uses — same catalogue lookup, same layout rules — otherwise the
+    admin would be editing a prompt that is not the one that runs.
+    """
+    from services.marketing import executors, images
+
+    payload = executors.effective_payload(work)
+    generated = str(payload.get("image_prompt") or "")
+    override = str(payload.get("image_prompt_override") or "")
+
+    try:
+        default = images.build_prompt(
+            {**executors._creative_spec(payload), "image_prompt_override": ""}
+        )
+    except Exception:  # noqa: BLE001 — a preview must never 500 the tab
+        logger.exception("marketing: could not build the preview prompt")
+        default = ""
+
+    fmt = str(payload.get("format") or "image").lower()
+    spent = store.spend_for_work(str(work.get("id") or ""))
+
+    return {
+        "work_id": work.get("id"),
+        "status": work.get("status"),
+        # What will actually be sent: the admin's edit if there is one, else the
+        # generated record, else what the builder produces right now.
+        "prompt": override or generated or default,
+        "default_prompt": default,
+        "edited": bool(override),
+        # Once it has rendered, the prompt is history rather than a control.
+        "editable": work.get("status") == config.STATUS_PENDING_APPROVAL,
+        "format": fmt,
+        # What approving this will cost. An image is effectively a flat charge —
+        # see config.IMAGE_COST_USD, which is measured rather than guessed — so
+        # this is a real figure, not a range. Video goes through the reels
+        # pipeline and is priced there, so it is not claimed here.
+        "estimated_cost_inr": (
+            None if fmt == "video" else round(config.usd_to_inr(config.IMAGE_COST_USD), 2)
+        ),
+        "cost_basis": (
+            "Video is produced by the Product Reels pipeline and priced there."
+            if fmt == "video"
+            else f"One image on {config.DEFAULT_IMAGE_MODEL}."
+        ),
+        # If it has already run, the ledger figure beats any estimate.
+        "actual_cost_inr": round(spent, 2) if spent else None,
+    }
+
+
+@router.get("/work/{work_id}/image-prompt")
+def get_image_prompt(work_id: str, _=Depends(require_super_admin)):
+    """What the image model will be told to draw, before anyone spends on it."""
+    work = store.get_work(work_id)
+    if not work or work.get("kind") != config.KIND_CREATIVE:
+        raise HTTPException(status_code=404, detail="No such creative")
+    return _creative_prompt_state(work)
+
+
+@router.put("/work/{work_id}/image-prompt")
+def update_image_prompt(
+    work_id: str, body: ImagePromptUpdate, _=Depends(require_super_admin),
+):
+    """Replace the prompt a pending creative will render from.
+
+    Only while it is still awaiting sign-off, for the same reason captions are:
+    after approval the image is on its way to being generated and published, and
+    editing the instruction afterwards would mean the picture nobody reviewed is
+    the one that goes out.
+
+    Stored as an override rather than overwriting the built prompt, so clearing
+    the box falls back to the generated one instead of leaving the creative with
+    no instruction at all.
+    """
+    work = store.get_work(work_id)
+    if not work or work.get("kind") != config.KIND_CREATIVE:
+        raise HTTPException(status_code=404, detail="No such creative")
+    if work.get("status") != config.STATUS_PENDING_APPROVAL:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This creative is '{work.get('status')}', not awaiting approval — "
+                "its prompt can no longer be changed."
+            ),
+        )
+
+    prompt = (body.prompt or "").strip()
+    if prompt and len(prompt) < 40:
+        raise HTTPException(
+            status_code=400,
+            detail="That prompt is too short to render a usable creative.",
+        )
+
+    payload = dict(work.get("payload") or {})
+    patch: Dict[str, Any] = {}
+    if isinstance(payload.get("arguments"), dict):
+        # Gated rows keep their fields under `arguments`, and effective_payload
+        # lets those win — writing at the top level would be silently ignored.
+        patch["arguments"] = {**payload["arguments"], "image_prompt_override": prompt}
+    else:
+        patch["image_prompt_override"] = prompt
+
+    if not store.merge_payload(work_id, patch):
+        raise HTTPException(status_code=500, detail="Could not save the prompt")
+
+    refreshed = store.get_work(work_id) or work
+    return _creative_prompt_state(refreshed)
 
 
 class TranslateRequest(BaseModel):

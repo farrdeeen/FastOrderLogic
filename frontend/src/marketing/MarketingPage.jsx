@@ -147,7 +147,7 @@ export default function MarketingPage() {
 
         {tab === "overview" && <OverviewTab t={t} />}
         {tab === "compose" && <ComposeTab t={t} />}
-        {tab === "content" && <ContentTab t={t} />}
+        {tab === "content" && <ContentTab t={t} config={config} />}
         {tab === "social" && <SocialTab t={t} />}
         {tab === "ads" && <AdsTab t={t} />}
         {tab === "wallet" && <WalletTab t={t} />}
