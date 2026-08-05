@@ -839,7 +839,7 @@ def run():
         post_rows.setdefault(f"p{len(post_rows)}", kw), f"p{len(post_rows) - 1}"
     )[1]
     wf2.store.get_work = lambda wid: {
-        "id": wid, "status": "done",
+        "id": wid, "kind": "creative", "status": "done",
         "payload": {"image_url": "https://x/y.jpg"},
     }
 
@@ -878,7 +878,7 @@ def run():
     from services.marketing.tools import dispatch
 
     wf2.store.get_work = lambda wid: {
-        "id": wid, "status": "done",
+        "id": wid, "kind": "creative", "status": "done",
         "payload": {"video_url" if wid == "vid" else "image_url": "https://x/y"},
     }
 
@@ -925,6 +925,51 @@ def run():
     check("…and the row the human sees names BOTH platforms, not the one asked for",
           held and held["payload"]["arguments"]["platforms"] == ["instagram", "facebook"],
           str(held and held["payload"]["arguments"].get("platforms")))
+
+    # A post naming something that is not a creative must never reach the
+    # approval queue. Verified live on 2026-08-05: asked to post product 107,
+    # the Social Media Manager passed creative_id "107" — the PRODUCT id. The
+    # handler's "no creative found" guard never ran, because on 'approve' the
+    # handler never runs, so a post with no image at all was queued for a human
+    # to approve. It would have failed on Instagram and gone out as bare text on
+    # Facebook.
+    gated.clear()
+    tools_pkg.store.create_work = lambda **kw: (gated.update({"row": kw}), "g2")[1]
+    wf2.store.get_work = lambda wid: (
+        None if wid == "107" else {"id": wid, "kind": "creative", "status": "done",
+                                   "payload": {"image_url": "https://x/y.jpg"}}
+    )
+    refused = dispatch("schedule_post",
+                       {"platforms": ["instagram", "facebook"], "caption": "hi",
+                        "creative_id": "107"},
+                       ToolContext(agent="social"))
+    check("a product id passed as creative_id is refused, not queued",
+          "not a creative id" in refused, refused[:120])
+    check("…and nothing was written for a human to approve", not gated)
+    check("…the model is told how to find the real id",
+          "list_work" in refused and "ready_to_post" in refused)
+
+    # Instagram has no text-only post, so a post with no creative at all cannot
+    # succeed there — say so before it is queued rather than at publish time.
+    gated.clear()
+    bare = dispatch("schedule_post",
+                    {"platforms": ["instagram"], "caption": "hi"},
+                    ToolContext(agent="social"))
+    check("a post with no creative is refused for instagram",
+          "no text-only post" in bare, bare[:120])
+    check("…and still nothing was queued", not gated)
+
+    # A creative that exists but has not rendered yet has nothing to post.
+    gated.clear()
+    wf2.store.get_work = lambda wid: {"id": wid, "kind": "creative",
+                                      "status": "pending_approval", "payload": {}}
+    ungenerated = dispatch("schedule_post",
+                           {"platforms": ["facebook"], "caption": "hi",
+                            "creative_id": "c9"},
+                           ToolContext(agent="social"))
+    check("a creative with no image yet is refused",
+          "has no image yet" in ungenerated, ungenerated[:120])
+    check("…so no picture-less post reaches the queue", not gated)
 
     tools_pkg.store.create_work = real_tools_create
 

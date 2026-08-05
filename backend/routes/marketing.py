@@ -20,6 +20,7 @@ Endpoints
     POST   /marketing/work/{id}/approve         — release a gated action
     GET    /marketing/work/{id}/image-prompt    — the prompt a creative will render from
     PUT    /marketing/work/{id}/image-prompt    — edit it before approving
+    PUT    /marketing/work/{id}/campaign        — edit budget/objective before authorising
     POST   /marketing/work/{id}/reject          — decline it
     DELETE /marketing/work/{id}                 — remove an item
     GET    /marketing/connections               — accounts + MCP servers
@@ -645,6 +646,113 @@ def update_caption(work_id: str, body: CaptionUpdate, _=Depends(require_super_ad
     if not store.merge_payload(work_id, patch):
         raise HTTPException(status_code=500, detail="Could not save the caption")
     return {"work_id": work_id, "caption": caption, "language": language or None}
+
+
+class CampaignUpdate(BaseModel):
+    """The parts of a proposed campaign an admin may change before authorising it."""
+
+    daily_budget_inr: Optional[float] = None
+    objective: Optional[str] = None
+    audience: Optional[str] = None
+    name: Optional[str] = None
+
+
+@router.put("/work/{work_id}/campaign")
+def update_campaign(
+    work_id: str, body: CampaignUpdate, user=Depends(require_super_admin),
+):
+    """Edit a campaign proposal before authorising its budget.
+
+    Approving a campaign is authorising real money on a real ad account, and the
+    figure the agent proposed is a suggestion, not a decision. Rejecting a
+    proposal because ₹1,500/day is too high — and waiting for the agent to
+    propose ₹800 — wastes a round trip and a run; the admin already knows what
+    they will accept.
+
+    Only while it is still awaiting authorisation. Once approved the executor
+    may already have created the campaign at the ad platform, and editing the
+    row afterwards would leave our record disagreeing with what is live.
+
+    Note this is the ONE place a budget may go up. The Ad Agent is refused
+    increases in tools/workflow._adjust_campaign precisely so a persuasive
+    prompt cannot raise its own ceiling — but a human authorising the spend is
+    the person that rule exists to protect, not to constrain.
+    """
+    work = store.get_work(work_id)
+    if not work or work.get("kind") != config.KIND_CAMPAIGN:
+        raise HTTPException(status_code=404, detail="No such campaign")
+    if work.get("status") != config.STATUS_PENDING_APPROVAL:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This campaign is '{work.get('status')}', not awaiting "
+                "authorisation — it can no longer be edited here."
+            ),
+        )
+
+    patch: Dict[str, Any] = {}
+    if body.daily_budget_inr is not None:
+        try:
+            budget = float(body.daily_budget_inr)
+        except (TypeError, ValueError):
+            budget = 0.0
+        if budget <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="The daily budget must be a positive number of rupees.",
+            )
+        patch["daily_budget_inr"] = budget
+    for field in ("objective", "audience", "name"):
+        value = getattr(body, field, None)
+        if value is not None:
+            text_value = str(value).strip()
+            if field == "objective" and not text_value:
+                raise HTTPException(
+                    status_code=400, detail="The objective cannot be empty.",
+                )
+            patch[field] = text_value[:500]
+
+    if not patch:
+        raise HTTPException(status_code=400, detail="Nothing to change.")
+
+    payload = dict(work.get("payload") or {})
+    merged = executors_effective(work)
+    # Keep the human-readable summary honest — it is what the approval row shows,
+    # and a stale "₹1,500/day" beside an edited ₹800 is worse than no summary.
+    budget = patch.get("daily_budget_inr", merged.get("daily_budget_inr") or 0)
+    objective = patch.get("objective", merged.get("objective") or "")
+    label = merged.get("products_label") or ""
+    patch["summary"] = (
+        f"{merged.get('platform', '')} · ₹{float(budget or 0):.0f}/day · {objective}"
+        + (f" · {label}" if label else "")
+    )
+    patch["edited_by"] = _actor(user)
+
+    # Gated rows keep their fields under `arguments`, and effective_payload lets
+    # those win — a top-level write would be silently ignored by the executor.
+    if isinstance(payload.get("arguments"), dict):
+        arguments = {**payload["arguments"]}
+        for key, value in patch.items():
+            arguments[key] = value
+        store_patch: Dict[str, Any] = {"arguments": arguments, "summary": patch["summary"]}
+    else:
+        store_patch = patch
+
+    if not store.merge_payload(work_id, store_patch):
+        raise HTTPException(status_code=500, detail="Could not save the campaign")
+
+    if patch.get("name"):
+        store.update_work(work_id, title=str(patch["name"])[:200])
+
+    refreshed = store.get_work(work_id) or work
+    return {"work_id": work_id, "campaign": executors_effective(refreshed)}
+
+
+def executors_effective(work: dict) -> Dict[str, Any]:
+    """`executors.effective_payload`, imported lazily to keep routes import-light."""
+    from services.marketing import executors
+
+    return executors.effective_payload(work)
 
 
 class ImagePromptUpdate(BaseModel):

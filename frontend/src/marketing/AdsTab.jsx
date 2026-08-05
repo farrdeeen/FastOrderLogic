@@ -22,6 +22,7 @@ import {
   Campaign as BriefIcon, ExpandMore as ChevronIcon,
 } from "@mui/icons-material";
 import ProductPicker from "./ProductPicker";
+import CampaignEditor from "./CampaignEditor";
 import useMarketingLive from "./useMarketingLive";
 import {
   listWork, approveWork, rejectWork, getRoas, refreshInsights, runAgent,
@@ -295,6 +296,12 @@ export default function AdsTab({ t }) {
                       </Button>
                     </Stack>
                   </Stack>
+
+                  {/* "Too expensive" should not cost the whole proposal. The
+                      budget, objective and audience are editable here, so a
+                      number the admin disagrees with is a correction rather
+                      than a rejection and another agent run. */}
+                  <CampaignEditor work={r} args={args} t={t} onSaved={load} />
                 </Paper>
               );
             })}

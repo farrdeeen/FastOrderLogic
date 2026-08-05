@@ -147,11 +147,22 @@ def run():
           pending and pending[0]["payload"]["tool"] == "create_creative")
 
     print("\n── …and every outward tool is gated, not just that one ──")
+    # Minimal args that PASS validation. Empty args no longer reach the gate at
+    # all — Tool.validate refuses a call that cannot succeed before it becomes a
+    # row a human is asked to approve — so dispatching {} would test the refusal
+    # path rather than the gating property this block is about.
+    VALID_ARGS = {
+        "create_creative": {"product": "Mantra MFS100"},
+        "schedule_post": {"platforms": ["facebook"], "caption": "A real caption."},
+        "propose_campaign": {"platform": "meta", "objective": "sales",
+                             "daily_budget_inr": 500},
+        "adjust_campaign": {"campaign_id": "c1", "action": "pause"},
+    }
     for name, tool in sorted(OUTWARD.items()):
         agent = tool.agents[0]
         set_autonomy(agent, mcfg.AUTONOMY_APPROVE)
         _rows.clear()
-        res = tools.dispatch(name, {}, ctx(agent))
+        res = tools.dispatch(name, dict(VALID_ARGS.get(name, {})), ctx(agent))
         check(f"{name} is intercepted", "approval" in res.lower(), res[:90])
 
     print("\n── autonomy='auto' lets the same call through ──")

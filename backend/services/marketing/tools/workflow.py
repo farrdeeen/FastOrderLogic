@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from .. import agents as agent_registry
 from .. import config, store
@@ -296,11 +296,17 @@ def _clean_platforms(raw: Any) -> list:
 
 
 def post_media_kind(args: Dict[str, Any]) -> str:
-    """'video' or 'image' — what this post will actually carry.
+    """'video', 'image' or 'none' — what this post will actually carry.
 
     Read from the creative rather than from the model's wording, because the
     platform set depends on it and "make a reel" in a brief does not make the
     attached asset a video.
+
+    'none' matters as much as the other two. A post with nothing attached must
+    NOT have Instagram added to it: Instagram has no text-only post, so widening
+    a plain Facebook update to both feeds turns a valid post into one that
+    cannot succeed — and then gets it refused by _validate_post_args, which is
+    how a legitimate text update became impossible to schedule at all.
     """
     if args.get("video_url"):
         return "video"
@@ -308,19 +314,26 @@ def post_media_kind(args: Dict[str, Any]) -> str:
         return "image"
 
     creative_id = args.get("creative_id")
-    if creative_id:
-        creative = store.get_work(str(creative_id))
-        if creative:
-            from ..executors import effective_payload
+    if not creative_id:
+        return "none"
 
-            cp = effective_payload(creative)
-            if cp.get("video_url"):
-                return "video"
-            if cp.get("image_url"):
-                return "image"
-            # Not generated yet — its declared format is the best answer there is.
-            if str(cp.get("format") or "").lower() == "video":
-                return "video"
+    creative = store.get_work(str(creative_id))
+    if not creative:
+        # An id that resolves to nothing. Say 'none' rather than guessing 'image'
+        # — _validate_post_args refuses it a moment later either way, and this
+        # keeps the two from disagreeing about what the post carries.
+        return "none"
+
+    from ..executors import effective_payload
+
+    cp = effective_payload(creative)
+    if cp.get("video_url"):
+        return "video"
+    if cp.get("image_url"):
+        return "image"
+    # Not generated yet — its declared format is the best answer there is.
+    if str(cp.get("format") or "").lower() == "video":
+        return "video"
     return "image"
 
 
@@ -338,44 +351,81 @@ def _normalise_post_args(args: Dict[str, Any]) -> Dict[str, Any]:
     the post will actually reach.
     """
     kind = post_media_kind(args)
+    asked = _clean_platforms(args.get("platforms"))
+    if kind == "none":
+        # Nothing to show, so there is no media to derive a set from. Leave the
+        # agent's choice alone; validate decides whether it can work.
+        return {**args, "platforms": asked}
+
     required = list(config.platforms_for_media(kind))
-    extras = [p for p in _clean_platforms(args.get("platforms")) if p not in required]
+    extras = [p for p in asked if p not in required]
     if kind != "video":
         extras = [p for p in extras if p != "youtube"]
     return {**args, "platforms": required + extras}
 
 
-def _schedule_post(args: Dict[str, Any], ctx: ToolContext) -> Any:
-    platforms = _clean_platforms(args.get("platforms"))
-    if not platforms:
-        return f"At least one valid platform is required: {', '.join(_PLATFORMS)}."
+def _validate_post_args(args: Dict[str, Any]) -> Optional[str]:
+    """Everything that must be true before a post is worth queueing.
 
-    caption = str(args.get("caption") or "").strip()
-    if not caption:
+    Runs before the approval gate. These checks used to live in the handler,
+    which meant they did not run for the Social Media Manager at all — it
+    defaults to 'approve', and on that path the gate captures the call and the
+    handler is never reached. A post naming a creative that does not exist went
+    straight into the approval queue looking perfectly normal.
+    """
+    if not _clean_platforms(args.get("platforms")):
+        return f"At least one valid platform is required: {', '.join(_PLATFORMS)}."
+    if not str(args.get("caption") or "").strip():
         return "A caption is required."
 
+    creative_id = args.get("creative_id")
+    if not creative_id:
+        # Legitimate for a text or link post, but Instagram has no such thing.
+        if "instagram" in _clean_platforms(args.get("platforms")):
+            return (
+                "This post has no creative_id, so it has no image — and Instagram "
+                "has no text-only post. Call list_work with kind='creative' and "
+                "pass the id of a finished one as creative_id."
+            )
+        return None
+
+    creative = store.get_work(str(creative_id))
+    if not creative:
+        return (
+            f"No creative found with id {creative_id!r}. That is not a creative id "
+            "— a product_id is not a creative_id. Call list_work with "
+            "kind='creative', take the newest row with ready_to_post=true, and "
+            "pass ITS id."
+        )
+    if creative.get("kind") != config.KIND_CREATIVE:
+        return (
+            f"{creative_id} is a '{creative.get('kind')}', not a creative. Call "
+            "list_work with kind='creative' and use one of those ids."
+        )
+
+    # A post whose creative has no asset publishes as a bare caption, which is
+    # not what anyone asked for. Say so here rather than letting the channel
+    # adapter discover it at publish time.
+    from ..executors import effective_payload
+
+    cp = effective_payload(creative)
+    if not (cp.get("image_url") or cp.get("video_url")):
+        return (
+            f"Creative {creative_id} has no image yet (status "
+            f"'{creative.get('status')}'), so there is nothing to post. Wait for "
+            "it to reach 'done', or pick a creative with ready_to_post=true from "
+            "list_work. Do not schedule a post for a creative that has not been "
+            "generated — it will publish without a picture."
+        )
+    return None
+
+
+def _schedule_post(args: Dict[str, Any], ctx: ToolContext) -> Any:
+    # Already validated in dispatch, on both the gated and the direct path.
+    platforms = _clean_platforms(args.get("platforms"))
+    caption = str(args.get("caption") or "").strip()
     when = _parse_when(args.get("scheduled_for"))
     creative_id = args.get("creative_id")
-    if creative_id:
-        creative = store.get_work(str(creative_id))
-        if not creative:
-            return (
-                f"No creative found with id {creative_id}. Call list_work with "
-                "kind='creative' to see what exists."
-            )
-        # A post whose creative has no asset publishes as a bare caption, which is
-        # not what anyone asked for. Say so here rather than letting the channel
-        # adapter discover it at publish time.
-        from ..executors import effective_payload
-
-        cp = effective_payload(creative)
-        if not (cp.get("image_url") or cp.get("video_url")):
-            return (
-                f"Creative {creative_id} has no image yet (status "
-                f"'{creative.get('status')}'), so there is nothing to post. Wait "
-                "for it to reach 'done', or pick a creative with "
-                "ready_to_post=true from list_work."
-            )
 
     work_id = store.create_work(
         kind=config.KIND_POST,
@@ -488,6 +538,7 @@ register(Tool(
     creates_kind=config.KIND_POST,
     approval_title="Post awaiting approval",
     normalise=_normalise_post_args,
+    validate=_validate_post_args,
 ))
 
 

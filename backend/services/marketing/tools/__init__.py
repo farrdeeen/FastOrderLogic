@@ -67,6 +67,16 @@ class Tool:
     # handler is a rule that is off by default — which is how a post the admin
     # approved for two platforms went out on one.
     normalise: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None
+    # Pre-flight checks, run before the gate for the same reason `normalise` is.
+    # Returns an error string to hand back to the model, or None to proceed.
+    #
+    # Validation that lived only in the handler was validation that did not run
+    # for an agent on 'approve'. The Social Media Manager was asked to post a
+    # product and passed `creative_id: "107"` — the PRODUCT id. The handler's
+    # "no creative found with id 107" check never fired, so a post with no image
+    # was queued for a human to approve; it would have failed on Instagram, which
+    # has no text-only post, and published as bare text on Facebook.
+    validate: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None
 
 
 _REGISTRY: Dict[str, Tool] = {}
@@ -187,6 +197,19 @@ def dispatch(name: str, args: Dict[str, Any], ctx: ToolContext) -> str:
             args = tool.normalise(args)
         except Exception:  # noqa: BLE001 — a house rule must never break the run
             logger.exception("marketing: normalise failed for %s", name)
+
+    # Refuse before the gate, so a call that cannot succeed never becomes a row
+    # a human is asked to approve. The model is told why and can correct itself
+    # within the same run.
+    if tool.validate is not None:
+        try:
+            problem = tool.validate(args)
+        except Exception:  # noqa: BLE001
+            logger.exception("marketing: validate failed for %s", name)
+            problem = None
+        if problem:
+            logger.info("marketing: refused %s for %s — %s", name, ctx.agent, problem)
+            return problem
 
     # ── the gate ──
     if tool.outward and agent_registry.requires_approval(ctx.agent):

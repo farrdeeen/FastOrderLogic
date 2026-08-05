@@ -148,6 +148,13 @@ export async function updateImagePrompt(workId, prompt) {
   return data;
 }
 
+// Change a proposed campaign before authorising its budget. Only while it is
+// still pending — after that the campaign may already exist at the ad platform.
+export async function updateCampaign(workId, patch) {
+  const { data } = await api.put(`/marketing/work/${workId}/campaign`, patch);
+  return data;
+}
+
 export async function rejectWork(workId, reason) {
   const { data } = await api.post(`/marketing/work/${workId}/reject`, { reason });
   return data;
