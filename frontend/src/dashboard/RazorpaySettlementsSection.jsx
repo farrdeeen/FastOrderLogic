@@ -35,6 +35,11 @@ export default function RazorpaySettlementsSection({ isMobile }) {
   const [markSent, setMarkSent] = useState(false);
   const [result, setResult] = useState(null);
   const [showUnmatched, setShowUnmatched] = useState(false);
+  // Cutover date: everything settled before this was reconciled from the
+  // spreadsheet. Defaults to today, which is the day the Excel upload stops.
+  const [fromDate, setFromDate] = useState(() =>
+    new Date().toLocaleDateString("en-CA"),
+  );
 
   const proposals = data?.proposals || [];
   const summary = data?.summary;
@@ -52,7 +57,9 @@ export default function RazorpaySettlementsSection({ isMobile }) {
     setError("");
     setResult(null);
     try {
-      const res = await api.post("/zoho/razorpay/scan");
+      const res = await api.post("/zoho/razorpay/scan", null, {
+        params: fromDate ? { from_date: fromDate } : {},
+      });
       setData(res.data);
       setSelected(
         new Set(
@@ -161,6 +168,17 @@ export default function RazorpaySettlementsSection({ isMobile }) {
       </div>
 
       <div style={isMobile ? { ...S.toolbar, ...S.toolbarMobile } : S.toolbar}>
+        <label style={S.checkLabel}>
+          Only settled on or after
+          <input
+            type="date"
+            style={S.dateInput}
+            value={fromDate}
+            onChange={(e) => setFromDate(e.target.value)}
+            disabled={scanning || applying}
+            title="Settlements before this date were reconciled from the spreadsheet"
+          />
+        </label>
         <button
           style={isMobile ? { ...S.primaryBtn, ...S.btnMobile } : S.primaryBtn}
           onClick={runScan}
@@ -438,6 +456,12 @@ const S = {
     fontSize: 12.5, color: "var(--dt-text3)",
   },
   checkbox: { width: 20, height: 20, flexShrink: 0, accentColor: "var(--dt-accent)" },
+  // 16px: inline styles beat the stylesheet, so omitting it re-enables iOS zoom.
+  dateInput: {
+    fontSize: 16, padding: "7px 10px", borderRadius: 8,
+    border: "1px solid var(--dt-border)", background: "var(--dt-surface)",
+    color: "var(--dt-text)",
+  },
   statRow: { display: "flex", gap: 10, flexWrap: "wrap", margin: "4px 0 12px" },
   stat: {
     border: "1px solid var(--dt-border)", borderRadius: 10, padding: "8px 14px",

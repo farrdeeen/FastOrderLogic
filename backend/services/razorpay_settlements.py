@@ -215,7 +215,10 @@ def fetch_invoice(session, headers, invoice_id: str, cache: dict) -> tuple[Optio
 # --------------------------------------------------
 # SCAN — read only
 # --------------------------------------------------
-def scan(db: Session, session, auth, headers: dict, months: int = 2) -> dict:
+def scan(db: Session, session, auth, headers: dict, months: int = 2,
+         from_date: Optional[str] = None) -> dict:
+    """`from_date` (YYYY-MM-DD) hides settlements settled before it — set it to
+    the cutover day so anything already reconciled from the Excel never shows."""
     rows, warnings = fetch_recon_rows(session, auth, months)
     index = load_payment_index(db)
     invoice_cache: dict = {}
@@ -250,6 +253,12 @@ def scan(db: Session, session, auth, headers: dict, months: int = 2) -> dict:
             datetime.fromtimestamp(settled_at).strftime("%Y-%m-%d")
             if settled_at else None
         )
+
+        # Everything settled before the cutover was reconciled from the
+        # spreadsheet. Dropped outright rather than shown as blocked — they are
+        # not decisions, just noise. Undated rows are kept so nothing vanishes.
+        if from_date and settled_date and settled_date < from_date:
+            continue
 
         base = {
             "payment_id": pay_id,
@@ -342,6 +351,7 @@ def scan(db: Session, session, auth, headers: dict, months: int = 2) -> dict:
     return {
         "scanned_at": datetime.now().isoformat(timespec="seconds"),
         "months_covered": months,
+        "from_date": from_date,
         "proposals": proposals,
         "unmatched": unmatched,
         "warnings": warnings,

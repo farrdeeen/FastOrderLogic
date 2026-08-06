@@ -1246,6 +1246,7 @@ class RazorpayApplyRequest(BaseModel):
 @router.post("/razorpay/scan")
 def razorpay_scan(
     months: int = 2,
+    from_date: Optional[str] = None,
     db: Session = Depends(get_db),
     user=Depends(require_user),
 ):
@@ -1255,6 +1256,7 @@ def razorpay_scan(
         return razorpay_settlements.scan(
             db, session, _razorpay_auth(), zoho_headers(),
             months=max(1, min(months, 6)),
+            from_date=(from_date or None),
         )
 
 
