@@ -290,6 +290,38 @@ _TEXT_RULE = (
     "text, no gibberish lettering, no hands, no people, no competitor logos."
 )
 
+# The three fixed blocks of the split-panel grammar, shared by the one-product
+# scene and the two-product one. Held as constants rather than copied because the
+# two builders have to stay the same creative: a wording fix made in one and
+# missed in the other is how a layout quietly grows two personalities.
+_SPLIT_PANEL_OPENING = (
+    "Create a square split-panel marketing creative for an Indian "
+    "consumer-electronics brand, divided by one clean vertical edge into two "
+    "panels that must read as two distinct images, never blended into each "
+    "other and never repeated."
+)
+
+# Said before the panels are described, because the description is where the leak
+# came from: a Raivens creative came back with "LEFT PANEL (40%)" and "RIGHT PANEL
+# (60%)" typeset across the bottom of the artwork. The model read the structural
+# headings as copy to set.
+_PANEL_WORDS_ARE_NOT_COPY = (
+    "Everything that follows about panels, sides, widths and percentages is "
+    "INSTRUCTION describing how to build the picture. None of those words — "
+    "not 'panel', not 'left', not 'right', not any percentage — may appear as "
+    "text in the image. The only words to render are the ones explicitly "
+    "quoted later as copy."
+)
+
+_SPLIT_PANEL_FINISH = (
+    "Square composition suitable for an Instagram feed post. Both panels "
+    "photorealistic — no illustration, no 3D render look, and nothing that "
+    "reads as AI-generated: no waxy skin, no impossible reflections, no "
+    "extra fingers, no melted lettering, no duplicated faces in a crowd. One "
+    "vertical split only: never a grid, never a third panel, never a repeated "
+    "copy of either image."
+)
+
 # The same discipline for a scene, minus the ban on people — a usage photograph
 # with nobody in it is the studio shot we are trying to get away from.
 _OVERLAY_TEXT_RULE = (
@@ -317,6 +349,32 @@ def _shorten(text: str, width: int) -> str:
     if " " in cut:
         cut = cut[:cut.rindex(" ")]
     return cut.rstrip(" -–—,;:")
+
+
+# Catalogue names are written to be found, not to be set on a canvas. Two live
+# rows: "Dash iSH58 Thermal Receipt Printer | Dual Bluetooth & USB Connectivity |
+# 58mm" and "Mantra L1 MFS110 Biometric Fingerprint Scanner with RD Service for
+# Aadhaar, Banking & eKYC". Every other layout sidesteps this — a scene renders no
+# name at all and the poster's headline is the agent's own words — but a pair has
+# to be labelled to be legible, and ninety characters of search title is not a
+# label. The keyword tail is where the length lives, so that is what comes off.
+_NAME_TAIL = re.compile(r"\s+(?:with|for|featuring|including)\s+", re.IGNORECASE)
+
+
+def _display_name(item: Dict[str, Any], width: int = 40) -> str:
+    """The product's name, trimmed to something that fits beside its photograph.
+
+    Only ever shortened, never reworded: what is left is a true prefix of the
+    catalogue name, so the creative cannot end up naming a product the store does
+    not list.
+    """
+    name = " ".join(str(item.get("name") or "").split())
+    name = name.split("|")[0].strip(" -–—,")
+    if len(name) > width:
+        name = _NAME_TAIL.split(name, 1)[0].strip(" -–—,")
+    if len(name) > width:
+        name = name.split(",")[0].strip()
+    return _shorten(name, width)
 
 
 def _clean_lines(value: Any, limit: int, width: int = 60) -> List[str]:
@@ -501,9 +559,11 @@ def build_prompt(spec: Dict[str, Any]) -> str:
     angle were generated, stored, and then thrown away at render time.
 
     `spec["products"]` is a list, so two selected products become one creative
-    with a panel each rather than two unrelated posts. Each entry carries its own
-    catalogue facts (key_benefits, use_cases, compatible_with), which is what
-    turns a generic layout into the product-specific one the store hand-makes.
+    rather than two unrelated posts: a poster gives them a stacked panel each, and
+    a scene puts both of them in one photograph, in focus together. Each entry
+    carries its own catalogue facts (key_benefits, use_cases, compatible_with),
+    which is what turns a generic layout into the product-specific one the store
+    hand-makes.
 
     Copy is never invented here. Every line comes from the agent (which wrote it
     from the catalogue) or from the catalogue row itself, and the prompt says so —
@@ -539,14 +599,18 @@ def build_prompt(spec: Dict[str, Any]) -> str:
         layout = LAYOUT_SCENE
     has_reference = bool(spec.get("reference_image_urls") or spec.get("reference_image_url"))
 
-    # A usage photograph has one hero doing one job. Two products in one frame is
-    # a series comparison, which is what the poster layout's stacked panels are
-    # for — a scene cannot show both being used without becoming a picture of
-    # neither, so the layout is corrected rather than obeyed.
-    if layout == LAYOUT_SCENE and len(items) > 1:
+    # Three or more products cannot be photographed being used at once without
+    # the frame becoming a picture of none of them, so that many is still
+    # corrected to the poster's stacked panels rather than obeyed. Two is the
+    # exception, and it has its own builder: a pair is usually sold as a pair
+    # because it is USED as a pair, and refusing it a scene threw away the one
+    # picture that shows why they belong together.
+    if layout == LAYOUT_SCENE and len(items) > 2:
         layout = LAYOUT_POSTER
 
     if layout == LAYOUT_SCENE:
+        if len(items) > 1:
+            return _build_duo_scene_prompt(spec, items, angle, has_reference)
         return _build_scene_prompt(spec, items, angle, has_reference)
 
     if layout == LAYOUT_PHOTO:
@@ -741,19 +805,8 @@ def _build_scene_prompt(
     scene, audience = _scene_brief(spec, items)
 
     parts = [
-        "Create a square split-panel marketing creative for an Indian "
-        "consumer-electronics brand, divided by one clean vertical edge into two "
-        "panels that must read as two distinct images, never blended into each "
-        "other and never repeated.",
-        # Said before the panels are described, because the description is where
-        # the leak came from: a Raivens creative came back with "LEFT PANEL (40%)"
-        # and "RIGHT PANEL (60%)" typeset across the bottom of the artwork. The
-        # model read the structural headings as copy to set.
-        "Everything that follows about panels, sides, widths and percentages is "
-        "INSTRUCTION describing how to build the picture. None of those words — "
-        "not 'panel', not 'left', not 'right', not any percentage — may appear as "
-        "text in the image. The only words to render are the ones explicitly "
-        "quoted later as copy.",
+        _SPLIT_PANEL_OPENING,
+        _PANEL_WORDS_ARE_NOT_COPY,
         "The left panel, about 40% of the width: a designed product panel, not a "
         "product dropped on a flat colour field. Build a considered background in "
         "the brand colours — a deep rich gradient with a soft radial glow behind "
@@ -917,14 +970,282 @@ def _build_scene_prompt(
     parts.append(_SCENE_TEXT_RULE)
     if overlay:
         parts.append(_OVERLAY_TEXT_RULE)
+    parts.append(_SPLIT_PANEL_FINISH)
+    return " ".join(parts)
+
+
+def _duo_situations(
+    items: List[Dict[str, Any]],
+) -> Tuple[List[str], List[List[str]]]:
+    """The situations a pair shares, and each product's own list.
+
+    A pair only photographs honestly somewhere both of them really belong. Where
+    the catalogue's use_cases overlap, that overlap IS the scene and there is
+    nothing to decide. Where they do not, both lists are handed over and the frame
+    is anchored on the first product — because the alternative is inventing a
+    shared use, which puts a product somewhere the store cannot claim it is used.
+    """
+    per_product = [_clean_lines(item.get("use_cases"), 6, width=40) for item in items]
+    if not all(per_product):
+        return [], per_product
+
+    common = set.intersection(*({s.lower() for s in lst} for lst in per_product))
+    shared = [s for s in per_product[0] if s.lower() in common]
+    return shared, per_product
+
+
+def _build_duo_scene_prompt(
+    spec: Dict[str, Any],
+    items: List[Dict[str, Any]],
+    angle: str,
+    has_reference: bool,
+) -> str:
+    """The scene layout for two products: one photograph, both of them in focus.
+
+    Two products used to be corrected to the poster layout — stacked panels and a
+    feature list each. That is the right answer for three and the wrong one for
+    two, because a pair is usually sold as a pair precisely BECAUSE it is used as
+    a pair: the thermal printer and the fingerprint scanner sit on the same CSP
+    counter, in the same transaction, in front of the same customer. A poster says
+    the store sells both. Only a photograph says they work together, which is the
+    thing the pair is being advertised for.
+
+    The grammar is the single-product scene's, deliberately: the left panel is
+    "what you get" — now both products, stacked and cut out — and the right is
+    "what they do for you", one place, one moment, both present and both working.
+
+    Two products in one frame bring two failure modes one product does not, so
+    both are written against by name:
+
+      • the model merging them into a single hybrid device, or giving one the
+        other's ports, colour or branding — the pair is then a picture of a
+        product the store does not sell;
+      • the shallow depth of field _SCENE_RULE asks for throwing one of them
+        soft. Two products in focus is the whole point of this layout; a pair
+        where one is a blurred shape behind a shoulder is a single-product
+        creative with a prop in it.
+    """
+    first, second = items[0], items[1]
+    headline = str(spec.get("headline") or "").strip()
+    subheadline = str(spec.get("subheadline") or "").strip()
+    cta = str(spec.get("cta") or "").strip()
+    style_notes = str(spec.get("style_notes") or "").strip()
+    scene, audience = _scene_brief(spec, items)
+
+    parts = [
+        _SPLIT_PANEL_OPENING,
+        _PANEL_WORDS_ARE_NOT_COPY,
+        "The left panel, about 40% of the width: a designed product panel "
+        "carrying BOTH products, one above the other, each cut out cleanly and "
+        "each unmistakably itself. Build a considered background in the brand "
+        "colours — a deep rich gradient with a soft radial glow behind them so "
+        "they lift off the surface, plus restrained geometric accents: a large "
+        "soft arc or concentric rings, a faint grid or subtle texture, and one "
+        "thin gold accent line. Light both like premium studio product "
+        "photography, each with its own rim light and a soft reflection or "
+        "contact shadow beneath it. Neither product may overlap, hide or crowd "
+        "the other: give them equal visual weight, and show each at its true "
+        "size relative to the other rather than scaling the smaller one up to "
+        "match. No people, no environment, nothing decorative crossing in front "
+        "of either product.",
+        "The right panel, the remaining 60%: one photorealistic scene, edge to "
+        "edge and full bleed, in which BOTH of those same products are present "
+        "and actually being USED — one place, one moment, one photograph. This "
+        "is the 'what they do for you' side.",
+        "The same two physical products appear in both panels and must be "
+        "identical in both — same models, same colours, same details.",
+    ]
+
+    for position, item in (("first", first), ("second", second)):
+        name = str(item.get("name") or "").strip()
+        bits = [f'The {position} product is "{name}"']
+        if item.get("brand"):
+            bits.append(f'brand "{str(item["brand"]).strip()}"')
+        if item.get("model"):
+            bits.append(f'model "{str(item["model"]).strip()}"')
+        parts.append(" · ".join(bits) + ".")
+
+    # The single most important rule of this layout. Handed two products and one
+    # canvas, an image model's cheapest move is to average them.
     parts.append(
-        "Square composition suitable for an Instagram feed post. Both panels "
-        "photorealistic — no illustration, no 3D render look, and nothing that "
-        "reads as AI-generated: no waxy skin, no impossible reflections, no "
-        "extra fingers, no melted lettering, no duplicated faces in a crowd. One "
-        "vertical split only: never a grid, never a third panel, never a repeated "
-        "copy of either image."
+        "These are two DIFFERENT products, not two views of one. Keep their "
+        "identities completely separate: never merge them into a single hybrid "
+        "device, never give one the other's shape, colour, ports, buttons or "
+        "printed branding, and never show either of them twice anywhere in the "
+        "creative. Exactly two products appear in each panel — no more, no fewer."
     )
+
+    shared, per_product = _duo_situations(items)
+    trades = _clean_lines(
+        [t for item in items for t in (item.get("industries") or [])], 4, width=40
+    )
+
+    # The category still wins, and it decides for the pair: two products from a
+    # category the store sells to one buyer are used by that buyer, together.
+    fixed = _category_scene(items)
+    if fixed:
+        parts.append(fixed)
+        # _CSP_SCENE is written for one product ("Do NOT place THIS PRODUCT…"), so
+        # a pair needs telling that the rule covers both of them rather than the
+        # one it happens to be reading about.
+        parts.append(
+            "Both of the products above belong at that same counter: photograph "
+            "the pair there together, in one frame."
+        )
+        if scene:
+            parts.append(
+                f"Within that CSP counter setting, the specific moment to show: "
+                f"{scene.rstrip('.')}. If that conflicts with a CSP shop, the CSP "
+                "shop wins and the moment is adapted to it."
+            )
+    elif scene:
+        parts.append(f"The right panel's setting: {scene}.")
+    elif shared:
+        parts.append(
+            "The right panel's setting is not specified, so choose it: both of "
+            "these products are really used for " + ", ".join(shared)
+            + ". Pick the single most visually specific of those and build the "
+            "whole panel around that one moment, with both products in it."
+        )
+    elif any(per_product):
+        # No overlap to lean on. Anchor on the first and let the second take the
+        # place it would really occupy there — better an honest corner of the
+        # frame than a use case the catalogue never claimed.
+        written = [
+            f'"{item.get("name") or ""}" is used for ' + ", ".join(uses)
+            for item, uses in zip(items, per_product) if uses
+        ]
+        parts.append(
+            "The right panel's setting is not specified, so choose it: "
+            + "; ".join(written)
+            + ". Build the panel around the first product's most visually "
+            "specific situation, then place the second where it would genuinely "
+            "be in that same place — on the same counter, on a shelf inside the "
+            "same frame, or in the other hand of the person using it. Do not "
+            "invent a use that those lists do not support."
+        )
+
+    if fixed:
+        parts.append(
+            "The people in the right panel: the CSP operator and the customer "
+            "being served."
+        )
+    elif audience:
+        parts.append(f"The people in the right panel: {audience}.")
+    elif trades:
+        parts.append(
+            "These products sell into " + ", ".join(trades)
+            + " — that is the market, not necessarily who is in the picture. Cast "
+            "whoever would really be holding them in the situation above, and "
+            "dress and equip them for it."
+        )
+
+    # Two products laid side by side on a counter is a product photograph with a
+    # location behind it. Giving each one a job is what makes it a scene.
+    parts.append(
+        "Give each product its own job in that moment rather than lining them up "
+        "for the camera: typically one is in the person's hands being used right "
+        "now, and the other is where it really sits and works — on the counter, "
+        "mounted, plugged in, on the shelf behind. They must read as two things "
+        "that belong in that place together, doing their parts of the same task, "
+        "not as two products arranged for a photograph."
+    )
+
+    if shared:
+        parts.append(
+            "That panel must plainly read as one of those situations to someone "
+            "who lives it: the location, the props and what the person is doing "
+            "all have to fit. Do not render any of those words as text."
+        )
+    if angle:
+        parts.append(f"The moment to capture: {angle.rstrip('.')}.")
+
+    parts.append(_SCENE_RULE)
+
+    # Stated after _SCENE_RULE, which asks for a fast prime and a background that
+    # falls away — correct for one hero, and the exact instruction that would put
+    # the second product out of focus.
+    parts.append(
+        "BOTH products are the subject of this photograph, so BOTH must be "
+        "sharply in focus and fully visible. Place them at close enough to the "
+        "same distance from the camera that one plane of focus holds them both, "
+        "and let only the background fall away. Neither may be blurred, cropped "
+        "at the frame edge, turned away from the camera, or hidden behind a hand, "
+        "an arm or a person, and each must be large enough that someone scrolling "
+        "can tell what it is."
+    )
+
+    if has_reference:
+        parts.append(_REFERENCE_FIDELITY)
+        parts.append(
+            "In the LEFT panel both products are cut out onto the clean "
+            "background: relit, rescaled and slightly rotated if needed, nothing "
+            "more. In the RIGHT panel they must sit physically IN the scene "
+            "instead — mounted or resting where they really would be, lit by that "
+            "place's own light, casting correct contact shadows, at believable "
+            "sizes. Their identities are fixed by the photographs in both panels; "
+            "only lighting, angle and scale may change."
+        )
+        # The executor sends up to three angles per product, first product first.
+        # Without this the model treats six photographs as six views of one thing.
+        parts.append(
+            "The attached photographs are grouped by product in the order the "
+            f'products are named above: the first group is "{first.get("name") or ""}" '
+            f'and the group after it is "{second.get("name") or ""}". Match each '
+            "product to its own photographs, and never carry a detail from one "
+            "group into the other."
+        )
+
+    # All copy in the left panel, as with one product — but here each product's
+    # name has to be rendered too. A two-product creative whose products are not
+    # named leaves the viewer to guess which is which, and the pair is the point.
+    overlay: List[str] = []
+    if headline:
+        overlay.append(f'a headline reading exactly "{headline}"')
+    if subheadline:
+        overlay.append(f'one supporting line reading exactly "{subheadline}"')
+
+    for position, item in (("first", first), ("second", second)):
+        name = _display_name(item)
+        if not name:
+            continue
+        # Two each, not three: the column now carries two product blocks, and a
+        # label that does not fit comes back clipped, which reads as a bug.
+        callouts = _clean_lines(item.get("features"), 2, width=30)
+        if not callouts:
+            callouts = _clean_lines(item.get("key_benefits"), 2, width=30)
+        labels = _spec_lines(item, 2, width=30) or callouts
+        entry = (
+            f'the {position} product\'s name, set with its own photograph so it '
+            f'is unambiguous which name belongs to which product, reading exactly '
+            f'"{name}" and never its longer catalogue title'
+        )
+        if labels:
+            entry += (
+                f", and directly beneath it exactly {len(labels)} short labels, "
+                "verbatim: " + "; ".join(f'"{l}"' for l in labels)
+            )
+        overlay.append(entry)
+
+    if cta:
+        overlay.append(f'a small call-to-action reading exactly "{cta}"')
+
+    if overlay:
+        parts.append(
+            "ALL of the text goes in the LEFT panel, on that panel's own clean "
+            "background: "
+            + "; ".join(overlay)
+            + ". The RIGHT panel carries NO text of any kind — no headline, no "
+            "labels, no product names, nothing over the photograph."
+        )
+
+    parts.append(_BRAND_STYLE)
+    if style_notes:
+        parts.append(f"Art direction from the client: {style_notes}.")
+    parts.append(_SCENE_TEXT_RULE)
+    if overlay:
+        parts.append(_OVERLAY_TEXT_RULE)
+    parts.append(_SPLIT_PANEL_FINISH)
     return " ".join(parts)
 
 

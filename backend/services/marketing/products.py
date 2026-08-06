@@ -417,7 +417,10 @@ def as_context_block(items: List[Dict[str, Any]]) -> str:
 
     lines.append(
         "When you call create_creative, pass product_ids with the id(s) above so "
-        "the products' real photographs anchor the image. Select two products in "
-        "one creative only when the admin asked for a comparison or a series."
+        "the products' real photographs anchor the image. Put two products in one "
+        "creative only when they belong together — used side by side in the same "
+        "job, two models of one series, or a comparison the admin asked for. Two "
+        "on a 'scene' are photographed in one place together, so they must "
+        "plausibly share a counter; everything else is one creative each."
     )
     return "\n".join(lines)

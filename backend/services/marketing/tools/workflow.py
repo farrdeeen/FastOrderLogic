@@ -184,8 +184,12 @@ register(Tool(
                     "The product_id(s) from list_products. ALWAYS pass this — it is "
                     "what pulls the real photographs and specifications, and without "
                     "it the image is drawn from the product name alone. Pass two ids "
-                    "to build one creative featuring both products as a series, but "
-                    "only when they genuinely belong together; otherwise make two "
+                    "to build ONE creative featuring both products, but only when "
+                    "they genuinely belong together — a pair used side by side in "
+                    "the same job, or two models of one series. With the 'scene' "
+                    "layout the two are photographed together in one place, both in "
+                    "focus, so they must plausibly share a room; with 'poster' they "
+                    "get a stacked panel each. Anything else is two separate "
                     "creatives. Never more than two."
                 ),
             },
@@ -198,7 +202,10 @@ register(Tool(
                     "photograph of the product being USED: the thermal printer on "
                     "a busy shop counter, the CSP handing a withdrawal receipt to "
                     "a customer. Someone recognises their own working day in it, "
-                    "which a product shot never achieves. "
+                    "which a product shot never achieves. With two product_ids it "
+                    "becomes one photograph holding BOTH products, each doing its "
+                    "own part of the same task and both kept in focus — use it for "
+                    "a pair that is genuinely used together. "
                     "'poster' is a designed graphic with the headline, features "
                     "and specifications rendered on it — use it only when the "
                     "specifications themselves are the message, such as a "
@@ -217,7 +224,11 @@ register(Tool(
                     "product's own use_cases, e.g. 'a busy neighbourhood kirana "
                     "counter at billing time, the shopkeeper tearing off a printed "
                     "receipt for a waiting customer'. Be specific about the place; "
-                    "'in a shop' is not a scene. Leave it out and the product's "
+                    "'in a shop' is not a scene. With two product_ids, describe the "
+                    "one moment that holds BOTH — where each of them is and what "
+                    "each is doing, e.g. 'a CSP counter mid-transaction, the "
+                    "operator's thumb on the scanner while the printer beside it "
+                    "runs off the receipt'. Leave it out and the products' own "
                     "use_cases are used instead."
                 ),
             },
@@ -242,7 +253,7 @@ register(Tool(
             "features_by_product": {
                 "type": "array",
                 "items": {"type": "array", "items": {"type": "string"}},
-                "description": "Only when passing two product_ids: one feature list per product, in the same order, so each panel gets its own callouts.",
+                "description": "Only when passing two product_ids: one feature list per product, in the same order, so each product carries its own callouts instead of sharing one list. Keep these to two short labels each on a 'scene' — the pair share one column.",
             },
             "benefit_strip": {
                 "type": "array",

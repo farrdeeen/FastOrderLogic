@@ -505,14 +505,140 @@ def run():
     check("a multi-part spec value is cut at the separator, not thrown away",
           '"Resolution: 500 DPI"' in long_spec, long_spec)
 
-    # A scene has one hero doing one job; two products is a series comparison.
-    series = build_prompt({
-        "layout": "scene", "headline": "Series",
-        "products": [{"name": "A"}, {"name": "B"}],
+    print("\n── Two products on a scene: one photograph, both in focus ──")
+
+    # A pair is usually sold as a pair because it is USED as a pair, so it gets
+    # its own builder rather than being demoted to the poster's stacked panels.
+    # These two share "Bank CSP counter", which is what decides the setting.
+    scanner = {
+        "name": "Dash FP-30 Fingerprint Scanner", "brand": "Dash", "model": "FP-30",
+        "use_cases": ["Bank CSP counter", "Aadhaar eKYC"],
+        "industries": ["Banking and financial services"],
+        "key_benefits": ["Fast eKYC capture", "Rugged platen"],
+        "features": ["Fast eKYC capture", "Rugged platen"],
+        "specifications": [{"key": "Resolution", "value": "500 DPI"}],
+    }
+    counter_pair = {
+        **printer,
+        "use_cases": ["Bank CSP counter", "Counter billing operations"],
+        "features": ["Ink-free printing", "70mm/s output"],
+    }
+    duo = build_prompt({
+        "layout": "scene", "headline": "One counter, both jobs",
+        "subheadline": "Print and verify",
+        "cta": "Order Now",
+        "products": [counter_pair, scanner],
+        "reference_image_urls": ["https://x/1.png", "https://x/2.png",
+                                 "https://x/3.png", "https://x/4.png"],
     })
-    check("two products fall back to the poster's panels, not one muddled scene",
-          "products together as a series" in series
-          and "square split-panel marketing creative" not in series)
+
+    check("two products keep the scene layout instead of becoming a poster",
+          "square split-panel marketing creative" in duo
+          and "products together as a series" not in duo)
+    check("both products are named",
+          "Dash iSH58 Thermal Receipt Printer" in duo
+          and "Dash FP-30 Fingerprint Scanner" in duo)
+    check("the left panel carries both, neither hiding the other",
+          "carrying BOTH products, one above the other" in duo
+          and "may overlap, hide or crowd" in duo)
+    check("the right panel is ONE moment holding both, not two pictures",
+          "one place, one moment, one photograph" in duo)
+    check("BOTH are kept sharp — the whole point of a two-product scene",
+          "BOTH must be sharply in focus" in duo
+          and "one plane of focus holds them both" in duo)
+    check("…and neither may be hidden behind a hand or cropped away",
+          "hidden behind a hand" in duo and "cropped" in duo)
+    check("the model is told they are two products, never one hybrid",
+          "never merge them into a single hybrid device" in duo
+          and "never show either of them twice" in duo)
+    check("each product gets its own job in the frame, not a side-by-side row",
+          "own job in that moment rather than lining them up" in duo)
+    check("the shared use case decides the setting",
+          "both of these products are really used for Bank CSP counter" in duo)
+    check("the reference photographs are mapped to the right product",
+          "grouped by product in the order the products are named" in duo
+          and "never carry a detail from one group into the other" in duo)
+    check("each product's own labels reach its own block",
+          '"Resolution: 500 DPI"' in duo and '"Print Speed: 70mm/s(Max)"' in duo)
+    check("one shared headline and CTA, in the left panel only",
+          '"One counter, both jobs"' in duo and '"Order Now"' in duo
+          and "RIGHT panel carries NO text of any kind" in duo)
+    check("the scene's photographic discipline still applies",
+          "not a studio shot and not a cut-out" in duo
+          and "must be shown BLANK" in duo)
+    check("still no price on a two-product scene",
+          "never render a price" in duo.lower())
+
+    # A pair has to be labelled to be readable, and the live catalogue's names are
+    # search titles: 77 and 89 characters, pipes and all. Set verbatim beside a
+    # product photograph they are not a label, they are a paragraph.
+    long_named = build_prompt({
+        "layout": "scene",
+        "products": [
+            {"name": "Dash iSH58 Thermal Receipt Printer | Dual Bluetooth & USB "
+                     "Connectivity | 58mm"},
+            {"name": "Mantra L1 MFS110 Biometric Fingerprint Scanner with RD "
+                     "Service for Aadhaar, Banking & eKYC"},
+        ],
+    })
+    check("a search-title product name is trimmed before it is rendered",
+          '"Dash iSH58 Thermal Receipt Printer"' in long_named
+          and '"Mantra L1 MFS110 Biometric Fingerprint"' in long_named)
+    check("…to a true prefix, so the creative cannot name a product that is not sold",
+          all(images._display_name({"name": full}) and
+              full.startswith(images._display_name({"name": full}))
+              for full in ("Dash iSH58 Thermal Receipt Printer | Dual Bluetooth "
+                           "& USB Connectivity | 58mm",
+                           "Mantra L1 MFS110 Biometric Fingerprint Scanner with "
+                           "RD Service for Aadhaar, Banking & eKYC",
+                           "Morpho L1 MSO 1300 E3 IDEMIA Biometric Fingerprint "
+                           "Scanner with RD Service for Aadhar Auth")))
+    check("…a name that already fits is left exactly as it is",
+          images._display_name({"name": "V380 Pro"}) == "V380 Pro")
+    check("…and the model is told not to reach for the full title instead",
+          "never its longer catalogue title" in long_named)
+    check("the full name still identifies the product to the image model",
+          "RD Service for Aadhaar, Banking & eKYC" in long_named)
+
+    # _CSP_SCENE is written in the singular. A pair needs telling that the fixed
+    # setting covers both of them, not whichever one it was reading about.
+    csp_hardware = {
+        "name": "Raivens USB GPS Receiver GPS 8.0",
+        "categories": ["CSP Bank Hardware"],
+        "use_cases": ["Vehicle Tracking"], "industries": ["Transportation"],
+    }
+    csp_pair = build_prompt({
+        "layout": "scene",
+        "products": [csp_hardware, {**csp_hardware, "name": "Raivens GPS 9.0"}],
+    })
+    check("a CSP pair is photographed at one counter, together",
+          "CSP / Bank Mitra shop" in csp_pair
+          and "photograph the pair there together, in one frame" in csp_pair)
+
+    # No overlap in use_cases: the pair is anchored on the first product rather
+    # than given an invented shared use.
+    apart = build_prompt({
+        "layout": "scene",
+        "products": [
+            {"name": "A", "use_cases": ["Rooftop mounts"]},
+            {"name": "B", "use_cases": ["Kitchen counters"]},
+        ],
+    })
+    check("with no shared use case, the frame is anchored on the first product",
+          "built around the first product" in apart
+          or "around the first product's most visually specific situation" in apart)
+    check("…and the second is placed where it would really be, not invented",
+          "Do not invent a use that those lists do not support" in apart)
+
+    # Three is still a poster: three products being used at once is a picture of
+    # none of them.
+    trio = build_prompt({
+        "layout": "scene", "headline": "Series",
+        "products": [{"name": "A"}, {"name": "B"}, {"name": "C"}],
+    })
+    check("three products still fall back to the poster's panels",
+          "products together as a series" in trio
+          and "square split-panel marketing creative" not in trio)
 
     print("\n── CSP Bank Hardware is always shot at a CSP counter ──")
 
