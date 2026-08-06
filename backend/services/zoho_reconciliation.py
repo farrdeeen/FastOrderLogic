@@ -31,20 +31,26 @@ ZOHO_API_BASE = "https://www.zohoapis.in/books/v3"
 # --------------------------------------------------
 # ACCOUNTS
 #
-# `inbound` is the value of the feed row's debit_or_credit field for money
-# arriving from a customer, and it is NOT the same across accounts — this is a
-# real Zoho quirk, not a typo. On the two bank accounts an incoming payment is a
-# credit. On the Razorpay gateway account, which Zoho models as a clearing
-# asset, the same event is a debit: every uncategorized Razorpay row observed on
-# 2026-08-06 was `debit` and every one of them was a customer payment. Filtering
-# the whole scan on "credit" drops 100% of Razorpay.
+# `inbound` is the value of debit_or_credit for money ARRIVING from a customer,
+# and it is `debit` on every account — including the two banks.
+#
+# That reads backwards next to a bank statement, where an incoming payment is
+# called a credit. Zoho reports the ACCOUNTING direction instead: a bank account
+# is an asset, and an asset increasing is a debit. The feeds confirm it
+# unambiguously — on ICICI every "Payment from Ph/…" row is `debit` while every
+# refund ("ragniRefund", "shyamRefund") and the court-order deduction are
+# `credit`; on Axis the monthly balance charges and the GST on them are `credit`.
+#
+# Axis and ICICI were originally configured as "credit", which silently inverted
+# both: the scan considered only outgoing money and could never match a customer
+# payment on either bank. Razorpay was correct by accident.
 #
 # Accounts are resolved by name at scan time rather than by hardcoded id, so a
 # rebuilt feed connection does not silently stop the matcher.
 # --------------------------------------------------
 ACCOUNTS = [
-    {"key": "axis",     "name": "Axis Bank",          "match_by": "utr",    "inbound": "credit"},
-    {"key": "icici",    "name": "ICICI BANK 828",     "match_by": "utr",    "inbound": "credit"},
+    {"key": "axis",     "name": "Axis Bank",          "match_by": "utr",    "inbound": "debit"},
+    {"key": "icici",    "name": "ICICI BANK 828",     "match_by": "utr",    "inbound": "debit"},
     {"key": "razorpay", "name": "Razorpay (Gateway)", "match_by": "mobile", "inbound": "debit"},
 ]
 
