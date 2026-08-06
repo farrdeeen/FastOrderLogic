@@ -434,6 +434,10 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
 
     contact_payload = {
         "contact_name": cust["name"],
+        # Zoho stores customers and vendors in the same /contacts collection.
+        # Without this the new contact can be created as the wrong type, and an
+        # invoice can only be raised against a contact_type=customer record.
+        "contact_type": "customer",
         "first_name": cust_first_name,
         "last_name": cust_last_name,
         "email": cust.get("email", ""),
@@ -473,6 +477,13 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
 
     # --------------------------------------------------
     # CUSTOMER LOOKUP — email, then phone with/without +91
+    #
+    # Every search below is pinned to contact_type=customer. Zoho keeps
+    # customers and vendors in one /contacts collection, so an unfiltered search
+    # happily returns the vendor record for anyone who is both — a supplier who
+    # also buys from us. Taking contacts[0] then hands the invoice a vendor
+    # contact_id and Zoho rejects the whole POST. (Seen on order 00117#05821:
+    # GreenPay Technologies exists twice under the same email, vendor first.)
     # --------------------------------------------------
     contact_id = None
 
@@ -481,7 +492,7 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
         r = requests.get(
             f"{ZOHO_API_BASE}/contacts",
             headers=zoho_headers(),
-            params={"email": cust["email"]},
+            params={"email": cust["email"], "contact_type": "customer"},
         ).json()
         if r.get("contacts"):
             contact_id = r["contacts"][0]["contact_id"]
@@ -493,7 +504,7 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
             r = requests.get(
                 f"{ZOHO_API_BASE}/contacts",
                 headers=zoho_headers(),
-                params={"phone": phone_variant},
+                params={"phone": phone_variant, "contact_type": "customer"},
             ).json()
             if r.get("contacts"):
                 contact_id = r["contacts"][0]["contact_id"]
@@ -583,6 +594,12 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
     ).json()
 
     if "invoice" not in res:
+        # Log it — the HTTPException body reaches the browser but nothing else,
+        # so a failed invoice used to leave no trace at all in journalctl.
+        logger.error(
+            "Zoho invoice creation failed for order %s (code=%s): %s | payload=%s",
+            order_id, res.get("code"), res.get("message"), invoice_payload,
+        )
         raise HTTPException(400, res)
 
     inv = res["invoice"]
