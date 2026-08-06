@@ -961,6 +961,216 @@ class ReconcileApplyRequest(BaseModel):
     mark_sent: bool = False
 
 
+# --------------------------------------------------
+# INVOICE LINE EDITING
+#
+# Reconciliation turns up invoices that are simply wrong — the wrong item, or an
+# amount that does not match what the customer actually paid. Rather than send
+# staff into Zoho and back, the recon row opens these.
+#
+# Zoho stores `rate` NET of GST with the tax as a separate per-line percentage
+# (is_inclusive_tax is False on our invoices). Staff think in the gross figure,
+# because that is what landed in the bank, so the API speaks gross and converts
+# using each line's OWN tax_percentage rather than a hardcoded 1.18 — lines can
+# be IGST18 or GST18 or, for that matter, untaxed.
+# --------------------------------------------------
+INVOICE_UNEDITABLE_STATUSES = {"paid", "void"}
+
+
+class InvoiceLineInput(BaseModel):
+    # Present for an existing line; omitted when adding one.
+    line_item_id: Optional[str] = None
+    item_id: str
+    quantity: float
+    # Gross, GST inclusive — what the customer is being asked to pay.
+    amount: float
+    description: Optional[str] = None
+
+
+class InvoiceLinesRequest(BaseModel):
+    line_items: list[InvoiceLineInput]
+
+
+def _gross(rate: float, quantity: float, tax_percentage: float) -> float:
+    return round(rate * quantity * (1 + (tax_percentage or 0) / 100), 2)
+
+
+def _rate_from_gross(amount: float, quantity: float, tax_percentage: float) -> float:
+    if not quantity:
+        raise HTTPException(400, "Quantity must be greater than zero")
+    return round(amount / quantity / (1 + (tax_percentage or 0) / 100), 2)
+
+
+@router.get("/items")
+def list_zoho_items(
+    search: str = "",
+    page: int = 1,
+    _=Depends(require_user),
+):
+    """Active Zoho items for the line-item picker. Search is server-side —
+    the catalogue is longer than one page."""
+    params = {"filter_by": "Status.Active", "per_page": 50, "page": page}
+    if search.strip():
+        params["search_text"] = search.strip()
+
+    r = requests.get(
+        f"{ZOHO_API_BASE}/items",
+        headers=zoho_headers(),
+        params=params,
+    ).json()
+
+    if r.get("code") != 0:
+        raise HTTPException(400, r)
+
+    return {
+        "items": [
+            {
+                "item_id": i.get("item_id"),
+                "name": i.get("name"),
+                "sku": i.get("sku"),
+                "rate": i.get("rate"),
+                "unit": i.get("unit"),
+            }
+            for i in r.get("items", [])
+        ],
+        "has_more": (r.get("page_context") or {}).get("has_more_page", False),
+        "page": page,
+    }
+
+
+def _invoice_lines_payload(invoice_id: str) -> dict:
+    r = requests.get(
+        f"{ZOHO_API_BASE}/invoices/{invoice_id}",
+        headers=zoho_headers(),
+    ).json()
+
+    if r.get("code") != 0 or "invoice" not in r:
+        raise HTTPException(400, r)
+
+    inv = r["invoice"]
+    status = inv.get("status")
+
+    return {
+        "invoice_id": inv.get("invoice_id"),
+        "invoice_number": inv.get("invoice_number"),
+        "reference_number": inv.get("reference_number"),
+        "customer_name": inv.get("customer_name"),
+        "status": status,
+        "total": inv.get("total"),
+        "balance": inv.get("balance"),
+        "sub_total": inv.get("sub_total"),
+        # Zoho blocks edits to a paid or void invoice outright. A partially paid
+        # one is editable, but not below what has already been settled — so the
+        # UI warns rather than pretending it is a clean slate.
+        "editable": status not in INVOICE_UNEDITABLE_STATUSES,
+        "uneditable_reason": (
+            f"This invoice is {status} — Zoho will not allow line changes."
+            if status in INVOICE_UNEDITABLE_STATUSES else None
+        ),
+        "partially_paid": (
+            float(inv.get("total") or 0) != float(inv.get("balance") or 0)
+            and float(inv.get("balance") or 0) > 0
+        ),
+        "line_items": [
+            {
+                "line_item_id": li.get("line_item_id"),
+                "item_id": li.get("item_id"),
+                "name": li.get("name"),
+                "description": li.get("description"),
+                "quantity": li.get("quantity"),
+                "rate": li.get("rate"),
+                "tax_percentage": li.get("tax_percentage"),
+                "tax_name": li.get("tax_name"),
+                "amount": _gross(
+                    float(li.get("rate") or 0),
+                    float(li.get("quantity") or 0),
+                    float(li.get("tax_percentage") or 0),
+                ),
+            }
+            for li in inv.get("line_items", [])
+        ],
+    }
+
+
+@router.get("/invoice-lines/{invoice_id}")
+def get_invoice_lines(invoice_id: str, _=Depends(require_user)):
+    return _invoice_lines_payload(invoice_id)
+
+
+@router.put("/invoice-lines/{invoice_id}")
+def update_invoice_lines(
+    invoice_id: str,
+    body: InvoiceLinesRequest,
+    _=Depends(require_user),
+):
+    if not body.line_items:
+        raise HTTPException(400, "An invoice needs at least one line item")
+
+    current = requests.get(
+        f"{ZOHO_API_BASE}/invoices/{invoice_id}",
+        headers=zoho_headers(),
+    ).json()
+
+    if current.get("code") != 0 or "invoice" not in current:
+        raise HTTPException(400, current)
+
+    inv = current["invoice"]
+    if inv.get("status") in INVOICE_UNEDITABLE_STATUSES:
+        raise HTTPException(
+            409,
+            f"Invoice {inv.get('invoice_number')} is {inv.get('status')} — "
+            "Zoho will not allow its lines to be changed.",
+        )
+
+    # Tax lives on the line, not on the item, and it depends on place of supply
+    # (IGST18 inter-state, GST18 within). Reuse the rate already on the line, and
+    # for a brand new line inherit from an existing one rather than guessing.
+    existing_tax = {
+        li.get("line_item_id"): li.get("tax_percentage")
+        for li in inv.get("line_items", [])
+    }
+    fallback_tax = next(
+        (li.get("tax_percentage") for li in inv.get("line_items", [])), 0
+    )
+
+    payload_lines = []
+    for line in body.line_items:
+        tax_pct = float(
+            existing_tax.get(line.line_item_id, fallback_tax) or 0
+        )
+        entry = {
+            "item_id": line.item_id,
+            "quantity": line.quantity,
+            "rate": _rate_from_gross(line.amount, line.quantity, tax_pct),
+        }
+        if line.line_item_id:
+            entry["line_item_id"] = line.line_item_id
+        if line.description is not None:
+            entry["description"] = line.description
+        payload_lines.append(entry)
+
+    res = requests.put(
+        f"{ZOHO_API_BASE}/invoices/{invoice_id}",
+        headers=zoho_headers(),
+        json={"line_items": payload_lines},
+    ).json()
+
+    if "invoice" not in res:
+        logger.error(
+            "Zoho invoice line update failed for %s (code=%s): %s | lines=%s",
+            invoice_id, res.get("code"), res.get("message"), payload_lines,
+        )
+        raise HTTPException(400, res)
+
+    updated = res["invoice"]
+    logger.info(
+        "Invoice %s lines updated: total now %s",
+        updated.get("invoice_number"), updated.get("total"),
+    )
+
+    return _invoice_lines_payload(invoice_id)
+
+
 def _require_super_admin(user: dict):
     if not (
         user.get("fol_is_super_admin")

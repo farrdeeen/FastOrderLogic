@@ -8,6 +8,7 @@
 // Refresh the bank feeds inside Zoho first; this reads whatever Zoho already has.
 import { useMemo, useState } from "react";
 import api from "../api/axiosInstance";
+import InvoiceEditLightbox from "./InvoiceEditLightbox";
 
 const BLOCK_LABEL = {
   draft: "Invoice is a draft",
@@ -27,6 +28,8 @@ export default function PaymentReconSection({ isMobile }) {
   const [markSent, setMarkSent] = useState(false);
   const [result, setResult] = useState(null);
   const [showUnmatched, setShowUnmatched] = useState(false);
+  // { invoiceId, paymentAmount } while the invoice editor is open.
+  const [editing, setEditing] = useState(null);
 
   // A draft invoice is only selectable once the operator opts into marking it
   // sent, because Zoho will not apply a payment to a draft at all.
@@ -109,6 +112,41 @@ export default function PaymentReconSection({ isMobile }) {
 
   const summary = data?.summary;
 
+  // Instalments against one invoice arrive adjacent from the backend; the first
+  // of a group carries the shared banner so it is not repeated per row.
+  const isGroupLead = (p, idx) =>
+    p.split_group &&
+    (idx === 0 || proposals[idx - 1].invoice_id !== p.invoice_id);
+
+  const StateCell = ({ p }) => (
+    <>
+      {p.blocked ? (
+        <span style={{ ...S.pill, ...S.pillRed }}>
+          {BLOCK_LABEL[p.blocked] || p.blocked}
+        </span>
+      ) : (
+        <span
+          style={{
+            ...S.pill,
+            ...(p.confidence === "high" ? S.pillGreen : S.pillAmber),
+          }}
+        >
+          {p.confidence === "high" ? "Ready" : "Review"}
+        </span>
+      )}
+      {p.split_group && (
+        <span style={{ ...S.pill, ...S.pillBlue, marginLeft: 4 }}>
+          split ×{p.split_group.size}
+        </span>
+      )}
+      {(p.notes || []).map((n) => (
+        <div key={n} style={S.note}>
+          {n}
+        </div>
+      ))}
+    </>
+  );
+
   return (
     <div style={isMobile ? { ...S.card, ...S.cardMobile } : S.card}>
       <div style={S.sectionHeader}>
@@ -127,15 +165,21 @@ export default function PaymentReconSection({ isMobile }) {
         then scan. Scanning changes nothing; only Apply writes to Zoho.
       </p>
 
-      <div style={S.toolbar}>
-        <button style={S.primaryBtn} onClick={runScan} disabled={scanning || applying}>
+      {/* On a phone the controls stack full-width; `marginLeft: auto` on Apply
+          would otherwise strand it beside a wrapped row. */}
+      <div style={isMobile ? { ...S.toolbar, ...S.toolbarMobile } : S.toolbar}>
+        <button
+          style={isMobile ? { ...S.primaryBtn, ...S.btnMobile } : S.primaryBtn}
+          onClick={runScan}
+          disabled={scanning || applying}
+        >
           {scanning ? "Scanning…" : "⟳ Scan feeds"}
         </button>
 
         {proposals.length > 0 && (
           <>
             <button
-              style={S.secondaryBtn}
+              style={isMobile ? { ...S.secondaryBtn, ...S.btnMobile } : S.secondaryBtn}
               onClick={() =>
                 setSelected(allSelected ? new Set() : new Set(selectableIds))
               }
@@ -147,6 +191,7 @@ export default function PaymentReconSection({ isMobile }) {
             <label style={S.checkLabel}>
               <input
                 type="checkbox"
+                style={S.checkbox}
                 checked={markSent}
                 onChange={(e) => setMarkSent(e.target.checked)}
                 disabled={applying}
@@ -157,6 +202,7 @@ export default function PaymentReconSection({ isMobile }) {
             <button
               style={{
                 ...S.applyBtn,
+                ...(isMobile ? { ...S.btnMobile, marginLeft: 0 } : {}),
                 ...(selectedCount === 0 ? S.disabledBtn : {}),
               }}
               onClick={applySelected}
@@ -196,6 +242,9 @@ export default function PaymentReconSection({ isMobile }) {
           <Stat label="Needs review" value={summary.needs_review} tone="amber" />
           <Stat label="Blocked" value={summary.blocked} tone="red" />
           <Stat label="Unmatched" value={summary.unmatched} tone="gray" />
+          {summary.split_invoices > 0 && (
+            <Stat label="Split-paid" value={summary.split_invoices} tone="blue" />
+          )}
         </div>
       )}
 
@@ -218,7 +267,94 @@ export default function PaymentReconSection({ isMobile }) {
         <div style={S.emptyState}>No feed line matched an invoiced order.</div>
       )}
 
-      {proposals.length > 0 && (
+      {/* ── Mobile: one card per feed line. A nine-column table cannot be read
+             on a phone, and horizontal scrolling hides the checkbox you need. ── */}
+      {proposals.length > 0 && isMobile && (
+        <div style={S.cardList}>
+          {proposals.map((p, idx) => {
+            const selectable = isSelectable(p);
+            return (
+              <div key={p.transaction_id}>
+                {isGroupLead(p, idx) && (
+                  <div style={S.groupBanner}>
+                    {p.split_group.size} payments toward {p.invoice_number}
+                  </div>
+                )}
+                <div
+                  style={{
+                    ...S.propCard,
+                    ...(p.blocked && !selectable ? S.blockedRow : {}),
+                  }}
+                >
+                  <label style={S.cardTop}>
+                    <input
+                      type="checkbox"
+                      style={S.checkbox}
+                      checked={selected.has(p.transaction_id) && selectable}
+                      onChange={() => toggle(p.transaction_id)}
+                      disabled={!selectable || applying}
+                    />
+                    <span style={S.cardAmount}>{fmtMoney(p.amount)}</span>
+                    <span style={S.cardDate}>{p.date}</span>
+                  </label>
+
+                  <div style={S.cardMeta}>
+                    {p.account_name} · matched on {p.matched_by}{" "}
+                    <span style={S.mono}>{p.matched_key}</span>
+                  </div>
+
+                  <div style={{ ...S.mono, ...S.cardDesc }}>{p.description}</div>
+
+                  <div style={S.cardSplit}>
+                    <div>
+                      <div style={S.cardLabel}>Order / Invoice</div>
+                      <div style={S.mono}>{p.order_id}</div>
+                      <div style={S.subtle}>{p.invoice_number}</div>
+                    </div>
+                    <div style={{ textAlign: "right" }}>
+                      <div style={S.cardLabel}>Outstanding</div>
+                      <div style={{ fontWeight: 700 }}>
+                        {fmtMoney(
+                          p.invoice_balance != null
+                            ? p.invoice_balance
+                            : p.order_total,
+                        )}
+                      </div>
+                      {p.balance_delta != null &&
+                        Math.abs(p.balance_delta) > 1 && (
+                          <div style={S.delta}>
+                            {p.balance_delta > 0 ? "+" : ""}
+                            {fmtMoney(p.balance_delta)}
+                          </div>
+                        )}
+                    </div>
+                  </div>
+
+                  <div style={S.cardFoot}>
+                    <div style={{ flex: 1 }}>
+                      <StateCell p={p} />
+                    </div>
+                    <button
+                      style={S.editBtn}
+                      onClick={() =>
+                        setEditing({
+                          invoiceId: p.invoice_id,
+                          paymentAmount: p.amount,
+                        })
+                      }
+                    >
+                      Edit invoice
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* ── Desktop: the full table ── */}
+      {proposals.length > 0 && !isMobile && (
         <div style={S.tableWrap}>
           <table style={S.table}>
             <thead>
@@ -232,19 +368,24 @@ export default function PaymentReconSection({ isMobile }) {
                 <th style={S.th}>Order / Invoice</th>
                 <th style={{ ...S.th, textAlign: "right" }}>Outstanding</th>
                 <th style={S.th}>State</th>
+                <th style={S.th} />
               </tr>
             </thead>
             <tbody>
-              {proposals.map((p) => {
+              {proposals.map((p, idx) => {
                 const selectable = isSelectable(p);
                 return (
                   <tr
                     key={p.transaction_id}
-                    style={p.blocked && !selectable ? S.blockedRow : undefined}
+                    style={{
+                      ...(p.blocked && !selectable ? S.blockedRow : {}),
+                      ...(isGroupLead(p, idx) ? S.groupStart : {}),
+                    }}
                   >
                     <td style={S.td}>
                       <input
                         type="checkbox"
+                        style={S.checkbox}
                         checked={selected.has(p.transaction_id) && selectable}
                         onChange={() => toggle(p.transaction_id)}
                         disabled={!selectable || applying}
@@ -285,25 +426,21 @@ export default function PaymentReconSection({ isMobile }) {
                       )}
                     </td>
                     <td style={S.td}>
-                      {p.blocked ? (
-                        <span style={{ ...S.pill, ...S.pillRed }}>
-                          {BLOCK_LABEL[p.blocked] || p.blocked}
-                        </span>
-                      ) : (
-                        <span
-                          style={{
-                            ...S.pill,
-                            ...(p.confidence === "high" ? S.pillGreen : S.pillAmber),
-                          }}
-                        >
-                          {p.confidence === "high" ? "Ready" : "Review"}
-                        </span>
-                      )}
-                      {(p.notes || []).map((n) => (
-                        <div key={n} style={S.note}>
-                          {n}
-                        </div>
-                      ))}
+                      <StateCell p={p} />
+                    </td>
+                    <td style={S.td}>
+                      <button
+                        style={S.editBtn}
+                        onClick={() =>
+                          setEditing({
+                            invoiceId: p.invoice_id,
+                            paymentAmount: p.amount,
+                          })
+                        }
+                        title="View or change this invoice's items and amounts"
+                      >
+                        Edit
+                      </button>
                     </td>
                   </tr>
                 );
@@ -323,7 +460,25 @@ export default function PaymentReconSection({ isMobile }) {
             {data.unmatched.length === 1 ? "" : "s"} matched nothing
           </button>
 
-          {showUnmatched && (
+          {showUnmatched && isMobile && (
+            <div style={S.cardList}>
+              {data.unmatched.map((u) => (
+                <div key={u.transaction_id} style={S.propCard}>
+                  <div style={S.cardTop}>
+                    <span style={S.cardAmount}>{fmtMoney(u.amount)}</span>
+                    <span style={S.cardDate}>{u.date}</span>
+                  </div>
+                  <div style={S.cardMeta}>{u.account}</div>
+                  <div style={{ ...S.mono, ...S.cardDesc }}>{u.description}</div>
+                  {u.reference_number && (
+                    <div style={S.subtle}>ref {u.reference_number}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {showUnmatched && !isMobile && (
             <div style={S.tableWrap}>
               <table style={S.table}>
                 <thead>
@@ -350,6 +505,18 @@ export default function PaymentReconSection({ isMobile }) {
             </div>
           )}
         </div>
+      )}
+
+      {editing && (
+        <InvoiceEditLightbox
+          invoiceId={editing.invoiceId}
+          paymentAmount={editing.paymentAmount}
+          isMobile={isMobile}
+          onClose={() => setEditing(null)}
+          // Balances and statuses move when an invoice is edited, so the whole
+          // scan is re-run rather than patching one row's numbers by hand.
+          onSaved={runScan}
+        />
       )}
     </div>
   );
@@ -394,6 +561,8 @@ const S = {
   sectionMeta: { fontSize: 12, color: "var(--dt-text4)", fontWeight: 500 },
   blurb: { fontSize: 12.5, color: "var(--dt-text3)", margin: "0 0 14px", lineHeight: 1.5 },
   toolbar: { display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginBottom: 12 },
+  toolbarMobile: { flexDirection: "column", alignItems: "stretch", gap: 8 },
+  btnMobile: { width: "100%", padding: "12px 14px", fontSize: 14 },
   primaryBtn: {
     background: "var(--dt-accent)",
     color: "#fff",
@@ -457,6 +626,7 @@ const S = {
     amber: { color: "#b26a00" },
     red: { color: "#c5221f" },
     gray: { color: "var(--dt-text4)" },
+    blue: { color: "#2563eb" },
   },
   accountRow: { display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 },
   accountChip: {
@@ -467,6 +637,74 @@ const S = {
     borderRadius: 999,
     padding: "4px 10px",
   },
+  // ── Mobile cards ──
+  cardList: { display: "flex", flexDirection: "column", gap: 10, marginTop: 8 },
+  propCard: {
+    border: "1px solid var(--dt-border)",
+    borderRadius: 12,
+    padding: 12,
+    background: "var(--dt-surface2)",
+  },
+  cardTop: {
+    display: "flex",
+    alignItems: "center",
+    gap: 10,
+    marginBottom: 6,
+    cursor: "pointer",
+  },
+  cardAmount: { fontSize: 17, fontWeight: 800, color: "var(--dt-text)", flex: 1 },
+  cardDate: { fontSize: 11.5, color: "var(--dt-text4)" },
+  cardMeta: { fontSize: 11.5, color: "var(--dt-text3)", marginBottom: 4 },
+  cardDesc: {
+    fontSize: 11,
+    color: "var(--dt-text4)",
+    marginBottom: 8,
+    wordBreak: "break-word",
+  },
+  cardSplit: {
+    display: "flex",
+    justifyContent: "space-between",
+    gap: 10,
+    paddingTop: 8,
+    borderTop: "1px solid var(--dt-border)",
+  },
+  cardLabel: {
+    fontSize: 10,
+    fontWeight: 700,
+    textTransform: "uppercase",
+    letterSpacing: "0.04em",
+    color: "var(--dt-text4)",
+    marginBottom: 2,
+  },
+  cardFoot: {
+    display: "flex",
+    alignItems: "flex-start",
+    gap: 10,
+    marginTop: 10,
+    paddingTop: 8,
+    borderTop: "1px solid var(--dt-border)",
+  },
+  // 20px so it is a real touch target, not a 13px desktop checkbox.
+  checkbox: { width: 20, height: 20, flexShrink: 0, accentColor: "var(--dt-accent)" },
+  editBtn: {
+    background: "var(--dt-surface)",
+    color: "var(--dt-accent)",
+    border: "1px solid var(--dt-border)",
+    borderRadius: 8,
+    padding: "8px 12px",
+    fontSize: 12.5,
+    fontWeight: 700,
+    cursor: "pointer",
+    whiteSpace: "nowrap",
+    flexShrink: 0,
+  },
+  groupBanner: {
+    fontSize: 11,
+    fontWeight: 700,
+    color: "var(--dt-accent)",
+    padding: "2px 4px 6px",
+  },
+  groupStart: { borderTop: "2px solid var(--dt-accent)" },
   tableWrap: { overflowX: "auto", marginTop: 8 },
   table: { width: "100%", borderCollapse: "collapse", fontSize: 12.5 },
   th: {
@@ -509,6 +747,7 @@ const S = {
   pillGreen: { background: "rgba(15,157,88,0.13)", color: "#0f9d58" },
   pillAmber: { background: "rgba(178,106,0,0.13)", color: "#b26a00" },
   pillRed: { background: "rgba(197,34,31,0.12)", color: "#c5221f" },
+  pillBlue: { background: "rgba(37,99,235,0.13)", color: "#2563eb" },
   emptyState: {
     padding: "22px 6px",
     textAlign: "center",

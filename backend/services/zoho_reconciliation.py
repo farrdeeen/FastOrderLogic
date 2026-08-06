@@ -371,6 +371,68 @@ def _evaluate(txn: dict, account: dict, order: dict, matched_by: str, matched_ke
     return proposal
 
 
+def _group_split_payments(proposals: list[dict]) -> None:
+    """
+    Several feed lines settling one invoice is normal, not a conflict.
+
+    Customers pay big invoices in instalments — some orders already carry
+    comma-separated multi-UTR (`658300856615,658300856953`) for exactly this. So
+    when more than one line points at the same invoice, judge them together: the
+    question is whether the instalments *add up* to the outstanding balance, not
+    whether each one does. Judged individually every instalment looks short and
+    would be dismissed as a review case.
+
+    Mutates proposals in place.
+    """
+    groups: dict[str, list[dict]] = {}
+    for p in proposals:
+        groups.setdefault(p["invoice_id"], []).append(p)
+
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+
+        # Every member saw the same pre-payment balance — it is cached per scan.
+        balance = group[0].get("invoice_balance") or 0
+        combined = round(sum(p["amount"] for p in group), 2)
+        delta = round(combined - balance, 2) if balance else None
+        covers = delta is not None and abs(delta) <= AMOUNT_EXACT_TOLERANCE
+
+        for p in group:
+            p["split_group"] = {
+                "size": len(group),
+                "combined": combined,
+                "balance": balance,
+                "delta": delta,
+                "covers_balance": covers,
+            }
+
+            # Drop the per-line "short against the balance" note: it was measured
+            # against the whole balance and is misleading once we know this line
+            # is one instalment of several.
+            p["notes"] = [
+                n for n in p["notes"]
+                if not n.startswith(("Short against", "Over against"))
+            ]
+
+            if covers:
+                p["notes"].append(
+                    f"Instalment {len(group)}-of-{len(group)}: these lines total "
+                    f"₹{combined:,.2f} and clear the ₹{balance:,.2f} balance."
+                )
+                # Each line was already matched on its own key; together they
+                # reconcile exactly. Nothing left to second-guess.
+                if not p["blocked"]:
+                    p["confidence"] = "high"
+            else:
+                short = "over" if (delta or 0) > 0 else "short"
+                p["notes"].append(
+                    f"{len(group)} lines total ₹{combined:,.2f} against a "
+                    f"₹{balance:,.2f} balance — ₹{abs(delta or 0):,.2f} {short}."
+                )
+                p["confidence"] = "review"
+
+
 def scan(db: Session, session, headers: dict, max_pages: int = 5) -> dict:
     """Read-only. Returns proposed matches; writes nothing to Zoho or the DB."""
     index = load_order_index(db)
@@ -433,18 +495,18 @@ def scan(db: Session, session, headers: dict, max_pages: int = 5) -> dict:
                     "payee": txn.get("payee"),
                 })
 
-    # Two feed lines pointing at one invoice is almost always a mistake — flag
-    # both rather than silently letting whichever is applied first win.
-    seen_invoice: dict[str, int] = {}
-    for p in proposals:
-        seen_invoice[p["invoice_id"]] = seen_invoice.get(p["invoice_id"], 0) + 1
-    for p in proposals:
-        if seen_invoice[p["invoice_id"]] > 1:
-            p["confidence"] = "review"
-            p["notes"].append("Another feed line also matched this invoice.")
+    _group_split_payments(proposals)
 
-    # Actionable first: high confidence and unblocked at the top.
-    proposals.sort(key=lambda p: (bool(p["blocked"]), p["confidence"] != "high", p["date"] or ""))
+    # Actionable first — but keep instalments against one invoice adjacent, so
+    # the operator reads them as the single decision they actually are.
+    proposals.sort(
+        key=lambda p: (
+            bool(p["blocked"]),
+            p["confidence"] != "high",
+            p["invoice_id"],
+            p["date"] or "",
+        )
+    )
 
     return {
         "scanned_at": datetime.now().isoformat(timespec="seconds"),
@@ -459,6 +521,9 @@ def scan(db: Session, session, headers: dict, max_pages: int = 5) -> dict:
             "needs_review": sum(1 for p in proposals if p["confidence"] == "review" and not p["blocked"]),
             "blocked": sum(1 for p in proposals if p["blocked"]),
             "unmatched": len(unmatched),
+            "split_invoices": len({
+                p["invoice_id"] for p in proposals if p.get("split_group")
+            }),
         },
     }
 
@@ -477,6 +542,8 @@ def apply_matches(session, headers: dict, selections: Iterable[dict],
     is the only way Zoho will accept a payment against it.
     """
     results = []
+    # Several instalments can target one invoice; it only needs marking sent once.
+    sent_done: set = set()
 
     for sel in selections:
         txn_id = sel.get("transaction_id")
@@ -491,7 +558,8 @@ def apply_matches(session, headers: dict, selections: Iterable[dict],
             })
             continue
 
-        if mark_sent:
+        if mark_sent and invoice_id not in sent_done:
+            sent_done.add(invoice_id)
             sent = session.post(
                 f"{ZOHO_API_BASE}/invoices/{invoice_id}/status/sent",
                 headers=headers,
