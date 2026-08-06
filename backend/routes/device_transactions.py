@@ -18,7 +18,16 @@ from sqlalchemy.ext.asyncio import AsyncSession  # swap for Session if sync
 from database import get_db  # yields AsyncSession or Session
 # ─────────────────────────────────────────────────────────────────────────────
 
-router = APIRouter(tags=["Device Transactions"])
+from auth.clerk_auth import require_device_entry
+
+# Both endpoints below were previously UNAUTHENTICATED — anyone who could reach
+# the API could insert stock movements or read the serial ledger. The router-level
+# dependency gates the whole thing on the "device-entry" page, which is now
+# manager-and-above. Hiding the nav button was never access control.
+router = APIRouter(
+    tags=["Device Transactions"],
+    dependencies=[Depends(require_device_entry)],
+)
 
 
 # ── Request / Response schemas ───────────────────────────────────────────────

@@ -71,14 +71,30 @@ ALIAS_TO_FEATURE = {
     for alias in ({feature} | aliases)
 }
 
-# Admin is a downgraded tier: every page except the Knowledge Base and Marketing.
-# Marketing is excluded because its agents spend from a shared AI wallet and can
-# publish in the store's name — that stays a super-admin decision. An admin can
-# still be granted it explicitly through fol_access.
-SUPER_ADMIN_ONLY_PAGE_IDS = {"knowledge", "marketing"}
-ADMIN_PAGE_IDS = [page for page in ALL_PAGE_IDS if page not in SUPER_ADMIN_ONLY_PAGE_IDS]
+# Three tiers below super admin. Keep this block and its twin in
+# frontend/src/auth/accessControl.js in step — they must agree, or the UI hides a
+# page the API still serves (or worse, shows one it refuses).
+#
+#   super admin  everything, including the Knowledge Base
+#   manager      everything except the Knowledge Base
+#   admin        manager's pages minus Bulk Device In/Out and Marketing
+#
+# Only the Knowledge Base is now super-admin-only: it edits the core system
+# prompt, which is the one surface that changes how the assistant behaves for
+# every customer. Marketing moved down to manager — its agents still spend from a
+# shared AI wallet and can publish in the store's name, so granting `manager` is
+# a real delegation of authority, not a view-only role.
+SUPER_ADMIN_ONLY_PAGE_IDS = {"knowledge"}
+
+# Bulk Device In/Out writes serial-number stock movements that nothing else in
+# the app can undo, so it is a manager-and-above action.
+MANAGER_ONLY_PAGE_IDS = {"device-entry", "marketing"}
+
+MANAGER_PAGE_IDS = [page for page in ALL_PAGE_IDS if page not in SUPER_ADMIN_ONLY_PAGE_IDS]
+ADMIN_PAGE_IDS = [page for page in MANAGER_PAGE_IDS if page not in MANAGER_ONLY_PAGE_IDS]
 
 SUPER_ADMIN_ROLES = {"superadmin", "super_admin", "super-admin", "owner"}
+MANAGER_ROLES = {"manager"}
 ADMIN_ROLES = {"admin"}
 
 _USER_CACHE: Dict[str, tuple[float, dict]] = {}
@@ -167,7 +183,8 @@ def access_from_metadata(metadata: Optional[dict], default_allowed: Optional[boo
         default_allowed = os.getenv("CLERK_ACCESS_DEFAULT", "deny").strip().lower() == "allow"
 
     if meta.get("active") is False or _truthy(meta.get("blocked")) or _truthy(meta.get("disabled")):
-        return {"allowed_pages": [], "features": [], "is_admin": False, "is_super_admin": False}
+        return {"allowed_pages": [], "features": [], "is_admin": False,
+                "is_manager": False, "is_super_admin": False}
 
     role = str(meta.get("role") or meta.get("fol_role") or "").strip().lower()
 
@@ -176,7 +193,20 @@ def access_from_metadata(metadata: Optional[dict], default_allowed: Optional[boo
             "allowed_pages": list(ALL_PAGE_IDS),
             "features": list(ALL_FEATURE_IDS),
             "is_admin": True,
+            "is_manager": True,
             "is_super_admin": True,
+        }
+
+    # Manager sits between admin and super admin: admin's pages plus Bulk Device
+    # In/Out and Marketing. Checked BEFORE the admin branch so a user carrying
+    # both role=manager and the legacy is_admin flag gets the higher tier.
+    if role in MANAGER_ROLES:
+        return {
+            "allowed_pages": list(MANAGER_PAGE_IDS),
+            "features": _extra_features(meta),
+            "is_admin": True,
+            "is_manager": True,
+            "is_super_admin": False,
         }
 
     # Plain `admin` (and the legacy `is_admin` flag) is now the downgraded tier.
@@ -185,6 +215,7 @@ def access_from_metadata(metadata: Optional[dict], default_allowed: Optional[boo
             "allowed_pages": list(ADMIN_PAGE_IDS),
             "features": _extra_features(meta),
             "is_admin": True,
+            "is_manager": False,
             "is_super_admin": False,
         }
 
@@ -207,6 +238,7 @@ def access_from_metadata(metadata: Optional[dict], default_allowed: Optional[boo
             "allowed_pages": list(dict.fromkeys(parsed)),
             "features": _extra_features(meta),
             "is_admin": False,
+            "is_manager": False,
             "is_super_admin": False,
         }
 
@@ -214,6 +246,7 @@ def access_from_metadata(metadata: Optional[dict], default_allowed: Optional[boo
         "allowed_pages": list(ADMIN_PAGE_IDS) if default_allowed else [],
         "features": [],
         "is_admin": False,
+        "is_manager": False,
         "is_super_admin": False,
     }
 

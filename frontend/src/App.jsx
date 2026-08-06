@@ -329,21 +329,16 @@ function AppInner() {
     [serverAccess, user],
   );
 
+  // Single gate for every page, including Marketing. It used to carry an extra
+  // `|| isSuperAdmin` hatch for Marketing; that is gone, because super admins
+  // hold every page id anyway and keeping it would have handed Marketing to
+  // super admins ONLY — silently undoing the manager grant. Marketing is now
+  // manager-and-above via MANAGER_ONLY_PAGE_IDS in auth/accessControl.js, and
+  // "product-reels" still resolves through the page aliases for anyone whose
+  // Clerk metadata predates the rename.
+  // (Brain Map lives as a tab inside the Knowledge page itself.)
   const canAccess = useCallback(
     (pageId) => canAccessPage(access, pageId),
-    [access],
-  );
-  // Marketing (the four agents, the AI wallet, and the reel generator that used
-  // to be its own "Product Reels" tab) is a super-admin surface. It IS in the
-  // page-access model now — see ALL_PAGE_IDS / SUPER_ADMIN_ONLY_PAGE_IDS in
-  // auth/accessControl.js — but super admins reach it without an explicit grant,
-  // so canView() keeps that one extra gate. "product-reels" still resolves here
-  // for anyone whose Clerk metadata predates the rename.
-  // (Brain Map lives as a tab inside the Knowledge page itself, gated the same way.)
-  const canView = useCallback(
-    (pageId) =>
-      canAccessPage(access, pageId) ||
-      (["marketing", "product-reels"].includes(pageId) && access.isSuperAdmin),
     [access],
   );
   const hasAnyAccess = access.allowedPages.length > 0;
@@ -370,21 +365,21 @@ function AppInner() {
   useEffect(() => {
     const handleAppNavigate = (event) => {
       const page = event.detail?.page;
-      if (!page || !canView(page)) return;
+      if (!page || !canAccess(page)) return;
       setActivePage(page);
       setMobileNavOpen(false);
     };
     window.addEventListener("app:navigate", handleAppNavigate);
     return () => window.removeEventListener("app:navigate", handleAppNavigate);
-  }, [canView]);
+  }, [canAccess]);
 
   useEffect(() => {
     if (!isLoaded || !isSignedIn) return;
-    if (canView(activePage)) return;
+    if (canAccess(activePage)) return;
 
     const fallback = firstAllowedPage(access);
     if (fallback) setActivePage(fallback);
-  }, [access, activePage, canView, isLoaded, isSignedIn]);
+  }, [access, activePage, canAccess, isLoaded, isSignedIn]);
 
   useEffect(() => {
     if (!isLoaded || !isSignedIn || !canAccess("chat")) return;
@@ -1081,9 +1076,9 @@ function AppInner() {
               </div>
             </Fade>
 
-            {/* ═══════════ MARKETING AGENTS (super admin only) ═══════════ */}
+            {/* ═══════════ MARKETING AGENTS (manager and above) ═══════════ */}
             <Fade
-              in={activePage === "marketing" && access.isSuperAdmin}
+              in={activePage === "marketing" && canAccess("marketing")}
               mountOnEnter
               unmountOnExit
             >

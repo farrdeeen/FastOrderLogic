@@ -2,7 +2,7 @@
 routes/reels.py
 ───────────────
 Super-admin API for the AI Product Intro Video (reel) feature. Every route here
-is gated by require_super_admin — hiding the nav item is not access control, so
+is gated by require_marketing — hiding the nav item is not access control, so
 the server enforces it too (mirrors routes/knowledge.py).
 
 Endpoints
@@ -24,7 +24,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
-from auth.clerk_auth import require_super_admin
+from auth.clerk_auth import require_marketing
 from services.reels import config, pipeline, preprocess, store
 from services.reels.openrouter import OpenRouterError, list_video_models
 
@@ -33,14 +33,14 @@ logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/reels",
     tags=["Reels"],
-    dependencies=[Depends(require_super_admin)],
+    dependencies=[Depends(require_marketing)],
 )
 
 
 # ── Static config for the UI ──────────────────────────────────────────────────
 
 @router.get("/config")
-def reels_config(_=Depends(require_super_admin)):
+def reels_config(_=Depends(require_marketing)):
     return {
         "resolution": config.VIDEO_RESOLUTION,
         "segment_seconds": config.SEGMENT_SECONDS,
@@ -74,12 +74,12 @@ def _kill_switch_state() -> dict:
 
 
 @router.get("/kill-switch")
-def get_kill_switch(_=Depends(require_super_admin)):
+def get_kill_switch(_=Depends(require_marketing)):
     return _kill_switch_state()
 
 
 @router.post("/kill-switch")
-def set_kill_switch(body: KillSwitchUpdate, user=Depends(require_super_admin)):
+def set_kill_switch(body: KillSwitchUpdate, user=Depends(require_marketing)):
     """Manually flip the spend kill switch or change the ceiling. Turning it OFF
     resumes generation; new reels re-check the ceiling on their next billable
     call and auto-trip again if spend is still over it."""
@@ -144,12 +144,12 @@ def _overlay_public(o: dict) -> dict:
 
 
 @router.get("/overlay-styles")
-def list_overlay_styles(_=Depends(require_super_admin)):
+def list_overlay_styles(_=Depends(require_marketing)):
     return {"styles": store.list_styles()}
 
 
 @router.post("/overlay-styles")
-def create_overlay_style(body: StyleBody, _=Depends(require_super_admin)):
+def create_overlay_style(body: StyleBody, _=Depends(require_marketing)):
     style_id = store.create_style(
         name=body.name.strip()[:80] or "Style",
         font_family=body.font_family,
@@ -163,7 +163,7 @@ def create_overlay_style(body: StyleBody, _=Depends(require_super_admin)):
 
 
 @router.get("/motion-templates")
-def motion_templates(_=Depends(require_super_admin)):
+def motion_templates(_=Depends(require_marketing)):
     return {
         "default": config.DEFAULT_MOTION_TEMPLATE,
         "templates": [
@@ -174,7 +174,7 @@ def motion_templates(_=Depends(require_super_admin)):
 
 
 @router.get("/models")
-def video_models(_=Depends(require_super_admin)):
+def video_models(_=Depends(require_marketing)):
     """Proxy OpenRouter's video model catalogue so an operator can confirm the
     slug + live per-second pricing before arming generation (spec Section 2)."""
     try:
@@ -280,7 +280,7 @@ async def create_reel(
     templates: str = Form(""),      # JSON array of motion-template ids, per photo
     flavors: str = Form(""),        # JSON array of flavour text, per photo
     script_lines: str = Form(""),   # JSON array of Hindi VO lines, per photo
-    user=Depends(require_super_admin),
+    user=Depends(require_marketing),
 ):
     n = len(photos)
     if n < config.MIN_PHOTOS or n > config.MAX_PHOTOS:
@@ -324,19 +324,19 @@ async def create_reel(
 
 @router.get("")
 @router.get("/")
-def list_my_reels(user=Depends(require_super_admin)):
+def list_my_reels(user=Depends(require_marketing)):
     user_id = user.get("sub") if isinstance(user, dict) else None
     reels = store.list_reels(user_id=user_id, limit=50)
     return {"reels": [_reel_public(r) for r in reels]}
 
 
 @router.get("/{reel_id}")
-def get_reel(reel_id: str, _=Depends(require_super_admin)):
+def get_reel(reel_id: str, _=Depends(require_marketing)):
     return _reel_response(reel_id)
 
 
 @router.get("/{reel_id}/status")
-def reel_status(reel_id: str, _=Depends(require_super_admin)):
+def reel_status(reel_id: str, _=Depends(require_marketing)):
     reel = store.get_reel(reel_id)
     if not reel:
         raise HTTPException(status_code=404, detail="Reel not found")
@@ -374,7 +374,7 @@ async def regenerate_segment(
     flavor: str = Form(""),
     script_line: str = Form(""),
     photo: Optional[UploadFile] = File(None),
-    _=Depends(require_super_admin),
+    _=Depends(require_marketing),
 ):
     seg = store.get_segment(segment_id)
     if not seg or seg["reel_id"] != reel_id:
@@ -404,7 +404,7 @@ async def regenerate_segment(
 # /overlay-styles path is registered before the /{reel_id} catch-all.)
 
 @router.get("/{reel_id}/text-overlays")
-def list_text_overlays(reel_id: str, _=Depends(require_super_admin)):
+def list_text_overlays(reel_id: str, _=Depends(require_marketing)):
     if not store.get_reel(reel_id):
         raise HTTPException(status_code=404, detail="Reel not found")
     overlays = store.list_overlays(reel_id, only_active=True)
@@ -412,7 +412,7 @@ def list_text_overlays(reel_id: str, _=Depends(require_super_admin)):
 
 
 @router.post("/{reel_id}/text-overlays")
-def add_text_overlay(reel_id: str, body: OverlayBody, _=Depends(require_super_admin)):
+def add_text_overlay(reel_id: str, body: OverlayBody, _=Depends(require_marketing)):
     if not store.get_reel(reel_id):
         raise HTTPException(status_code=404, detail="Reel not found")
     text = (body.text_content or "").strip()
@@ -433,7 +433,7 @@ def add_text_overlay(reel_id: str, body: OverlayBody, _=Depends(require_super_ad
 
 
 @router.patch("/{reel_id}/text-overlays/{overlay_id}")
-def edit_text_overlay(reel_id: str, overlay_id: str, body: OverlayPatch, _=Depends(require_super_admin)):
+def edit_text_overlay(reel_id: str, overlay_id: str, body: OverlayPatch, _=Depends(require_marketing)):
     o = store.get_overlay(overlay_id)
     if not o or o["reel_id"] != reel_id:
         raise HTTPException(status_code=404, detail="Overlay not found")
@@ -461,7 +461,7 @@ def edit_text_overlay(reel_id: str, overlay_id: str, body: OverlayPatch, _=Depen
 
 
 @router.delete("/{reel_id}/text-overlays/{overlay_id}")
-def delete_text_overlay(reel_id: str, overlay_id: str, _=Depends(require_super_admin)):
+def delete_text_overlay(reel_id: str, overlay_id: str, _=Depends(require_marketing)):
     o = store.get_overlay(overlay_id)
     if not o or o["reel_id"] != reel_id:
         raise HTTPException(status_code=404, detail="Overlay not found")

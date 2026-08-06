@@ -28,7 +28,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
-from auth.clerk_auth import require_super_admin
+from auth.clerk_auth import require_marketing
 from services.marketing import config, connections, google_oauth, oauth, store
 
 logger = logging.getLogger(__name__)
@@ -56,7 +56,7 @@ def _frontend_return_url(**params) -> str:
 
 
 @router.get("/facebook/start")
-def facebook_start(purpose: str = "pages", user=Depends(require_super_admin)):
+def facebook_start(purpose: str = "pages", user=Depends(require_marketing)):
     """Return the Facebook dialog URL for the browser to navigate to.
 
     Returns the URL rather than redirecting, so the SPA can decide between a
@@ -75,7 +75,7 @@ def facebook_start(purpose: str = "pages", user=Depends(require_super_admin)):
 
 
 @router.get("/facebook/status")
-def facebook_status(_=Depends(require_super_admin)):
+def facebook_status(_=Depends(require_marketing)):
     """Whether the server can run the flow — drives what the UI offers."""
     ok, why = oauth.is_configured()
     detail = {"configured": ok, "message": why, "config_id": oauth.CONFIG_ID or None}
@@ -244,7 +244,7 @@ def _finish_meta_ads(code: str):
 
 
 @router.get("/google/status")
-def google_status(_=Depends(require_super_admin)):
+def google_status(_=Depends(require_marketing)):
     ok, why = google_oauth.is_configured()
     detail = {"configured": ok, "message": why}
     try:
@@ -263,7 +263,7 @@ class GoogleCredentials(BaseModel):
 
 @router.post("/google/credentials")
 def save_google_credentials(
-    body: GoogleCredentials, _=Depends(require_super_admin)
+    body: GoogleCredentials, _=Depends(require_marketing)
 ):
     """Store the Google Cloud OAuth client once, encrypted.
 
@@ -278,13 +278,13 @@ def save_google_credentials(
 
 
 @router.delete("/google/credentials")
-def delete_google_credentials(_=Depends(require_super_admin)):
+def delete_google_credentials(_=Depends(require_marketing)):
     google_oauth.forget_credentials()
     return {"ok": True}
 
 
 @router.get("/google/start")
-def google_start(purpose: str = "youtube", user=Depends(require_super_admin)):
+def google_start(purpose: str = "youtube", user=Depends(require_marketing)):
     user_id = str((user or {}).get("sub") or (user or {}).get("user_id") or "")
     try:
         return {

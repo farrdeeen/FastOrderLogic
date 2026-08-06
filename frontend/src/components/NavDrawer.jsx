@@ -86,10 +86,11 @@ export default function NavDrawer({
     { text: "Chat", icon: <ForumIcon />, id: "chat" },
     { text: "Knowledge", icon: <PsychologyIcon />, id: "knowledge" },
     // Marketing (four agents + the AI wallet + the reel generator that used to be
-    // the "Product Reels" tab) is super-admin only. It's gated purely on
-    // isSuperAdmin rather than allowedPages, so a super admin always sees it
-    // without needing an explicit grant. Brain Map lives as a tab inside Knowledge.
-    { text: "Marketing", icon: <CampaignIcon />, id: "marketing", superAdminOnly: true },
+    // the "Product Reels" tab) is now manager-and-above, so it is gated on page
+    // access like everything else rather than on isSuperAdmin — super admins hold
+    // every page id, so they still see it without an explicit grant.
+    // Brain Map lives as a tab inside Knowledge.
+    { text: "Marketing", icon: <CampaignIcon />, id: "marketing" },
   ].filter((item) =>
     item.superAdminOnly
       ? isSuperAdmin

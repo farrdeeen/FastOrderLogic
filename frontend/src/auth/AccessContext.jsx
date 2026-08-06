@@ -6,6 +6,7 @@ const EMPTY_ACCESS = {
   allowedPages: [],
   features: [],
   isAdmin: false,
+  isManager: false,
   isSuperAdmin: false,
 };
 

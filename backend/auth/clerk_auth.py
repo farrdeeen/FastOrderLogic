@@ -110,3 +110,10 @@ def require_feature(feature: str):
 
 
 require_super_admin = require_feature("__super_admin_only__")
+
+# Page-gated dependencies for the two surfaces a manager gets and an admin does
+# not. Gating on the PAGE rather than on a role keeps one source of truth: change
+# who holds "marketing" in access_control.py and both the nav and the API follow.
+# Super admins hold every page id, so they still pass.
+require_marketing = require_page("marketing")
+require_device_entry = require_page("device-entry")

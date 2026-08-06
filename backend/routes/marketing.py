@@ -2,7 +2,7 @@
 routes/marketing.py
 ───────────────────
 Super-admin API for the marketing agent suite. Every route is gated by
-require_super_admin at the router level — hiding a nav item is not access
+require_marketing at the router level — hiding a nav item is not access
 control, so the server enforces it too (same reasoning as routes/reels.py).
 
 Endpoints
@@ -44,7 +44,7 @@ from fastapi import (
 )
 from pydantic import BaseModel
 
-from auth.clerk_auth import require_super_admin
+from auth.clerk_auth import require_marketing
 from services.marketing import (
     agents as agent_registry,
     config,
@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/marketing",
     tags=["Marketing"],
-    dependencies=[Depends(require_super_admin)],
+    dependencies=[Depends(require_marketing)],
 )
 
 
@@ -201,7 +201,7 @@ async def marketing_ws(websocket: WebSocket):
 
 
 @router.get("/version")
-def get_board_version(_=Depends(require_super_admin)):
+def get_board_version(_=Depends(require_marketing)):
     """Polling fallback for clients that cannot hold a websocket."""
     return {"version": store.board_version()}
 
@@ -210,7 +210,7 @@ def get_board_version(_=Depends(require_super_admin)):
 
 
 @router.get("/config")
-def marketing_config(_=Depends(require_super_admin)):
+def marketing_config(_=Depends(require_marketing)):
     """Everything the UI needs to render itself without hardcoding vocabulary."""
     return {
         "agents": agent_registry.describe(),
@@ -243,12 +243,12 @@ class AgentUpdate(BaseModel):
 
 
 @router.get("/agents")
-def list_agents(_=Depends(require_super_admin)):
+def list_agents(_=Depends(require_marketing)):
     return {"agents": agent_registry.describe()}
 
 
 @router.put("/agents/{agent_id}")
-def update_agent(agent_id: str, body: AgentUpdate, _=Depends(require_super_admin)):
+def update_agent(agent_id: str, body: AgentUpdate, _=Depends(require_marketing)):
     if agent_id not in config.AGENT_IDS:
         raise HTTPException(status_code=404, detail=f"Unknown agent '{agent_id}'")
     patch = {k: v for k, v in body.model_dump().items() if v is not None}
@@ -266,7 +266,7 @@ def update_agent(agent_id: str, body: AgentUpdate, _=Depends(require_super_admin
 
 
 @router.post("/agents/{agent_id}/reset")
-def reset_agent(agent_id: str, _=Depends(require_super_admin)):
+def reset_agent(agent_id: str, _=Depends(require_marketing)):
     if agent_id not in config.AGENT_IDS:
         raise HTTPException(status_code=404, detail=f"Unknown agent '{agent_id}'")
     return {"agent": agent_id, "config": agent_registry.reset_agent(agent_id)}
@@ -274,7 +274,7 @@ def reset_agent(agent_id: str, _=Depends(require_super_admin)):
 
 @router.get("/products")
 def list_catalogue_products(
-    query: str = "", limit: int = 24, _=Depends(require_super_admin)
+    query: str = "", limit: int = 24, _=Depends(require_marketing)
 ):
     """The catalogue the admin picks from when briefing an agent.
 
@@ -297,7 +297,7 @@ class AgentRunRequest(BaseModel):
 
 @router.post("/agents/{agent_id}/run")
 def run_agent_now(
-    agent_id: str, body: AgentRunRequest, user=Depends(require_super_admin)
+    agent_id: str, body: AgentRunRequest, user=Depends(require_marketing)
 ):
     """Give an agent a one-off instruction.
 
@@ -375,7 +375,7 @@ def run_agent_now(
 
 
 @router.post("/manager/run-daily")
-def run_daily_review(_=Depends(require_super_admin)):
+def run_daily_review(_=Depends(require_marketing)):
     """Queue the Top Manager's review now instead of waiting for the schedule."""
     work_id = manager.queue_daily_review(force=True)
     if not work_id:
@@ -386,7 +386,7 @@ def run_daily_review(_=Depends(require_super_admin)):
 
 
 @router.get("/roas")
-def get_roas(days: int = 30, _=Depends(require_super_admin)):
+def get_roas(days: int = 30, _=Depends(require_marketing)):
     """Account-level ROAS plus the caveat that makes it honest."""
     from services.marketing import insights
 
@@ -394,7 +394,7 @@ def get_roas(days: int = 30, _=Depends(require_super_admin)):
 
 
 @router.get("/ads/metrics")
-def ads_metrics(days: int = 30, _=Depends(require_super_admin)):
+def ads_metrics(days: int = 30, _=Depends(require_marketing)):
     """Meta and Google account performance, for the Team tab and the Ad Agent.
 
     Reported per platform even when a platform is missing or not live, because
@@ -407,7 +407,7 @@ def ads_metrics(days: int = 30, _=Depends(require_super_admin)):
 
 
 @router.post("/insights/refresh")
-def refresh_insights(days: int = 7, _=Depends(require_super_admin)):
+def refresh_insights(days: int = 7, _=Depends(require_marketing)):
     """Pull ad metrics now instead of waiting for the daily run.
 
     Safe to call repeatedly: ingestion is keyed on (platform, campaign, date) and
@@ -419,7 +419,7 @@ def refresh_insights(days: int = 7, _=Depends(require_super_admin)):
 
 
 @router.get("/whatsapp/templates")
-def whatsapp_templates(_=Depends(require_super_admin)):
+def whatsapp_templates(_=Depends(require_marketing)):
     """Approved WhatsApp templates, for the Social tab to offer as a choice.
 
     Agents cannot compose WhatsApp marketing copy — only name an approved
@@ -450,7 +450,7 @@ def whatsapp_templates(_=Depends(require_super_admin)):
 
 
 @router.get("/compose/targets")
-def compose_targets(_=Depends(require_super_admin)):
+def compose_targets(_=Depends(require_marketing)):
     """Accounts a person can post to right now.
 
     Includes accounts that are not Live: "Live" governs whether AGENTS may act,
@@ -469,7 +469,7 @@ def compose_targets(_=Depends(require_super_admin)):
 
 @router.post("/compose/upload")
 async def compose_upload(
-    file: UploadFile = File(...), _=Depends(require_super_admin)
+    file: UploadFile = File(...), _=Depends(require_marketing)
 ):
     """Store a photo or video and return its public URL.
 
@@ -494,7 +494,7 @@ class ComposeRequest(BaseModel):
 
 
 @router.post("/compose/publish")
-def compose_publish(body: ComposeRequest, user=Depends(require_super_admin)):
+def compose_publish(body: ComposeRequest, user=Depends(require_marketing)):
     """Post now, to each selected account."""
     from services.marketing import manual_post
 
@@ -513,7 +513,7 @@ def compose_publish(body: ComposeRequest, user=Depends(require_super_admin)):
 
 
 @router.get("/models")
-def list_models(_=Depends(require_super_admin)):
+def list_models(_=Depends(require_marketing)):
     """OpenRouter's live catalogue, for the per-agent model picker."""
     try:
         return {"models": runtime.list_models()}
@@ -532,12 +532,12 @@ class WalletUpdate(BaseModel):
 
 
 @router.get("/wallet")
-def get_wallet(days: int = 30, _=Depends(require_super_admin)):
+def get_wallet(days: int = 30, _=Depends(require_marketing)):
     return wallet.status(days=days)
 
 
 @router.put("/wallet")
-def update_wallet(body: WalletUpdate, user=Depends(require_super_admin)):
+def update_wallet(body: WalletUpdate, user=Depends(require_marketing)):
     patch = {k: v for k, v in body.model_dump().items() if v is not None}
     if not patch:
         raise HTTPException(status_code=400, detail="Nothing to update")
@@ -554,7 +554,7 @@ def list_work(
     status: Optional[str] = None,
     agent: Optional[str] = None,
     limit: int = 100,
-    _=Depends(require_super_admin),
+    _=Depends(require_marketing),
 ):
     if kind and kind not in config.WORK_KINDS:
         raise HTTPException(status_code=400, detail=f"Unknown kind '{kind}'")
@@ -571,7 +571,7 @@ def list_work(
 
 
 @router.get("/work/{work_id}")
-def get_work(work_id: str, _=Depends(require_super_admin)):
+def get_work(work_id: str, _=Depends(require_marketing)):
     work = store.get_work(work_id)
     if not work:
         raise HTTPException(status_code=404, detail="Not found")
@@ -580,7 +580,7 @@ def get_work(work_id: str, _=Depends(require_super_admin)):
 
 
 @router.post("/work/{work_id}/approve")
-def approve_work(work_id: str, user=Depends(require_super_admin)):
+def approve_work(work_id: str, user=Depends(require_marketing)):
     """Release a gated action.
 
     The row was created by the autonomy gate holding a tool call; approving it
@@ -617,7 +617,7 @@ class CaptionUpdate(BaseModel):
 
 
 @router.put("/work/{work_id}/caption")
-def update_caption(work_id: str, body: CaptionUpdate, _=Depends(require_super_admin)):
+def update_caption(work_id: str, body: CaptionUpdate, _=Depends(require_marketing)):
     """Edit a post's caption before it is approved.
 
     Only while the item is still awaiting sign-off. Once approved it is on its way
@@ -672,7 +672,7 @@ class CampaignUpdate(BaseModel):
 
 @router.put("/work/{work_id}/campaign")
 def update_campaign(
-    work_id: str, body: CampaignUpdate, user=Depends(require_super_admin),
+    work_id: str, body: CampaignUpdate, user=Depends(require_marketing),
 ):
     """Edit a campaign proposal before authorising its budget.
 
@@ -827,7 +827,7 @@ def _creative_prompt_state(work: dict) -> Dict[str, Any]:
 
 
 @router.get("/work/{work_id}/image-prompt")
-def get_image_prompt(work_id: str, _=Depends(require_super_admin)):
+def get_image_prompt(work_id: str, _=Depends(require_marketing)):
     """What the image model will be told to draw, before anyone spends on it."""
     work = store.get_work(work_id)
     if not work or work.get("kind") != config.KIND_CREATIVE:
@@ -837,7 +837,7 @@ def get_image_prompt(work_id: str, _=Depends(require_super_admin)):
 
 @router.put("/work/{work_id}/image-prompt")
 def update_image_prompt(
-    work_id: str, body: ImagePromptUpdate, _=Depends(require_super_admin),
+    work_id: str, body: ImagePromptUpdate, _=Depends(require_marketing),
 ):
     """Replace the prompt a pending creative will render from.
 
@@ -891,7 +891,7 @@ class TranslateRequest(BaseModel):
 
 
 @router.post("/caption/translate")
-def translate_caption(body: TranslateRequest, _=Depends(require_super_admin)):
+def translate_caption(body: TranslateRequest, _=Depends(require_marketing)):
     """Rewrite a caption in another language, for the preview's language switch.
 
     Rewrite rather than translate: a caption is marketing copy, so hashtags,
@@ -919,7 +919,7 @@ def translate_caption(body: TranslateRequest, _=Depends(require_super_admin)):
 
 
 @router.get("/caption/languages")
-def caption_languages(_=Depends(require_super_admin)):
+def caption_languages(_=Depends(require_marketing)):
     """The languages the caption switch offers.
 
     Sourced from services/language.py so this list cannot drift from the one the
@@ -942,7 +942,7 @@ class RejectRequest(BaseModel):
 
 
 @router.post("/work/{work_id}/reject")
-def reject_work(work_id: str, body: RejectRequest, user=Depends(require_super_admin)):
+def reject_work(work_id: str, body: RejectRequest, user=Depends(require_marketing)):
     work = store.get_work(work_id)
     if not work:
         raise HTTPException(status_code=404, detail="Not found")
@@ -957,7 +957,7 @@ def reject_work(work_id: str, body: RejectRequest, user=Depends(require_super_ad
 
 
 @router.delete("/work/{work_id}")
-def delete_work(work_id: str, _=Depends(require_super_admin)):
+def delete_work(work_id: str, _=Depends(require_marketing)):
     if not store.get_work(work_id):
         raise HTTPException(status_code=404, detail="Not found")
     store.update_work(work_id, status=config.STATUS_REJECTED, error="Deleted")
@@ -968,7 +968,7 @@ def delete_work(work_id: str, _=Depends(require_super_admin)):
 
 
 @router.get("/connections/kinds")
-def connection_kinds(_=Depends(require_super_admin)):
+def connection_kinds(_=Depends(require_marketing)):
     """Declared above the /{id} routes on purpose — FastAPI matches in order, so a
     literal path registered after a parameterised one is never reached (the same
     landmine routes/knowledge.py and routes/reels.py document)."""
@@ -979,7 +979,7 @@ def connection_kinds(_=Depends(require_super_admin)):
 
 
 @router.get("/connections")
-def list_connections(kind: Optional[str] = None, _=Depends(require_super_admin)):
+def list_connections(kind: Optional[str] = None, _=Depends(require_marketing)):
     return {"connections": connections.list_public(kind)}
 
 
@@ -993,7 +993,7 @@ class ConnectionSave(BaseModel):
 
 
 @router.post("/connections")
-def save_connection(body: ConnectionSave, _=Depends(require_super_admin)):
+def save_connection(body: ConnectionSave, _=Depends(require_marketing)):
     conn_id, error = connections.save(
         kind=body.kind,
         label=body.label,
@@ -1008,7 +1008,7 @@ def save_connection(body: ConnectionSave, _=Depends(require_super_admin)):
 
 
 @router.post("/connections/{connection_id}/test")
-def test_connection(connection_id: str, _=Depends(require_super_admin)):
+def test_connection(connection_id: str, _=Depends(require_marketing)):
     ok, message = connections.test(connection_id)
     return {
         "ok": ok,
@@ -1022,7 +1022,7 @@ class LiveToggle(BaseModel):
 
 
 @router.post("/connections/{connection_id}/live")
-def toggle_live(connection_id: str, body: LiveToggle, _=Depends(require_super_admin)):
+def toggle_live(connection_id: str, body: LiveToggle, _=Depends(require_marketing)):
     """Authenticating an account and letting agents act on it are separate
     decisions; this is the second one, and it is the one that spends money."""
     if not connections.set_live(connection_id, body.live):
@@ -1031,7 +1031,7 @@ def toggle_live(connection_id: str, body: LiveToggle, _=Depends(require_super_ad
 
 
 @router.delete("/connections/{connection_id}")
-def delete_connection(connection_id: str, _=Depends(require_super_admin)):
+def delete_connection(connection_id: str, _=Depends(require_marketing)):
     if not store.get_connection(connection_id):
         raise HTTPException(status_code=404, detail="Not found")
     connections.delete(connection_id)

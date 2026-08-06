@@ -58,18 +58,35 @@ const ALIAS_TO_FEATURE = Object.entries(FEATURE_ALIASES).reduce(
   {},
 );
 
-// Admin is a downgraded tier: every page except the Knowledge Base, and none
-// of the feature-gated surfaces. Super admin retains everything.
-// Mirrors SUPER_ADMIN_ONLY_PAGE_IDS in backend/services/access_control.py.
-// Marketing agents spend from a shared AI wallet and can publish in the store's
-// name, so like the Knowledge Base it is not part of the default admin tier.
-export const SUPER_ADMIN_ONLY_PAGE_IDS = ["knowledge", "marketing"];
+// Three tiers below super admin. MIRRORS backend/services/access_control.py —
+// they must agree, or the UI hides a page the API still serves (or shows one it
+// refuses). The server is the real gate; this only decides what gets drawn.
+//
+//   super admin  everything, including the Knowledge Base
+//   manager      everything except the Knowledge Base
+//   admin        manager's pages minus Bulk Device In/Out and Marketing
+//
+// Only the Knowledge Base is super-admin-only now: it edits the core system
+// prompt, the one surface that changes how the assistant behaves for every
+// customer. Marketing moved down to manager — its agents still spend from a
+// shared AI wallet and can publish in the store's name, so `manager` is a real
+// delegation of authority, not a view-only role.
+export const SUPER_ADMIN_ONLY_PAGE_IDS = ["knowledge"];
 
-export const ADMIN_PAGE_IDS = ALL_PAGE_IDS.filter(
+// Bulk Device In/Out writes serial-number stock movements nothing else in the
+// app can undo, so it is manager-and-above.
+export const MANAGER_ONLY_PAGE_IDS = ["device-entry", "marketing"];
+
+export const MANAGER_PAGE_IDS = ALL_PAGE_IDS.filter(
   (page) => !SUPER_ADMIN_ONLY_PAGE_IDS.includes(page),
 );
 
+export const ADMIN_PAGE_IDS = MANAGER_PAGE_IDS.filter(
+  (page) => !MANAGER_ONLY_PAGE_IDS.includes(page),
+);
+
 const SUPER_ADMIN_ROLES = ["superadmin", "super_admin", "super-admin", "owner"];
+const MANAGER_ROLES = ["manager"];
 const ADMIN_ROLES = ["admin"];
 
 const PAGE_ALIASES = {
@@ -190,7 +207,13 @@ function extraFeatures(meta) {
 export function accessFromMetadata(metadata = {}, defaultAllowed = false) {
   const meta = metadata || {};
   if (meta.active === false || isTruthy(meta.blocked) || isTruthy(meta.disabled)) {
-    return { allowedPages: [], features: [], isAdmin: false, isSuperAdmin: false };
+    return {
+      allowedPages: [],
+      features: [],
+      isAdmin: false,
+      isManager: false,
+      isSuperAdmin: false,
+    };
   }
 
   const role = String(meta.role || meta.fol_role || "").trim().toLowerCase();
@@ -200,7 +223,21 @@ export function accessFromMetadata(metadata = {}, defaultAllowed = false) {
       allowedPages: [...ALL_PAGE_IDS],
       features: [...ALL_FEATURE_IDS],
       isAdmin: true,
+      isManager: true,
       isSuperAdmin: true,
+    };
+  }
+
+  // Manager sits between admin and super admin: admin's pages plus Bulk Device
+  // In/Out and Marketing. Checked BEFORE the admin branch so a user carrying both
+  // role=manager and the legacy is_admin flag gets the higher tier.
+  if (MANAGER_ROLES.includes(role)) {
+    return {
+      allowedPages: [...MANAGER_PAGE_IDS],
+      features: Array.from(new Set(extraFeatures(meta))),
+      isAdmin: true,
+      isManager: true,
+      isSuperAdmin: false,
     };
   }
 
@@ -210,6 +247,7 @@ export function accessFromMetadata(metadata = {}, defaultAllowed = false) {
       allowedPages: [...ADMIN_PAGE_IDS],
       features: Array.from(new Set(extraFeatures(meta))),
       isAdmin: true,
+      isManager: false,
       isSuperAdmin: false,
     };
   }
@@ -228,6 +266,7 @@ export function accessFromMetadata(metadata = {}, defaultAllowed = false) {
       allowedPages: Array.from(new Set(parsed)),
       features: Array.from(new Set(extraFeatures(meta))),
       isAdmin: false,
+      isManager: false,
       isSuperAdmin: false,
     };
   }
@@ -236,6 +275,7 @@ export function accessFromMetadata(metadata = {}, defaultAllowed = false) {
     allowedPages: defaultAllowed ? [...ADMIN_PAGE_IDS] : [],
     features: [],
     isAdmin: false,
+    isManager: false,
     isSuperAdmin: false,
   };
 }
@@ -248,6 +288,7 @@ export function accessFromServer(serverAccess, user, defaultAllowed = false) {
       allowedPages: Array.from(new Set(pages.map((p) => normalizePage(p)).filter(Boolean))),
       features: Array.from(new Set(feats.map((f) => normalizeFeature(f)).filter(Boolean))),
       isAdmin: Boolean(serverAccess.is_admin || serverAccess.isAdmin),
+      isManager: Boolean(serverAccess.is_manager || serverAccess.isManager),
       isSuperAdmin: Boolean(serverAccess.is_super_admin || serverAccess.isSuperAdmin),
     };
   }
