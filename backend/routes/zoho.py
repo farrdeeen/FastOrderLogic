@@ -408,6 +408,22 @@ def _build_document_payload(order_id: str, order_row: Order, db: Session) -> dic
     delivery_charge = float(order_row.delivery_charge or 0)
     if (order_row.channel or "").lower() in ("wix", "mtm-store", "online", "website"):
         delivery_charge = 0
+
+    # AI_ASSISTANT orders are not consistent about this: some store
+    # total_amount = items + delivery, others fold delivery into unit_price and
+    # leave total_amount equal to the line total, while delivery_charge stays
+    # populated either way. Adding it blindly billed those second ones ~₹90 over.
+    # So trust the order's own arithmetic rather than its channel: if the lines
+    # already add up to total_amount, delivery is inside them and adding it again
+    # is double-billing. This subsumes the channel list above for every channel
+    # whose prices are delivery-inclusive.
+    items_sum = round(
+        sum(float(i["unit_price"]) * int(i["quantity"]) for i in items), 2
+    )
+    order_total = round(float(order_row.total_amount or 0), 2)
+    if delivery_charge and order_total and abs(items_sum - order_total) < 0.01:
+        delivery_charge = 0
+
     total_qty = sum(int(i["quantity"]) for i in items)
     delivery_per_unit = (
         round(delivery_charge / total_qty, 2)

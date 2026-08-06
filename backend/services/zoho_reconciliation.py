@@ -334,6 +334,20 @@ def _evaluate(txn: dict, account: dict, order: dict, matched_by: str, matched_ke
         return proposal
 
     balance = float(invoice.get("balance") or 0)
+    # Carried on the proposal so the operator can judge "is this the right
+    # invoice, and are the items right?" from the list itself. The invoice is
+    # already fetched here, so this costs nothing extra.
+    proposal["invoice_items"] = [
+        {
+            "name": li.get("name"),
+            "quantity": li.get("quantity"),
+            "amount": round(
+                float(li.get("rate") or 0) * float(li.get("quantity") or 0)
+                * (1 + float(li.get("tax_percentage") or 0) / 100), 2
+            ),
+        }
+        for li in (invoice.get("line_items") or [])
+    ]
     proposal["invoice_status"] = invoice.get("status")
     proposal["invoice_balance"] = balance
     proposal["invoice_total"] = invoice.get("total")

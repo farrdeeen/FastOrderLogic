@@ -319,6 +319,11 @@ export default function PaymentReconSection({ isMobile }) {
                       <div style={S.cardLabel}>Order / Invoice</div>
                       <div style={S.mono}>{p.order_id}</div>
                       <div style={S.subtle}>{p.invoice_number}</div>
+                      {(p.invoice_items || []).map((li, i) => (
+                        <div key={i} style={S.lineItem}>
+                          {li.quantity}× {li.name}
+                        </div>
+                      ))}
                     </div>
                     <div style={{ textAlign: "right" }}>
                       <div style={S.cardLabel}>Outstanding</div>
@@ -420,6 +425,15 @@ export default function PaymentReconSection({ isMobile }) {
                     <td style={S.td}>
                       <div style={S.mono}>{p.order_id}</div>
                       <div style={S.subtle}>{p.invoice_number}</div>
+                      {/* The invoice's own lines, so "is this the right invoice
+                          and are the items right?" is answerable from the list
+                          without opening the editor. */}
+                      {(p.invoice_items || []).map((li, i) => (
+                        <div key={i} style={S.lineItem}>
+                          {li.quantity}× {li.name}
+                          <span style={S.lineAmt}>{fmtMoney(li.amount)}</span>
+                        </div>
+                      ))}
                     </td>
                     {/* The invoice balance is what Zoho settles against; the
                         order total is only shown when there is no balance. */}
@@ -743,6 +757,12 @@ const S = {
   blockedRow: { opacity: 0.55 },
   mono: { fontFamily: "'DM Mono', monospace", fontSize: 11.5, wordBreak: "break-word" },
   subtle: { fontSize: 11, color: "var(--dt-text4)", marginTop: 2 },
+  lineItem: {
+    fontSize: 10.5, color: "var(--dt-text3)", marginTop: 3, maxWidth: 260,
+    display: "flex", justifyContent: "space-between", gap: 8,
+    borderTop: "1px dotted var(--dt-border)", paddingTop: 2,
+  },
+  lineAmt: { color: "var(--dt-text4)", whiteSpace: "nowrap" },
   delta: { fontSize: 11, color: "#b26a00", marginTop: 2 },
   note: { fontSize: 10.5, color: "var(--dt-text4)", marginTop: 3, maxWidth: 220 },
   keyChip: {
