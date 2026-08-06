@@ -25,9 +25,11 @@ export async function fetchAbandonedCarts(period = "15d") {
   return res.data || {};
 }
 
-export async function fetchPaymentDropouts(period = "15d") {
+// `limit` caps the rows returned, never the `count` field — pass limit=1 when you
+// only need the number (the KPI card does), 500 for the full list (the lightbox).
+export async function fetchPaymentDropouts(period = "15d", limit = 500) {
   const res = await api.get("/dashboard/dropoffs/payment-dropouts", {
-    params: { period, limit: 500 },
+    params: { period, limit },
   });
   return res.data || {};
 }

@@ -55,6 +55,15 @@ _ORDER_RE = re.compile(r"Payment for Order\s+([A-Za-z0-9#_\-/]+)")
 _cache: dict[tuple, tuple[float, dict]] = {}
 
 
+def _snap(ts: int) -> int:
+    """Round a unix second down to the start of its cache period, so a window
+    that tracks "now" stays put long enough for the cache to be worth having.
+    Costs at most _CACHE_TTL seconds of freshness — which a TTL cache spends
+    anyway. Already-stable edges (midnight, a month start) are unaffected."""
+    step = max(1, _CACHE_TTL)
+    return int(ts) // step * step
+
+
 def _keys() -> tuple[Optional[str], Optional[str]]:
     return os.getenv("RAZORPAY_API_KEY"), os.getenv("RAZORPAY_API_SECRET")
 
@@ -100,13 +109,22 @@ def fetch_dropouts(since_ts: int, until_ts: int, force: bool = False) -> dict:
     if not key or not secret:
         return {"available": False, "rows": [], "error": "Razorpay API key/secret not configured"}
 
-    ck = (int(since_ts), int(until_ts))
+    # Snap both ends of the window down to a whole cache period BEFORE the key is
+    # built. Callers pass a window that ends at "now" and (for the N-day periods)
+    # starts at "now minus N days", so both edges moved every second and the key
+    # below was unique on every single request — the cache could never hit, and
+    # every dashboard load paid a fresh multi-page walk of the Razorpay API.
+    # Snapping the window itself, not just the key, keeps a cached entry a true
+    # answer for the key it is filed under.
+    since_ts, until_ts = _snap(since_ts), _snap(until_ts)
+
+    ck = (since_ts, until_ts)
     hit = _cache.get(ck)
     if hit and not force and (time.time() - hit[0]) < _CACHE_TTL:
         return hit[1]
 
     try:
-        payments = _fetch_payments(int(since_ts), int(until_ts))
+        payments = _fetch_payments(since_ts, until_ts)
     except Exception as exc:
         logger.warning("razorpay dropouts fetch failed: %s", exc)
         # Serve a stale cache rather than a zero if we have one.

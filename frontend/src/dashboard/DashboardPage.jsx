@@ -1,5 +1,5 @@
 // src/dashboard/DashboardPage.jsx
-import { useEffect, useState, useCallback, useMemo, useRef } from "react";
+import { useEffect, useState, useCallback, useMemo } from "react";
 import { UserButton } from "@clerk/clerk-react";
 import SalesOverviewSection from "./SalesOverviewSection";
 import WholesalePricingSection from "./WholesalePricingSection";
@@ -645,8 +645,12 @@ export default function DashboardPage({ onOpenNav }) {
     }
     if (!silent) setStockReconLoading(true);
     try {
-      const status = await fetchStockReconStatus();
-      const logs = await fetchStockReconLogs(24);
+      // Independent calls — awaited in sequence they added a whole round trip to
+      // every dashboard load for no reason.
+      const [status, logs] = await Promise.all([
+        fetchStockReconStatus(),
+        fetchStockReconLogs(24),
+      ]);
       setStockReconStatus(status);
       setStockReconLogs(logs);
       setStockReconItems(status?.items || []);
@@ -698,7 +702,14 @@ export default function DashboardPage({ onOpenNav }) {
   // event so the Sales Overview + Today's Orders refresh instantly too.
   useEffect(() => {
     load();
-    let ws = null, retry = null, stopped = false;
+    let ws = null, retry = null, stopped = false, burst = null;
+    // Coalesce order bursts into ONE reload. Undebounced, a bulk status update
+    // fired `load()` — four API calls — per changed order. Matches the 3s window
+    // SalesOverviewSection already uses for the same event.
+    const reloadSoon = () => {
+      if (burst) clearTimeout(burst);
+      burst = setTimeout(load, 3000);
+    };
     const connect = () => {
       if (stopped || typeof WebSocket === "undefined") return;
       try { ws = new WebSocket(getOrdersWsUrl()); } catch { return; }
@@ -706,7 +717,7 @@ export default function DashboardPage({ onOpenNav }) {
         let p; try { p = JSON.parse(e.data); } catch { return; }
         if (p.type === "orders_changed") {
           window.dispatchEvent(new CustomEvent("order:changed", { detail: p }));
-          load();
+          reloadSoon();
         }
       };
       ws.onerror = () => { try { ws.close(); } catch { /* noop */ } };
@@ -718,6 +729,7 @@ export default function DashboardPage({ onOpenNav }) {
     return () => {
       stopped = true;
       if (retry) clearTimeout(retry);
+      if (burst) clearTimeout(burst);
       if (ws) { try { ws.close(); } catch { /* noop */ } }
       document.removeEventListener("visibilitychange", onVis);
     };

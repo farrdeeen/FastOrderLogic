@@ -17,8 +17,14 @@ const AiAgentsPage = lazy(() => import("./landing/AiAgentsPage"));
 import DeviceTransactionForm from "./components/DeviceTransactionForm";
 import DashboardPage from "./dashboard/DashboardPage";
 import SerialSearchPage from "./components/SerialSearchPage";
-import KnowledgeBasePage from "./knowledge/KnowledgeBasePage";
-import MarketingPage from "./marketing/MarketingPage";
+// Lazy on purpose — these two are the heaviest pages in the app and neither is
+// on the landing path. Knowledge pulls in d3-force for the Brain Map, Marketing
+// pulls in three.js for the agent constellation; statically imported they rode
+// along in the main bundle, so every user downloaded ~220 KB (gzipped) of code
+// for tabs most of them never open. Both already mount lazily via <Fade
+// mountOnEnter>, so the chunk fetch happens exactly when the tab is first shown.
+const KnowledgeBasePage = lazy(() => import("./knowledge/KnowledgeBasePage"));
+const MarketingPage = lazy(() => import("./marketing/MarketingPage"));
 import { useThemeController } from "./dashboard/theme";
 import {
   accessFromServer,
@@ -188,6 +194,25 @@ function AiAgentsBoot() {
       }}
     >
       Loading
+    </div>
+  );
+}
+
+/* Fallback for the lazily-loaded dashboard tabs. Deliberately plain and
+   background-less: it sits inside the already-rendered app shell, so anything
+   with its own colour would flash a panel that the real page then replaces. */
+function PageBoot() {
+  return (
+    <div
+      style={{
+        minHeight: 240,
+        display: "grid",
+        placeItems: "center",
+        color: "#94a3b8",
+        fontSize: 13,
+      }}
+    >
+      Loading…
     </div>
   );
 }
@@ -1050,7 +1075,9 @@ function AppInner() {
               unmountOnExit
             >
               <div style={{ width: "100%", minWidth: 0 }}>
-                <KnowledgeBasePage isSuperAdmin={access.isSuperAdmin} />
+                <Suspense fallback={<PageBoot />}>
+                  <KnowledgeBasePage isSuperAdmin={access.isSuperAdmin} />
+                </Suspense>
               </div>
             </Fade>
 
@@ -1061,7 +1088,9 @@ function AppInner() {
               unmountOnExit
             >
               <div style={{ width: "100%", minWidth: 0 }}>
-                <MarketingPage />
+                <Suspense fallback={<PageBoot />}>
+                  <MarketingPage />
+                </Suspense>
               </div>
             </Fade>
           </Box>

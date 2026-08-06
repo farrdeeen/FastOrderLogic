@@ -501,10 +501,11 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             logger.warning("sales_overview abandoned carts failed: %s", exc)
             abandoned_carts = 0
 
-        # Razorpay is an external API — a null count renders as "—" so an outage
-        # never reads as "zero customers dropped out".
-        drop_rows, rzp = _razorpay_dropout_rows(db, period)
-        payment_dropouts = len(drop_rows) if rzp.get("available") else None
+        # Razorpay is deliberately NOT called here. It is an external API behind a
+        # multi-page walk, and blocking the whole overview on it made every KPI on
+        # the page wait for a third party. The Drop-offs card asks
+        # /dropoffs/payment-dropouts for this number on its own, so a slow or down
+        # Razorpay now costs one card instead of the entire dashboard.
 
         spend = dict(db.execute(text(
             "SELECT COALESCE(SUM(CAST(JSON_EXTRACT(meta,'$.ai_cost') AS DECIMAL(14,6))),0) cost "
@@ -524,7 +525,7 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
         )).mappings().first())
 
         fx = _usd_inr()
-        bal = ai_balance(_=None)  # current OpenRouter balance
+        bal = _openrouter_balance()  # cached; see _BAL_TTL
         spent_usd = float(spend.get("cost") or 0)
 
         def g(d, k):
@@ -547,9 +548,9 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
                       "escalated": g(leads, "escalated"), "today": int(leads_today or 0)},
             "dropoffs": {
                 "abandoned_carts": int(abandoned_carts or 0),
-                # None = Razorpay unavailable (keys missing / API down) → "—".
-                "payment_dropouts": None if payment_dropouts is None else int(payment_dropouts),
-                "payment_dropouts_error": rzp.get("error"),
+                # No payment_dropouts key on purpose — the card fetches it from
+                # /dropoffs/payment-dropouts so this response never waits on
+                # Razorpay. Until that lands the card shows a loading dash.
             },
             "channels": [{"channel": r["ch"], "orders": int(r["orders"] or 0), "revenue": float(r["revenue"] or 0)} for r in chan],
             "channels_kpi": [{"channel": r["ch"], "orders": int(r["orders"] or 0)} for r in chan_kpi],
@@ -723,7 +724,10 @@ def dropoff_payment_dropouts(period: str = "15d", limit: int = 200, user=Depends
                         "name": r["name"], "sku_id": r["sku_id"], "qty": int(r["qty"] or 0),
                     })
 
-        return {"period": period, "count": len(orders), "orders": orders,
+        # `count` is the true number of dropouts, NOT len(orders) — the list is
+        # capped by `limit`, and the KPI card asks for limit=1 precisely so it can
+        # read this number without paying for the rows.
+        return {"period": period, "count": len(drop_rows), "orders": orders,
                 "available": True, "error": rzp.get("error")}
     except Exception as exc:
         logger.warning("dropoff_payment_dropouts failed: %s", exc)
@@ -799,9 +803,26 @@ def todays_orders(_=Depends(require_user)):
         db.close()
 
 
-@router.get("/ai-balance")
-def ai_balance(_=Depends(require_user)):
-    """Remaining OpenRouter credit balance (USD)."""
+# A credit balance that moves in fractions of a cent per chat does not need to be
+# fetched per request. Uncached, this cost every /sales-overview an OpenRouter
+# round trip — on every load, every period change, and every websocket refresh.
+_bal_cache: dict = {"data": None, "ts": 0.0}
+_BAL_TTL = 60.0
+
+
+def _openrouter_balance() -> dict:
+    """Remaining OpenRouter credit (USD), cached for _BAL_TTL seconds.
+
+    On a failed refresh the last good value is served rather than
+    {"available": False} — a blip in OpenRouter should not blank the AI Wallet
+    card and make it look like the account is empty.
+    """
+    import time
+    now = time.time()
+    cached = _bal_cache["data"]
+    if cached is not None and (now - _bal_cache["ts"]) < _BAL_TTL:
+        return cached
+
     import httpx
     key = os.getenv("OPENROUTER_API_KEY", "")
     if not key:
@@ -813,12 +834,20 @@ def ai_balance(_=Depends(require_user)):
             d = r.json().get("data", {})
             tc = float(d.get("total_credits") or 0)
             tu = float(d.get("total_usage") or 0)
-            return {"available": True, "balance_usd": round(tc - tu, 4),
-                    "total_credits": tc, "total_usage": tu}
+            fresh = {"available": True, "balance_usd": round(tc - tu, 4),
+                     "total_credits": tc, "total_usage": tu}
+            _bal_cache.update(data=fresh, ts=now)
+            return fresh
         logger.warning("ai_balance: OpenRouter %s", r.status_code)
     except Exception as exc:
         logger.warning("ai_balance failed: %s", exc)
-    return {"available": False}
+    return cached if cached is not None else {"available": False}
+
+
+@router.get("/ai-balance")
+def ai_balance(_=Depends(require_user)):
+    """Remaining OpenRouter credit balance (USD)."""
+    return _openrouter_balance()
 
 
 class StockReconCount(BaseModel):

@@ -772,8 +772,24 @@ function CustomersCard({ nc = {}, rc = {}, total = 0, big = false }) {
 function DropoffCard({ dropoffs = {}, period, periodLabel = "", big = false }) {
   const ct = chartTheme(useDashDark());
   const [open, setOpen] = useState(null); // "cart" | "payment" | null
+  // Payment dropouts come from the Razorpay API, so they are fetched HERE rather
+  // than arriving with the overview payload — a slow Razorpay now delays one
+  // number instead of every KPI on the page. null = still loading.
+  const [payDrop, setPayDrop] = useState(null);
 
-  const Half = ({ id, label, hint, value, color }) => (
+  useEffect(() => {
+    let live = true;
+    setPayDrop(null);
+    // limit=1 — we want `count`, not the rows; the lightbox fetches those.
+    fetchPaymentDropouts(period, 1)
+      .then((r) => live && setPayDrop(r || {}))
+      .catch(() => live && setPayDrop({ available: false }));
+    return () => {
+      live = false;
+    };
+  }, [period]);
+
+  const Half = ({ id, label, hint, value, color, loading = false }) => (
     <button
       type="button"
       onClick={() => setOpen(id)}
@@ -813,9 +829,10 @@ function DropoffCard({ dropoffs = {}, period, periodLabel = "", big = false }) {
           lineHeight: 1.05,
         }}
       >
-        {/* null = source unreachable (Razorpay down / keys missing). Showing "—"
-            beats showing 0, which would read as "nobody dropped out". */}
-        {value == null ? "—" : num(value)}
+        {/* "…" while the number is still in flight; "—" when the source is
+            unreachable (Razorpay down / keys missing) — either beats showing 0,
+            which would read as "nobody dropped out". */}
+        {loading ? "…" : value == null ? "—" : num(value)}
       </span>
       <span
         style={{
@@ -870,11 +887,14 @@ function DropoffCard({ dropoffs = {}, period, periodLabel = "", big = false }) {
           id="payment"
           label="Payment dropouts"
           hint={
-            dropoffs.payment_dropouts == null && dropoffs.payment_dropouts_error
+            // Anything that came back without available:true — an error payload,
+            // a 403, a bare {} — is "we could not ask", not "zero dropouts".
+            payDrop && !payDrop.available
               ? "Razorpay unreachable"
               : "Reached payment screen, didn't pay"
           }
-          value={dropoffs.payment_dropouts}
+          value={payDrop?.available ? payDrop.count : null}
+          loading={payDrop === null}
           color="#ef4444"
         />
       </div>
