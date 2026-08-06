@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 from auth.clerk_auth import get_current_user as require_user
 from database import get_db
 from models import Order
-from services import zoho_reconciliation
+from services import razorpay_settlements, zoho_reconciliation
 
 load_dotenv()
 
@@ -1207,6 +1207,74 @@ def reconcile_apply(
 
     with requests.Session() as session:
         return zoho_reconciliation.apply_matches(
+            session,
+            zoho_headers(),
+            [s.model_dump() for s in body.selections],
+            mark_sent=body.mark_sent,
+        )
+
+
+# --------------------------------------------------
+# RAZORPAY SETTLEMENTS
+#
+# Same two-step shape as the bank reconciliation above, but the source is
+# Razorpay's own recon report rather than a Zoho feed, and applying posts a
+# customer payment into the Razorpay gateway account instead of matching an
+# uncategorized line. See services/razorpay_settlements.py for why.
+# --------------------------------------------------
+def _razorpay_auth() -> tuple:
+    key = os.getenv("RAZORPAY_API_KEY")
+    secret = os.getenv("RAZORPAY_API_SECRET")
+    if not key or not secret:
+        raise HTTPException(500, "Razorpay API credentials are not configured")
+    return (key, secret)
+
+
+class RazorpaySelection(BaseModel):
+    payment_id: str
+    invoice_id: str
+    credited: float
+    settled_on: Optional[str] = None
+    settlement_utr: Optional[str] = None
+
+
+class RazorpayApplyRequest(BaseModel):
+    selections: list[RazorpaySelection]
+    mark_sent: bool = False
+
+
+@router.post("/razorpay/scan")
+def razorpay_scan(
+    months: int = 2,
+    db: Session = Depends(get_db),
+    user=Depends(require_user),
+):
+    _require_super_admin(user)
+
+    with requests.Session() as session:
+        return razorpay_settlements.scan(
+            db, session, _razorpay_auth(), zoho_headers(),
+            months=max(1, min(months, 6)),
+        )
+
+
+@router.post("/razorpay/apply")
+def razorpay_apply(
+    body: RazorpayApplyRequest,
+    user=Depends(require_user),
+):
+    _require_super_admin(user)
+
+    if not body.selections:
+        raise HTTPException(400, "No settlements selected")
+
+    logger.info(
+        "Razorpay settlement apply by %s: %d selection(s), mark_sent=%s",
+        user.get("sub") or user.get("email"), len(body.selections), body.mark_sent,
+    )
+
+    with requests.Session() as session:
+        return razorpay_settlements.apply_payments(
             session,
             zoho_headers(),
             [s.model_dump() for s in body.selections],

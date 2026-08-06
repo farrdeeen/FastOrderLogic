@@ -212,11 +212,19 @@ def resolve_accounts(session, headers) -> tuple[list[dict], list[str]]:
             )
             continue
 
+        # Zoho exposes no way to TRIGGER a feed refresh (every candidate endpoint
+        # 404s), so the next best thing is telling the operator how stale the
+        # data is — they refresh in Zoho by hand and scan again. The date only
+        # appears on the account detail, not in the list, hence the extra GET.
+        detail = _get(session, f"{ZOHO_API_BASE}/bankaccounts/{acct['account_id']}", headers)
+        last_refresh = (detail.get("bankaccount") or {}).get("feeds_last_refresh_date") or None
+
         resolved.append({
             **cfg,
             "account_id": acct["account_id"],
             "live_name": acct.get("account_name"),
             "uncategorized": acct.get("uncategorized_transactions"),
+            "feeds_last_refresh_date": last_refresh,
         })
 
     return resolved, warnings
@@ -454,6 +462,7 @@ def scan(db: Session, session, headers: dict, max_pages: int = 5) -> dict:
             "uncategorized_total": len(txns),
             "inbound_considered": len(inbound),
             "matched_by": account["match_by"],
+            "feeds_last_refresh_date": account.get("feeds_last_refresh_date"),
         })
 
         for txn in inbound:

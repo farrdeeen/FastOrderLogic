@@ -4,6 +4,7 @@ import { UserButton } from "@clerk/clerk-react";
 import SalesOverviewSection from "./SalesOverviewSection";
 import WholesalePricingSection from "./WholesalePricingSection";
 import PaymentReconSection from "./PaymentReconSection";
+import RazorpaySettlementsSection from "./RazorpaySettlementsSection";
 import TodaysOrders from "./TodaysOrders";
 import {
   useThemeController,
@@ -1362,7 +1363,10 @@ export default function DashboardPage({ onOpenNav }) {
 
       {/* ══════════ PAYMENT RECON TAB ══════════ */}
       {activeTab === "payment_recon" && canSeePaymentRecon && (
-        <PaymentReconSection isMobile={isMobile} />
+        <>
+          <PaymentReconSection isMobile={isMobile} />
+          <RazorpaySettlementsSection isMobile={isMobile} />
+        </>
       )}
 
         </div>

@@ -254,6 +254,15 @@ export default function PaymentReconSection({ isMobile }) {
             <span key={a.key} style={S.accountChip}>
               <strong>{a.name}</strong> · {a.inbound_considered} inbound of{" "}
               {a.uncategorized_total} · by {a.matched_by}
+              {/* Zoho has no API to trigger a feed refresh, so the next best
+                  thing is showing how stale it is — refresh in Zoho, re-scan. */}
+              {a.feeds_last_refresh_date ? (
+                <span style={S.refreshChip}>
+                  feeds synced {a.feeds_last_refresh_date}
+                </span>
+              ) : (
+                <span style={S.refreshChip}>no auto feed</span>
+              )}
             </span>
           ))}
         </div>
@@ -629,6 +638,13 @@ const S = {
     blue: { color: "#2563eb" },
   },
   accountRow: { display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 },
+  refreshChip: {
+    marginLeft: 6,
+    paddingLeft: 6,
+    borderLeft: "1px solid var(--dt-border)",
+    color: "var(--dt-text4)",
+    fontSize: 10.5,
+  },
   accountChip: {
     fontSize: 11.5,
     color: "var(--dt-text3)",
