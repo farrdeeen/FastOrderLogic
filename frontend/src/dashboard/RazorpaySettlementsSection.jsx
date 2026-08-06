@@ -456,7 +456,8 @@ const S = {
     fontSize: 12.5, color: "var(--dt-text3)",
   },
   checkbox: { width: 20, height: 20, flexShrink: 0, accentColor: "var(--dt-accent)" },
-  // 16px: inline styles beat the stylesheet, so omitting it re-enables iOS zoom.
+  // 16px, below which iOS zooms on focus. Also enforced app-wide by
+  // src/mobileInputZoom.js; kept here so the value is visible where it applies.
   dateInput: {
     fontSize: 16, padding: "7px 10px", borderRadius: 8,
     border: "1px solid var(--dt-border)", background: "var(--dt-surface)",

@@ -373,9 +373,10 @@ function readError(err, fallback) {
   return fallback;
 }
 
-// Every input and select carries an explicit 16px font size. index.css already
-// sets that under 768px, but inline styles win over stylesheets — so leaving it
-// out here would silently reintroduce the iOS zoom-on-focus this is avoiding.
+// Every input and select carries an explicit 16px font size, below which iOS
+// zooms the page on focus. src/mobileInputZoom.js now enforces this app-wide
+// with !important, which does outrank these inline styles — this stays as the
+// local, self-evident default rather than relying on a global rule.
 const INPUT_BASE = {
   width: "100%",
   fontSize: 16,
