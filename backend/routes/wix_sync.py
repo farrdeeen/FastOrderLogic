@@ -544,6 +544,48 @@ def invoice_description_for_product(product: Optional[Dict]) -> str:
 # ---------------------------
 # Wix helpers
 # ---------------------------
+# Wix reuses the same transaction field for every payment method, but only fills
+# it with a real gateway reference when a gateway was actually used. For "Manual
+# Payments" and "Pay in Person" it puts its own UUID there — useless for
+# reconciliation, and storing it would just add a new species of junk to a column
+# that already holds "Razorpay", "Rayzorpay" and "Mark as Paid".
+_WIX_INTERNAL_METHODS = {"manual payments", "pay in person", "offline", "cash"}
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def extract_gateway_reference(billing: Dict) -> Optional[str]:
+    """
+    The payment reference a bank feed or settlement report will actually show.
+
+    For Razorpay-paid orders this is the `pay_…` id — the same string
+    services/razorpay_settlements.py joins on, and the reason those orders can be
+    reconciled automatically at all. Returns None when Wix has nothing better
+    than its own identifier, so the column stays empty rather than misleading.
+    """
+    if not isinstance(billing, dict):
+        return None
+
+    reference = (
+        billing.get("paymentProviderTransactionId")
+        or billing.get("paymentGatewayTransactionId")
+        or billing.get("externalTransactionId")
+        or ""
+    )
+    reference = safe_str(reference).strip()
+    if not reference:
+        return None
+
+    # A Razorpay id is unambiguous whatever the method is labelled.
+    if reference.startswith("pay_"):
+        return reference
+
+    method = safe_str(billing.get("paymentMethod") or "").strip().lower()
+    if method in _WIX_INTERNAL_METHODS or _UUID_RE.match(reference):
+        return None
+
+    return reference
+
+
 def fetch_wix_order_number(order_id: str):
     if not order_id:
         return None
@@ -1058,6 +1100,8 @@ def sync_wix_orders(request: Request, db: Session = Depends(get_db)):
             except Exception:
                 subtotal_val = subtotal_sum
 
+            gateway_reference = extract_gateway_reference(billing)
+
             order_index = get_next_order_index(db)
 
             order_payload = {
@@ -1084,6 +1128,7 @@ def sync_wix_orders(request: Request, db: Session = Depends(get_db)):
                 "fulfillment_status": 0,
                 "delivery_method": "standard",
                 "order_status": "PENDING",
+                "utr_number": gateway_reference,
             }
 
             # STEP A: Insert/update the orders row and commit BEFORE inserting order_items.
@@ -1096,13 +1141,13 @@ def sync_wix_orders(request: Request, db: Session = Depends(get_db)):
                          total_items, subtotal, total_amount, channel, payment_status,
                          delivery_status, created_at, updated_at, order_index, payment_type, gst, upload_wbn,
                          discount_percent, delivery_charge, tax_percent, fulfillment_status,
-                         delivery_method, order_status)
+                         delivery_method, order_status, utr_number)
                         VALUES
                         (:order_id, :customer_id, :offline_customer_id, :address_id,
                          :total_items, :subtotal, :total_amount, :channel, :payment_status,
                          :delivery_status, :created_at, :updated_at, :order_index, :payment_type, :gst, :upload_wbn,
                          :discount_percent, :delivery_charge, :tax_percent, :fulfillment_status,
-                         :delivery_method, :order_status)
+                         :delivery_method, :order_status, :utr_number)
                     """), order_payload)
                 else:
                     db.execute(text("""
@@ -1117,9 +1162,24 @@ def sync_wix_orders(request: Request, db: Session = Depends(get_db)):
                           tax_percent = :tax_percent,
                           fulfillment_status = :fulfillment_status,
                           delivery_method = :delivery_method,
-                          order_status = :order_status
+                          order_status = :order_status,
+                          -- Backfill the gateway reference onto orders synced
+                          -- before we captured it, but never overwrite a real
+                          -- one somebody typed in by hand. Only NULL, blank and
+                          -- the known placeholders get replaced. Done as a CASE
+                          -- rather than read-then-write so a concurrent edit in
+                          -- the dashboard cannot be clobbered between the two.
+                          utr_number = CASE
+                            WHEN :utr_number IS NULL THEN utr_number
+                            WHEN utr_number IS NULL OR TRIM(utr_number) = '' THEN :utr_number
+                            WHEN LOWER(TRIM(utr_number)) IN
+                                 ('razorpay', 'rayzorpay', 'paid', 'mark as paid', 'na', 'none')
+                              THEN :utr_number
+                            ELSE utr_number
+                          END
                         WHERE order_id = :order_id
                     """), {
+                        "utr_number": gateway_reference,
                         "total_items": order_payload["total_items"],
                         "subtotal": round(order_payload["subtotal"], 2),
                         "total_amount": float(order_payload["total_amount"]),
