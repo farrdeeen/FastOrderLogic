@@ -149,9 +149,16 @@ _FULFILLED = (
 # previous calendar month (1st → 1st of this month, exclusive). Both bucket
 # day-wise. Their `days` entries are nominal only — the real window comes from
 # _period_since/_period_until/_period_window, which anchor on calendar
-# boundaries rather than counting back N days.
+# boundaries rather than counting back N days. Same for the entries listed in
+# _CAL_MONTHS below.
 _PERIODS = {"today": (1, "day"), "month": (31, "day"), "last_month": (31, "day"),
             "15d": (15, "day"), "3m": (90, "month"), "6m": (180, "month"), "12m": (365, "month")}
+
+# Periods measured in whole CALENDAR months, current month included — "3 Months"
+# is Jun 1 → now when it's August, not "90 days back", which starts mid-May and
+# paints a stub bucket for a month it only half covers. The label says months and
+# the chart buckets by month, so the window has to be months too.
+_CAL_MONTHS = {"3m": 3}
 
 # ── Drop-off funnel (Abandoned carts + Razorpay payment-page dropouts) ───────
 # Two distinct stages where a buying customer is lost:
@@ -175,9 +182,17 @@ _THIS_MONTH_START = "(CURDATE() - INTERVAL (DAY(CURDATE()) - 1) DAY)"
 _LAST_MONTH_START = f"({_THIS_MONTH_START} - INTERVAL 1 MONTH)"
 
 
+def _month_start_back(when: datetime, months: int) -> datetime:
+    """Midnight on the 1st of the calendar month `months` before `when`'s month.
+    The Python twin of `_THIS_MONTH_START - INTERVAL n MONTH`."""
+    total = when.year * 12 + (when.month - 1) - months
+    return datetime(total // 12, total % 12 + 1, 1)
+
+
 def _period_since(period: str) -> str:
     """SQL expression for the start of `period` — "today" means since midnight,
-    "month" the 1st of this month, "last_month" the 1st of the previous one."""
+    "month" the 1st of this month, "last_month" the 1st of the previous one,
+    and a _CAL_MONTHS period the 1st of the month N-1 months back."""
     days, _ = _PERIODS.get(period, _PERIODS["15d"])
     if period == "today":
         return "CURDATE()"
@@ -185,6 +200,9 @@ def _period_since(period: str) -> str:
         return _THIS_MONTH_START
     if period == "last_month":
         return _LAST_MONTH_START
+    if period in _CAL_MONTHS:
+        # N months INCLUDING the current one → step back N-1 month starts.
+        return f"({_THIS_MONTH_START} - INTERVAL {_CAL_MONTHS[period] - 1} MONTH)"
     return f"NOW() - INTERVAL {days} DAY"
 
 
@@ -218,6 +236,8 @@ def _period_window(period: str) -> tuple[int, int]:
         # own 1st. Closed window: it ends where this month begins, not at `now`.
         prev = (month_start - timedelta(days=1)).replace(day=1)
         return int(prev.timestamp()), int(month_start.timestamp())
+    elif period in _CAL_MONTHS:
+        start = _month_start_back(now, _CAL_MONTHS[period] - 1)
     else:
         days, _ = _PERIODS.get(period, _PERIODS["15d"])
         start = now - timedelta(days=days)
@@ -318,8 +338,11 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
         days = now.day  # month-to-date: report the days actually covered
     elif period == "last_month":
         days = (now.replace(day=1) - timedelta(days=1)).day  # length of that month
+    elif period in _CAL_MONTHS:
+        # Whole months back + this month to date, so the count is not a constant.
+        days = (now.date() - _month_start_back(now, _CAL_MONTHS[period] - 1).date()).days + 1
     # Every date filter below goes through _period_clause: "today" from midnight,
-    # "month"/"last_month" on calendar boundaries (last month closed at both
+    # "month"/"last_month"/"3m" on calendar boundaries (last month closed at both
     # ends), the rest from N days ago.
     db = SessionLocal()
     try:

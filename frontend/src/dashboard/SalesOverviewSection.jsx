@@ -97,6 +97,11 @@ const conversionPct = (approved, total) => {
 // Colour-coded by health so the rate is readable at a glance.
 const convColor = (ct, pct) =>
   pct >= 60 ? ct.convHigh : pct >= 30 ? ct.convMid : ct.convLow;
+// Same green/amber/red for the Items Ordered success rate (paid ÷ ordered).
+// 0 stays muted: on a period where nothing has settled yet, a column of red
+// zeroes shouts about timing, not about a problem with the item.
+const rateColor = (pct, muted) =>
+  pct >= 60 ? "#10b981" : pct >= 30 ? "#f59e0b" : pct > 0 ? "#ef4444" : muted;
 // Reusable left Y-axis: 0/¼/½/¾/max numeric ticks. Colour reuses the existing
 // #94a3b8 axis grey (no new colours introduced). The rotated "Orders" title was
 // removed — it ate horizontal space on both mobile and desktop.
@@ -446,6 +451,19 @@ function ItemsLightbox({
               <b style={{ color: "#10b981", fontWeight: 800 }}>
                 {num(paidUnits)} paid
               </b>
+              {units > 0 && (
+                <>
+                  {" · "}
+                  <b
+                    style={{
+                      color: rateColor(pctOf(paidUnits, units), ct.labMuted),
+                      fontWeight: 800,
+                    }}
+                  >
+                    {pctOf(paidUnits, units)}% success
+                  </b>
+                </>
+              )}
             </div>
           </div>
           <button
@@ -488,12 +506,14 @@ function ItemsLightbox({
             </div>
           ) : (
             <>
-              {/* Column header — without it "12  3" reads as two mystery numbers. */}
+              {/* Column header — without it "12  3" reads as two mystery numbers.
+                  Gaps tighten on phones so four number columns + the name still
+                  fit inside min(560px, 100vw − 32). */}
               <div
                 style={{
                   display: "flex",
                   alignItems: "center",
-                  gap: 12,
+                  gap: big ? 12 : 8,
                   position: "sticky",
                   top: 0,
                   zIndex: 1,
@@ -521,13 +541,23 @@ function ItemsLightbox({
                 <span
                   style={{
                     flexShrink: 0,
-                    minWidth: big ? 52 : 46,
+                    minWidth: big ? 52 : 42,
                     textAlign: "right",
                     color: "#10b981",
                   }}
                   title="Units on paid orders with an mTm invoice (not rejected)"
                 >
                   Paid
+                </span>
+                <span
+                  style={{
+                    flexShrink: 0,
+                    minWidth: big ? 56 : 44,
+                    textAlign: "right",
+                  }}
+                  title="Paid units ÷ ordered units for this item"
+                >
+                  Success
                 </span>
               </div>
               {items.map((r, i) => (
@@ -536,7 +566,7 @@ function ItemsLightbox({
                   style={{
                     display: "flex",
                     alignItems: "center",
-                    gap: 12,
+                    gap: big ? 12 : 8,
                     padding: big ? "10px 0" : "8px 0",
                     borderBottom: i < items.length - 1 ? ct.cardBorder : "none",
                   }}
@@ -593,7 +623,7 @@ function ItemsLightbox({
                   <span
                     style={{
                       flexShrink: 0,
-                      minWidth: big ? 52 : 46,
+                      minWidth: big ? 52 : 42,
                       textAlign: "right",
                       fontSize: big ? 15 : 13,
                       fontWeight: 800,
@@ -602,6 +632,22 @@ function ItemsLightbox({
                     }}
                   >
                     {num(r.qty_paid)}
+                  </span>
+                  {/* Success rate — how much of what was ordered actually got
+                      paid for. "—" when nothing was ordered, so the column never
+                      shows a 0% that is really a divide-by-zero. */}
+                  <span
+                    style={{
+                      flexShrink: 0,
+                      minWidth: big ? 56 : 44,
+                      textAlign: "right",
+                      fontSize: big ? 15 : 13,
+                      fontWeight: 800,
+                      color: rateColor(pctOf(r.qty_paid, r.qty), ct.labMuted),
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {Number(r.qty) > 0 ? `${pctOf(r.qty_paid, r.qty)}%` : "—"}
                   </span>
                 </div>
               ))}
