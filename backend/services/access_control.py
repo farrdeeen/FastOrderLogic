@@ -46,6 +46,7 @@ ALL_FEATURE_IDS = [
     "ai-failures",
     "invoice-pending",
     "stock-recon",
+    "payment-recon",  # applies bank-feed matches into Zoho — super admin by default
     "wholesale-pricing:edit",  # view is open to every dashboard user; editing is not
 ]
 
@@ -54,6 +55,10 @@ FEATURE_ALIASES = {
     "ai-failures": {"ai-failures", "ai_failures", "aifailures", "failures"},
     "invoice-pending": {"invoice-pending", "invoice_pending", "invoicepending", "invoice"},
     "stock-recon": {"stock-recon", "stock_recon", "stockrecon", "recon"},
+    "payment-recon": {
+        "payment-recon", "payment_recon", "paymentrecon", "payments",
+        "bank-recon", "bank_recon", "bankrecon",
+    },
     "wholesale-pricing:edit": {
         "wholesale-pricing:edit",
         "wholesale_pricing_edit",

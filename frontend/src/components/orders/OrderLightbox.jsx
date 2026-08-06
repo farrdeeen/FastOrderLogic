@@ -6,6 +6,7 @@ import {
   FulfillmentBadge,
   SerialBadge,
   InvoiceButton,
+  QuoteButton,
 } from "./Badges";
 import { fmtCurrency, fmtDate } from "./helpers";
 import { toast } from "./ToastSystem";
@@ -1817,6 +1818,11 @@ export default function OrderLightbox({
                   detailsInvoice={currentInvoice}
                   onGenerate={handleInvoice}
                   loading={invoiceLoading}
+                  orderStatus={currentOrderStatus}
+                />
+
+                <QuoteButton
+                  orderId={order.order_id}
                   orderStatus={currentOrderStatus}
                 />
               </>

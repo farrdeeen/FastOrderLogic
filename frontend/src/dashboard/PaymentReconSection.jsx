@@ -1,0 +1,546 @@
+// Payment Recon — match Zoho bank-feed lines to the invoices we raised.
+//
+// Two clicks by design. "Scan feeds" only reads: it proposes matches and writes
+// nothing. "Apply" pushes the ticked rows into Zoho, and an applied match has to
+// be unpicked by hand in Zoho if it is wrong — so nothing is ever applied that
+// the operator has not seen on screen.
+//
+// Refresh the bank feeds inside Zoho first; this reads whatever Zoho already has.
+import { useMemo, useState } from "react";
+import api from "../api/axiosInstance";
+
+const BLOCK_LABEL = {
+  draft: "Invoice is a draft",
+  already_paid: "Already settled",
+  invoice_missing: "Invoice gone from Zoho",
+};
+
+const fmtMoney = (n) =>
+  `₹${Number(n || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+export default function PaymentReconSection({ isMobile }) {
+  const [data, setData] = useState(null);
+  const [scanning, setScanning] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [error, setError] = useState("");
+  const [selected, setSelected] = useState(() => new Set());
+  const [markSent, setMarkSent] = useState(false);
+  const [result, setResult] = useState(null);
+  const [showUnmatched, setShowUnmatched] = useState(false);
+
+  // A draft invoice is only selectable once the operator opts into marking it
+  // sent, because Zoho will not apply a payment to a draft at all.
+  const isSelectable = (p) =>
+    !p.blocked || (p.blocked === "draft" && markSent);
+
+  const proposals = data?.proposals || [];
+
+  const selectableIds = useMemo(
+    () => proposals.filter(isSelectable).map((p) => p.transaction_id),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [proposals, markSent],
+  );
+
+  const runScan = async () => {
+    setScanning(true);
+    setError("");
+    setResult(null);
+    try {
+      const res = await api.post("/zoho/reconcile/scan");
+      setData(res.data);
+      // Pre-tick only the unambiguous, unblocked rows. Everything else is an
+      // explicit decision.
+      setSelected(
+        new Set(
+          (res.data.proposals || [])
+            .filter((p) => p.confidence === "high" && !p.blocked)
+            .map((p) => p.transaction_id),
+        ),
+      );
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      setError(typeof detail === "string" ? detail : "Scan failed.");
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const applySelected = async () => {
+    const picked = proposals.filter(
+      (p) => selected.has(p.transaction_id) && isSelectable(p),
+    );
+    if (!picked.length) return;
+
+    setApplying(true);
+    setError("");
+    try {
+      const res = await api.post("/zoho/reconcile/apply", {
+        selections: picked.map((p) => ({
+          transaction_id: p.transaction_id,
+          invoice_id: p.invoice_id,
+        })),
+        mark_sent: markSent,
+      });
+      setResult(res.data);
+      // The applied rows are no longer uncategorized in Zoho, so re-scan to get
+      // an honest picture rather than mutating the list locally.
+      await runScan();
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      setError(typeof detail === "string" ? detail : "Apply failed.");
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const toggle = (id) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      next.has(id) ? next.delete(id) : next.add(id);
+      return next;
+    });
+
+  const allSelected =
+    selectableIds.length > 0 && selectableIds.every((id) => selected.has(id));
+
+  const selectedCount = proposals.filter(
+    (p) => selected.has(p.transaction_id) && isSelectable(p),
+  ).length;
+
+  const summary = data?.summary;
+
+  return (
+    <div style={isMobile ? { ...S.card, ...S.cardMobile } : S.card}>
+      <div style={S.sectionHeader}>
+        <span style={S.sectionTitle}>Payment Recon</span>
+        {data && (
+          <span style={S.sectionMeta}>
+            scanned {new Date(data.scanned_at).toLocaleString("en-IN")} ·{" "}
+            {data.orders_indexed} invoiced orders indexed
+          </span>
+        )}
+      </div>
+
+      <p style={S.blurb}>
+        Matches uncategorized bank-feed lines to invoices — by UTR on Axis and
+        ICICI, by payer mobile on Razorpay. Refresh the feeds inside Zoho first,
+        then scan. Scanning changes nothing; only Apply writes to Zoho.
+      </p>
+
+      <div style={S.toolbar}>
+        <button style={S.primaryBtn} onClick={runScan} disabled={scanning || applying}>
+          {scanning ? "Scanning…" : "⟳ Scan feeds"}
+        </button>
+
+        {proposals.length > 0 && (
+          <>
+            <button
+              style={S.secondaryBtn}
+              onClick={() =>
+                setSelected(allSelected ? new Set() : new Set(selectableIds))
+              }
+              disabled={applying}
+            >
+              {allSelected ? "Clear all" : "Select all matchable"}
+            </button>
+
+            <label style={S.checkLabel}>
+              <input
+                type="checkbox"
+                checked={markSent}
+                onChange={(e) => setMarkSent(e.target.checked)}
+                disabled={applying}
+              />
+              Mark draft invoices as sent first
+            </label>
+
+            <button
+              style={{
+                ...S.applyBtn,
+                ...(selectedCount === 0 ? S.disabledBtn : {}),
+              }}
+              onClick={applySelected}
+              disabled={applying || selectedCount === 0}
+            >
+              {applying ? "Applying…" : `Apply ${selectedCount} match${selectedCount === 1 ? "" : "es"}`}
+            </button>
+          </>
+        )}
+      </div>
+
+      {error && <div style={S.errorBox}>{error}</div>}
+
+      {(data?.warnings || []).map((w) => (
+        <div key={w} style={S.warnBox}>
+          {w}
+        </div>
+      ))}
+
+      {result && (
+        <div style={result.failed ? S.warnBox : S.okBox}>
+          Applied {result.applied} match{result.applied === 1 ? "" : "es"}
+          {result.failed ? `, ${result.failed} failed` : ""}.
+          {result.results
+            ?.filter((r) => !r.ok)
+            .map((r) => (
+              <div key={r.transaction_id} style={S.failLine}>
+                {r.transaction_id}: {r.message || "no message"}
+              </div>
+            ))}
+        </div>
+      )}
+
+      {summary && (
+        <div style={S.statRow}>
+          <Stat label="Ready" value={summary.high_confidence} tone="green" />
+          <Stat label="Needs review" value={summary.needs_review} tone="amber" />
+          <Stat label="Blocked" value={summary.blocked} tone="red" />
+          <Stat label="Unmatched" value={summary.unmatched} tone="gray" />
+        </div>
+      )}
+
+      {data && (
+        <div style={S.accountRow}>
+          {data.accounts.map((a) => (
+            <span key={a.key} style={S.accountChip}>
+              <strong>{a.name}</strong> · {a.inbound_considered} inbound of{" "}
+              {a.uncategorized_total} · by {a.matched_by}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {!data && !scanning && (
+        <div style={S.emptyState}>Press “Scan feeds” to look for matches.</div>
+      )}
+
+      {data && proposals.length === 0 && (
+        <div style={S.emptyState}>No feed line matched an invoiced order.</div>
+      )}
+
+      {proposals.length > 0 && (
+        <div style={S.tableWrap}>
+          <table style={S.table}>
+            <thead>
+              <tr>
+                <th style={{ ...S.th, width: 34 }} />
+                <th style={S.th}>Date</th>
+                <th style={S.th}>Bank</th>
+                <th style={{ ...S.th, textAlign: "right" }}>Credited</th>
+                <th style={S.th}>Feed line</th>
+                <th style={S.th}>Matched on</th>
+                <th style={S.th}>Order / Invoice</th>
+                <th style={{ ...S.th, textAlign: "right" }}>Outstanding</th>
+                <th style={S.th}>State</th>
+              </tr>
+            </thead>
+            <tbody>
+              {proposals.map((p) => {
+                const selectable = isSelectable(p);
+                return (
+                  <tr
+                    key={p.transaction_id}
+                    style={p.blocked && !selectable ? S.blockedRow : undefined}
+                  >
+                    <td style={S.td}>
+                      <input
+                        type="checkbox"
+                        checked={selected.has(p.transaction_id) && selectable}
+                        onChange={() => toggle(p.transaction_id)}
+                        disabled={!selectable || applying}
+                        title={
+                          selectable
+                            ? "Apply this match"
+                            : BLOCK_LABEL[p.blocked] || "Not matchable"
+                        }
+                      />
+                    </td>
+                    <td style={S.td}>{p.date}</td>
+                    <td style={S.td}>{p.account_name}</td>
+                    <td style={{ ...S.td, textAlign: "right", fontWeight: 600 }}>
+                      {fmtMoney(p.amount)}
+                    </td>
+                    <td style={{ ...S.td, ...S.mono, maxWidth: 260 }} title={p.description}>
+                      {p.description}
+                    </td>
+                    <td style={{ ...S.td, ...S.mono }}>
+                      <span style={S.keyChip}>{p.matched_by}</span>
+                      <div>{p.matched_key}</div>
+                    </td>
+                    <td style={S.td}>
+                      <div style={S.mono}>{p.order_id}</div>
+                      <div style={S.subtle}>{p.invoice_number}</div>
+                    </td>
+                    {/* The invoice balance is what Zoho settles against; the
+                        order total is only shown when there is no balance. */}
+                    <td style={{ ...S.td, textAlign: "right" }}>
+                      {fmtMoney(
+                        p.invoice_balance != null ? p.invoice_balance : p.order_total,
+                      )}
+                      {p.balance_delta != null && Math.abs(p.balance_delta) > 1 && (
+                        <div style={S.delta}>
+                          {p.balance_delta > 0 ? "+" : ""}
+                          {fmtMoney(p.balance_delta)}
+                        </div>
+                      )}
+                    </td>
+                    <td style={S.td}>
+                      {p.blocked ? (
+                        <span style={{ ...S.pill, ...S.pillRed }}>
+                          {BLOCK_LABEL[p.blocked] || p.blocked}
+                        </span>
+                      ) : (
+                        <span
+                          style={{
+                            ...S.pill,
+                            ...(p.confidence === "high" ? S.pillGreen : S.pillAmber),
+                          }}
+                        >
+                          {p.confidence === "high" ? "Ready" : "Review"}
+                        </span>
+                      )}
+                      {(p.notes || []).map((n) => (
+                        <div key={n} style={S.note}>
+                          {n}
+                        </div>
+                      ))}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {data?.unmatched?.length > 0 && (
+        <div style={{ marginTop: 14 }}>
+          <button
+            style={S.linkBtn}
+            onClick={() => setShowUnmatched((v) => !v)}
+          >
+            {showUnmatched ? "▾" : "▸"} {data.unmatched.length} inbound line
+            {data.unmatched.length === 1 ? "" : "s"} matched nothing
+          </button>
+
+          {showUnmatched && (
+            <div style={S.tableWrap}>
+              <table style={S.table}>
+                <thead>
+                  <tr>
+                    <th style={S.th}>Date</th>
+                    <th style={S.th}>Account</th>
+                    <th style={{ ...S.th, textAlign: "right" }}>Amount</th>
+                    <th style={S.th}>Description</th>
+                    <th style={S.th}>Reference</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.unmatched.map((u) => (
+                    <tr key={u.transaction_id}>
+                      <td style={S.td}>{u.date}</td>
+                      <td style={S.td}>{u.account}</td>
+                      <td style={{ ...S.td, textAlign: "right" }}>{fmtMoney(u.amount)}</td>
+                      <td style={{ ...S.td, ...S.mono }}>{u.description}</td>
+                      <td style={{ ...S.td, ...S.mono }}>{u.reference_number}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Stat({ label, value, tone }) {
+  return (
+    <div style={S.stat}>
+      <div style={{ ...S.statValue, ...(S.tone[tone] || {}) }}>{value ?? 0}</div>
+      <div style={S.statLabel}>{label}</div>
+    </div>
+  );
+}
+
+const S = {
+  card: {
+    background: "var(--dt-surface)",
+    border: "1px solid var(--dt-border)",
+    borderRadius: 16,
+    padding: "22px 24px",
+    marginBottom: 18,
+    boxShadow: "0 1px 2px rgba(16,24,40,0.04), 0 8px 24px -14px rgba(16,24,40,0.12)",
+  },
+  cardMobile: { padding: "14px 12px", borderRadius: 10, marginBottom: 12, overflow: "hidden" },
+  sectionHeader: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 8,
+    gap: 10,
+    flexWrap: "wrap",
+  },
+  sectionTitle: {
+    fontSize: 14.5,
+    fontWeight: 800,
+    color: "var(--dt-text)",
+    letterSpacing: "-0.2px",
+    borderLeft: "3px solid var(--dt-accent)",
+    paddingLeft: 10,
+    lineHeight: 1.2,
+  },
+  sectionMeta: { fontSize: 12, color: "var(--dt-text4)", fontWeight: 500 },
+  blurb: { fontSize: 12.5, color: "var(--dt-text3)", margin: "0 0 14px", lineHeight: 1.5 },
+  toolbar: { display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginBottom: 12 },
+  primaryBtn: {
+    background: "var(--dt-accent)",
+    color: "#fff",
+    border: "none",
+    borderRadius: 8,
+    padding: "8px 14px",
+    fontSize: 12.5,
+    fontWeight: 700,
+    cursor: "pointer",
+  },
+  secondaryBtn: {
+    background: "var(--dt-surface2)",
+    color: "var(--dt-text)",
+    border: "1px solid var(--dt-border)",
+    borderRadius: 8,
+    padding: "8px 12px",
+    fontSize: 12.5,
+    fontWeight: 600,
+    cursor: "pointer",
+  },
+  applyBtn: {
+    background: "#0f9d58",
+    color: "#fff",
+    border: "none",
+    borderRadius: 8,
+    padding: "8px 14px",
+    fontSize: 12.5,
+    fontWeight: 700,
+    cursor: "pointer",
+    marginLeft: "auto",
+  },
+  disabledBtn: { opacity: 0.45, cursor: "not-allowed" },
+  linkBtn: {
+    background: "none",
+    border: "none",
+    color: "var(--dt-accent)",
+    fontSize: 12.5,
+    fontWeight: 600,
+    cursor: "pointer",
+    padding: 0,
+  },
+  checkLabel: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 6,
+    fontSize: 12.5,
+    color: "var(--dt-text3)",
+  },
+  statRow: { display: "flex", gap: 10, flexWrap: "wrap", margin: "4px 0 12px" },
+  stat: {
+    border: "1px solid var(--dt-border)",
+    borderRadius: 10,
+    padding: "8px 14px",
+    minWidth: 92,
+    background: "var(--dt-surface2)",
+  },
+  statValue: { fontSize: 18, fontWeight: 800, lineHeight: 1.1 },
+  statLabel: { fontSize: 11, color: "var(--dt-text4)", fontWeight: 600, marginTop: 2 },
+  tone: {
+    green: { color: "#0f9d58" },
+    amber: { color: "#b26a00" },
+    red: { color: "#c5221f" },
+    gray: { color: "var(--dt-text4)" },
+  },
+  accountRow: { display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 },
+  accountChip: {
+    fontSize: 11.5,
+    color: "var(--dt-text3)",
+    background: "var(--dt-surface2)",
+    border: "1px solid var(--dt-border)",
+    borderRadius: 999,
+    padding: "4px 10px",
+  },
+  tableWrap: { overflowX: "auto", marginTop: 8 },
+  table: { width: "100%", borderCollapse: "collapse", fontSize: 12.5 },
+  th: {
+    textAlign: "left",
+    padding: "8px 10px",
+    fontSize: 11,
+    fontWeight: 700,
+    color: "var(--dt-text4)",
+    textTransform: "uppercase",
+    letterSpacing: "0.04em",
+    borderBottom: "1px solid var(--dt-border)",
+    whiteSpace: "nowrap",
+  },
+  td: {
+    padding: "9px 10px",
+    borderBottom: "1px solid var(--dt-border)",
+    color: "var(--dt-text)",
+    verticalAlign: "top",
+  },
+  blockedRow: { opacity: 0.55 },
+  mono: { fontFamily: "'DM Mono', monospace", fontSize: 11.5, wordBreak: "break-word" },
+  subtle: { fontSize: 11, color: "var(--dt-text4)", marginTop: 2 },
+  delta: { fontSize: 11, color: "#b26a00", marginTop: 2 },
+  note: { fontSize: 10.5, color: "var(--dt-text4)", marginTop: 3, maxWidth: 220 },
+  keyChip: {
+    fontSize: 9.5,
+    fontWeight: 700,
+    textTransform: "uppercase",
+    color: "var(--dt-text4)",
+    letterSpacing: "0.05em",
+  },
+  pill: {
+    display: "inline-block",
+    fontSize: 10.5,
+    fontWeight: 700,
+    borderRadius: 999,
+    padding: "2px 8px",
+    whiteSpace: "nowrap",
+  },
+  pillGreen: { background: "rgba(15,157,88,0.13)", color: "#0f9d58" },
+  pillAmber: { background: "rgba(178,106,0,0.13)", color: "#b26a00" },
+  pillRed: { background: "rgba(197,34,31,0.12)", color: "#c5221f" },
+  emptyState: {
+    padding: "22px 6px",
+    textAlign: "center",
+    color: "var(--dt-text4)",
+    fontSize: 12.5,
+  },
+  errorBox: {
+    background: "rgba(197,34,31,0.1)",
+    color: "#c5221f",
+    border: "1px solid rgba(197,34,31,0.25)",
+    borderRadius: 8,
+    padding: "8px 12px",
+    fontSize: 12.5,
+    marginBottom: 10,
+  },
+  warnBox: {
+    background: "rgba(178,106,0,0.1)",
+    color: "#b26a00",
+    border: "1px solid rgba(178,106,0,0.25)",
+    borderRadius: 8,
+    padding: "8px 12px",
+    fontSize: 12.5,
+    marginBottom: 10,
+  },
+  okBox: {
+    background: "rgba(15,157,88,0.1)",
+    color: "#0f9d58",
+    border: "1px solid rgba(15,157,88,0.25)",
+    borderRadius: 8,
+    padding: "8px 12px",
+    fontSize: 12.5,
+    marginBottom: 10,
+  },
+  failLine: { fontSize: 11.5, marginTop: 4, opacity: 0.9 },
+};

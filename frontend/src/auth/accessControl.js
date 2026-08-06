@@ -17,6 +17,7 @@ export const ALL_FEATURE_IDS = [
   "ai-failures",
   "invoice-pending",
   "stock-recon",
+  "payment-recon", // applies bank-feed matches into Zoho — super admin by default
   "wholesale-pricing:edit", // viewing the price book is open to admins; editing is not
 ];
 
@@ -36,6 +37,15 @@ const FEATURE_ALIASES = {
     "invoice",
   ],
   "stock-recon": ["stock-recon", "stock_recon", "stockRecon", "recon"],
+  "payment-recon": [
+    "payment-recon",
+    "payment_recon",
+    "paymentRecon",
+    "payments",
+    "bank-recon",
+    "bank_recon",
+    "bankRecon",
+  ],
   "wholesale-pricing:edit": [
     "wholesale-pricing:edit",
     "wholesale_pricing_edit",

@@ -1,3 +1,6 @@
+import { useCallback, useEffect, useState } from "react";
+import api from "../../api/axiosInstance";
+
 export function PaymentBadge({ status }) {
   const map = {
     paid: ["badge-green", "Paid"],
@@ -109,5 +112,123 @@ export function InvoiceButton({
     >
       {loading ? "Generating…" : "🧾 Invoice"}
     </button>
+  );
+}
+
+/*
+  ── QUOTATION ──
+  A quotation is a Zoho estimate whose reference_number is the order_id, so
+  there is nothing about it on the order row — the component asks Zoho directly.
+  That is one request per opened lightbox, not one per row in the table.
+
+  "Sync" re-pushes the order's current lines onto the estimate, which is how a
+  quotation gets updated: edit the order, then sync. Zoho locks an estimate once
+  it is accepted or invoiced, and the backend reports that as `editable: false`.
+*/
+export function QuoteButton({ orderId, orderStatus }) {
+  const [quote, setQuote] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const refresh = useCallback(async () => {
+    try {
+      const res = await api.get(`/zoho/quote/${encodeURIComponent(orderId)}`);
+      setQuote(res.data?.exists ? res.data : null);
+    } catch {
+      // A missing quote is the normal case and must not shout at the user.
+      setQuote(null);
+    }
+  }, [orderId]);
+
+  useEffect(() => {
+    refresh();
+  }, [refresh]);
+
+  const run = async (verb) => {
+    setBusy(true);
+    setError("");
+    try {
+      const url = `/zoho/quote/${encodeURIComponent(orderId)}`;
+      const res = verb === "create" ? await api.post(url) : await api.put(url);
+      setQuote(res.data);
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      setError(
+        typeof detail === "string"
+          ? detail
+          : detail?.message || "Quotation failed.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (orderStatus === "REJECTED") return null;
+
+  if (!quote) {
+    return (
+      <>
+        <button
+          className="lb-btn lb-btn-secondary"
+          onClick={() => run("create")}
+          disabled={busy}
+          title="Create a quotation in Zoho for this order"
+        >
+          {busy ? "Creating…" : "📄 Quote"}
+        </button>
+        {error && <QuoteError message={error} />}
+      </>
+    );
+  }
+
+  const printUrl = `${import.meta.env.VITE_API_URL}/zoho/orders/${encodeURIComponent(orderId)}/quote/print`;
+
+  return (
+    <>
+      <a
+        href={printUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="lb-btn lb-btn-teal"
+        style={{ textDecoration: "none" }}
+        title={`Quotation ${quote.estimate_number} — ${quote.status}`}
+      >
+        🖨️ Print Quote
+        <span
+          style={{
+            fontFamily: "'DM Mono', monospace",
+            fontSize: 10.5,
+            opacity: 0.75,
+            marginLeft: 4,
+          }}
+        >
+          {quote.estimate_number}
+        </span>
+      </a>
+
+      {quote.editable !== false && (
+        <button
+          className="lb-btn lb-btn-secondary"
+          onClick={() => run("update")}
+          disabled={busy}
+          title="Push the order's current items and prices onto the quotation"
+        >
+          {busy ? "Syncing…" : "↻ Sync Quote"}
+        </button>
+      )}
+
+      {error && <QuoteError message={error} />}
+    </>
+  );
+}
+
+function QuoteError({ message }) {
+  return (
+    <span
+      className="badge badge-red"
+      style={{ fontSize: 11, maxWidth: 320, whiteSpace: "normal" }}
+    >
+      {message}
+    </span>
   );
 }

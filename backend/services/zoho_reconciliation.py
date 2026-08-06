@@ -1,0 +1,543 @@
+# services/zoho_reconciliation.py
+"""
+Match Zoho Books bank-feed lines against the invoices we raised from orders.
+
+Zoho's own suggestion endpoint (GET /banktransactions/uncategorized/{id}/match)
+ranks candidates by amount proximity and nothing else, which is useless here: it
+offered ₹0.80 and ₹0.49 invoices for a ₹2,124 deposit. So we resolve the invoice
+ourselves — from the UTR for the two banks, from the payer's mobile for Razorpay
+— and hand Zoho the exact invoice to match against.
+
+Amount is never the primary key. Order 00117#05821 was invoiced ₹2,400 and
+credited ₹2,124; only the UTR tied them together.
+
+Nothing in scan() writes to Zoho. apply() is the only side-effecting path.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from datetime import datetime
+from typing import Iterable, Optional
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+logger = logging.getLogger(__name__)
+
+ZOHO_API_BASE = "https://www.zohoapis.in/books/v3"
+
+# --------------------------------------------------
+# ACCOUNTS
+#
+# `inbound` is the value of the feed row's debit_or_credit field for money
+# arriving from a customer, and it is NOT the same across accounts — this is a
+# real Zoho quirk, not a typo. On the two bank accounts an incoming payment is a
+# credit. On the Razorpay gateway account, which Zoho models as a clearing
+# asset, the same event is a debit: every uncategorized Razorpay row observed on
+# 2026-08-06 was `debit` and every one of them was a customer payment. Filtering
+# the whole scan on "credit" drops 100% of Razorpay.
+#
+# Accounts are resolved by name at scan time rather than by hardcoded id, so a
+# rebuilt feed connection does not silently stop the matcher.
+# --------------------------------------------------
+ACCOUNTS = [
+    {"key": "axis",     "name": "Axis Bank",          "match_by": "utr",    "inbound": "credit"},
+    {"key": "icici",    "name": "ICICI BANK 828",     "match_by": "utr",    "inbound": "credit"},
+    {"key": "razorpay", "name": "Razorpay (Gateway)", "match_by": "mobile", "inbound": "debit"},
+]
+
+# UTRs sit inside the description and the position varies by payment rail:
+#   ICICI  INF/INFT/<utr>/...   MMT/IMPS/<utr>/...   UPI/<utr>/...
+#   Axis   UPI/P2A/<rrn>/...    and also in reference_number as a 62… ref
+# So pull every digit run of plausible length and let the exact DB match decide.
+# Leading zeros matter — 045401871991 is a real UTR — so these stay strings.
+DIGIT_RUN_RE = re.compile(r"\d{9,22}")
+MOBILE_RE = re.compile(r"(\d{10})(?!\d)")
+
+# Payments can land days after the order; quote a generous window when using the
+# weaker mobile key so an old order does not steal a recent payment.
+MOBILE_MATCH_WINDOW_DAYS = 45
+
+# Rupee tolerance below which an amount difference is treated as "same".
+# Deliberately loose: gateway fees and TDS routinely shave a few hundred off.
+AMOUNT_EXACT_TOLERANCE = 1.0
+
+
+# --------------------------------------------------
+# ORDER-SIDE KEYS
+# --------------------------------------------------
+def _clean_utrs(raw: Optional[str]) -> list[str]:
+    """
+    orders.utr_number is free text typed by staff and holds three kinds of junk:
+      - the literal string "Mark as Paid"
+      - Razorpay payment ids ("pay_TM4pEB5h8v4Zep"), which never appear in a feed
+      - several UTRs comma-separated, for orders paid in parts
+    """
+    out = []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if part.lower().startswith("pay_"):
+            continue
+        if not any(ch.isdigit() for ch in part):
+            continue
+        out.append(part)
+    return out
+
+
+def _normalize_mobile(raw: Optional[str]) -> Optional[str]:
+    """Reduce any Indian mobile spelling to its bare 10 digits."""
+    digits = re.sub(r"\D", "", raw or "")
+    if len(digits) >= 10:
+        return digits[-10:]
+    return None
+
+
+def load_order_index(db: Session) -> dict:
+    """
+    Every order that already carries a Zoho invoice, keyed by UTR and by mobile.
+
+    Loaded whole rather than queried per transaction: this is ~1.9k rows on prod,
+    so one round trip beats N.
+    """
+    rows = db.execute(
+        text("""
+            SELECT o.order_id,
+                   o.invoice_id,
+                   o.invoice_number,
+                   o.total_amount,
+                   o.utr_number,
+                   o.created_at,
+                   o.payment_status,
+                   COALESCE(c.mobile, oc.mobile) AS mobile
+            FROM orders o
+            LEFT JOIN customer c          ON c.customer_id = o.customer_id
+            LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
+            WHERE o.invoice_id IS NOT NULL
+              AND o.invoice_id <> ''
+        """)
+    ).fetchall()
+
+    by_utr: dict[str, list[dict]] = {}
+    by_mobile: dict[str, list[dict]] = {}
+
+    for r in rows:
+        order = {
+            "order_id": r.order_id,
+            "invoice_id": r.invoice_id,
+            "invoice_number": r.invoice_number,
+            "total_amount": float(r.total_amount or 0),
+            "created_at": r.created_at,
+            "payment_status": r.payment_status,
+            "mobile": _normalize_mobile(r.mobile),
+        }
+        for utr in _clean_utrs(r.utr_number):
+            by_utr.setdefault(utr, []).append(order)
+        if order["mobile"]:
+            by_mobile.setdefault(order["mobile"], []).append(order)
+
+    return {"by_utr": by_utr, "by_mobile": by_mobile, "order_count": len(rows)}
+
+
+# --------------------------------------------------
+# FEED-SIDE KEYS
+# --------------------------------------------------
+def transaction_utr_keys(txn: dict) -> list[str]:
+    keys: list[str] = []
+
+    ref = (txn.get("reference_number") or "").strip()
+    # Axis puts a usable 62… reference here; ICICI puts its own S… id, which
+    # simply will not match anything and costs nothing to try.
+    if ref and ref.lower() != "null":
+        keys.append(ref)
+
+    keys.extend(DIGIT_RUN_RE.findall(txn.get("description") or ""))
+
+    seen, unique = set(), []
+    for k in keys:
+        if k not in seen:
+            seen.add(k)
+            unique.append(k)
+    return unique
+
+
+def transaction_mobile_keys(txn: dict) -> list[str]:
+    """Razorpay writes the payer's bare mobile into description; payee is email."""
+    found = []
+    for field in (txn.get("description"), txn.get("payee")):
+        for m in MOBILE_RE.findall(re.sub(r"\D", " ", field or "")):
+            if m not in found:
+                found.append(m)
+    return found
+
+
+# --------------------------------------------------
+# ZOHO READS
+# --------------------------------------------------
+def _get(session, url, headers, params=None) -> dict:
+    res = session.get(url, headers=headers, params=params or {}, timeout=30)
+    try:
+        return res.json()
+    except ValueError:
+        logger.error("Zoho returned non-JSON for %s: %s", url, res.text[:300])
+        return {"code": -1, "message": "Invalid response from Zoho"}
+
+
+def resolve_accounts(session, headers) -> tuple[list[dict], list[str]]:
+    """Attach live account_ids to the configured accounts, by name."""
+    j = _get(session, f"{ZOHO_API_BASE}/bankaccounts", headers)
+    if j.get("code") != 0:
+        return [], [f"Could not list bank accounts: {j.get('message')}"]
+
+    live = j.get("bankaccounts", [])
+    by_name = {(a.get("account_name") or "").strip().lower(): a for a in live}
+
+    resolved, warnings = [], []
+    for cfg in ACCOUNTS:
+        acct = by_name.get(cfg["name"].strip().lower())
+        if not acct:
+            # Fall back to a contains match so a renamed account still works.
+            candidates = [
+                a for name, a in by_name.items()
+                if cfg["name"].split()[0].lower() in name
+            ]
+            acct = candidates[0] if len(candidates) == 1 else None
+
+        if not acct:
+            warnings.append(
+                f"Bank account '{cfg['name']}' not found in Zoho — skipped."
+            )
+            continue
+
+        resolved.append({
+            **cfg,
+            "account_id": acct["account_id"],
+            "live_name": acct.get("account_name"),
+            "uncategorized": acct.get("uncategorized_transactions"),
+        })
+
+    return resolved, warnings
+
+
+def fetch_uncategorized(session, headers, account_id: str, max_pages: int = 5) -> list[dict]:
+    out: list[dict] = []
+    for page in range(1, max_pages + 1):
+        j = _get(
+            session,
+            f"{ZOHO_API_BASE}/banktransactions",
+            headers,
+            {
+                "account_id": account_id,
+                "filter_by": "Status.Uncategorized",
+                "per_page": 200,
+                "page": page,
+            },
+        )
+        if j.get("code") != 0:
+            logger.warning("Uncategorized fetch failed for %s: %s", account_id, j.get("message"))
+            break
+        out.extend(j.get("banktransactions", []))
+        if not (j.get("page_context") or {}).get("has_more_page"):
+            break
+    return out
+
+
+def fetch_invoice(session, headers, invoice_id: str, cache: dict) -> Optional[dict]:
+    if invoice_id in cache:
+        return cache[invoice_id]
+    j = _get(session, f"{ZOHO_API_BASE}/invoices/{invoice_id}", headers)
+    inv = j.get("invoice") if j.get("code") == 0 else None
+    cache[invoice_id] = inv
+    return inv
+
+
+# --------------------------------------------------
+# MATCHING
+# --------------------------------------------------
+def _pick_by_amount_and_date(orders: list[dict], amount: float, txn_date) -> tuple[Optional[dict], str]:
+    """
+    Disambiguate several orders sharing one key (same mobile ordering twice).
+    Amount is the tiebreak here — unlike the UTR path, where it is only advisory.
+    """
+    if len(orders) == 1:
+        return orders[0], "single"
+
+    exact = [o for o in orders if abs(o["total_amount"] - amount) <= AMOUNT_EXACT_TOLERANCE]
+    if len(exact) == 1:
+        return exact[0], "amount"
+
+    pool = exact or orders
+    if txn_date:
+        dated = [o for o in pool if o.get("created_at")]
+        if dated:
+            nearest = min(dated, key=lambda o: abs((o["created_at"].date() - txn_date).days))
+            if abs((nearest["created_at"].date() - txn_date).days) <= MOBILE_MATCH_WINDOW_DAYS:
+                return nearest, "nearest_date"
+
+    return None, "ambiguous"
+
+
+def _parse_date(value: Optional[str]):
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date() if value else None
+    except ValueError:
+        return None
+
+
+def _evaluate(txn: dict, account: dict, order: dict, matched_by: str, matched_key: str,
+              how: str, session, headers, invoice_cache: dict) -> dict:
+    amount = float(txn.get("amount") or 0)
+    invoice = fetch_invoice(session, headers, order["invoice_id"], invoice_cache)
+
+    proposal = {
+        "transaction_id": txn.get("transaction_id"),
+        "account": account["key"],
+        "account_name": account["live_name"],
+        "date": txn.get("date"),
+        "amount": amount,
+        "description": txn.get("description"),
+        "reference_number": txn.get("reference_number"),
+        "payee": txn.get("payee"),
+        "matched_by": matched_by,
+        "matched_key": matched_key,
+        "resolution": how,
+        "order_id": order["order_id"],
+        "invoice_id": order["invoice_id"],
+        "invoice_number": order["invoice_number"],
+        "order_total": order["total_amount"],
+        "amount_delta": round(amount - order["total_amount"], 2),
+        "blocked": None,
+        "notes": [],
+    }
+
+    if not invoice:
+        proposal["blocked"] = "invoice_missing"
+        proposal["notes"].append("Invoice id on the order no longer exists in Zoho.")
+        proposal["confidence"] = "review"
+        return proposal
+
+    balance = float(invoice.get("balance") or 0)
+    proposal["invoice_status"] = invoice.get("status")
+    proposal["invoice_balance"] = balance
+    proposal["invoice_total"] = invoice.get("total")
+
+    # What Zoho actually settles against is the invoice balance, not the order
+    # total, and the two drift: order 05344#05777 totals ₹27,550 in our DB but
+    # its Zoho invoice is ₹28,200. Comparing against the order alone reported a
+    # ₹0 delta on what is really a ₹650 short payment.
+    proposal["balance_delta"] = round(amount - balance, 2) if balance else None
+
+    # Zoho will not apply a payment to a draft. Our create_invoice leaves every
+    # invoice in draft, so this is the common case, not the edge case.
+    if invoice.get("status") == "draft":
+        proposal["blocked"] = "draft"
+        proposal["notes"].append(
+            "Invoice is still a draft — it must be marked sent before Zoho will match a payment."
+        )
+    elif float(invoice.get("balance") or 0) <= 0:
+        proposal["blocked"] = "already_paid"
+        proposal["notes"].append("Invoice already has a zero balance.")
+
+    balance_off = (
+        proposal["balance_delta"] is not None
+        and abs(proposal["balance_delta"]) > AMOUNT_EXACT_TOLERANCE
+    )
+
+    # A UTR is a bank-issued unique reference, so an exact hit stays strong
+    # evidence even when the amount differs — fees and TDS routinely change it.
+    # A mobile number is a much weaker key, and there the amount is the only
+    # corroboration we have, so it has to line up with the outstanding balance.
+    if matched_by == "utr" and how == "single":
+        proposal["confidence"] = "high"
+    elif matched_by == "mobile" and how in ("single", "amount") and not balance_off:
+        proposal["confidence"] = "high"
+    else:
+        proposal["confidence"] = "review"
+
+    if balance_off:
+        delta = proposal["balance_delta"]
+        proposal["notes"].append(
+            f"{'Over' if delta > 0 else 'Short'} against the invoice balance by "
+            f"₹{abs(delta):,.2f} — Zoho will leave the rest {'unapplied' if delta > 0 else 'outstanding'}."
+        )
+    elif abs(proposal["amount_delta"]) > AMOUNT_EXACT_TOLERANCE:
+        proposal["notes"].append(
+            f"Differs from the order total by ₹{proposal['amount_delta']:,.2f}."
+        )
+
+    return proposal
+
+
+def scan(db: Session, session, headers: dict, max_pages: int = 5) -> dict:
+    """Read-only. Returns proposed matches; writes nothing to Zoho or the DB."""
+    index = load_order_index(db)
+    accounts, warnings = resolve_accounts(session, headers)
+
+    proposals: list[dict] = []
+    unmatched: list[dict] = []
+    account_stats: list[dict] = []
+    invoice_cache: dict = {}
+
+    for account in accounts:
+        txns = fetch_uncategorized(session, headers, account["account_id"], max_pages)
+        inbound = [t for t in txns if t.get("debit_or_credit") == account["inbound"]]
+
+        account_stats.append({
+            "key": account["key"],
+            "name": account["live_name"],
+            "account_id": account["account_id"],
+            "uncategorized_total": len(txns),
+            "inbound_considered": len(inbound),
+            "matched_by": account["match_by"],
+        })
+
+        for txn in inbound:
+            txn_date = _parse_date(txn.get("date"))
+            amount = float(txn.get("amount") or 0)
+            hit = None
+
+            if account["match_by"] == "utr":
+                for key in transaction_utr_keys(txn):
+                    orders = index["by_utr"].get(key)
+                    if orders:
+                        order, how = _pick_by_amount_and_date(orders, amount, txn_date)
+                        if order:
+                            hit = (order, "utr", key, how)
+                            break
+            else:
+                for key in transaction_mobile_keys(txn):
+                    orders = index["by_mobile"].get(key)
+                    if orders:
+                        order, how = _pick_by_amount_and_date(orders, amount, txn_date)
+                        if order:
+                            hit = (order, "mobile", key, how)
+                            break
+
+            if hit:
+                order, matched_by, key, how = hit
+                proposals.append(
+                    _evaluate(txn, account, order, matched_by, key, how,
+                              session, headers, invoice_cache)
+                )
+            else:
+                unmatched.append({
+                    "transaction_id": txn.get("transaction_id"),
+                    "account": account["key"],
+                    "date": txn.get("date"),
+                    "amount": amount,
+                    "description": txn.get("description"),
+                    "reference_number": txn.get("reference_number"),
+                    "payee": txn.get("payee"),
+                })
+
+    # Two feed lines pointing at one invoice is almost always a mistake — flag
+    # both rather than silently letting whichever is applied first win.
+    seen_invoice: dict[str, int] = {}
+    for p in proposals:
+        seen_invoice[p["invoice_id"]] = seen_invoice.get(p["invoice_id"], 0) + 1
+    for p in proposals:
+        if seen_invoice[p["invoice_id"]] > 1:
+            p["confidence"] = "review"
+            p["notes"].append("Another feed line also matched this invoice.")
+
+    # Actionable first: high confidence and unblocked at the top.
+    proposals.sort(key=lambda p: (bool(p["blocked"]), p["confidence"] != "high", p["date"] or ""))
+
+    return {
+        "scanned_at": datetime.now().isoformat(timespec="seconds"),
+        "orders_indexed": index["order_count"],
+        "accounts": account_stats,
+        "proposals": proposals,
+        "unmatched": unmatched,
+        "warnings": warnings,
+        "summary": {
+            "proposed": len(proposals),
+            "high_confidence": sum(1 for p in proposals if p["confidence"] == "high" and not p["blocked"]),
+            "needs_review": sum(1 for p in proposals if p["confidence"] == "review" and not p["blocked"]),
+            "blocked": sum(1 for p in proposals if p["blocked"]),
+            "unmatched": len(unmatched),
+        },
+    }
+
+
+# --------------------------------------------------
+# APPLY — the only path that writes
+# --------------------------------------------------
+def apply_matches(session, headers: dict, selections: Iterable[dict],
+                  mark_sent: bool = False) -> dict:
+    """
+    Each selection is {"transaction_id": ..., "invoice_id": ...}.
+
+    A wrong match lands in the books and has to be unmatched by hand in Zoho, so
+    callers are expected to have shown the operator exactly what they are about
+    to apply. `mark_sent` opts into moving a draft invoice to sent first, which
+    is the only way Zoho will accept a payment against it.
+    """
+    results = []
+
+    for sel in selections:
+        txn_id = sel.get("transaction_id")
+        invoice_id = sel.get("invoice_id")
+
+        if not txn_id or not invoice_id:
+            results.append({
+                "transaction_id": txn_id,
+                "invoice_id": invoice_id,
+                "ok": False,
+                "error": "transaction_id and invoice_id are both required",
+            })
+            continue
+
+        if mark_sent:
+            sent = session.post(
+                f"{ZOHO_API_BASE}/invoices/{invoice_id}/status/sent",
+                headers=headers,
+                timeout=30,
+            )
+            try:
+                sent_json = sent.json()
+            except ValueError:
+                sent_json = {"code": -1, "message": sent.text[:200]}
+            # code 0 is success; an invoice already sent errors harmlessly and
+            # must not abort the match that follows.
+            if sent_json.get("code") not in (0, None):
+                logger.info("Mark-sent on %s returned: %s", invoice_id, sent_json.get("message"))
+
+        res = session.post(
+            f"{ZOHO_API_BASE}/banktransactions/uncategorized/{txn_id}/match",
+            headers=headers,
+            json={
+                "transactions_to_be_matched": [
+                    {"transaction_id": invoice_id, "transaction_type": "invoice"}
+                ]
+            },
+            timeout=30,
+        )
+
+        try:
+            j = res.json()
+        except ValueError:
+            j = {"code": -1, "message": res.text[:200]}
+
+        ok = j.get("code") == 0
+        if not ok:
+            logger.error(
+                "Match failed txn=%s invoice=%s: %s", txn_id, invoice_id, j
+            )
+
+        results.append({
+            "transaction_id": txn_id,
+            "invoice_id": invoice_id,
+            "ok": ok,
+            "message": j.get("message"),
+            "code": j.get("code"),
+        })
+
+    return {
+        "applied": sum(1 for r in results if r["ok"]),
+        "failed": sum(1 for r in results if not r["ok"]),
+        "results": results,
+    }
