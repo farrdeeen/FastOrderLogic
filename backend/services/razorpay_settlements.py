@@ -376,6 +376,20 @@ def scan(db: Session, session, auth, headers: dict, months: int = 2,
             p["invoice_balance"] = float(invoice.get("balance") or 0)
             p["customer_id"] = invoice.get("customer_id")
             p["customer_name"] = invoice.get("customer_name")
+            # Same as the bank recon rows: the invoice is already fetched, so
+            # showing its lines here costs nothing and saves opening the editor
+            # just to check whether the items are right.
+            p["invoice_items"] = [
+                {
+                    "name": li.get("name"),
+                    "quantity": li.get("quantity"),
+                    "amount": round(
+                        float(li.get("rate") or 0) * float(li.get("quantity") or 0)
+                        * (1 + float(li.get("tax_percentage") or 0) / 100), 2
+                    ),
+                }
+                for li in (invoice.get("line_items") or [])
+            ]
 
             if invoice.get("status") in INVOICE_UNPAYABLE:
                 p["blocked"] = "draft"

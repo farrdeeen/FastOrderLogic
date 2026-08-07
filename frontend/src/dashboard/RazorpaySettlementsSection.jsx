@@ -11,6 +11,7 @@
 // Both routes create a customer payment, so running both double-counts.
 import { useMemo, useState } from "react";
 import api from "../api/axiosInstance";
+import InvoiceEditLightbox from "./InvoiceEditLightbox";
 
 const BLOCK_LABEL = {
   already_posted: "Already in Zoho",
@@ -35,6 +36,7 @@ export default function RazorpaySettlementsSection({ isMobile }) {
   const [markSent, setMarkSent] = useState(false);
   const [result, setResult] = useState(null);
   const [showUnmatched, setShowUnmatched] = useState(false);
+  const [editing, setEditing] = useState(null);
   // Cutover date: everything settled before this was reconciled from the
   // spreadsheet. Defaults to today, which is the day the Excel upload stops.
   const [fromDate, setFromDate] = useState(() =>
@@ -294,6 +296,9 @@ export default function RazorpaySettlementsSection({ isMobile }) {
                     <div style={S.cardLabel}>Order / Invoice</div>
                     <div style={S.mono}>{p.order_id}</div>
                     <div style={S.subtle}>{p.invoice_number}</div>
+                    {(p.invoice_items || []).map((li, i) => (
+                      <div key={i} style={S.lineItem}>{li.quantity}× {li.name}</div>
+                    ))}
                   </div>
                   <div style={{ textAlign: "right" }}>
                     <div style={S.cardLabel}>Outstanding</div>
@@ -302,8 +307,16 @@ export default function RazorpaySettlementsSection({ isMobile }) {
                     </div>
                   </div>
                 </div>
-                <div style={S.cardFoot}>
-                  <State p={p} />
+                <div style={{ ...S.cardFoot, display: "flex", gap: 10, alignItems: "flex-start" }}>
+                  <div style={{ flex: 1 }}><State p={p} /></div>
+                  {p.invoice_id && (
+                    <button
+                      style={S.editBtn}
+                      onClick={() => setEditing({ invoiceId: p.invoice_id, paymentAmount: p.credited })}
+                    >
+                      Edit invoice
+                    </button>
+                  )}
                 </div>
               </div>
             );
@@ -324,6 +337,7 @@ export default function RazorpaySettlementsSection({ isMobile }) {
                 <th style={S.th}>Order / Invoice</th>
                 <th style={{ ...S.th, textAlign: "right" }}>Outstanding</th>
                 <th style={S.th}>State</th>
+                <th style={S.th} />
               </tr>
             </thead>
             <tbody>
@@ -360,12 +374,29 @@ export default function RazorpaySettlementsSection({ isMobile }) {
                     <td style={S.td}>
                       <div style={S.mono}>{p.order_id}</div>
                       <div style={S.subtle}>{p.invoice_number}</div>
+                      {(p.invoice_items || []).map((li, i) => (
+                        <div key={i} style={S.lineItem}>
+                          {li.quantity}× {li.name}
+                          <span style={S.lineAmt}>{fmtMoney(li.amount)}</span>
+                        </div>
+                      ))}
                     </td>
                     <td style={{ ...S.td, textAlign: "right" }}>
                       {p.invoice_balance != null ? fmtMoney(p.invoice_balance) : "—"}
                     </td>
                     <td style={S.td}>
                       <State p={p} />
+                    </td>
+                    <td style={S.td}>
+                      {p.invoice_id && (
+                        <button
+                          style={S.editBtn}
+                          onClick={() => setEditing({ invoiceId: p.invoice_id, paymentAmount: p.credited })}
+                          title="View or change this invoice's items and amounts"
+                        >
+                          Edit
+                        </button>
+                      )}
                     </td>
                   </tr>
                 );
@@ -399,6 +430,15 @@ export default function RazorpaySettlementsSection({ isMobile }) {
             </div>
           )}
         </div>
+      )}
+      {editing && (
+        <InvoiceEditLightbox
+          invoiceId={editing.invoiceId}
+          paymentAmount={editing.paymentAmount}
+          isMobile={isMobile}
+          onClose={() => setEditing(null)}
+          onSaved={runScan}
+        />
       )}
     </div>
   );
@@ -511,6 +551,17 @@ const S = {
   blocked: { opacity: 0.55 },
   mono: { fontFamily: "'DM Mono', monospace", fontSize: 11.5, wordBreak: "break-word" },
   subtle: { fontSize: 11, color: "var(--dt-text4)", marginTop: 2 },
+  lineItem: {
+    fontSize: 10.5, color: "var(--dt-text3)", marginTop: 3, maxWidth: 260,
+    display: "flex", justifyContent: "space-between", gap: 8,
+    borderTop: "1px dotted var(--dt-border)", paddingTop: 2,
+  },
+  lineAmt: { color: "var(--dt-text4)", whiteSpace: "nowrap" },
+  editBtn: {
+    background: "var(--dt-surface)", color: "var(--dt-accent)",
+    border: "1px solid var(--dt-border)", borderRadius: 8, padding: "8px 12px",
+    fontSize: 12.5, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0,
+  },
   note: { fontSize: 10.5, color: "var(--dt-text4)", marginTop: 3, maxWidth: 240 },
   pill: {
     display: "inline-block", fontSize: 10.5, fontWeight: 700,
