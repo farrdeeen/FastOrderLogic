@@ -30,7 +30,7 @@ from __future__ import annotations
 import logging
 import requests
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Iterable, Optional
 
 from sqlalchemy import text
@@ -59,6 +59,10 @@ AMOUNT_TOLERANCE = 1.0
 # wide back-scan cannot turn into hundreds of requests.
 MAX_RRN_LOOKUPS = 80
 
+# Above this many candidates, paging Zoho's payment history beats asking about
+# each reference individually.
+SMALL_SCAN_REFS = 25
+
 
 def _paise(value) -> float:
     return round((value or 0) / 100.0, 2)
@@ -67,15 +71,47 @@ def _paise(value) -> float:
 # --------------------------------------------------
 # RAZORPAY
 # --------------------------------------------------
-def fetch_recon_rows(session, auth, months: int = 2) -> tuple[list[dict], list[str]]:
+MAX_DAY_QUERIES = 7
+
+
+def fetch_recon_rows(session, auth, months: int = 2,
+                     from_date: Optional[str] = None) -> tuple[list[dict], list[str]]:
     """
     The settlement recon report — the same content as the downloaded spreadsheet.
 
-    Razorpay wants an explicit year/month, so walk back `months` calendar months
-    rather than trying to express a rolling window.
+    Razorpay takes year/month, and also an optional `day`. For the everyday case
+    — a cutover of today, so only today's settlements matter — asking for the
+    single day returns 4 rows in 0.6s where the month returns 25 in 1.0s and
+    everything but today is then discarded. Short ranges are fetched a day at a
+    time; anything longer falls back to whole months, since a day per request
+    stops being a saving.
     """
     rows, warnings = [], []
     today = date.today()
+
+    if from_date:
+        try:
+            start = datetime.strptime(from_date, "%Y-%m-%d").date()
+        except ValueError:
+            start = None
+        if start and 0 <= (today - start).days < MAX_DAY_QUERIES:
+            day = start
+            while day <= today:
+                res = session.get(
+                    f"{RAZORPAY_API}/settlements/recon/combined",
+                    auth=auth,
+                    params={"year": day.year, "month": day.month, "day": day.day,
+                            "count": 1000},
+                    timeout=60,
+                )
+                if res.ok:
+                    rows.extend(res.json().get("items") or [])
+                else:
+                    warnings.append(
+                        f"Razorpay recon for {day} failed: HTTP {res.status_code}"
+                    )
+                day += timedelta(days=1)
+            return rows, warnings
 
     for back in range(months):
         month = today.month - back
@@ -212,6 +248,20 @@ def existing_payment(session, headers, pay_id: str) -> Optional[dict]:
     return payments[0] if payments else None
 
 
+def posted_references_for(headers, pay_ids, workers: int = 8) -> set:
+    """Which of these references already exist on a Zoho customer payment."""
+    ids = [p for p in dict.fromkeys(pay_ids) if p]
+    if not ids:
+        return set()
+
+    def _one(pay_id):
+        with requests.Session() as own:
+            return pay_id, existing_payment(own, headers, pay_id) is not None
+
+    with ThreadPoolExecutor(max_workers=min(workers, len(ids))) as pool:
+        return {pid for pid, found in pool.map(_one, ids) if found}
+
+
 def load_posted_references(session, headers, max_pages: int = 6) -> tuple[set, bool]:
     """
     Every reference_number already on a customer payment, in a handful of calls.
@@ -293,7 +343,7 @@ def scan(db: Session, session, auth, headers: dict, months: int = 2,
         except ValueError:
             pass
 
-    rows, warnings = fetch_recon_rows(session, auth, months)
+    rows, warnings = fetch_recon_rows(session, auth, months, from_date)
     index = load_payment_index(db)
     invoice_cache: dict = {}
 
@@ -331,7 +381,17 @@ def scan(db: Session, session, auth, headers: dict, months: int = 2,
         invoice_cache,
     )
 
-    posted_refs, refs_complete = load_posted_references(session, headers)
+    # For a day's worth of settlements, asking Zoho about each reference in
+    # parallel costs a fraction of paging the whole payment history (6 pages at
+    # ~0.8s each). Bulk paging still wins on a wide back-scan.
+    candidate_ids = [
+        (r.get("payment_id") or r.get("entity_id"))
+        for r in rows if r.get("type") == "payment" and _candidate_invoice(r)
+    ]
+    if len(candidate_ids) <= SMALL_SCAN_REFS:
+        posted_refs, refs_complete = posted_references_for(headers, candidate_ids), True
+    else:
+        posted_refs, refs_complete = load_posted_references(session, headers)
     if not refs_complete:
         warnings.append(
             "Could not read the full customer-payment history, so 'already in Zoho' "
