@@ -350,6 +350,11 @@ export default function RazorpaySettlementsSection({ isMobile }) {
                     <td style={{ ...S.td, ...S.mono }}>
                       {p.payment_id}
                       <div style={S.subtle}>{p.settlement_utr}</div>
+                      {/* Which key resolved the order — a bank RRN match is
+                          worth seeing, since it came from a second lookup. */}
+                      {p.matched_by === "utr" && (
+                        <div style={S.subtle}>via bank ref {p.rrn}</div>
+                      )}
                     </td>
                     <td style={S.td}>{p.customer_name || "—"}</td>
                     <td style={S.td}>

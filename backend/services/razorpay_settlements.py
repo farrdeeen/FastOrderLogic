@@ -51,6 +51,10 @@ INVOICE_UNPAYABLE = {"draft", "void"}
 
 AMOUNT_TOLERANCE = 1.0
 
+# Each fallback costs one Razorpay call; enough for a normal day, bounded so a
+# wide back-scan cannot turn into hundreds of requests.
+MAX_RRN_LOOKUPS = 80
+
 
 def _paise(value) -> float:
     return round((value or 0) / 100.0, 2)
@@ -96,26 +100,61 @@ def fetch_recon_rows(session, auth, months: int = 2) -> tuple[list[dict], list[s
 # OUR SIDE
 # --------------------------------------------------
 def load_payment_index(db: Session) -> dict:
-    """orders keyed by the Razorpay payment id staff recorded in utr_number."""
+    """
+    Orders keyed two ways, because we store two different Razorpay references.
+
+    Wix and dashboard-recorded orders carry the `pay_…` id. But an order paid
+    through a WhatsApp payment link is written by the razorpay webhook, and that
+    stores `acquirer_data.rrn` — the 12-digit bank UTR — not the payment id. Most
+    AI_ASSISTANT orders are that second kind, so a pay_-id-only index misses
+    them entirely and reports their settlements as unmatched.
+    """
     rows = db.execute(
         text("""
             SELECT order_id, utr_number, invoice_id, invoice_number,
                    total_amount, created_at
             FROM orders
-            WHERE utr_number LIKE 'pay\\_%'
+            WHERE utr_number IS NOT NULL AND utr_number <> ''
         """)
     ).fetchall()
 
-    index = {}
+    by_pay, by_utr = {}, {}
     for r in rows:
-        # utr_number is free text; a stray space would silently break the join.
-        index[(r.utr_number or "").strip()] = {
+        order = {
             "order_id": r.order_id,
             "invoice_id": r.invoice_id,
             "invoice_number": r.invoice_number,
             "order_total": float(r.total_amount or 0),
         }
-    return index
+        # utr_number is free text: stray spaces, and split payments recorded as
+        # several comma-separated references on one order.
+        for part in (r.utr_number or "").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if part.startswith("pay_"):
+                by_pay[part] = order
+            elif any(ch.isdigit() for ch in part):
+                by_utr[part] = order
+
+    return {"by_pay": by_pay, "by_utr": by_utr}
+
+
+def payment_rrn(session, auth, pay_id: str) -> Optional[str]:
+    """The bank reference behind a Razorpay payment, as the webhook records it."""
+    try:
+        res = session.get(f"{RAZORPAY_API}/payments/{pay_id}", auth=auth, timeout=30)
+        if not res.ok:
+            return None
+        acquirer = res.json().get("acquirer_data") or {}
+        return (
+            acquirer.get("rrn")
+            or acquirer.get("upi_transaction_id")
+            or acquirer.get("bank_transaction_id")
+        )
+    except Exception as exc:
+        logger.warning("RRN lookup failed for %s: %s", pay_id, exc)
+        return None
 
 
 # --------------------------------------------------
@@ -233,6 +272,7 @@ def scan(db: Session, session, auth, headers: dict, months: int = 2,
 
     proposals, unmatched = [], []
     seen_pay_ids = set()
+    rrn_lookups = 0
 
     for row in rows:
         if row.get("type") != "payment":
@@ -270,9 +310,26 @@ def scan(db: Session, session, auth, headers: dict, months: int = 2,
             "method": row.get("method"),
         }
 
-        order = index.get(pay_id)
+        order = index["by_pay"].get(pay_id)
+        matched_by = "payment_id"
+
+        # Fall back to the bank reference. Costs one Razorpay call, so it only
+        # runs for rows the payment id could not resolve, and is capped so a
+        # wide scan cannot turn into hundreds of requests.
+        if not order and rrn_lookups < MAX_RRN_LOOKUPS:
+            rrn_lookups += 1
+            rrn = payment_rrn(session, auth, pay_id)
+            if rrn:
+                order = index["by_utr"].get(str(rrn).strip())
+                base["rrn"] = rrn
+                if order:
+                    matched_by = "utr"
+
         if not order:
-            unmatched.append({**base, "reason": "No order carries this payment id"})
+            unmatched.append({
+                **base,
+                "reason": "No order carries this payment id or its bank reference",
+            })
             continue
 
         if not order["invoice_id"]:
@@ -293,6 +350,7 @@ def scan(db: Session, session, auth, headers: dict, months: int = 2,
 
         p = {
             **base,
+            "matched_by": matched_by,
             "order_id": order["order_id"],
             "invoice_id": order["invoice_id"],
             "invoice_number": order["invoice_number"],
