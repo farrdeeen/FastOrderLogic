@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import logging
 import re
+import requests
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Iterable, Optional
 
@@ -268,6 +270,33 @@ def fetch_invoice(session, headers, invoice_id: str, cache: dict) -> Optional[di
     return inv
 
 
+def prefetch_invoices(session, headers, invoice_ids, cache: dict, workers: int = 8) -> None:
+    """
+    Warm the cache concurrently.
+
+    One invoice takes ~0.27s, which is fine alone and ruinous forty times in a
+    row — that serial chain was most of the scan's wall time. The work is pure
+    network wait, so widening it is nearly free. Results land in the same cache
+    fetch_invoice reads, so the evaluation loop below stays sequential and
+    simple.
+
+    requests.Session is not thread-safe for concurrent use, so each worker gets
+    its own; the caller's session is left alone.
+    """
+    todo = [i for i in dict.fromkeys(invoice_ids) if i and i not in cache]
+    if not todo:
+        return
+
+    def _one(invoice_id):
+        with requests.Session() as own:
+            j = _get(own, f"{ZOHO_API_BASE}/invoices/{invoice_id}", headers)
+            return invoice_id, (j.get("invoice") if j.get("code") == 0 else None)
+
+    with ThreadPoolExecutor(max_workers=min(workers, len(todo))) as pool:
+        for invoice_id, invoice in pool.map(_one, todo):
+            cache[invoice_id] = invoice
+
+
 # --------------------------------------------------
 # MATCHING
 # --------------------------------------------------
@@ -467,6 +496,7 @@ def scan(db: Session, session, headers: dict, max_pages: int = 5) -> dict:
     accounts, warnings = resolve_accounts(session, headers)
 
     proposals: list[dict] = []
+    pending: list[tuple] = []
     unmatched: list[dict] = []
     account_stats: list[dict] = []
     invoice_cache: dict = {}
@@ -508,11 +538,9 @@ def scan(db: Session, session, headers: dict, max_pages: int = 5) -> dict:
                             break
 
             if hit:
-                order, matched_by, key, how = hit
-                proposals.append(
-                    _evaluate(txn, account, order, matched_by, key, how,
-                              session, headers, invoice_cache)
-                )
+                # Collected rather than evaluated inline, so every invoice this
+                # scan needs can be fetched in one concurrent burst below.
+                pending.append((txn, account, *hit))
             else:
                 unmatched.append({
                     "transaction_id": txn.get("transaction_id"),
@@ -523,6 +551,13 @@ def scan(db: Session, session, headers: dict, max_pages: int = 5) -> dict:
                     "reference_number": txn.get("reference_number"),
                     "payee": txn.get("payee"),
                 })
+
+    prefetch_invoices(session, headers, [o["invoice_id"] for _, _, o, _, _, _ in pending], invoice_cache)
+    for txn, account, order, matched_by, key, how in pending:
+        proposals.append(
+            _evaluate(txn, account, order, matched_by, key, how,
+                      session, headers, invoice_cache)
+        )
 
     _group_split_payments(proposals)
 

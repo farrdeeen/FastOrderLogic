@@ -28,11 +28,15 @@ customer payment, so running them together double-counts every settlement.
 from __future__ import annotations
 
 import logging
+import requests
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from typing import Iterable, Optional
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+
+from services.zoho_reconciliation import prefetch_invoices
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +142,26 @@ def load_payment_index(db: Session) -> dict:
                 by_utr[part] = order
 
     return {"by_pay": by_pay, "by_utr": by_utr}
+
+
+def payment_rrns(auth, pay_ids, workers: int = 8) -> dict:
+    """RRNs for many payments at once.
+
+    Each lookup is only ~0.08s, but they were issued one per unmatched row in
+    series, behind everything else in the scan. Pure network wait, so a small
+    pool collapses it. Each worker gets its own Session — requests.Session is
+    not safe to share across threads.
+    """
+    ids = [p for p in dict.fromkeys(pay_ids) if p]
+    if not ids:
+        return {}
+
+    def _one(pay_id):
+        with requests.Session() as own:
+            return pay_id, payment_rrn(own, auth, pay_id)
+
+    with ThreadPoolExecutor(max_workers=min(workers, len(ids))) as pool:
+        return {k: v for k, v in pool.map(_one, ids)}
 
 
 def payment_rrn(session, auth, pay_id: str) -> Optional[str]:
@@ -258,9 +282,54 @@ def scan(db: Session, session, auth, headers: dict, months: int = 2,
          from_date: Optional[str] = None) -> dict:
     """`from_date` (YYYY-MM-DD) hides settlements settled before it — set it to
     the cutover day so anything already reconciled from the Excel never shows."""
+    # A cutover of today makes the previous month pure waste — a ~1.1s fetch and
+    # a thousand rows discarded a moment later. Narrow the window to the months
+    # the cutoff can actually reach.
+    if from_date:
+        try:
+            cut = datetime.strptime(from_date, "%Y-%m-%d").date()
+            today = date.today()
+            months = max(1, min(months, (today.year - cut.year) * 12 + today.month - cut.month + 1))
+        except ValueError:
+            pass
+
     rows, warnings = fetch_recon_rows(session, auth, months)
     index = load_payment_index(db)
     invoice_cache: dict = {}
+
+    # Resolve every bank reference this scan could need in one concurrent burst,
+    # before the loop, instead of one blocking call per unmatched row.
+    def _needs_rrn(row):
+        if row.get("type") != "payment" or _paise(row.get("credit")) <= 0:
+            return False
+        pid = row.get("payment_id") or row.get("entity_id")
+        if not pid or pid in index["by_pay"]:
+            return False
+        at = row.get("settled_at")
+        if from_date and at and datetime.fromtimestamp(at).strftime("%Y-%m-%d") < from_date:
+            return False
+        return True
+
+    rrn_map = payment_rrns(
+        auth,
+        [(r.get("payment_id") or r.get("entity_id")) for r in rows if _needs_rrn(r)][:MAX_RRN_LOOKUPS],
+    )
+
+    # Warm every invoice this scan will look at, concurrently. Serially these
+    # were ~0.27s each and dominated a wide back-scan; the cache they land in is
+    # the one fetch_invoice reads, so the loop below is unchanged.
+    def _candidate_invoice(row):
+        pid = row.get("payment_id") or row.get("entity_id")
+        order = index["by_pay"].get(pid) or index["by_utr"].get(
+            str(rrn_map.get(pid) or "").strip()
+        )
+        return (order or {}).get("invoice_id")
+
+    prefetch_invoices(
+        session, headers,
+        [i for i in (_candidate_invoice(r) for r in rows if r.get("type") == "payment") if i],
+        invoice_cache,
+    )
 
     posted_refs, refs_complete = load_posted_references(session, headers)
     if not refs_complete:
@@ -316,9 +385,8 @@ def scan(db: Session, session, auth, headers: dict, months: int = 2,
         # Fall back to the bank reference. Costs one Razorpay call, so it only
         # runs for rows the payment id could not resolve, and is capped so a
         # wide scan cannot turn into hundreds of requests.
-        if not order and rrn_lookups < MAX_RRN_LOOKUPS:
-            rrn_lookups += 1
-            rrn = payment_rrn(session, auth, pay_id)
+        if not order:
+            rrn = rrn_map.get(pay_id)
             if rrn:
                 order = index["by_utr"].get(str(rrn).strip())
                 base["rrn"] = rrn
