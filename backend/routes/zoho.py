@@ -9,7 +9,7 @@ import time
 import json
 import logging
 from sqlalchemy.orm import Session
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from dotenv import load_dotenv
 
 from auth.clerk_auth import get_current_user as require_user
@@ -1260,6 +1260,80 @@ class RazorpaySelection(BaseModel):
 class RazorpayApplyRequest(BaseModel):
     selections: list[RazorpaySelection]
     mark_sent: bool = False
+
+
+@router.get("/draft-invoices")
+def draft_invoices(
+    db: Session = Depends(get_db),
+    user=Depends(require_user),
+):
+    """
+    Invoices still sitting as drafts.
+
+    Zoho will not apply a payment to a draft, so these are exactly the invoices
+    that block reconciliation — worth seeing as a worklist rather than
+    discovering one at a time as blocked rows in a scan.
+
+    The list endpoint omits line items, so the full invoice is fetched for each;
+    there are ~10 of these, and concurrently that is one round trip's worth.
+    """
+    _require_super_admin(user)
+
+    listing = requests.get(
+        f"{ZOHO_API_BASE}/invoices",
+        headers=zoho_headers(),
+        params={"filter_by": "Status.Draft", "per_page": 200},
+    ).json()
+
+    if listing.get("code") != 0:
+        raise HTTPException(400, listing)
+
+    drafts = listing.get("invoices") or []
+    if not drafts:
+        return {"drafts": [], "count": 0}
+
+    cache: dict = {}
+    with requests.Session() as session:
+        zoho_reconciliation.prefetch_invoices(
+            session, zoho_headers(), [d["invoice_id"] for d in drafts], cache
+        )
+
+    # Mobile is ours, not Zoho's — the invoice's reference_number is the order id.
+    refs = [d.get("reference_number") for d in drafts if d.get("reference_number")]
+    mobiles: dict = {}
+    if refs:
+        rows = db.execute(
+            text("""
+                SELECT o.order_id,
+                       COALESCE(c.mobile, oc.mobile) AS mobile
+                FROM orders o
+                LEFT JOIN customer c          ON c.customer_id = o.customer_id
+                LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
+                WHERE o.order_id IN :refs
+            """).bindparams(bindparam("refs", expanding=True)),
+            {"refs": refs},
+        ).fetchall()
+        mobiles = {r.order_id: r.mobile for r in rows}
+
+    out = []
+    for d in drafts:
+        full = cache.get(d["invoice_id"]) or {}
+        out.append({
+            "invoice_id": d.get("invoice_id"),
+            "invoice_number": d.get("invoice_number"),
+            "order_id": d.get("reference_number"),
+            "customer_name": d.get("customer_name"),
+            "mobile": mobiles.get(d.get("reference_number")),
+            "total": d.get("total"),
+            "date": d.get("date"),
+            "items": [
+                {"name": li.get("name"), "quantity": li.get("quantity")}
+                for li in (full.get("line_items") or [])
+            ],
+        })
+
+    out.sort(key=lambda d: d["date"] or "", reverse=True)
+    return {"drafts": out, "count": len(out)}
 
 
 @router.post("/razorpay/scan")
