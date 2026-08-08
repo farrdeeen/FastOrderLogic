@@ -1,5 +1,5 @@
 // src/dashboard/DashboardPage.jsx
-import { useEffect, useState, useCallback, useMemo } from "react";
+import { useEffect, useState, useCallback, useMemo, lazy, Suspense } from "react";
 import { UserButton } from "@clerk/clerk-react";
 import SalesOverviewSection from "./SalesOverviewSection";
 import WholesalePricingSection from "./WholesalePricingSection";
@@ -29,6 +29,13 @@ import {
 import { useFeature } from "../auth/AccessContext";
 
 const STOCK_RECON_STORAGE_KEY = "fol_stock_recon_in_progress";
+
+// Lazy on purpose. This is the only tab here built from MUI components, and it
+// brings the product picker and the marketing API client with it. The dashboard
+// is where every user lands, so that code must not be in the bundle they wait
+// for — it downloads when someone actually opens the tab. MUI itself is already
+// in the main chunk (App, chat, NavDrawer), so the split costs nothing extra.
+const IndiaMartSection = lazy(() => import("./IndiaMartSection"));
 
 // ─── Tiny sparkline SVG ───────────────────────────────────────────────────────
 function Sparkline({ data, color = "#6ee7b7", height = 36 }) {
@@ -959,6 +966,12 @@ export default function DashboardPage({ onOpenNav }) {
     () =>
       [
         { id: "overview", label: "Sales Overview", show: true },
+        // Second, and open to every user group: an IndiaMART enquiry goes stale on
+        // a clock the store does not control, so whoever is at a screen should be
+        // able to work it. No count in the label deliberately — see the note on
+        // the lazy import above; a badge would mean an API call on every dashboard
+        // load, for every user, to render a number most of them are not looking at.
+        { id: "indiamart", label: "IndiaMART Leads", show: true },
         // Admins see the tab too — they get a read-only, searchable price book.
         { id: "wholesale_pricing", label: "Wholesale Pricing", show: true },
         {
@@ -1080,6 +1093,13 @@ export default function DashboardPage({ onOpenNav }) {
           <div style={{ height: 22 }} />
           <TodaysOrders />
         </div>
+      )}
+
+      {/* ══════════ INDIAMART LEADS TAB ══════════ */}
+      {activeTab === "indiamart" && (
+        <Suspense fallback={<div style={styles.emptyState}>Loading IndiaMART leads…</div>}>
+          <IndiaMartSection dark={dark} />
+        </Suspense>
       )}
 
       {/* ══════════ WHOLESALE PRICING TAB ══════════ */}

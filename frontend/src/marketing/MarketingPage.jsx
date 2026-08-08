@@ -11,7 +11,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Box, Tabs, Tab, ThemeProvider, createTheme, Stack, Chip, Alert,
+  Box, Tabs, Tab, ThemeProvider, Stack, Chip, Alert,
 } from "@mui/material";
 import {
   Groups as TeamIcon, AccountBalanceWallet as WalletIcon,
@@ -30,38 +30,12 @@ import AdsTab from "./AdsTab";
 import ComposeTab from "./ComposeTab";
 import IndiaMartTab from "./IndiaMartTab";
 import useMarketingLive from "./useMarketingLive";
+import { makeMarketingMuiTheme, marketingTokens } from "./marketingTheme";
 import { getMarketingConfig, listWork, listIndiamartLeads } from "./marketingApi";
 
-const makeMuiTheme = (dark) =>
-  createTheme(
-    dark
-      ? {
-          palette: {
-            mode: "dark",
-            background: { default: "#0a0f1e", paper: "#111a2c" },
-            text: { primary: "#e9eef8", secondary: "#aab6cf" },
-            primary: { main: "#818cf8" },
-            success: { main: "#34d399" },
-            warning: { main: "#fbbf24" },
-            error: { main: "#fb7185" },
-          },
-          components: {
-            MuiPaper: { styleOverrides: { root: { backgroundImage: "none" } } },
-          },
-        }
-      : {},
-  );
-
-const tokens = (dark) =>
-  dark
-    ? {
-        text: "#e9eef8", sub: "#aab6cf", border: "rgba(148,163,184,0.18)",
-        card: "#111a2c", slot: "rgba(148,163,184,0.06)",
-      }
-    : {
-        text: "#1e293b", sub: "#64748b", border: "#e5e7eb",
-        card: "#ffffff", slot: "#f8fafc",
-      };
+// Shared with the dashboard's IndiaMART tab — see marketingTheme.js.
+const makeMuiTheme = makeMarketingMuiTheme;
+const tokens = marketingTokens;
 
 const TABS = [
   { id: "overview", label: "Team", icon: <TeamIcon fontSize="small" /> },

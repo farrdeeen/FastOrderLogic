@@ -5,10 +5,18 @@ The IndiaMART Leads tab's API, plus the webhook IndiaMART itself POSTs to.
 
 Two routers, because they answer to different callers:
 
-  router      everything the dashboard does — list, work, call, message. Gated by
-              require_marketing at the router level, the same page permission the
-              rest of the marketing suite uses. Hiding a tab is not access
-              control, so the server enforces it too.
+  router      everything the dashboard does — list, work, call, message. Gated at
+              the router level by require_user: any signed-in dashboard user, the
+              same bar routes/dashboard.py sets, because this tab now sits on the
+              main dashboard for every user group rather than inside the
+              super-admin marketing suite.
+
+              Note what that opens up: sending a WhatsApp template is a real
+              outbound message on the business's number, and every dashboard user
+              can now send one. That is deliberate — a lead worklist nobody but a
+              super admin can act on is not a worklist — but it is a wider door
+              than the marketing suite's, and re-narrowing it is one dependency
+              swap here.
 
   push_router the endpoint IndiaMART posts each new lead to. It CANNOT be
               authenticated the way the others are: IndiaMART sends no bearer
@@ -40,7 +48,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from auth.clerk_auth import require_marketing
+from auth.clerk_auth import get_current_user as require_user
 from services import indiamart_leads
 
 logger = logging.getLogger(__name__)
@@ -48,7 +56,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/indiamart",
     tags=["IndiaMART"],
-    dependencies=[Depends(require_marketing)],
+    dependencies=[Depends(require_user)],
 )
 
 # No auth dependency — see the module docstring. Registered on a separate router
@@ -64,7 +72,7 @@ def _actor(user: dict) -> str:
 
 
 @router.get("/status")
-def indiamart_status(request: Request, _=Depends(require_marketing)):
+def indiamart_status(request: Request, _=Depends(require_user)):
     """Is IndiaMART connected, and what has the sync been doing?
 
     Also returns the push URL to paste into Lead Manager. The request is only the
@@ -98,7 +106,7 @@ def list_leads(
     query: str = "",
     limit: int = 50,
     offset: int = 0,
-    _=Depends(require_marketing),
+    _=Depends(require_user),
 ):
     if status and status not in indiamart_leads.LEAD_STATUSES:
         raise HTTPException(status_code=400, detail=f"Unknown status '{status}'")
@@ -108,7 +116,7 @@ def list_leads(
 
 
 @router.get("/leads/{lead_id}")
-def get_lead(lead_id: int, _=Depends(require_marketing)):
+def get_lead(lead_id: int, _=Depends(require_user)):
     lead = indiamart_leads.get_lead(lead_id)
     if not lead:
         raise HTTPException(status_code=404, detail="No such lead")
@@ -121,7 +129,7 @@ class LeadUpdate(BaseModel):
 
 
 @router.put("/leads/{lead_id}")
-def update_lead(lead_id: int, body: LeadUpdate, _=Depends(require_marketing)):
+def update_lead(lead_id: int, body: LeadUpdate, _=Depends(require_user)):
     if body.status is None and body.notes is None:
         raise HTTPException(status_code=400, detail="Nothing to update")
     try:
@@ -136,7 +144,7 @@ def update_lead(lead_id: int, body: LeadUpdate, _=Depends(require_marketing)):
 
 
 @router.post("/leads/{lead_id}/call")
-def log_call(lead_id: int, user=Depends(require_marketing)):
+def log_call(lead_id: int, user=Depends(require_user)):
     """Record that the admin pressed Call.
 
     The dial happens in their own phone or softphone through a tel: link — the
@@ -157,7 +165,7 @@ class WhatsappSend(BaseModel):
 
 @router.post("/leads/{lead_id}/whatsapp")
 async def send_whatsapp(
-    lead_id: int, body: WhatsappSend, user=Depends(require_marketing)
+    lead_id: int, body: WhatsappSend, user=Depends(require_user)
 ):
     """Send the approved shop_now template for the product the admin picked."""
     result = await indiamart_leads.send_product_template(
@@ -171,7 +179,7 @@ async def send_whatsapp(
 
 
 @router.post("/sync")
-async def sync_now(days: Optional[int] = None, _=Depends(require_marketing)):
+async def sync_now(days: Optional[int] = None, _=Depends(require_user)):
     """Pull from IndiaMART now rather than waiting for the backstop poller.
 
     Threaded because the cycle is a blocking HTTP call plus MySQL, and this
