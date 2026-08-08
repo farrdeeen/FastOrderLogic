@@ -669,6 +669,15 @@ export default function ConnectionsTab({ t }) {
               </IconButton>
             </Tooltip>
           </Stack>
+          {indiamart.push_url_usable === false && (
+            <Alert severity="warning" sx={{ mt: 1.5 }}>
+              IndiaMART only accepts an <strong>HTTPS</strong> webhook on a public
+              address, and this URL is neither — the server could not work out its
+              own public address. Set <code>INDIAMART_PUSH_BASE_URL</code> (or{" "}
+              <code>BASE_URL</code>) in <code>backend/.env</code> and restart.
+              Leads still arrive on the 5-minute sync until then.
+            </Alert>
+          )}
           {indiamart?.sync?.last_error && (
             <Typography variant="caption" color="error" display="block" mt={1}>
               Last sync error: {indiamart.sync.last_error}

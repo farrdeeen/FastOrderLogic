@@ -67,19 +67,23 @@ def _actor(user: dict) -> str:
 def indiamart_status(request: Request, _=Depends(require_marketing)):
     """Is IndiaMART connected, and what has the sync been doing?
 
-    Also returns the push URL to paste into Lead Manager. It is built from the
-    request rather than a configured hostname so it is correct on whichever
-    origin the admin is actually looking at, which is the only one they can copy
-    a working URL from.
+    Also returns the push URL to paste into Lead Manager. The request is only the
+    last-resort fallback for deriving it — behind this app's Apache proxy it is
+    the wrong URL. See indiamart_leads.push_url for why.
     """
-    identifier = indiamart_leads.push_identifier()
-    base = str(request.base_url).rstrip("/")
+    url = indiamart_leads.push_url(str(request.base_url))
     return {
         "configured": indiamart_leads.configured(),
         "sync": indiamart_leads.sync_state(),
         "statuses": list(indiamart_leads.LEAD_STATUSES),
         "query_types": indiamart_leads.QUERY_TYPE_LABELS,
-        "push_url": f"{base}/indiamart/push/{identifier}" if identifier else "",
+        "push_url": url,
+        # IndiaMART refuses a non-HTTPS webhook, and a localhost URL means the
+        # server could not work out its own public address. Both are the admin's
+        # problem to see rather than something to discover from missing leads.
+        "push_url_usable": url.startswith("https://")
+        and "localhost" not in url
+        and "127.0.0.1" not in url,
         "min_interval_seconds": indiamart_leads.MIN_INTERVAL_SECONDS,
         "max_window_days": indiamart_leads.MAX_WINDOW_DAYS,
     }

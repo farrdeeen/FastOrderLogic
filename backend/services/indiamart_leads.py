@@ -297,6 +297,46 @@ def push_identifier() -> str:
     return str((stored.get("config") or {}).get("push_identifier") or identifier)
 
 
+def push_url(request_base: str = "") -> str:
+    """The full URL to register in IndiaMART Lead Manager.
+
+    Deliberately NOT built from the incoming request. Apache fronts this app with
+    `ProxyPass /api/ http://127.0.0.1:8000/`, which strips the prefix before
+    FastAPI sees anything — so `request.base_url` is missing the `/api` the
+    outside world needs, and points at 127.0.0.1 unless Host is preserved. An
+    admin would copy that into IndiaMART, IndiaMART would POST it to the React
+    SPA, and every pushed lead would be silently lost with a 200 in their logs.
+
+    The same trap is why FACEBOOK_REDIRECT_URI is spelled out in full in .env
+    rather than derived — see services/marketing/oauth.redirect_uri.
+
+    Order: an explicit override; then a var that already names the backend root;
+    then BASE_URL plus the `/api` mount this deployment uses; then, only in
+    development where there is no proxy, the request itself.
+    """
+    identifier = push_identifier()
+    if not identifier:
+        return ""
+
+    explicit = (os.getenv("INDIAMART_PUSH_BASE_URL") or "").strip()
+    backend_root = (
+        os.getenv("PUBLIC_BACKEND_URL") or os.getenv("BACKEND_PUBLIC_URL") or ""
+    ).strip()
+    site_root = (os.getenv("BASE_URL") or "").strip()
+
+    if explicit:
+        base = explicit
+    elif backend_root:
+        base = backend_root
+    elif site_root:
+        base = f"{site_root.rstrip('/')}/api"
+    else:
+        base = request_base
+
+    base = (base or "").rstrip("/")
+    return f"{base}/indiamart/push/{identifier}" if base else ""
+
+
 def configured() -> bool:
     return bool(crm_key())
 

@@ -32,6 +32,7 @@ Run:  backend$ python3 tests/test_indiamart_leads.py
 """
 
 import json
+import os
 import sys
 import types
 from datetime import datetime, timedelta
@@ -203,7 +204,46 @@ def run():
           im._template_safe("Mantra     MFS100") == "Mantra MFS100")
     check("tabs too", im._template_safe("\tMantra\tMFS100\t") == "Mantra MFS100")
 
-    print("\n8 — the status vocabulary the tab and the API agree on")
+    print("\n8 — the push URL an admin copies into IndiaMART")
+    # Found on the live server, not here: Apache fronts the app with
+    # `ProxyPass /api/ http://127.0.0.1:8000/`, which strips the prefix before
+    # FastAPI sees it. Building the URL from request.base_url therefore produced
+    # https://mtmdash.com/indiamart/push/… — no /api — which Apache serves as the
+    # React SPA. IndiaMART would have got a 200 for every lead and we would have
+    # stored none of them, with nothing anywhere saying so.
+    real_identifier = im.push_identifier
+    im.push_identifier = lambda: "abc123"
+    for key in ("INDIAMART_PUSH_BASE_URL", "PUBLIC_BACKEND_URL",
+                "BACKEND_PUBLIC_URL", "BASE_URL"):
+        os.environ.pop(key, None)
+
+    os.environ["BASE_URL"] = "https://mtmdash.com"
+    url = im.push_url("http://127.0.0.1:8000/")
+    check("BASE_URL is the SITE root, so the /api mount must be added",
+          url == "https://mtmdash.com/api/indiamart/push/abc123", url)
+    check("…and the request's own base_url does NOT win, because behind the "
+          "proxy it is the wrong one", "127.0.0.1" not in url)
+
+    os.environ["PUBLIC_BACKEND_URL"] = "https://api.example.com"
+    check("a var already naming the BACKEND root is used verbatim, no /api added",
+          im.push_url("") == "https://api.example.com/indiamart/push/abc123")
+
+    os.environ["INDIAMART_PUSH_BASE_URL"] = "https://custom.example.com/x"
+    check("an explicit override beats everything",
+          im.push_url("") == "https://custom.example.com/x/indiamart/push/abc123")
+
+    for key in ("INDIAMART_PUSH_BASE_URL", "PUBLIC_BACKEND_URL", "BASE_URL"):
+        os.environ.pop(key, None)
+    check("with nothing configured it falls back to the request (dev only)",
+          im.push_url("http://127.0.0.1:8000/")
+          == "http://127.0.0.1:8000/indiamart/push/abc123")
+
+    im.push_identifier = lambda: ""
+    check("no connection yet means no URL, rather than a URL with a blank secret",
+          im.push_url("https://mtmdash.com/api") == "")
+    im.push_identifier = real_identifier
+
+    print("\n9 — the status vocabulary the tab and the API agree on")
     check("'new' is the state an untouched lead sits in",
           im.STATUS_NEW == "new" and im.LEAD_STATUSES[0] == "new")
     check("every IndiaMART enquiry type has a readable label",
