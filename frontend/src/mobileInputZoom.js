@@ -12,7 +12,7 @@
 //   • the component stylesheets (components/orders/styles.js, components/forms/
 //     styles.js, chat/styles.js, SearchBar.jsx, …) each own a single screen, so
 //     none of them is the right home for a global rule;
-//   • most of the dashboard (DashboardPage, WholesalePricingSection,
+//   • most of the dashboard (DashboardPage, PricingSection,
 //     InvoiceEditLightbox, DeviceTransactionForm, ChatInfoPanel, …) styles its
 //     inputs with inline `style={{ fontSize }}` objects, and only an !important
 //     author rule outranks an inline declaration;

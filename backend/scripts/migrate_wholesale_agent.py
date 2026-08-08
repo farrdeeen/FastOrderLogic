@@ -16,7 +16,7 @@ price in chat and the order still charged the single-piece catalogue price.
 
 What it only CHECKS (and reports on)
   • wholesale_price — the price book. Created and owned by
-    routes/wholesale_pricing.py, which self-provisions it; this script never
+    routes/pricing.py, which self-provisions it; this script never
     writes to it, because the slabs are commercial data, not schema.
   • offline_customer.gst_number / customer.gst_number — already present on this
     schema; the wholesale order flow fills them in.

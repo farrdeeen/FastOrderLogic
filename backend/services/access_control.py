@@ -48,6 +48,9 @@ ALL_FEATURE_IDS = [
     "stock-recon",
     "payment-recon",  # applies bank-feed matches into Zoho — super admin by default
     "wholesale-pricing:edit",  # view is open to every dashboard user; editing is not
+    # Retail is a separate grant, deliberately: a wholesale slab is a number a
+    # staffer quotes, while this one is what the storefront charges at checkout.
+    "retail-pricing:edit",
 ]
 
 FEATURE_ALIASES = {
@@ -67,6 +70,15 @@ FEATURE_ALIASES = {
         "wholesale_pricing",
         "wholesalepricing",
         "wholesale",
+    },
+    "retail-pricing:edit": {
+        "retail-pricing:edit",
+        "retail_pricing_edit",
+        "retailpricing:edit",
+        "retail-pricing",
+        "retail_pricing",
+        "retailpricing",
+        "retail",
     },
 }
 

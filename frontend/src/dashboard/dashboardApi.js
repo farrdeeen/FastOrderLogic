@@ -87,50 +87,60 @@ export async function updateInvoiceNumberForOrders(orderIds = [], invoiceNumber 
   return res.data;
 }
 
-// ── Wholesale price book ──
-// Reads are open to every dashboard user; the write calls 403 for non-super-admins.
-export async function fetchWholesalePrices({
+// ── Price book (retail + wholesale) ──
+// Reads are open to every dashboard user; each write call 403s without the
+// matching feature — `retail-pricing:edit` or `wholesale-pricing:edit`.
+export async function fetchPrices({
   q = "",
   status = "all",
   limit = 50,
   offset = 0,
 } = {}) {
-  const res = await api.get("/wholesale-pricing/products", {
+  const res = await api.get("/pricing/products", {
     params: { q, status, limit, offset },
   });
   return res.data || { items: [], total: 0 };
 }
 
+// One call for the whole device: repricing three colours must not land as two.
+export async function updateRetailPrices(productId, items) {
+  const res = await api.put("/pricing/retail", {
+    product_id: productId,
+    items,
+  });
+  return res.data;
+}
+
 export async function createWholesalePrice(payload) {
-  const res = await api.post("/wholesale-pricing/entries", payload);
+  const res = await api.post("/pricing/entries", payload);
   return res.data;
 }
 
 export async function updateWholesalePrice(entryId, payload) {
-  const res = await api.put(`/wholesale-pricing/entries/${entryId}`, payload);
+  const res = await api.put(`/pricing/entries/${entryId}`, payload);
   return res.data;
 }
 
 export async function deleteWholesalePrice(entryId) {
-  const res = await api.delete(`/wholesale-pricing/entries/${entryId}`);
+  const res = await api.delete(`/pricing/entries/${entryId}`);
   return res.data;
 }
 
 // The price book's change bell — pushes a version number (never prices), so the
 // table can refresh the instant a super admin saves, on any device.
-export function getWholesalePricingWsUrl() {
+export function getPricingWsUrl() {
   const base = api.defaults.baseURL || window.location.origin;
   const url = new URL(base, window.location.origin);
   const rootPath = url.pathname.replace(/\/$/, "");
-  url.pathname = `${rootPath}/wholesale-pricing/ws`;
+  url.pathname = `${rootPath}/pricing/ws`;
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   url.search = "";
   return url.toString();
 }
 
 // Fallback for clients whose websocket cannot connect.
-export async function fetchWholesalePriceVersion() {
-  const res = await api.get("/wholesale-pricing/version");
+export async function fetchPriceVersion() {
+  const res = await api.get("/pricing/version");
   return Number(res.data?.version || 0);
 }
 

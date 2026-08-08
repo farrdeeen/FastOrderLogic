@@ -1,20 +1,47 @@
 """
-routes/wholesale_pricing.py
+routes/pricing.py
+─────────────────
+The store's whole price book, both halves of it:
+
+  • Wholesale — the reference staff quote from when a wholesale buyer asks for a
+    price. One row per (product, MOQ) slab in `wholesale_price`: at that minimum
+    order quantity the sellable band is min_price … max_price.
+  • Retail — what the storefront actually charges. That number is not ours; it
+    lives in the store's own `product_colors.price`, one row per colour variant
+    of a device, with `original_price` as the MRP beside it.
+
+They sit in one router because they answer one question ("what does this device
+cost?") and the dashboard now asks it from a single Pricing tab. Reading either
+is open to every dashboard user. Writing is gated server-side, separately for
+each half, because hiding a button is not access control:
+
+  wholesale-pricing:edit  → the reference book staff quote from
+  retail-pricing:edit     → the live price customers are charged at checkout
+
+GET    /pricing/products          — products + retail variants + slabs (paged)
+GET    /pricing/version           — current price-book version (cheap poll)
+WS     /pricing/ws                — "prices changed" bell
+POST   /pricing/entries           — add a wholesale slab      (wholesale edit)
+PUT    /pricing/entries/{id}      — update a wholesale slab   (wholesale edit)
+DELETE /pricing/entries/{id}      — remove a wholesale slab   (wholesale edit)
+PUT    /pricing/retail            — set retail prices on one product (retail edit)
+
+Registered under both /pricing and the older /wholesale-pricing (see main.py), so
+a dashboard tab left open across the deploy keeps working.
+
+Editing a live retail price
 ───────────────────────────
-Wholesale price book — the reference staff quote from when a wholesale buyer
-asks for a price. One row per (product, MOQ) slab: at that minimum order
-quantity the sellable band is min_price … max_price.
+`product_colors` belongs to the storefront, not to this app: an UPDATE here is
+visible to customers on the next page load, and the table carries no audit
+column we may add to. So every retail change is journalled into our own
+`retail_price_audit` — the before value, the after value, and who typed it. That
+row is the only record that the price was ever different, and it is what the
+"Updated" column reads from.
 
-Read access is every dashboard user (admins search and quote).
-Write access is super admin only — gated server-side by `wholesale-pricing:edit`,
-because hiding the edit button is not access control.
-
-GET    /wholesale-pricing/products      — product list + their price slabs (paged)
-GET    /wholesale-pricing/version       — current price-book version (cheap poll)
-WS     /wholesale-pricing/ws            — "prices changed" bell
-POST   /wholesale-pricing/entries       — add a slab            (super admin)
-PUT    /wholesale-pricing/entries/{id}  — update a slab         (super admin)
-DELETE /wholesale-pricing/entries/{id}  — remove a slab         (super admin)
+Effective retail price mirrors the storefront's own rule (see
+meta_datafeed_service._fetch_store_prices): `price` when it is above zero,
+otherwise `original_price`. A zero `price` is therefore "no offer price", not
+"free", and the dashboard must not present it as a price of ₹0.
 
 Staying live
 ────────────
@@ -32,12 +59,15 @@ The fix is a single monotonic version counter in MySQL, which every worker can s
      its clients as soon as it moves (see WATCH_INTERVAL_SECONDS);
   4. clients that cannot hold a websocket fall back to polling /version.
 
-The websocket payload deliberately carries no prices — only a version number — so
-the unauthenticated socket (same as the orders hub) leaks nothing. Clients refetch
-through the authenticated REST endpoint.
+One counter covers both halves of the book: a retail edit bumps the same number a
+wholesale edit does. The bell carries no prices — only a version number — so the
+unauthenticated socket (same as the orders hub) leaks nothing, and clients refetch
+whichever half they are showing through the authenticated REST endpoint.
 
-Both tables self-provision on first use (same pattern as services/reels/store.py),
-so a fresh deploy needs no manual migration step.
+Our own tables self-provision on first use (same pattern as services/reels/store.py),
+so a fresh deploy needs no manual migration step. `product_colors` is never
+provisioned or altered here — it is the store's table, and we only read and
+UPDATE the two price columns.
 """
 
 import asyncio
@@ -45,7 +75,7 @@ import logging
 import os
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from typing import Optional, Set
+from typing import List, Optional, Set
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
@@ -57,10 +87,15 @@ from auth.clerk_auth import get_current_user as require_user, require_feature
 logger = logging.getLogger(__name__)
 
 # Every dashboard user may read the price book; only super admins (or an admin
-# explicitly granted the feature via `fol_features`) may change a price.
+# explicitly granted the feature via `fol_features`) may change a price. Retail
+# is a separate grant from wholesale: one moves a quote, the other moves what a
+# customer is charged at checkout.
 require_pricing_edit = require_feature("wholesale-pricing:edit")
+require_retail_edit = require_feature("retail-pricing:edit")
 
-router = APIRouter(prefix="/wholesale-pricing", tags=["Wholesale Pricing"])
+# No prefix here — main.py mounts this router twice, at /pricing and at the
+# legacy /wholesale-pricing.
+router = APIRouter(tags=["Pricing"])
 
 _PROVISIONED = False
 
@@ -81,6 +116,8 @@ _DDL = [
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     """,
     # One row (id=1) holding a monotonic counter — the cross-worker change signal.
+    # Named for wholesale because that is what it first served; it now stamps
+    # every price change, retail included.
     """
     CREATE TABLE IF NOT EXISTS wholesale_price_meta (
         id          INT PRIMARY KEY,
@@ -88,9 +125,33 @@ _DDL = [
         updated_at  DATETIME NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     """,
+    # Retail lives in the storefront's product_colors, which has no audit column
+    # and is not ours to alter. This is the journal: what the price was, what it
+    # became, and who changed it.
+    """
+    CREATE TABLE IF NOT EXISTS retail_price_audit (
+        id          BIGINT AUTO_INCREMENT PRIMARY KEY,
+        product_id  INT NOT NULL,
+        color_id    INT NOT NULL,
+        old_price   DECIMAL(12,2) NULL,
+        new_price   DECIMAL(12,2) NOT NULL,
+        updated_by  VARCHAR(64) NULL,
+        created_at  DATETIME NOT NULL,
+        INDEX idx_retail_audit_color (color_id, id),
+        INDEX idx_retail_audit_product (product_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """,
 ]
 
 _MAX_PRICE = Decimal("9999999999.99")
+
+# Wire constant, not a description: the event now covers retail too, but a
+# dashboard left open across a deploy is listening for this exact string.
+CHANGE_EVENT = "wholesale_price_changed"
+
+# One save may reprice every colour of a device; nothing legitimate reprices a
+# hundred at once, so a payload that large is a bug or a script.
+MAX_RETAIL_ITEMS = 50
 
 # How often a worker with live clients re-reads the version counter to notice a
 # price edit made on a *different* worker. One trivial primary-key read.
@@ -104,7 +165,10 @@ def _now():
 
 
 def _ensure_table(db) -> None:
-    """Create both tables + seed the meta row. Idempotent + cheap (once/process)."""
+    """Create our own tables + seed the meta row. Idempotent + cheap (once/process).
+
+    `product_colors` is not in here on purpose: it is the storefront's table.
+    """
     global _PROVISIONED
     if _PROVISIONED:
         return
@@ -123,7 +187,7 @@ def _ensure_table(db) -> None:
         _PROVISIONED = True
     except Exception as exc:  # pragma: no cover - provisioning is best-effort
         db.rollback()
-        logger.warning("wholesale_price: table provisioning failed: %s", exc)
+        logger.warning("pricing: table provisioning failed: %s", exc)
 
 
 # ─── Version stamp ────────────────────────────────────────────────────────────
@@ -188,7 +252,7 @@ def notify_price_change(version: int) -> None:
     if not price_change_hub.clients:
         return
     payload = {
-        "type": "wholesale_price_changed",
+        "type": CHANGE_EVENT,
         "version": version,
         "updated_at": _now().isoformat(),
     }
@@ -216,7 +280,7 @@ async def _watch_versions() -> None:
                 price_change_hub.last_seen = version
                 await price_change_hub.broadcast(
                     {
-                        "type": "wholesale_price_changed",
+                        "type": CHANGE_EVENT,
                         "version": version,
                         "updated_at": _now().isoformat(),
                     }
@@ -224,7 +288,7 @@ async def _watch_versions() -> None:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # pragma: no cover - watcher must never die
-            logger.warning("wholesale_price: version watcher error: %s", exc)
+            logger.warning("pricing: version watcher error: %s", exc)
 
 
 _WATCHER: Optional[asyncio.Task] = None
@@ -238,7 +302,7 @@ def start_price_change_watcher() -> None:
     try:
         _WATCHER = asyncio.get_event_loop().create_task(_watch_versions())
     except Exception as exc:  # pragma: no cover
-        logger.warning("wholesale_price: could not start version watcher: %s", exc)
+        logger.warning("pricing: could not start version watcher: %s", exc)
 
 
 @router.websocket("/ws")
@@ -275,6 +339,100 @@ def _iso(value) -> Optional[str]:
     if not value:
         return None
     return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
+# ─── Retail (the storefront's own product_colors) ─────────────────────────────
+# Only these columns are touched. The store owns the table; we read four fields
+# and UPDATE exactly one.
+_RETAIL_SELECT = """
+    SELECT color_id, product_id, name, price, original_price
+    FROM product_colors
+    WHERE product_id IN :ids
+    ORDER BY product_id ASC, color_id ASC
+"""
+
+# The storefront's own rule for what a customer is quoted, copied from
+# meta_datafeed_service._fetch_store_prices: the offer price when set, MRP
+# otherwise. Kept here so the dashboard shows the number the customer sees.
+_EFFECTIVE_PRICE_SQL = "COALESCE(NULLIF(pcx.price, 0), NULLIF(pcx.original_price, 0))"
+
+
+def _effective(price: float, mrp: float) -> float:
+    return price if price > 0 else (mrp if mrp > 0 else 0.0)
+
+
+def _variant_payload(row, audit=None) -> dict:
+    """One colour variant of a device, plus who last repriced it (if we know)."""
+    price = _money(row["price"])
+    mrp = _money(row["original_price"])
+    # "DEFAULT" is the store's placeholder for a product with no real colour
+    # choice — showing it as a variant name would be noise on most products.
+    name = (row["name"] or "").strip()
+    if name.upper() == "DEFAULT":
+        name = ""
+    return {
+        "color_id": row["color_id"],
+        "product_id": row["product_id"],
+        "color": name,
+        "price": price,
+        "mrp": mrp,
+        "effective_price": _effective(price, mrp),
+        "updated_by": (audit or {}).get("updated_by"),
+        "updated_at": _iso((audit or {}).get("created_at")),
+    }
+
+
+def _fetch_retail(db, product_ids: List[int]) -> dict:
+    """product_id → [variant, …] for the products on this page."""
+    if not product_ids:
+        return {}
+    rows = db.execute(
+        text(_RETAIL_SELECT).bindparams(bindparam("ids", expanding=True)),
+        {"ids": product_ids},
+    ).mappings().all()
+    if not rows:
+        return {}
+
+    # Last journalled change per colour — one row each, newest id wins.
+    audits: dict = {}
+    color_ids = [r["color_id"] for r in rows]
+    try:
+        for a in db.execute(
+            text(
+                """
+                SELECT a.color_id, a.updated_by, a.created_at
+                FROM retail_price_audit a
+                JOIN (
+                    SELECT color_id, MAX(id) AS id
+                    FROM retail_price_audit
+                    WHERE color_id IN :cids
+                    GROUP BY color_id
+                ) last ON last.id = a.id
+                """
+            ).bindparams(bindparam("cids", expanding=True)),
+            {"cids": color_ids},
+        ).mappings().all():
+            audits[a["color_id"]] = a
+    except Exception as exc:  # pragma: no cover - a missing journal must not
+        # hide prices; the column it feeds is decoration.
+        logger.warning("pricing: retail audit lookup failed: %s", exc)
+
+    by_product: dict = {}
+    for row in rows:
+        by_product.setdefault(row["product_id"], []).append(
+            _variant_payload(row, audits.get(row["color_id"]))
+        )
+    return by_product
+
+
+class RetailItem(BaseModel):
+    color_id: int
+    price: float
+
+
+class RetailBody(BaseModel):
+    product_id: int
+    items: List[RetailItem]
 
 
 class EntryBody(BaseModel):
@@ -322,15 +480,16 @@ def _validate(moq: int, min_price, max_price) -> tuple:
 @router.get("/products")
 def list_products(
     q: str = "",
-    status: str = "all",          # all | priced | unpriced
+    status: str = "all",          # all | priced | unpriced | no_retail
     limit: int = 50,
     offset: int = 0,
     _=Depends(require_user),
 ):
-    """Paged product list, each with its wholesale slabs. Searchable by name/SKU.
+    """Paged product list: each product's retail variants and wholesale slabs.
 
-    Hidden products stay out of the list unless they already carry a wholesale
-    price — an existing price must never silently disappear from the book.
+    Searchable by name/SKU. Hidden products stay out of the list unless they
+    already carry a wholesale price — an existing price must never silently
+    disappear from the book.
     """
     db = SessionLocal()
     try:
@@ -359,6 +518,13 @@ def list_products(
             where.append(
                 "NOT EXISTS (SELECT 1 FROM wholesale_price w2 WHERE w2.product_id = p.product_id)"
             )
+        elif status == "no_retail":
+            # Nothing a customer could be charged: no colour with an offer price
+            # and none with an MRP to fall back on.
+            where.append(
+                "NOT EXISTS (SELECT 1 FROM product_colors pcx "
+                f"WHERE pcx.product_id = p.product_id AND {_EFFECTIVE_PRICE_SQL} > 0)"
+            )
 
         where_sql = " AND ".join(where)
 
@@ -384,6 +550,7 @@ def list_products(
                 "product_id": r["product_id"],
                 "name": r["name"],
                 "sku_id": r["sku_id"] or "",
+                "retail": [],
                 "slabs": [],
             }
             for r in rows
@@ -392,6 +559,12 @@ def list_products(
         ids = [item["product_id"] for item in items]
         if ids:
             by_product = {item["product_id"]: item for item in items}
+
+            for product_id, variants in _fetch_retail(db, ids).items():
+                target = by_product.get(product_id)
+                if target:
+                    target["retail"] = variants
+
             slabs = db.execute(
                 text(
                     """
@@ -466,6 +639,127 @@ def _fetch_slab(db, entry_id: int):
         ),
         {"id": entry_id},
     ).mappings().first()
+
+
+def _validate_retail(price) -> str:
+    """A retail price is what a customer is charged — reject anything a
+    storefront could not honestly display. Zero is allowed and means "no offer
+    price": the MRP is quoted instead."""
+    try:
+        amount = Decimal(str(price)).quantize(Decimal("0.01"))
+    except (InvalidOperation, TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Retail price must be a number")
+    if amount < 0:
+        raise HTTPException(status_code=400, detail="Retail price cannot be negative")
+    if amount > _MAX_PRICE:
+        raise HTTPException(status_code=400, detail="Retail price is out of range")
+    # A string keeps DECIMAL exact and spares the driver a Decimal adapter.
+    return str(amount)
+
+
+@router.put("/retail")
+def update_retail(body: RetailBody, user=Depends(require_retail_edit)):
+    """Set the storefront price on one or more colour variants of a device.
+
+    One transaction for the whole product: repricing three colours must not be
+    able to land as two. Every changed row is journalled with its previous value
+    — `product_colors` keeps no history of its own.
+    """
+    if not body.items:
+        raise HTTPException(status_code=400, detail="No prices to update")
+    if len(body.items) > MAX_RETAIL_ITEMS:
+        raise HTTPException(
+            status_code=400, detail=f"Too many variants in one save (max {MAX_RETAIL_ITEMS})"
+        )
+
+    db = SessionLocal()
+    try:
+        _ensure_table(db)
+        _product_or_404(db, body.product_id)
+
+        # Prices are validated before a single row is written, so a typo in the
+        # third colour cannot leave the first two already repriced.
+        wanted = {}
+        for item in body.items:
+            wanted[int(item.color_id)] = _validate_retail(item.price)
+
+        current = db.execute(
+            text(
+                """
+                SELECT color_id, product_id, name, price, original_price
+                FROM product_colors
+                WHERE color_id IN :cids
+                """
+            ).bindparams(bindparam("cids", expanding=True)),
+            {"cids": list(wanted)},
+        ).mappings().all()
+        found = {row["color_id"]: row for row in current}
+
+        missing = [cid for cid in wanted if cid not in found]
+        if missing:
+            raise HTTPException(
+                status_code=404, detail=f"Colour variant not found: {missing[0]}"
+            )
+        # A colour id belonging to a different device would silently reprice a
+        # product nobody was looking at.
+        stray = [cid for cid, row in found.items() if row["product_id"] != body.product_id]
+        if stray:
+            raise HTTPException(
+                status_code=400,
+                detail="Colour variant does not belong to this product",
+            )
+
+        now = _now()
+        by = user.get("sub") if isinstance(user, dict) else None
+        changed = 0
+        for color_id, new_price in wanted.items():
+            old_price = _money(found[color_id]["price"])
+            if Decimal(new_price) == Decimal(str(old_price)).quantize(Decimal("0.01")):
+                continue
+            db.execute(
+                text("UPDATE product_colors SET price = :price WHERE color_id = :cid"),
+                {"price": new_price, "cid": color_id},
+            )
+            db.execute(
+                text(
+                    """
+                    INSERT INTO retail_price_audit
+                        (product_id, color_id, old_price, new_price, updated_by, created_at)
+                    VALUES (:pid, :cid, :old, :new, :by, :now)
+                    """
+                ),
+                {
+                    "pid": body.product_id,
+                    "cid": color_id,
+                    "old": str(old_price),
+                    "new": new_price,
+                    "by": by,
+                    "now": now,
+                },
+            )
+            changed += 1
+
+        # Nothing moved — don't ring every dashboard for a no-op save.
+        version = _bump_version(db) if changed else _read_version(db)
+        db.commit()
+        if changed:
+            notify_price_change(version)
+
+        return {
+            "product_id": body.product_id,
+            "changed": changed,
+            "retail": _fetch_retail(db, [body.product_id]).get(body.product_id, []),
+            "version": version,
+        }
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        logger.exception("pricing: retail update failed")
+        raise HTTPException(status_code=500, detail=f"Could not save retail price: {exc}")
+    finally:
+        db.close()
 
 
 @router.post("/entries")

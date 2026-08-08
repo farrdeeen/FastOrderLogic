@@ -122,7 +122,7 @@ _DDL = (
     # One row. Bumped by every write to mkt_work. A dashboard cannot be told to
     # refresh by the worker that did the work, because the browser is holding a
     # socket to a *different* gunicorn worker; a counter in MySQL is the one
-    # thing all of them can see. Exactly the mechanism routes/wholesale_pricing.py
+    # thing all of them can see. Exactly the mechanism routes/pricing.py
     # uses for price edits, and for the same reason.
     """
     CREATE TABLE IF NOT EXISTS mkt_meta (

@@ -2,7 +2,7 @@
 import { useEffect, useState, useCallback, useMemo, lazy, Suspense } from "react";
 import { UserButton } from "@clerk/clerk-react";
 import SalesOverviewSection from "./SalesOverviewSection";
-import WholesalePricingSection from "./WholesalePricingSection";
+import PricingSection from "./PricingSection";
 import PaymentReconSection from "./PaymentReconSection";
 import RazorpaySettlementsSection from "./RazorpaySettlementsSection";
 import DraftInvoicesSection from "./DraftInvoicesSection";
@@ -972,8 +972,9 @@ export default function DashboardPage({ onOpenNav }) {
         // the lazy import above; a badge would mean an API call on every dashboard
         // load, for every user, to render a number most of them are not looking at.
         { id: "indiamart", label: "IndiaMART Leads", show: true },
-        // Admins see the tab too — they get a read-only, searchable price book.
-        { id: "wholesale_pricing", label: "Wholesale Pricing", show: true },
+        // Retail and wholesale together. Admins see the tab too — without the
+        // edit grants it is a read-only, searchable price book.
+        { id: "pricing", label: "Pricing", show: true },
         {
           id: "failures",
           label: `AI Failures${failures.length ? ` (${failures.length})` : ""}`,
@@ -1102,10 +1103,8 @@ export default function DashboardPage({ onOpenNav }) {
         </Suspense>
       )}
 
-      {/* ══════════ WHOLESALE PRICING TAB ══════════ */}
-      {activeTab === "wholesale_pricing" && (
-        <WholesalePricingSection isMobile={isMobile} />
-      )}
+      {/* ══════════ PRICING TAB (retail + wholesale) ══════════ */}
+      {activeTab === "pricing" && <PricingSection isMobile={isMobile} />}
 
       {/* Old overview body retired — Sales Overview only shows the merged KPIs,
           charts and today's orders. */}

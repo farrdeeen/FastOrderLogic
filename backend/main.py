@@ -36,7 +36,7 @@ from routes.reels import router as reels_router
 from routes.marketing import router as marketing_router
 from routes.marketing import ws_router as marketing_ws_router
 from routes.marketing_oauth import router as marketing_oauth_router
-from routes.wholesale_pricing import router as wholesale_pricing_router
+from routes.pricing import router as pricing_router
 from routes.leads import router as leads_router
 from routes.indiamart import router as indiamart_router
 from routes.indiamart import push_router as indiamart_push_router
@@ -85,7 +85,11 @@ app.include_router(marketing_router)
 # and this socket carries only a version number.
 app.include_router(marketing_ws_router)
 app.include_router(marketing_oauth_router)
-app.include_router(wholesale_pricing_router)
+# Retail and wholesale are one price book behind one Pricing tab. Mounted twice:
+# /pricing is the name it goes by now, /wholesale-pricing keeps a dashboard that
+# was already open when the deploy landed from 404-ing on its next poll.
+app.include_router(pricing_router, prefix="/pricing")
+app.include_router(pricing_router, prefix="/wholesale-pricing")
 app.include_router(leads_router)
 # The push endpoint carries its secret in the path and so cannot sit behind the
 # marketing page permission the rest of the IndiaMART API uses — separate router,
@@ -110,14 +114,14 @@ async def on_startup():
         import logging
         logging.getLogger(__name__).warning("Brain schema provisioning failed: %s", exc)
 
-    # Watches the wholesale price version counter so an edit on another gunicorn
+    # Watches the price-book version counter so an edit on another gunicorn
     # worker still reaches this worker's dashboards.
     try:
-        from routes.wholesale_pricing import start_price_change_watcher
+        from routes.pricing import start_price_change_watcher
         start_price_change_watcher()
     except Exception as exc:
         import logging
-        logging.getLogger(__name__).warning("Wholesale price watcher failed to start: %s", exc)
+        logging.getLogger(__name__).warning("Price watcher failed to start: %s", exc)
 
     start_wix_auto_sync()
     start_order_notify_poller()

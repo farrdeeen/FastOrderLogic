@@ -19,6 +19,8 @@ export const ALL_FEATURE_IDS = [
   "stock-recon",
   "payment-recon", // applies bank-feed matches into Zoho — super admin by default
   "wholesale-pricing:edit", // viewing the price book is open to admins; editing is not
+  // Separate grant from wholesale: this one moves the price a customer pays.
+  "retail-pricing:edit",
 ];
 
 const FEATURE_ALIASES = {
@@ -54,6 +56,15 @@ const FEATURE_ALIASES = {
     "wholesale_pricing",
     "wholesalePricing",
     "wholesale",
+  ],
+  "retail-pricing:edit": [
+    "retail-pricing:edit",
+    "retail_pricing_edit",
+    "retailPricingEdit",
+    "retail-pricing",
+    "retail_pricing",
+    "retailPricing",
+    "retail",
   ],
 };
 

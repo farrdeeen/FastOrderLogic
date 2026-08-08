@@ -1,12 +1,25 @@
-// src/dashboard/WholesalePricingSection.jsx
+// src/dashboard/PricingSection.jsx
 //
-// Wholesale Pricing — the price book staff quote from when a wholesale buyer
-// asks "what's your rate at 50 pieces?". One row per (product, MOQ) slab with a
-// min…max band, so a staffer can negotiate inside a range instead of guessing.
+// Pricing — every number a device can be sold at, in one place.
 //
-// Access: every dashboard user can search and read. Only super admins (or an
-// admin granted `wholesale-pricing:edit`) see the edit controls — the backend
-// enforces the same rule, so hiding the buttons is convenience, not security.
+//   Retail    what the storefront charges. Lives in the store's own
+//             product_colors.price, one row per colour of the device, with
+//             original_price beside it as the MRP. Editing this changes what a
+//             customer pays at checkout.
+//   Wholesale the price book staff quote from when a wholesale buyer asks
+//             "what's your rate at 50 pieces?" — one row per (product, MOQ)
+//             slab with a min…max band, so a staffer can negotiate inside a
+//             range instead of guessing.
+//
+// They share one list rather than sitting in two tabs, because the mistake worth
+// catching is a wholesale band quoted above the retail price — you only see that
+// with both numbers on the same row. The lightbox says so out loud.
+//
+// Access: every dashboard user can search and read. The two edit rights are
+// separate grants (`retail-pricing:edit`, `wholesale-pricing:edit`), so a user
+// can be trusted with the quote book without being able to move the shelf price.
+// Super admins hold both. The backend enforces the same split — hiding the
+// inputs is convenience, not security.
 //
 // Layout: a dense table on desktop, stacked cards on mobile. Editing always
 // happens in the same lightbox so the small-screen experience is the primary
@@ -15,19 +28,20 @@
 // Staying live: a stale price is a quote given away below cost, so the table
 // never waits for a reload. The editor's own rows repaint from the save
 // response itself (no refetch in the way), and every other open dashboard is
-// rung by /wholesale-pricing/ws — falling back to polling the version number
-// whenever that socket is down, so a missed edit self-heals instead of sitting
-// there. The lightbox deliberately keeps its own draft through a live refresh:
-// nothing rewrites a price someone is halfway through typing.
+// rung by /pricing/ws — falling back to polling the version number whenever
+// that socket is down, so a missed edit self-heals instead of sitting there.
+// The lightbox deliberately keeps its own draft through a live refresh: nothing
+// rewrites a price someone is halfway through typing.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
-  fetchWholesalePrices,
-  fetchWholesalePriceVersion,
+  fetchPrices,
+  fetchPriceVersion,
+  updateRetailPrices,
   createWholesalePrice,
   updateWholesalePrice,
   deleteWholesalePrice,
-  getWholesalePricingWsUrl,
+  getPricingWsUrl,
 } from "./dashboardApi";
 import { useFeature } from "../auth/AccessContext";
 
@@ -37,8 +51,9 @@ const POLL_FALLBACK_MS = 3000; // only used while the websocket is down
 
 const STATUS_FILTERS = [
   { id: "all", label: "All" },
-  { id: "priced", label: "Priced" },
-  { id: "unpriced", label: "Not set" },
+  { id: "priced", label: "Wholesale set" },
+  { id: "unpriced", label: "No wholesale" },
+  { id: "no_retail", label: "No retail price" },
 ];
 
 function formatMoney(value) {
@@ -78,6 +93,44 @@ function errorText(err, fallback) {
   return fallback;
 }
 
+// ─── Retail helpers ───────────────────────────────────────────────────────────
+// `effective_price` is the storefront's own rule (offer price when set, MRP
+// otherwise) — the server computes it so the dashboard can't drift from what the
+// customer is quoted.
+function retailSummary(product) {
+  const variants = product.retail || [];
+  const live = variants
+    .map((v) => Number(v.effective_price || 0))
+    .filter((n) => n > 0);
+  if (!live.length) return null;
+  const lo = Math.min(...live);
+  const hi = Math.max(...live);
+  return {
+    lo,
+    hi,
+    variants: variants.length,
+    // A colour whose own price is 0 is quoted at MRP — worth flagging, since it
+    // usually means nobody ever set an offer price on it.
+    mrpFallback: variants.some(
+      (v) => Number(v.price || 0) === 0 && Number(v.mrp || 0) > 0,
+    ),
+  };
+}
+
+function formatRetail(summary) {
+  if (!summary) return null;
+  return summary.lo === summary.hi
+    ? formatMoney(summary.lo)
+    : `${formatMoney(summary.lo)} – ${formatMoney(summary.hi)}`;
+}
+
+// The one cross-check the merged view exists for: a slab whose ceiling sits
+// above what a walk-up customer would pay is a quote nobody should give.
+function slabsAboveRetail(slabs, summary) {
+  if (!summary || !summary.lo) return [];
+  return (slabs || []).filter((s) => Number(s.max_price || 0) > summary.lo);
+}
+
 let draftSeq = 0;
 function newDraftRow(defaults = {}) {
   draftSeq += 1;
@@ -102,18 +155,36 @@ function slabToDraft(slab) {
   };
 }
 
+function variantToDraft(variant) {
+  return {
+    color_id: variant.color_id,
+    color: variant.color || "",
+    price: String(variant.price ?? ""),
+    // Kept as a number: the MRP is context, never edited here.
+    mrp: Number(variant.mrp || 0),
+    original: Number(variant.price || 0),
+    updated_at: variant.updated_at || null,
+  };
+}
+
 // ─── Lightbox editor ──────────────────────────────────────────────────────────
-// Same dialog on every screen size: read-only for admins, editable for super
-// admins. Saves the whole draft in one action (deletes, then updates, then
-// inserts) so a slab list is never left half-applied in the user's head.
-function PriceLightbox({ product, canEdit, onClose, onSaved }) {
+// Same dialog on every screen size, and the same dialog for both halves of the
+// price book: retail on top (what a customer pays), wholesale slabs below (what
+// staff may quote). Read-only for anyone without the matching grant. Saves the
+// whole draft in one action so a price list is never left half-applied in the
+// user's head.
+function PriceLightbox({ product, canEditRetail, canEditWholesale, onClose, onSaved }) {
   const [rows, setRows] = useState(() => (product.slabs || []).map(slabToDraft));
+  const [retailRows, setRetailRows] = useState(() =>
+    (product.retail || []).map(variantToDraft),
+  );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
   const closeRef = useRef(null);
 
   useEffect(() => {
     setRows((product.slabs || []).map(slabToDraft));
+    setRetailRows((product.retail || []).map(variantToDraft));
     setError(null);
   }, [product]);
 
@@ -133,9 +204,15 @@ function PriceLightbox({ product, canEdit, onClose, onSaved }) {
   }, [onClose]);
 
   const visibleRows = rows.filter((r) => !r.removed);
+  const canEditAnything = canEditRetail || canEditWholesale;
 
   const patchRow = (key, field, value) =>
     setRows((prev) => prev.map((r) => (r.key === key ? { ...r, [field]: value } : r)));
+
+  const patchRetail = (colorId, value) =>
+    setRetailRows((prev) =>
+      prev.map((r) => (r.color_id === colorId ? { ...r, price: value } : r)),
+    );
 
   const removeRow = (key) =>
     setRows((prev) =>
@@ -146,7 +223,31 @@ function PriceLightbox({ product, canEdit, onClose, onSaved }) {
         .filter((r) => !(r.key === key && !r.id)),
     );
 
+  // Live advisory, recomputed as the user types: the lowest retail price this
+  // device is on sale at right now, against the slab ceilings being entered.
+  const draftRetailFloor = useMemo(() => {
+    const live = retailRows
+      .map((r) => {
+        const price = Number(r.price);
+        const offer = Number.isFinite(price) && price > 0 ? price : 0;
+        return offer || Number(r.mrp || 0);
+      })
+      .filter((n) => n > 0);
+    return live.length ? Math.min(...live) : 0;
+  }, [retailRows]);
+
+  const overRetail = useMemo(() => {
+    if (!draftRetailFloor) return [];
+    return visibleRows.filter((r) => Number(r.max_price) > draftRetailFloor);
+  }, [visibleRows, draftRetailFloor]);
+
   const validate = () => {
+    for (const row of retailRows) {
+      const price = Number(row.price);
+      if (row.price === "" || !Number.isFinite(price) || price < 0)
+        return "Retail price must be zero or more.";
+    }
+
     const seen = new Set();
     for (const row of visibleRows) {
       const moq = Number(row.moq);
@@ -172,57 +273,80 @@ function PriceLightbox({ product, canEdit, onClose, onSaved }) {
     setSaving(true);
     setError(null);
     try {
-      // Each call returns the saved row, so the new slab list is assembled from
-      // the server's own values — the table can repaint the moment this resolves,
-      // with no extra round trip to wait on.
-      const saved = [];
+      // Each call returns the saved rows, so the new price list is assembled
+      // from the server's own values — the table can repaint the moment this
+      // resolves, with no extra round trip to wait on.
       let version = 0;
       const track = (res) => {
         if (res?.version) version = Math.max(version, Number(res.version));
         return res;
       };
 
-      for (const row of rows.filter((r) => r.removed && r.id)) {
-        track(await deleteWholesalePrice(row.id));
-      }
-      for (const row of visibleRows.filter((r) => r.id)) {
-        const original = (product.slabs || []).find((s) => s.id === row.id);
-        const unchanged =
-          original &&
-          Number(original.moq) === Number(row.moq) &&
-          Number(original.min_price) === Number(row.min_price) &&
-          Number(original.max_price) === Number(row.max_price);
-        if (unchanged) {
-          saved.push(original);
-          continue;
+      // ── Retail: one call for the whole device, so three colours cannot land
+      // as two. Untouched colours are never sent.
+      let retail = product.retail || [];
+      if (canEditRetail) {
+        const changed = retailRows.filter(
+          (r) => Number(r.price || 0) !== Number(r.original || 0),
+        );
+        if (changed.length) {
+          const res = track(
+            await updateRetailPrices(
+              product.product_id,
+              changed.map((r) => ({ color_id: r.color_id, price: Number(r.price || 0) })),
+            ),
+          );
+          retail = res?.retail || retail;
         }
-        saved.push(
-          track(
-            await updateWholesalePrice(row.id, {
-              moq: Number(row.moq),
-              min_price: Number(row.min_price),
-              max_price: Number(row.max_price),
-            }),
-          ),
-        );
       }
-      for (const row of visibleRows.filter((r) => !r.id)) {
-        saved.push(
-          track(
-            await createWholesalePrice({
-              product_id: product.product_id,
-              sku_id: product.sku_id || null,
-              moq: Number(row.moq),
-              min_price: Number(row.min_price),
-              max_price: Number(row.max_price),
-            }),
-          ),
-        );
+
+      // ── Wholesale: deletes, then updates, then inserts.
+      let saved = product.slabs || [];
+      if (canEditWholesale) {
+        saved = [];
+        for (const row of rows.filter((r) => r.removed && r.id)) {
+          track(await deleteWholesalePrice(row.id));
+        }
+        for (const row of visibleRows.filter((r) => r.id)) {
+          const original = (product.slabs || []).find((s) => s.id === row.id);
+          const unchanged =
+            original &&
+            Number(original.moq) === Number(row.moq) &&
+            Number(original.min_price) === Number(row.min_price) &&
+            Number(original.max_price) === Number(row.max_price);
+          if (unchanged) {
+            saved.push(original);
+            continue;
+          }
+          saved.push(
+            track(
+              await updateWholesalePrice(row.id, {
+                moq: Number(row.moq),
+                min_price: Number(row.min_price),
+                max_price: Number(row.max_price),
+              }),
+            ),
+          );
+        }
+        for (const row of visibleRows.filter((r) => !r.id)) {
+          saved.push(
+            track(
+              await createWholesalePrice({
+                product_id: product.product_id,
+                sku_id: product.sku_id || null,
+                moq: Number(row.moq),
+                min_price: Number(row.min_price),
+                max_price: Number(row.max_price),
+              }),
+            ),
+          );
+        }
+        saved.sort((a, b) => Number(a.moq) - Number(b.moq));
       }
-      saved.sort((a, b) => Number(a.moq) - Number(b.moq));
-      onSaved?.(product.product_id, saved, version);
+
+      onSaved?.(product.product_id, { retail, slabs: saved }, version);
     } catch (err) {
-      console.error("Wholesale price save error:", err);
+      console.error("Price save error:", err);
       setError(errorText(err, "Could not save the prices. Please try again."));
     } finally {
       setSaving(false);
@@ -240,7 +364,7 @@ function PriceLightbox({ product, canEdit, onClose, onSaved }) {
         style={S.sheet}
         role="dialog"
         aria-modal="true"
-        aria-label={`Wholesale price for ${product.name}`}
+        aria-label={`Pricing for ${product.name}`}
       >
         <div style={S.sheetHead}>
           <div style={{ minWidth: 0 }}>
@@ -262,9 +386,78 @@ function PriceLightbox({ product, canEdit, onClose, onSaved }) {
         </div>
 
         <div style={S.sheetBody}>
+          {/* ── Retail ── */}
+          <div style={S.groupHead}>
+            <span style={S.groupTitle}>Retail price</span>
+            <span style={S.groupNote}>What the storefront charges</span>
+          </div>
+
+          {retailRows.length === 0 ? (
+            <div style={S.emptyState}>
+              This product has no colour variant to price.
+            </div>
+          ) : (
+            <div style={S.editList}>
+              <div style={S.retailHeadRow}>
+                <span>Variant</span>
+                <span>Selling price</span>
+                <span style={{ textAlign: "right" }}>MRP</span>
+              </div>
+              {retailRows.map((row) => {
+                const price = Number(row.price);
+                const overMrp = row.mrp > 0 && Number.isFinite(price) && price > row.mrp;
+                return (
+                  <div key={row.color_id} style={S.retailRow}>
+                    <span style={S.variantName}>
+                      {row.color || "Default"}
+                      {row.updated_at ? (
+                        <span style={S.variantMeta}>
+                          changed {formatUpdated(row.updated_at)}
+                        </span>
+                      ) : null}
+                    </span>
+                    {canEditRetail ? (
+                      <input
+                        style={overMrp ? { ...S.input, ...S.inputWarn } : S.input}
+                        type="number"
+                        inputMode="decimal"
+                        min="0"
+                        step="0.01"
+                        placeholder="0"
+                        value={row.price}
+                        onChange={(e) => patchRetail(row.color_id, e.target.value)}
+                        aria-label={`Retail price for ${row.color || "default"} variant`}
+                      />
+                    ) : (
+                      <span style={S.readCell}>
+                        {Number(row.price) > 0 ? formatMoney(row.price) : "—"}
+                      </span>
+                    )}
+                    <span style={S.mrpCell}>
+                      {row.mrp > 0 ? formatMoney(row.mrp) : "—"}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {retailRows.some((r) => Number(r.price || 0) === 0 && r.mrp > 0) && (
+            <div style={S.hintBox}>
+              A selling price of 0 is not free — the storefront falls back to the
+              MRP for that variant.
+            </div>
+          )}
+
+          {/* ── Wholesale ── */}
+          <div style={{ ...S.groupHead, marginTop: 22 }}>
+            <span style={S.groupTitle}>Wholesale slabs</span>
+            <span style={S.groupNote}>The band staff may quote</span>
+          </div>
+
           {visibleRows.length === 0 ? (
             <div style={S.emptyState}>
-              {canEdit
+              {canEditWholesale
                 ? "No wholesale price set. Add a slab below."
                 : "No wholesale price set for this product yet."}
             </div>
@@ -274,14 +467,14 @@ function PriceLightbox({ product, canEdit, onClose, onSaved }) {
                 <span>MOQ</span>
                 <span>Min price</span>
                 <span>Max price</span>
-                {canEdit ? <span /> : null}
+                {canEditWholesale ? <span /> : null}
               </div>
               {visibleRows.map((row) => (
                 <div
                   key={row.key}
-                  style={canEdit ? S.editRow : { ...S.editRow, ...S.editRowReadOnly }}
+                  style={canEditWholesale ? S.editRow : { ...S.editRow, ...S.editRowReadOnly }}
                 >
-                  {canEdit ? (
+                  {canEditWholesale ? (
                     <>
                       <input
                         style={S.input}
@@ -335,7 +528,7 @@ function PriceLightbox({ product, canEdit, onClose, onSaved }) {
             </div>
           )}
 
-          {canEdit && (
+          {canEditWholesale && (
             <button
               type="button"
               onClick={() => setRows((prev) => [...prev, newDraftRow()])}
@@ -345,20 +538,40 @@ function PriceLightbox({ product, canEdit, onClose, onSaved }) {
             </button>
           )}
 
+          {/* Advisory, never blocking: a bulk buyer paying more than a walk-up
+              customer is usually a typo, but there are reasons for it. */}
+          {overRetail.length > 0 && (
+            <div style={S.warnBox}>
+              {overRetail.length === 1
+                ? `The MOQ ${overRetail[0].moq || "—"} band tops out above the retail price (${formatMoney(draftRetailFloor)}).`
+                : `${overRetail.length} slabs top out above the retail price (${formatMoney(draftRetailFloor)}).`}
+            </div>
+          )}
+
           {error && <div style={S.errorBox}>{error}</div>}
 
-          {!canEdit && (
+          {!canEditAnything && (
             <div style={S.viewOnlyNote}>
-              View only — contact a super admin to change wholesale prices.
+              View only — contact a super admin to change prices.
+            </div>
+          )}
+          {canEditAnything && !canEditRetail && (
+            <div style={S.viewOnlyNote}>
+              Retail prices are view-only for your account.
+            </div>
+          )}
+          {canEditAnything && !canEditWholesale && (
+            <div style={S.viewOnlyNote}>
+              Wholesale slabs are view-only for your account.
             </div>
           )}
         </div>
 
         <div style={S.sheetFoot}>
           <button type="button" onClick={onClose} style={S.secondaryBtn} disabled={saving}>
-            {canEdit ? "Cancel" : "Close"}
+            {canEditAnything ? "Cancel" : "Close"}
           </button>
-          {canEdit && (
+          {canEditAnything && (
             <button
               type="button"
               onClick={handleSave}
@@ -375,8 +588,10 @@ function PriceLightbox({ product, canEdit, onClose, onSaved }) {
 }
 
 // ─── Section ──────────────────────────────────────────────────────────────────
-export default function WholesalePricingSection({ isMobile = false }) {
-  const canEdit = useFeature("wholesale-pricing:edit");
+export default function PricingSection({ isMobile = false }) {
+  const canEditWholesale = useFeature("wholesale-pricing:edit");
+  const canEditRetail = useFeature("retail-pricing:edit");
+  const canEdit = canEditRetail || canEditWholesale;
 
   const [query, setQuery] = useState("");
   const [term, setTerm] = useState("");
@@ -406,7 +621,7 @@ export default function WholesalePricingSection({ isMobile = false }) {
       if (append) setLoadingMore(true);
       else setLoading(true);
       try {
-        const data = await fetchWholesalePrices({
+        const data = await fetchPrices({
           q: term,
           status,
           limit: PAGE_SIZE,
@@ -418,9 +633,9 @@ export default function WholesalePricingSection({ isMobile = false }) {
         versionRef.current = Math.max(versionRef.current, Number(data.version || 0));
         setError(null);
       } catch (err) {
-        console.error("Wholesale pricing load error:", err);
+        console.error("Pricing load error:", err);
         if (!append) setItems([]);
-        setError(errorText(err, "Could not load the wholesale price list."));
+        setError(errorText(err, "Could not load the price book."));
       } finally {
         setLoading(false);
         setLoadingMore(false);
@@ -441,7 +656,7 @@ export default function WholesalePricingSection({ isMobile = false }) {
       const requests = [];
       for (let offset = 0; offset < loaded; offset += MAX_LIMIT) {
         requests.push(
-          fetchWholesalePrices({
+          fetchPrices({
             q: term,
             status,
             limit: Math.min(MAX_LIMIT, loaded - offset),
@@ -458,7 +673,7 @@ export default function WholesalePricingSection({ isMobile = false }) {
       );
       setError(null);
     } catch (err) {
-      console.error("Wholesale pricing live refresh error:", err);
+      console.error("Pricing live refresh error:", err);
     }
   }, [term, status]);
 
@@ -490,7 +705,7 @@ export default function WholesalePricingSection({ isMobile = false }) {
       if (poll || stopped) return;
       poll = setInterval(async () => {
         try {
-          applyVersion(await fetchWholesalePriceVersion());
+          applyVersion(await fetchPriceVersion());
         } catch {
           /* offline — the next tick retries */
         }
@@ -508,7 +723,7 @@ export default function WholesalePricingSection({ isMobile = false }) {
         return;
       }
       try {
-        ws = new WebSocket(getWholesalePricingWsUrl());
+        ws = new WebSocket(getPricingWsUrl());
       } catch {
         startPolling();
         return;
@@ -521,7 +736,13 @@ export default function WholesalePricingSection({ isMobile = false }) {
         } catch {
           return;
         }
-        if (payload.type === "wholesale_price_changed") applyVersion(payload.version);
+        // `wholesale_price_changed` is the wire name the bell has always used;
+        // it now covers retail edits too.
+        if (
+          payload.type === "wholesale_price_changed" ||
+          payload.type === "price_changed"
+        )
+          applyVersion(payload.version);
       };
       ws.onerror = () => {
         try {
@@ -569,10 +790,14 @@ export default function WholesalePricingSection({ isMobile = false }) {
   // Repaint from the values the save call already returned — no refetch to wait
   // on, so the editor's own table is correct the instant the dialog closes. The
   // background refresh that follows only reconciles (and covers the case where
-  // the new MOQ moved the product between the Priced / Not set filters).
-  const handleSaved = (productId, slabs, version) => {
+  // the new MOQ moved the product between the filters).
+  const handleSaved = (productId, next, version) => {
     setItems((prev) =>
-      prev.map((p) => (p.product_id === productId ? { ...p, slabs: slabs || [] } : p)),
+      prev.map((p) =>
+        p.product_id === productId
+          ? { ...p, retail: next.retail || [], slabs: next.slabs || [] }
+          : p,
+      ),
     );
     if (version) versionRef.current = Math.max(versionRef.current, Number(version));
     setActive(null);
@@ -595,7 +820,7 @@ export default function WholesalePricingSection({ isMobile = false }) {
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Search product name or SKU…"
           style={S.searchInput}
-          aria-label="Search wholesale prices"
+          aria-label="Search prices"
         />
         {query && (
           <button
@@ -626,20 +851,20 @@ export default function WholesalePricingSection({ isMobile = false }) {
   return (
     <div style={isMobile ? { ...S.card, ...S.cardMobile } : S.card}>
       <div style={S.sectionHeader}>
-        <span style={S.sectionTitle}>Wholesale Pricing</span>
+        <span style={S.sectionTitle}>Pricing</span>
         <span style={S.sectionMeta}>
           {loading
             ? "Loading…"
-            : `${total} product${total === 1 ? "" : "s"} · ${pricedCount} priced on this page`}
+            : `${total} product${total === 1 ? "" : "s"} · ${pricedCount} with wholesale slabs on this page`}
         </span>
       </div>
 
       <p style={S.blurb}>
-        Minimum order quantity and the price band staff may quote to a wholesale
-        buyer.{" "}
+        Retail is what the storefront charges; wholesale is the minimum order
+        quantity and the band staff may quote a bulk buyer.{" "}
         {canEdit
-          ? "Tap any product to set or change its slabs."
-          : "Tap any product to see its full slab list."}
+          ? "Tap any product to adjust its prices."
+          : "Tap any product to see its full price list."}
       </p>
 
       {toolbar}
@@ -657,6 +882,8 @@ export default function WholesalePricingSection({ isMobile = false }) {
         <div style={S.mobileList}>
           {rowsToRender.map((p) => {
             const slabs = p.slabs || [];
+            const retail = retailSummary(p);
+            const flagged = slabsAboveRetail(slabs, retail).length > 0;
             return (
               <button
                 key={p.product_id}
@@ -668,8 +895,21 @@ export default function WholesalePricingSection({ isMobile = false }) {
                   <span style={S.mobileName}>{p.name}</span>
                   {p.sku_id ? <span style={S.skuChip}>{p.sku_id}</span> : null}
                 </div>
+
+                <div style={S.mobileRetailRow}>
+                  <span style={S.retailLabel}>Retail</span>
+                  {retail ? (
+                    <span style={S.retailValue}>{formatRetail(retail)}</span>
+                  ) : (
+                    <span style={S.notSet}>Not set</span>
+                  )}
+                  {retail && retail.variants > 1 ? (
+                    <span style={S.variantChip}>{retail.variants} variants</span>
+                  ) : null}
+                </div>
+
                 {slabs.length === 0 ? (
-                  <span style={S.notSet}>Price not set</span>
+                  <span style={S.notSet}>Wholesale not set</span>
                 ) : (
                   <div style={S.slabChips}>
                     {slabs.map((s) => (
@@ -679,6 +919,9 @@ export default function WholesalePricingSection({ isMobile = false }) {
                       </span>
                     ))}
                   </div>
+                )}
+                {flagged && (
+                  <span style={S.flagInline}>A slab tops out above retail</span>
                 )}
                 <span style={S.mobileHint}>{canEdit ? "Tap to edit" : "Tap to view"}</span>
               </button>
@@ -693,6 +936,7 @@ export default function WholesalePricingSection({ isMobile = false }) {
               <tr>
                 <th style={{ ...S.th, ...S.thProduct }}>Product</th>
                 <th style={S.th}>SKU</th>
+                <th style={{ ...S.th, ...S.thNum }}>Retail</th>
                 <th style={{ ...S.th, ...S.thNum }}>MOQ</th>
                 <th style={{ ...S.th, ...S.thNum }}>Min price</th>
                 <th style={{ ...S.th, ...S.thNum }}>Max price</th>
@@ -704,6 +948,10 @@ export default function WholesalePricingSection({ isMobile = false }) {
               {rowsToRender.map((p) => {
                 const slabs = p.slabs || [];
                 const rowCount = Math.max(slabs.length, 1);
+                const retail = retailSummary(p);
+                const flagged = new Set(
+                  slabsAboveRetail(slabs, retail).map((s) => s.id),
+                );
                 return (slabs.length ? slabs : [null]).map((s, i) => (
                   <tr key={s ? `s-${s.id}` : `p-${p.product_id}`} style={S.tr}>
                     {i === 0 && (
@@ -720,13 +968,45 @@ export default function WholesalePricingSection({ isMobile = false }) {
                         )}
                       </td>
                     )}
+                    {i === 0 && (
+                      <td
+                        style={{ ...S.td, ...S.tdNum, ...S.tdPrice }}
+                        rowSpan={rowCount}
+                      >
+                        {retail ? (
+                          <>
+                            {formatRetail(retail)}
+                            {retail.variants > 1 || retail.mrpFallback ? (
+                              <span style={S.retailNote}>
+                                {retail.variants > 1
+                                  ? `${retail.variants} variants`
+                                  : "at MRP"}
+                              </span>
+                            ) : null}
+                          </>
+                        ) : (
+                          <span style={S.notSetInline}>Not set</span>
+                        )}
+                      </td>
+                    )}
                     <td style={{ ...S.td, ...S.tdNum }}>
                       {s ? `${s.moq}+` : <span style={S.muted}>—</span>}
                     </td>
                     <td style={{ ...S.td, ...S.tdNum, ...S.tdPrice }}>
                       {s ? formatMoney(s.min_price) : <span style={S.muted}>—</span>}
                     </td>
-                    <td style={{ ...S.td, ...S.tdNum, ...S.tdPrice }}>
+                    <td
+                      style={
+                        s && flagged.has(s.id)
+                          ? { ...S.td, ...S.tdNum, ...S.tdPrice, ...S.tdFlagged }
+                          : { ...S.td, ...S.tdNum, ...S.tdPrice }
+                      }
+                      title={
+                        s && flagged.has(s.id)
+                          ? "This band tops out above the retail price"
+                          : undefined
+                      }
+                    >
                       {s ? formatMoney(s.max_price) : <span style={S.muted}>—</span>}
                     </td>
                     <td style={{ ...S.td, ...S.tdMuted }}>
@@ -739,7 +1019,7 @@ export default function WholesalePricingSection({ isMobile = false }) {
                           onClick={() => openRow(p)}
                           style={canEdit ? S.rowBtn : S.rowBtnGhost}
                         >
-                          {canEdit ? (slabs.length ? "Edit" : "Set price") : "View"}
+                          {canEdit ? "Edit" : "View"}
                         </button>
                       </td>
                     )}
@@ -767,7 +1047,8 @@ export default function WholesalePricingSection({ isMobile = false }) {
       {active && (
         <PriceLightbox
           product={active}
-          canEdit={canEdit}
+          canEditRetail={canEditRetail}
+          canEditWholesale={canEditWholesale}
           onClose={() => setActive(null)}
           onSaved={handleSaved}
         />
@@ -876,6 +1157,7 @@ const S = {
     display: "flex",
     gap: 6,
     flexShrink: 0,
+    flexWrap: "wrap",
   },
   filterPill: {
     border: "1px solid var(--dt-border2)",
@@ -904,7 +1186,7 @@ const S = {
     width: "100%",
     borderCollapse: "collapse",
     fontSize: 13,
-    minWidth: 720,
+    minWidth: 820,
   },
   th: {
     textAlign: "left",
@@ -940,11 +1222,24 @@ const S = {
     fontWeight: 700,
     color: "var(--dt-text)",
   },
+  tdFlagged: {
+    color: "var(--dt-warnFg)",
+  },
   tdMuted: { color: "var(--dt-text4)", fontSize: 12, whiteSpace: "nowrap" },
   tdAction: { textAlign: "right" },
   productName: {
     display: "block",
     lineHeight: 1.35,
+  },
+  retailNote: {
+    display: "block",
+    marginTop: 2,
+    fontSize: 10,
+    fontWeight: 600,
+    fontFamily: "inherit",
+    color: "var(--dt-text5)",
+    textTransform: "uppercase",
+    letterSpacing: "0.3px",
   },
   muted: { color: "var(--dt-text5)" },
   notSetInline: {
@@ -1021,8 +1316,40 @@ const S = {
     lineHeight: 1.35,
     minWidth: 0,
   },
+  mobileRetailRow: {
+    display: "flex",
+    alignItems: "baseline",
+    gap: 8,
+    flexWrap: "wrap",
+  },
+  retailLabel: {
+    fontSize: 10,
+    fontWeight: 700,
+    textTransform: "uppercase",
+    letterSpacing: "0.4px",
+    color: "var(--dt-text5)",
+  },
+  retailValue: {
+    fontSize: 13.5,
+    fontWeight: 800,
+    color: "var(--dt-text)",
+    fontFamily: "'IBM Plex Mono', monospace",
+  },
+  variantChip: {
+    fontSize: 10,
+    fontWeight: 700,
+    color: "var(--dt-text4)",
+    background: "var(--dt-surface2)",
+    borderRadius: 6,
+    padding: "2px 6px",
+  },
   notSet: {
     fontSize: 11.5,
+    fontWeight: 700,
+    color: "var(--dt-warnFg)",
+  },
+  flagInline: {
+    fontSize: 11,
     fontWeight: 700,
     color: "var(--dt-warnFg)",
   },
@@ -1129,6 +1456,25 @@ const S = {
     borderTop: "1px solid var(--dt-border2)",
     background: "var(--dt-surface2)",
   },
+  groupHead: {
+    display: "flex",
+    alignItems: "baseline",
+    justifyContent: "space-between",
+    gap: 8,
+    marginBottom: 9,
+    flexWrap: "wrap",
+  },
+  groupTitle: {
+    fontSize: 12,
+    fontWeight: 800,
+    color: "var(--dt-text)",
+    textTransform: "uppercase",
+    letterSpacing: "0.5px",
+  },
+  groupNote: {
+    fontSize: 11,
+    color: "var(--dt-text5)",
+  },
   editList: {
     display: "flex",
     flexDirection: "column",
@@ -1156,6 +1502,43 @@ const S = {
     borderRadius: 8,
     padding: "8px 10px",
   },
+  retailHeadRow: {
+    display: "grid",
+    gridTemplateColumns: "minmax(0,1.1fr) minmax(0,1.2fr) minmax(0,0.8fr)",
+    gap: 8,
+    fontSize: 10,
+    fontWeight: 700,
+    textTransform: "uppercase",
+    letterSpacing: "0.4px",
+    color: "var(--dt-text4)",
+  },
+  retailRow: {
+    display: "grid",
+    gridTemplateColumns: "minmax(0,1.1fr) minmax(0,1.2fr) minmax(0,0.8fr)",
+    gap: 8,
+    alignItems: "center",
+  },
+  variantName: {
+    fontSize: 12.5,
+    fontWeight: 700,
+    color: "var(--dt-text2)",
+    minWidth: 0,
+    display: "flex",
+    flexDirection: "column",
+    gap: 2,
+  },
+  variantMeta: {
+    fontSize: 10,
+    fontWeight: 600,
+    color: "var(--dt-text5)",
+  },
+  mrpCell: {
+    fontSize: 12.5,
+    textAlign: "right",
+    color: "var(--dt-text4)",
+    fontFamily: "'IBM Plex Mono', monospace",
+    fontWeight: 600,
+  },
   readCell: {
     fontSize: 13,
     fontWeight: 700,
@@ -1174,6 +1557,9 @@ const S = {
     fontFamily: "inherit",
     color: "var(--dt-text)",
     background: "var(--dt-surface)",
+  },
+  inputWarn: {
+    borderColor: "var(--dt-warnFg)",
   },
   rowDeleteBtn: {
     border: "1px solid var(--dt-border2)",
@@ -1246,6 +1632,22 @@ const S = {
     background: "var(--dt-errBg)",
     color: "var(--dt-dangerFg)",
     border: "1px solid var(--dt-dangerBorder)",
+  },
+  warnBox: {
+    marginTop: 12,
+    fontSize: 11.5,
+    fontWeight: 700,
+    borderRadius: 8,
+    padding: "9px 11px",
+    background: "var(--dt-surface2)",
+    color: "var(--dt-warnFg)",
+    border: "1px solid var(--dt-border2)",
+  },
+  hintBox: {
+    marginTop: 10,
+    fontSize: 11,
+    lineHeight: 1.5,
+    color: "var(--dt-text4)",
   },
   viewOnlyNote: {
     marginTop: 12,
