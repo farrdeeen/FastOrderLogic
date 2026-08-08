@@ -29,6 +29,12 @@ export const WA = {
   greenTint: "var(--wa-greenTint)", // subtle green wash (replaces `${greenDark}12`)
   bgField: "var(--wa-bgField)", // composer input field (white in light, dark in dark)
   okText: "var(--wa-okText)", // success message text (readable in both themes)
+  // Error text/surface. Same reason okText exists: one red cannot clear 4.5:1 on
+  // both a white sidebar and a near-black one, so the value has to flip with the
+  // theme rather than being hardcoded at the call site.
+  errText: "var(--wa-errText)",
+  errBg: "var(--wa-errBg)",
+  errBorder: "var(--wa-errBorder)",
 };
 
 const WA_THEME_CSS = `
@@ -38,6 +44,7 @@ const WA_THEME_CSS = `
   --wa-bubbleOut:#D9FDD3; --wa-bubbleIn:#FFFFFF; --wa-textPrimary:#111B21; --wa-textSub:#667781;
   --wa-textTick:#53BDEB; --wa-border:#E9EDEF; --wa-borderMid:#D1D7DB; --wa-unread:#25D366; --wa-system:#FFF3CD;
   --wa-greenTint: rgba(7,94,84,0.07); --wa-bgField:#ffffff; --wa-okText:#2E7D32;
+  --wa-errText:#C62828; --wa-errBg: rgba(229,57,53,0.10); --wa-errBorder: rgba(229,57,53,0.35);
 }
 :root[data-fol-theme="dark"] {
   --wa-greenDark:#00a884; --wa-greenMid:#06cf9c; --wa-greenAccent:#25D366; --wa-greenLight:#16332c;
@@ -45,6 +52,7 @@ const WA_THEME_CSS = `
   --wa-bubbleOut:#005c4b; --wa-bubbleIn:#202c33; --wa-textPrimary:#e9edef; --wa-textSub:#8696a0;
   --wa-textTick:#53bdeb; --wa-border:#222d34; --wa-borderMid:#2a3942; --wa-unread:#25D366; --wa-system: rgba(255,213,79,0.10);
   --wa-greenTint: rgba(0,168,132,0.12); --wa-bgField:#2a3942; --wa-okText:#5fe39a;
+  --wa-errText:#f87171; --wa-errBg: rgba(248,113,113,0.12); --wa-errBorder: rgba(248,113,113,0.35);
 }
 /* Dark mode: make every chat field's typed text + placeholder legible (some
    inline inputs don't set a colour, so they'd otherwise render dark-on-dark). */

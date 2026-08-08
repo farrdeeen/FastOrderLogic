@@ -3,6 +3,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { Box, Typography } from "@mui/material";
 import { Bell, Menu, Search, MessageCirclePlus, ExternalLink } from "lucide-react";
 import { fetchConversations } from "./chatApi";
+import NewMarketingMessageDialog from "./NewMarketingMessageDialog";
 import {
   ensureChatPushSubscription,
   isIosDevice,
@@ -119,6 +120,7 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
   const [activeFilter, setActiveFilter] = useState("all");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [newMessageOpen, setNewMessageOpen] = useState(false);
   const [notificationPermission, setNotificationPermission] = useState(() => {
     if (typeof window === "undefined" || !("Notification" in window))
       return "unsupported";
@@ -296,8 +298,9 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
           <Box
             component="button"
             type="button"
-            title="New chat"
-            aria-label="New chat"
+            onClick={() => setNewMessageOpen(true)}
+            title="New marketing message"
+            aria-label="New marketing message"
             sx={chatStyles.iconCircleBtn}
           >
             <MessageCirclePlus size={17} strokeWidth={2} />
@@ -463,6 +466,24 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
           );
         })}
       </Box>
+
+      {newMessageOpen && (
+        <NewMarketingMessageDialog
+          onClose={() => setNewMessageOpen(false)}
+          onSent={(result) => {
+            // The send already wrote a message, so the websocket will bring the
+            // row in on its own; refreshing here just avoids the wait.
+            load();
+            if (result?.session_id) {
+              window.dispatchEvent(
+                new CustomEvent("chat:open-session-by-id", {
+                  detail: { session_id: result.session_id },
+                }),
+              );
+            }
+          }}
+        />
+      )}
     </Box>
   );
 }

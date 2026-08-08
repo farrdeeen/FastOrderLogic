@@ -5,6 +5,8 @@ REST endpoints consumed by the React frontend dashboard.
 
 POST /chat/send                          — agent sends a manual message
 POST /chat/send-order-confirmation       — trigger order_confirmation template
+GET  /chat/marketing/shop-now/preview    — resolve a shop_now send before committing
+POST /chat/marketing/shop-now/send       — staff-initiated shop_now marketing template
 GET  /chat/conversations                 — list all sessions (sidebar)
 GET  /chat/messages/{session_id}         — messages in a session (chat window)
 POST /chat/sessions/{session_id}/resolve — mark session resolved
@@ -13,6 +15,7 @@ GET  /chat/conversations/count           — total session count
 
 import logging
 import os
+import re
 import asyncio
 from datetime import datetime, timedelta
 from typing import Optional, Set
@@ -1002,6 +1005,305 @@ async def send_chat_product(
         "success": success,
         "message_id": message_id,
         "product": _product_result(product, image_url=image_url),
+    }
+
+
+# ─── Operator marketing template (shop_now) ──────────────────────────────────
+#
+# The same approved template services/affiliate_lead_poller.py fires when an
+# affiliate logs a lead, but sent deliberately by a staffer from the chat sidebar:
+# type a number, pick a product, send. Two differences from the affiliate path,
+# both deliberate:
+#
+#   • No lead token. The affiliate flow appends `?lt=<token>` to both button URLs
+#     so mtm-store can resolve that lead's full cart and attribute the commission.
+#     A staff send has no lead and no affiliate, so the buttons carry the plain
+#     product slug — a normal product page and a normal direct-buy link.
+#   • No affiliate_leads row. The only record is the chat itself, which is where
+#     staff will look for it.
+#
+# `shop_now` is a MARKETING template, so it may be sent outside the 24-hour
+# service window — that is the whole point of using it — but it is subject to
+# Meta's per-recipient pacing cap (error 131049). That error is surfaced verbatim
+# rather than flattened into "send failed", because the only useful response to it
+# is knowing it was Meta throttling and not a bad number.
+
+# Meta rejects a template parameter containing newlines, tabs, or 4+ consecutive
+# spaces. Product names come from the store catalogue and are usually clean; this
+# is the guard for the one that isn't.
+_TEMPLATE_PARAM_NOISE = re.compile(r"[\r\n\t]+|\s{4,}")
+
+# A double-clicked Send must not become two marketing messages. Scoped to the
+# same product, so sending a second, different product straight after still works.
+SHOP_NOW_RESEND_COOLDOWN_SECONDS = 90
+
+
+class ShopNowSendPayload(BaseModel):
+    phone: str
+    name: Optional[str] = None
+    sku: Optional[str] = None
+    product_id: Optional[str] = None
+
+
+def _template_safe(value: str) -> str:
+    return _TEMPLATE_PARAM_NOISE.sub(" ", str(value or "")).strip()
+
+
+async def _resolve_catalogue_product(sku: str = "", product_id: str = "") -> Optional[dict]:
+    """Find one product in the live mtm-store catalogue, by id then SKU.
+
+    Same source as the affiliate trigger (services/product_catalogue), so the
+    price and image in a staff send match the ones an affiliate send would carry.
+    """
+    from services.product_catalogue import get_catalogue
+
+    catalogue = await get_catalogue()
+    if product_id:
+        match = next((p for p in catalogue if str(p.get("id")) == str(product_id)), None)
+        if match:
+            return match
+    if sku:
+        wanted = sku.strip().lower()
+        match = next(
+            (p for p in catalogue if (p.get("sku") or "").strip().lower() == wanted), None
+        )
+        if match:
+            return match
+    return None
+
+
+def _shop_now_fields(product: dict) -> dict:
+    """Exactly what the template will carry — shared by preview and send.
+
+    The preview a staffer approves and the message that actually goes out are
+    built here and nowhere else, so they cannot drift apart.
+
+    `offer_price` is the product price plus its delivery cost, matching what
+    affiliate_lead_poller quotes: the number is what lands on the customer's bill,
+    and the same product must not be advertised at two different prices depending
+    on which flow sent it.
+    """
+    from services.product_catalogue import format_price
+
+    slug = (product.get("slug") or "").strip()
+    image_url = (product.get("image_url") or product.get("og_image_url") or "").strip()
+    amount = (
+        product.get("sale_price_amount")
+        if product.get("on_sale")
+        else product.get("price_amount")
+    )
+    delivery = product.get("delivery_cost") or 0
+    total = float(amount or 0) + float(delivery or 0)
+
+    fields = {
+        "product_name": _template_safe(product.get("name") or ""),
+        "offer_price": format_price(total, "INR") if total > 0 else "",
+        "image_url": image_url,
+        "slug": slug,
+        # Suffixes, not URLs: the template's buttons carry the store's base and
+        # append these. Mirrors the affiliate flow minus its `lt` token.
+        "order_now_suffix": f"{slug}?buy=1" if slug else "",
+        "view_details_suffix": slug,
+        "price_amount": amount,
+        "delivery_cost": delivery,
+    }
+    fields["missing"] = [
+        label
+        for label, ok in (
+            ("image", bool(image_url)),
+            ("price", bool(fields["offer_price"])),
+            ("product page", bool(slug)),
+        )
+        if not ok
+    ]
+    return fields
+
+
+def _recent_shop_now_sku(db: Session, session_id: int, sku: str) -> bool:
+    """Was this exact product already sent to this chat moments ago?"""
+    import json as _json
+
+    if not sku:
+        return False
+    rows = db.execute(
+        text(
+            """
+            SELECT meta FROM chat_messages
+            WHERE session_id = :sid
+              AND message LIKE '[template:shop_now]%'
+              AND timestamp >= :since
+            ORDER BY id DESC LIMIT 5
+            """
+        ),
+        {
+            "sid": session_id,
+            "since": datetime.now() - timedelta(seconds=SHOP_NOW_RESEND_COOLDOWN_SECONDS),
+        },
+    ).scalars().all()
+    for raw in rows:
+        try:
+            if (_json.loads(raw or "{}") or {}).get("sku") == sku:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+@router.get("/marketing/shop-now/preview")
+async def preview_shop_now(
+    request: Request,
+    sku: str = Query(""),
+    product_id: str = Query(""),
+    phone: str = Query(""),
+    _=Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    """What this send would look like, resolved server-side.
+
+    The dashboard shows this verbatim before the staffer commits: a marketing
+    template cannot be unsent, so the price and product on screen have to be the
+    ones that will actually go out, not a client-side guess at them.
+    """
+    from services.chat_service import normalize_phone
+
+    product = await _resolve_catalogue_product(sku=sku, product_id=product_id)
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found in the store catalogue")
+
+    fields = _shop_now_fields(product)
+
+    # Tell the staffer up front whether this number already has a conversation —
+    # the template lands in that thread rather than starting a new one.
+    existing = None
+    normalized = normalize_phone(phone or "")
+    if normalized:
+        row = db.execute(
+            text(
+                "SELECT id, phone_number, wa_contact_name, customer_name "
+                "FROM chat_sessions WHERE phone_number = :ph"
+            ),
+            {"ph": normalized},
+        ).mappings().first()
+        if row:
+            existing = {
+                "session_id": row["id"],
+                "name": row["customer_name"] or row["wa_contact_name"] or "",
+            }
+
+    return {
+        "product": _product_result(product, image_url=fields["image_url"]),
+        "product_name": fields["product_name"],
+        "offer_price": fields["offer_price"],
+        "image_url": fields["image_url"],
+        "order_now_suffix": fields["order_now_suffix"],
+        "view_details_suffix": fields["view_details_suffix"],
+        "missing": fields["missing"],
+        "phone": normalized,
+        "existing_conversation": existing,
+    }
+
+
+@router.post("/marketing/shop-now/send")
+async def send_shop_now_marketing(
+    payload: ShopNowSendPayload,
+    _=Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    """Send the shop_now marketing template to a number, from the chat sidebar."""
+    from services.chat_service import normalize_phone
+    from services.whatsapp_service import (
+        extract_error_detail,
+        looks_like_not_on_whatsapp,
+        send_shop_now_template,
+    )
+
+    phone = normalize_phone(payload.phone or "")
+    # normalize_phone returns the digits it managed to salvage, so a too-short
+    # result means the input was never a usable Indian mobile number.
+    if len(phone) != 12:
+        raise HTTPException(status_code=400, detail="Enter a valid 10-digit mobile number")
+
+    product = await _resolve_catalogue_product(
+        sku=payload.sku or "", product_id=payload.product_id or ""
+    )
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found in the store catalogue")
+
+    fields = _shop_now_fields(product)
+    if fields["missing"]:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"This product is missing its {', '.join(fields['missing'])} "
+                "in the store catalogue, so the template cannot be built."
+            ),
+        )
+
+    product_sku = (product.get("sku") or "").strip()
+    ensure_chat_session_columns(db)
+    session = get_or_create_session(db, phone, (payload.name or "").strip())
+
+    if _recent_shop_now_sku(db, session["id"], product_sku):
+        raise HTTPException(
+            status_code=409,
+            detail="This product was already sent to this number moments ago.",
+        )
+
+    try:
+        wa_resp = await send_shop_now_template(
+            to=phone,
+            image_url=fields["image_url"],
+            product_name=fields["product_name"],
+            offer_price=fields["offer_price"],
+            order_now_suffix=fields["order_now_suffix"],
+            view_details_suffix=fields["view_details_suffix"],
+        )
+    except Exception as exc:
+        detail = extract_error_detail(exc)
+        logger.warning("shop_now marketing send failed for %s: %s", phone, detail)
+        if looks_like_not_on_whatsapp(exc):
+            raise HTTPException(
+                status_code=400, detail=f"{phone} is not on WhatsApp. ({detail})"
+            )
+        raise HTTPException(status_code=502, detail=f"WhatsApp rejected the send: {detail}")
+
+    # send_template_message() returns {"status": "skipped"} instead of raising when
+    # the WA credentials are missing — without this branch a config gap would look
+    # like a successful send and get logged into the chat as one.
+    if (wa_resp or {}).get("status") == "skipped":
+        reason = (wa_resp or {}).get("reason", "WhatsApp is not configured")
+        raise HTTPException(status_code=503, detail=f"WhatsApp send skipped: {reason}")
+
+    wa_id = _wa_message_id(wa_resp)
+    message_id = save_message(
+        db,
+        session["id"],
+        "system",
+        f"[template:shop_now] {fields['product_name']} / {fields['offer_price']} (sent by staff)",
+        wa_message_id=wa_id,
+        meta={
+            "flow": "operator_shop_now",
+            "product_name": fields["product_name"],
+            "sku": product_sku,
+            "product_price": fields["offer_price"],
+            "product_link": product.get("link"),
+            "media_type": "image",
+            "media_url": fields["image_url"],
+            "download_url": fields["image_url"],
+            "source_image_url": fields["image_url"],
+            "wa_send_status": "sent",
+        },
+    )
+
+    logger.info("shop_now marketing template sent to %s (sku=%s)", phone, product_sku)
+    return {
+        "success": True,
+        "session_id": session["id"],
+        "message_id": message_id,
+        "wa_message_id": wa_id,
+        "phone": phone,
+        "product_name": fields["product_name"],
+        "offer_price": fields["offer_price"],
     }
 
 

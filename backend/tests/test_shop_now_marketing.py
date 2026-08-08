@@ -1,0 +1,295 @@
+"""
+tests/test_shop_now_marketing.py
+────────────────────────────────
+FULLY LOCAL checks on the staff-initiated `shop_now` marketing template (the
+chat sidebar's "+" button). No network, no DB, no WhatsApp.
+
+What makes this worth pinning: the send is irreversible and goes to a customer.
+There is no draft state, no recall, and the number may belong to someone who has
+never written to us. So every guard has to hold *before* anything leaves:
+
+  1. THE PREVIEW IS THE MESSAGE. Staff approve a card on screen and the template
+     goes out with those params. Both are built by _shop_now_fields() and nowhere
+     else — if that function is ever forked, the thing approved and the thing sent
+     stop being the same thing.
+
+  2. PRICE PARITY WITH THE AFFILIATE FLOW. affiliate_lead_poller quotes product +
+     delivery. The same product advertised at two prices depending on which flow
+     sent it is a customer-facing contradiction, so the arithmetic is pinned here.
+
+  3. META REJECTS DIRTY PARAMS. A template parameter carrying a newline, tab or
+     4+ consecutive spaces is refused by the API — the send fails at Meta, after
+     the staffer has already hit the button.
+
+  4. INCOMPLETE PRODUCTS DO NOT SEND. A catalogue row with no photo, price or slug
+     cannot fill the template; that has to be a refusal with a readable reason,
+     not a half-built card.
+
+  5. NO GUARD MAY DEPEND ON THE DATABASE. Phone, product and completeness are all
+     checked before the first DB call, so a bad request can never create a chat
+     session as a side effect. The tests below pass a db that detonates on use.
+
+  6. A DOUBLE-CLICK IS NOT TWO MESSAGES. Scoped to the same product, so sending a
+     second, different product straight after still works.
+
+Run: python tests/test_shop_now_marketing.py
+"""
+
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+os.environ.setdefault("DB_USER", "test")
+os.environ.setdefault("DB_NAME", "test")
+
+from fastapi import HTTPException  # noqa: E402
+
+import routes.chat as chat  # noqa: E402
+
+PASS = 0
+FAIL = []
+
+
+def check(label, condition):
+    global PASS
+    if condition:
+        PASS += 1
+        print(f"  ✅ {label}")
+    else:
+        FAIL.append(label)
+        print(f"  ❌ {label}")
+
+
+def expect_http(label, status, fn):
+    try:
+        asyncio.run(fn())
+        check(label, False)
+    except HTTPException as exc:
+        check(label, exc.status_code == status)
+
+
+class ExplodingDB:
+    """Any DB access is a test failure: the guards must not need one."""
+
+    def execute(self, *_a, **_kw):
+        raise AssertionError("database touched before the request was validated")
+
+
+# A catalogue row in the shape services/product_catalogue._normalise_product emits.
+SCANNER = {
+    "id": 1,
+    "name": "Handheld Scanner X1",
+    "sku": "SCN-X1",
+    "slug": "handheld-scanner-x1",
+    "price_amount": 16000.0,      # MRP, because on_sale is True
+    "sale_price_amount": 14500.0,  # what the customer actually pays
+    "on_sale": True,
+    "delivery_cost": 150.0,
+    "image_url": "https://store.example/uploads/scanner.png",
+    "og_image_url": "https://store.example/product_images/scanner_sq.png",
+    "link": "https://store.example/shop/handheld-scanner-x1",
+}
+
+PRINTER = {
+    "id": 2,
+    "name": "Label\tPrinter    P9\n",  # deliberately dirty
+    "sku": "prn-p9",
+    "slug": "label-printer-p9",
+    "price_amount": 26000.0,
+    "sale_price_amount": None,
+    "on_sale": False,
+    "delivery_cost": None,
+    "image_url": "https://store.example/uploads/printer.png",
+    "og_image_url": "",
+    "link": "https://store.example/shop/label-printer-p9",
+}
+
+BROKEN = {
+    "id": 3,
+    "name": "Spare Battery",
+    "sku": "BAT-01",
+    "slug": "",
+    "price_amount": None,
+    "sale_price_amount": None,
+    "on_sale": False,
+    "delivery_cost": None,
+    "image_url": "",
+    "og_image_url": "",
+    "link": "",
+}
+
+CATALOGUE = [SCANNER, PRINTER, BROKEN]
+
+
+async def _fake_catalogue(*_a, **_kw):
+    return CATALOGUE
+
+
+def run():
+    import services.product_catalogue as catalogue_module
+
+    catalogue_module.get_catalogue = _fake_catalogue
+
+    print("\n── Template parameters Meta will accept ──")
+    check("newlines are flattened", "\n" not in chat._template_safe("a\nb"))
+    check("tabs are flattened", "\t" not in chat._template_safe("a\tb"))
+    check("4+ spaces collapse", chat._template_safe("a     b") == "a b")
+    check("a 2-space gap is left alone", chat._template_safe("a  b") == "a  b")
+    check("surrounding whitespace is trimmed", chat._template_safe("  hi  ") == "hi")
+    check(
+        "a dirty product name comes out clean",
+        chat._shop_now_fields(PRINTER)["product_name"] == "Label Printer P9",
+    )
+
+    print("\n── The card staff approve ──")
+    fields = chat._shop_now_fields(SCANNER)
+    check("the sale price wins over the MRP, and delivery is added",
+          fields["offer_price"] == "₹14,650")
+    check("a product with no delivery cost quotes the price alone",
+          chat._shop_now_fields(PRINTER)["offer_price"] == "₹26,000")
+    check("the header image is the catalogue's primary photo",
+          fields["image_url"] == SCANNER["image_url"])
+    check("'View Details' points at the product page",
+          fields["view_details_suffix"] == "handheld-scanner-x1")
+    check("'Order Now' goes straight to buy",
+          fields["order_now_suffix"] == "handheld-scanner-x1?buy=1")
+    check("no affiliate lead token rides along on a staff send",
+          "lt=" not in fields["order_now_suffix"] + fields["view_details_suffix"])
+    check("a complete product reports nothing missing", fields["missing"] == [])
+
+    broken = chat._shop_now_fields(BROKEN)
+    check("an incomplete product names everything it lacks",
+          set(broken["missing"]) == {"image", "price", "product page"})
+    check("and builds no half-formed button URL", broken["order_now_suffix"] == "")
+
+    print("\n── Finding the product ──")
+    found = asyncio.run(chat._resolve_catalogue_product(product_id="2"))
+    check("a product id matches", (found or {}).get("sku") == "prn-p9")
+    found = asyncio.run(chat._resolve_catalogue_product(sku="SCN-X1"))
+    check("a SKU matches", (found or {}).get("id") == 1)
+    found = asyncio.run(chat._resolve_catalogue_product(sku="PRN-P9"))
+    check("SKU matching ignores case", (found or {}).get("id") == 2)
+    check("an unknown SKU finds nothing",
+          asyncio.run(chat._resolve_catalogue_product(sku="NOPE")) is None)
+    check("an empty request finds nothing",
+          asyncio.run(chat._resolve_catalogue_product()) is None)
+
+    print("\n── Guards, none of which may touch the database ──")
+    db = ExplodingDB()
+
+    expect_http(
+        "a short number is refused", 400,
+        lambda: chat.send_shop_now_marketing(
+            chat.ShopNowSendPayload(phone="12345", sku="SCN-X1"), db=db
+        ),
+    )
+    expect_http(
+        "an empty number is refused", 400,
+        lambda: chat.send_shop_now_marketing(
+            chat.ShopNowSendPayload(phone="", sku="SCN-X1"), db=db
+        ),
+    )
+    expect_http(
+        "letters are not a phone number", 400,
+        lambda: chat.send_shop_now_marketing(
+            chat.ShopNowSendPayload(phone="not a number", sku="SCN-X1"), db=db
+        ),
+    )
+    expect_http(
+        "an unknown product is a 404", 404,
+        lambda: chat.send_shop_now_marketing(
+            chat.ShopNowSendPayload(phone="9311886444", sku="NOPE"), db=db
+        ),
+    )
+    expect_http(
+        "a product that cannot fill the template is refused", 400,
+        lambda: chat.send_shop_now_marketing(
+            chat.ShopNowSendPayload(phone="9311886444", sku="BAT-01"), db=db
+        ),
+    )
+
+    # The reason has to be readable: whoever hit Send is the one who must fix it.
+    try:
+        asyncio.run(
+            chat.send_shop_now_marketing(
+                chat.ShopNowSendPayload(phone="9311886444", sku="BAT-01"), db=db
+            )
+        )
+        check("the refusal says what is missing", False)
+    except HTTPException as exc:
+        check("the refusal says what is missing",
+              "image" in exc.detail and "price" in exc.detail)
+
+    print("\n── The double-click guard ──")
+
+    class FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def scalars(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+    class RecentDB:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def execute(self, *_a, **_kw):
+            return FakeResult(self.rows)
+
+    same = RecentDB([json.dumps({"flow": "operator_shop_now", "sku": "SCN-X1"})])
+    other = RecentDB([json.dumps({"flow": "operator_shop_now", "sku": "PRN-P9"})])
+    junk = RecentDB(["not json at all", None])
+
+    check("the same product moments ago is blocked",
+          chat._recent_shop_now_sku(same, 1, "SCN-X1") is True)
+    check("a different product is allowed straight after",
+          chat._recent_shop_now_sku(other, 1, "SCN-X1") is False)
+    check("an unreadable meta blob never blocks a send",
+          chat._recent_shop_now_sku(junk, 1, "SCN-X1") is False)
+    check("a product with no SKU skips the check entirely",
+          chat._recent_shop_now_sku(ExplodingDB(), 1, "") is False)
+
+    print("\n── Meta's error messages reach the staffer ──")
+    from services.whatsapp_service import extract_error_detail, looks_like_not_on_whatsapp
+
+    class FakeResponse:
+        def __init__(self, body):
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class FakeWaError(Exception):
+        def __init__(self, body):
+            super().__init__("Client error '400 Bad Request'")
+            self.response = FakeResponse(body)
+
+    pacing = FakeWaError({"error": {"code": 131049, "message": "Message failed to send because of pacing"}})
+    detail = extract_error_detail(pacing)
+    check("Meta's pacing cap is reported with its code",
+          "131049" in detail and "pacing" in detail.lower())
+    check("and is not mistaken for a dead number",
+          looks_like_not_on_whatsapp(pacing) is False)
+
+    dead = FakeWaError({"error": {"code": 131026, "message": "Receiver is incapable"}})
+    check("a number that is not on WhatsApp is recognised",
+          looks_like_not_on_whatsapp(dead) is True)
+    check("an exception with no response falls back to its own text",
+          extract_error_detail(RuntimeError("boom")) == "boom")
+
+    print(f"\n{'=' * 58}\n{PASS} passed, {len(FAIL)} failed")
+    if FAIL:
+        print("FAILED:", *FAIL, sep="\n  - ")
+        sys.exit(1)
+    print("ALL GREEN ✅")
+
+
+if __name__ == "__main__":
+    run()

@@ -249,6 +249,46 @@ def _normalise_phone(phone: str) -> str:
     return phone.strip().lstrip("+").replace(" ", "").replace("-", "")
 
 
+# Meta's code for "this number is not on WhatsApp" — a dead end, not a retry.
+NOT_ON_WHATSAPP_CODES = {131026}
+
+
+def looks_like_not_on_whatsapp(exc: Exception) -> bool:
+    """True when Meta rejected the send because the number has no WhatsApp account."""
+    response = getattr(exc, "response", None)
+    if response is None:
+        return False
+    try:
+        body = response.json()
+    except Exception:
+        return False
+    return ((body or {}).get("error") or {}).get("code") in NOT_ON_WHATSAPP_CODES
+
+
+def extract_error_detail(exc: Exception) -> str:
+    """Meta's own message/code out of a failed send, not the generic httpx string.
+
+    Whoever has to act on a failure is usually reading it somewhere other than the
+    server log — a lead note, or a toast in the dashboard — so the useful half of
+    the response has to travel with the exception. Codes worth recognising on
+    sight: 131026 (not on WhatsApp), 131049 (Meta's marketing-template pacing cap),
+    132000-series (template param mismatch).
+    """
+    response = getattr(exc, "response", None)
+    if response is not None:
+        try:
+            error = (response.json() or {}).get("error") or {}
+            code = error.get("code")
+            message = error.get("message") or error.get("error_user_msg") or ""
+            details = (error.get("error_data") or {}).get("details") or ""
+            parts = [p for p in (f"code={code}" if code else "", message, details) if p]
+            if parts:
+                return " | ".join(str(p) for p in parts)
+        except Exception:
+            pass
+    return str(exc)
+
+
 def extract_incoming_message(webhook_body: dict) -> Optional[dict]:
     """
     Parse a WhatsApp Cloud API webhook payload.

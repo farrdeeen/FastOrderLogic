@@ -139,6 +139,31 @@ export async function sendChatProduct(sessionId, product) {
   return res.data;
 }
 
+// ── shop_now marketing template ──
+// The same approved template the affiliate lead trigger fires, sent deliberately
+// by staff from the sidebar's "+" button. The preview is resolved server-side on
+// purpose: a marketing template cannot be unsent, so the price on screen must be
+// the one that will actually go out, not a client-side guess.
+
+// GET /chat/marketing/shop-now/preview
+export async function previewShopNowTemplate({ sku = "", productId = "", phone = "" }) {
+  const res = await api.get("/chat/marketing/shop-now/preview", {
+    params: { sku, product_id: productId, phone },
+  });
+  return res.data;
+}
+
+// POST /chat/marketing/shop-now/send
+export async function sendShopNowTemplate({ phone, name = "", sku = "", productId = "" }) {
+  const res = await api.post("/chat/marketing/shop-now/send", {
+    phone,
+    name,
+    sku,
+    product_id: productId,
+  });
+  return res.data;
+}
+
 // POST /chat/payment-request
 export async function sendChatPaymentRequest(sessionId, amount) {
   const res = await api.post("/chat/payment-request", {
