@@ -196,6 +196,71 @@ export async function deleteConnection(connectionId) {
   return data;
 }
 
+// ── IndiaMART leads ───────────────────────────────────────────────────────────
+// A separate router (/indiamart) rather than /marketing, because these are
+// inbound enquiries rather than anything the agents produce — but the same page
+// permission gates both, so the tab lives beside them.
+
+export async function getIndiamartStatus() {
+  const { data } = await api.get("/indiamart/status");
+  return data;
+}
+
+export async function listIndiamartLeads(params = {}) {
+  const { data } = await api.get("/indiamart/leads", { params });
+  return data;
+}
+
+export async function getIndiamartLead(leadId) {
+  const { data } = await api.get(`/indiamart/leads/${leadId}`);
+  return data.lead;
+}
+
+export async function updateIndiamartLead(leadId, patch) {
+  const { data } = await api.put(`/indiamart/leads/${leadId}`, patch);
+  return data.lead;
+}
+
+// The dial itself is a tel: link in the browser; this records that it happened,
+// which is what keeps the table a worklist rather than a list.
+export async function logIndiamartCall(leadId) {
+  const { data } = await api.post(`/indiamart/leads/${leadId}/call`);
+  return data.lead;
+}
+
+// Only the product id travels. The server re-reads the name, price, photo and
+// store page from the catalogue, so the customer is quoted the store's price
+// rather than whatever this tab happened to be showing.
+export async function sendIndiamartWhatsapp(leadId, productId) {
+  const { data } = await api.post(`/indiamart/leads/${leadId}/whatsapp`, {
+    product_id: productId,
+  });
+  return data;
+}
+
+export async function syncIndiamartNow(days) {
+  const { data } = await api.post("/indiamart/sync", null, {
+    params: days ? { days } : {},
+  });
+  return data;
+}
+
+export const LEAD_STATUS_LABELS = {
+  new: "New",
+  contacted: "Contacted",
+  qualified: "Qualified",
+  won: "Won",
+  lost: "Lost",
+};
+
+export function leadStatusColor(status) {
+  if (status === "won") return "success";
+  if (status === "lost") return "default";
+  if (status === "qualified") return "info";
+  if (status === "contacted") return "primary";
+  return "warning"; // 'new' — the one that needs somebody to act
+}
+
 // ── Display helpers ───────────────────────────────────────────────────────────
 
 export const AUTONOMY_LABELS = {

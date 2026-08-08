@@ -68,6 +68,7 @@ function getBadges(conv) {
   if (conv.linked_order_id) badges.push("order");
   if (conv.status === "resolved") badges.push("resolved");
   if (conv.lead_source === "affiliate") badges.push("affiliate");
+  if (conv.lead_source === "indiamart") badges.push("indiamart");
   return badges;
 }
 
@@ -87,6 +88,7 @@ function matchesFilter(conv, filterId) {
   if (filterId === "orders") return !!conv.linked_order_id;
   if (filterId === "resolved") return conv.status === "resolved";
   if (filterId === "affiliate") return conv.lead_source === "affiliate";
+  if (filterId === "indiamart") return conv.lead_source === "indiamart";
   if (filterId === "wholesaler") return categoryOf(conv) === 1;
   if (filterId === "retailer") return categoryOf(conv) === 2;
   if (filterId === "consumer") return categoryOf(conv) === 3;
@@ -446,6 +448,8 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
                           ? `#${conv.linked_order_id}`
                           : b === "affiliate"
                           ? `Lead by Affiliate${conv.affiliate_name ? ` (${conv.affiliate_name})` : ""}`
+                          : b === "indiamart"
+                          ? "IndiaMART lead"
                           : b}
                       </span>
                     ))}

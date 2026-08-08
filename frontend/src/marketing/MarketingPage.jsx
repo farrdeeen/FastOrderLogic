@@ -17,6 +17,7 @@ import {
   Groups as TeamIcon, AccountBalanceWallet as WalletIcon,
   Hub as ConnectionsIcon, Movie as MovieIcon, Palette as ContentIcon,
   CalendarMonth as SocialIcon, Campaign as AdsIcon, Edit as ComposeIcon,
+  Storefront as IndiamartIcon,
 } from "@mui/icons-material";
 import { useThemeController } from "../dashboard/theme";
 import ProductReelsPage from "../reels/ProductReelsPage";
@@ -27,8 +28,9 @@ import ContentTab from "./ContentTab";
 import SocialTab from "./SocialTab";
 import AdsTab from "./AdsTab";
 import ComposeTab from "./ComposeTab";
+import IndiaMartTab from "./IndiaMartTab";
 import useMarketingLive from "./useMarketingLive";
-import { getMarketingConfig, listWork } from "./marketingApi";
+import { getMarketingConfig, listWork, listIndiamartLeads } from "./marketingApi";
 
 const makeMuiTheme = (dark) =>
   createTheme(
@@ -63,6 +65,9 @@ const tokens = (dark) =>
 
 const TABS = [
   { id: "overview", label: "Team", icon: <TeamIcon fontSize="small" /> },
+  // Second, deliberately: this is the only tab holding work that goes stale on a
+  // clock the store does not control. An unanswered enquiry is a lost order.
+  { id: "indiamart", label: "IndiaMART", icon: <IndiamartIcon fontSize="small" /> },
   { id: "compose", label: "Compose", icon: <ComposeIcon fontSize="small" /> },
   { id: "content", label: "Content", icon: <ContentIcon fontSize="small" /> },
   { id: "social", label: "Social", icon: <SocialIcon fontSize="small" /> },
@@ -80,6 +85,7 @@ export default function MarketingPage() {
   const [tab, setTab] = useState("overview");
   const [config, setConfig] = useState(null);
   const [pendingCount, setPendingCount] = useState(0);
+  const [newLeads, setNewLeads] = useState(0);
 
   useEffect(() => {
     getMarketingConfig().then(setConfig).catch(() => setConfig(null));
@@ -92,6 +98,12 @@ export default function MarketingPage() {
   const refreshBadge = useCallback(() => {
     listWork({ status: "pending_approval", limit: 1 })
       .then((d) => setPendingCount(d.pending_approval || 0))
+      .catch(() => {});
+    // Same argument, different queue: an IndiaMART enquiry nobody has touched is
+    // the most time-sensitive thing in this workspace, and it arrives while the
+    // reader is looking at another tab.
+    listIndiamartLeads({ status: "new", limit: 1 })
+      .then((d) => setNewLeads((d.counts || {}).new || 0))
       .catch(() => {});
   }, []);
 
@@ -131,10 +143,12 @@ export default function MarketingPage() {
               iconPosition="start"
               icon={x.icon}
               label={
-                x.id === "overview" && pendingCount > 0 ? (
+                (x.id === "overview" && pendingCount > 0) ||
+                (x.id === "indiamart" && newLeads > 0) ? (
                   <Stack direction="row" spacing={1} alignItems="center">
                     <span>{x.label}</span>
-                    <Chip size="small" color="warning" label={pendingCount} />
+                    <Chip size="small" color="warning"
+                          label={x.id === "overview" ? pendingCount : newLeads} />
                   </Stack>
                 ) : (
                   x.label
@@ -146,6 +160,7 @@ export default function MarketingPage() {
         </Tabs>
 
         {tab === "overview" && <OverviewTab t={t} />}
+        {tab === "indiamart" && <IndiaMartTab t={t} />}
         {tab === "compose" && <ComposeTab t={t} />}
         {tab === "content" && <ContentTab t={t} config={config} />}
         {tab === "social" && <SocialTab t={t} />}

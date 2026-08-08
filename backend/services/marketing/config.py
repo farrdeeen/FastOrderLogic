@@ -192,9 +192,14 @@ CONN_FACEBOOK = "facebook"
 CONN_YOUTUBE = "youtube"
 CONN_WHATSAPP = "whatsapp"
 CONN_MCP = "mcp"
+# IndiaMART is not a place anything is published TO — it is a place leads come
+# FROM. It lives here anyway because the thing it needs is exactly what this
+# registry exists for: one credential, encrypted, editable without a redeploy,
+# with a Test that proves it works. See services/indiamart_leads.py.
+CONN_INDIAMART = "indiamart"
 CONNECTION_KINDS = (
     CONN_META_ADS, CONN_GOOGLE_ADS, CONN_INSTAGRAM, CONN_FACEBOOK,
-    CONN_YOUTUBE, CONN_MCP, CONN_WHATSAPP,
+    CONN_YOUTUBE, CONN_MCP, CONN_WHATSAPP, CONN_INDIAMART,
 )
 
 

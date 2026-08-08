@@ -1,0 +1,228 @@
+"""
+routes/indiamart.py
+───────────────────
+The IndiaMART Leads tab's API, plus the webhook IndiaMART itself POSTs to.
+
+Two routers, because they answer to different callers:
+
+  router      everything the dashboard does — list, work, call, message. Gated by
+              require_marketing at the router level, the same page permission the
+              rest of the marketing suite uses. Hiding a tab is not access
+              control, so the server enforces it too.
+
+  push_router the endpoint IndiaMART posts each new lead to. It CANNOT be
+              authenticated the way the others are: IndiaMART sends no bearer
+              token, no signature and no shared header — their integration guide
+              makes the URL itself the secret. So the secret is a random segment
+              in the path (services/indiamart_leads.push_identifier), compared in
+              constant time, and a mismatch is a 404 rather than a 401 so a
+              prober cannot tell a wrong key from a wrong path.
+
+Endpoints
+    GET  /indiamart/status              — connected? last sync, next allowed call
+    GET  /indiamart/leads               — the worklist, filtered and counted
+    GET  /indiamart/leads/{id}          — one lead, including the raw payload
+    PUT  /indiamart/leads/{id}          — status / notes
+    POST /indiamart/leads/{id}/call     — log a click-to-call
+    POST /indiamart/leads/{id}/whatsapp — send shop_now for a chosen product
+    POST /indiamart/sync                — pull now instead of waiting
+    POST /indiamart/push/{identifier}   — IndiaMART's real-time lead push
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+from typing import Any, Dict, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
+
+from auth.clerk_auth import require_marketing
+from services import indiamart_leads
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(
+    prefix="/indiamart",
+    tags=["IndiaMART"],
+    dependencies=[Depends(require_marketing)],
+)
+
+# No auth dependency — see the module docstring. Registered on a separate router
+# so the page permission on `router` above cannot be lost by accident here.
+push_router = APIRouter(prefix="/indiamart", tags=["IndiaMART"])
+
+
+def _actor(user: dict) -> str:
+    return str((user or {}).get("sub") or (user or {}).get("user_id") or "")[:64]
+
+
+# ── status ────────────────────────────────────────────────────────────────────
+
+
+@router.get("/status")
+def indiamart_status(request: Request, _=Depends(require_marketing)):
+    """Is IndiaMART connected, and what has the sync been doing?
+
+    Also returns the push URL to paste into Lead Manager. It is built from the
+    request rather than a configured hostname so it is correct on whichever
+    origin the admin is actually looking at, which is the only one they can copy
+    a working URL from.
+    """
+    identifier = indiamart_leads.push_identifier()
+    base = str(request.base_url).rstrip("/")
+    return {
+        "configured": indiamart_leads.configured(),
+        "sync": indiamart_leads.sync_state(),
+        "statuses": list(indiamart_leads.LEAD_STATUSES),
+        "query_types": indiamart_leads.QUERY_TYPE_LABELS,
+        "push_url": f"{base}/indiamart/push/{identifier}" if identifier else "",
+        "min_interval_seconds": indiamart_leads.MIN_INTERVAL_SECONDS,
+        "max_window_days": indiamart_leads.MAX_WINDOW_DAYS,
+    }
+
+
+# ── the worklist ──────────────────────────────────────────────────────────────
+
+
+@router.get("/leads")
+def list_leads(
+    status: Optional[str] = None,
+    query: str = "",
+    limit: int = 50,
+    offset: int = 0,
+    _=Depends(require_marketing),
+):
+    if status and status not in indiamart_leads.LEAD_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Unknown status '{status}'")
+    return indiamart_leads.list_leads(
+        status=status, query=query, limit=limit, offset=offset
+    )
+
+
+@router.get("/leads/{lead_id}")
+def get_lead(lead_id: int, _=Depends(require_marketing)):
+    lead = indiamart_leads.get_lead(lead_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="No such lead")
+    return {"lead": lead}
+
+
+class LeadUpdate(BaseModel):
+    status: Optional[str] = None
+    notes: Optional[str] = None
+
+
+@router.put("/leads/{lead_id}")
+def update_lead(lead_id: int, body: LeadUpdate, _=Depends(require_marketing)):
+    if body.status is None and body.notes is None:
+        raise HTTPException(status_code=400, detail="Nothing to update")
+    try:
+        lead = indiamart_leads.update_lead(
+            lead_id, status=body.status, notes=body.notes
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not lead:
+        raise HTTPException(status_code=404, detail="No such lead")
+    return {"lead": lead}
+
+
+@router.post("/leads/{lead_id}/call")
+def log_call(lead_id: int, user=Depends(require_marketing)):
+    """Record that the admin pressed Call.
+
+    The dial happens in their own phone or softphone through a tel: link — the
+    browser cannot place a call and the server has no telephony. What this gives
+    the table is the part that matters afterwards: which leads have actually been
+    worked, and when.
+    """
+    lead = indiamart_leads.record_call(lead_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="No such lead")
+    logger.info("indiamart: call logged for lead %s by %s", lead_id, _actor(user))
+    return {"lead": lead}
+
+
+class WhatsappSend(BaseModel):
+    product_id: int
+
+
+@router.post("/leads/{lead_id}/whatsapp")
+async def send_whatsapp(
+    lead_id: int, body: WhatsappSend, user=Depends(require_marketing)
+):
+    """Send the approved shop_now template for the product the admin picked."""
+    result = await indiamart_leads.send_product_template(
+        lead_id, body.product_id, actor=_actor(user)
+    )
+    if not result.get("ok"):
+        # 502, not 400: the request was fine and the failure is downstream at
+        # Meta or in the catalogue, and the message says which.
+        raise HTTPException(status_code=502, detail=result.get("message"))
+    return result
+
+
+@router.post("/sync")
+async def sync_now(days: Optional[int] = None, _=Depends(require_marketing)):
+    """Pull from IndiaMART now rather than waiting for the backstop poller.
+
+    Threaded because the cycle is a blocking HTTP call plus MySQL, and this
+    worker's event loop is also serving live WhatsApp webhooks.
+    """
+    result = await asyncio.to_thread(indiamart_leads.run_pull_once, days=days)
+    if result.get("throttled"):
+        raise HTTPException(status_code=429, detail=result.get("message"))
+    if not result.get("ok"):
+        raise HTTPException(status_code=502, detail=result.get("message"))
+    return result
+
+
+# ── the push webhook ──────────────────────────────────────────────────────────
+
+
+@push_router.post("/push/{identifier}")
+async def indiamart_push(identifier: str, request: Request) -> Dict[str, Any]:
+    """IndiaMART's real-time lead push.
+
+    Answers 200 for anything it accepts, because IndiaMART's only success signal
+    is the status code and a non-200 makes it retry — including for a lead we
+    have already stored, which dedupe makes harmless but retries make noisy.
+
+    Ingest is inline rather than backgrounded: it is a single indexed upsert, and
+    returning 200 before the write would mean a lost lead is invisible to both
+    sides. Contrast routes/affiliate_webhook.py, which backgrounds because its
+    work includes a WhatsApp round trip.
+    """
+    expected = indiamart_leads.push_identifier()
+    # Bytes, because compare_digest rejects a str carrying anything non-ASCII —
+    # and the identifier here is whatever arrived in the URL, not our own value.
+    if not expected or not hmac.compare_digest(
+        identifier.encode("utf-8", "ignore"), expected.encode("utf-8")
+    ):
+        logger.warning("indiamart: push rejected — identifier mismatch")
+        raise HTTPException(status_code=404, detail="Not found")
+
+    try:
+        payload = await request.json()
+    except Exception:
+        # Some integrations post form-encoded; take the body either way rather
+        # than dropping a real lead over its content type.
+        raw = (await request.body()).decode("utf-8", "replace")
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            logger.warning("indiamart: push body was not JSON: %s", raw[:300])
+            raise HTTPException(status_code=400, detail="Expected a JSON body")
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Expected a JSON object")
+
+    result = await asyncio.to_thread(
+        indiamart_leads.ingest_lead, payload, source="push"
+    )
+    logger.info("indiamart: push received %s", result)
+    return {"CODE": 200, "STATUS": "SUCCESS", **result}

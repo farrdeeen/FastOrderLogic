@@ -17,13 +17,15 @@ import {
   Add as AddIcon, Delete as DeleteIcon, Bolt as TestIcon,
   Link as LinkIcon, LinkOff as UnlinkIcon, Refresh as RefreshIcon,
   Facebook as FacebookIcon, Google as GoogleIcon,
-  Instagram as InstagramIcon,
+  Instagram as InstagramIcon, Storefront as IndiamartIcon,
+  ContentCopy as CopyIcon,
 } from "@mui/icons-material";
 import {
   listConnections, getConnectionKinds, saveConnection, testConnection,
   setConnectionLive, deleteConnection, getFacebookOauthStatus,
   startFacebookOauthFor, consumeOauthResult,
   getGoogleOauthStatus, saveGoogleCredentials, startGoogleOauth,
+  getIndiamartStatus,
 } from "./marketingApi";
 
 const STATUS_COLOR = { connected: "success", error: "error", disconnected: "default" };
@@ -32,6 +34,9 @@ const STATUS_COLOR = { connected: "success", error: "error", disconnected: "defa
 // than as one more form control.
 const FB_BLUE = "#1877F2";
 const G_BLUE = "#1A73E8";
+// IndiaMART's brand blue, for the same reason as the others: the button should
+// read as "connect IndiaMART", not as one more grey outline in a row of them.
+const IM_BLUE = "#2E3192";
 // Instagram has no single brand colour; its gradient is the recognisable mark.
 const IG_GRADIENT =
   "linear-gradient(45deg,#F58529 0%,#DD2A7B 45%,#8134AF 75%,#515BD4 100%)";
@@ -50,6 +55,10 @@ export default function ConnectionsTab({ t }) {
   const [googleOauth, setGoogleOauth] = useState(null);
   const [googleForm, setGoogleForm] = useState(null); // {client_id, client_secret}
   const [manualEntry, setManualEntry] = useState(false);
+  // {crm_key, mobile} while the IndiaMART lightbox is open; null when it isn't.
+  const [indiamartForm, setIndiamartForm] = useState(null);
+  const [indiamart, setIndiamart] = useState(null);
+  const [copied, setCopied] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -59,6 +68,9 @@ export default function ConnectionsTab({ t }) {
       setKinds(meta.kinds || []);
       setSecretsConfigured(meta.secrets_configured !== false);
       setError("");
+      // Best-effort: the push URL is only worth showing once a key is stored,
+      // and a failure here must not stop the rest of the screen rendering.
+      getIndiamartStatus().then(setIndiamart).catch(() => setIndiamart(null));
     } catch (err) {
       setError(err?.response?.data?.detail || "Could not load connections.");
     } finally {
@@ -134,6 +146,47 @@ export default function ConnectionsTab({ t }) {
       setError(err?.response?.data?.detail || "Could not save the credentials.");
     } finally {
       setBusy(false);
+    }
+  };
+
+  // Saved through the same /marketing/connections endpoint as everything else —
+  // the key is Fernet-encrypted into mkt_connections, not written to a file. That
+  // is deliberate and it is what makes this a one-time form: an env var would
+  // need a redeploy to change, and would sit in plain text on the server.
+  const submitIndiamart = async () => {
+    setBusy(true);
+    try {
+      await saveConnection({
+        kind: "indiamart",
+        label: "IndiaMART Lead Manager",
+        account_ref: (indiamartForm.mobile || "").trim(),
+        secret: { crm_key: (indiamartForm.crm_key || "").trim() },
+      });
+      setIndiamartForm(null);
+      await load();
+      // Verify immediately rather than leaving a stored-but-untested key: a wrong
+      // key and a quiet week look identical on this screen otherwise.
+      const conns = await listConnections("indiamart");
+      if (conns[0]) {
+        const res = await testConnection(conns[0].id);
+        if (res.ok) setNotice(res.message);
+        else setError(res.message);
+      }
+      await load();
+    } catch (err) {
+      setError(err?.response?.data?.detail || "Could not save the IndiaMART key.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyPushUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(indiamart?.push_url || "");
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setError("Could not copy — select the URL and copy it by hand.");
     }
   };
 
@@ -244,7 +297,12 @@ export default function ConnectionsTab({ t }) {
           </Typography>
         ) : (
           <Stack spacing={1.5} mt={1}>
-            {rows.map((c) => (
+            {rows.map((c) => {
+              // Only the kinds that actually have a draft/live decision get the
+              // switch. An IndiaMART key or an MCP server has no such decision —
+              // a toggle that changes nothing reads as a setting that is off.
+              const canGoLive = kinds.find((k) => k.kind === c.kind)?.supports_live_toggle;
+              return (
               <Paper key={c.id} variant="outlined"
                      sx={{ p: 2, borderColor: t.border, bgcolor: t.slot }}>
                 <Stack direction={{ xs: "column", md: "row" }} spacing={1.5} alignItems={{ md: "center" }}>
@@ -275,13 +333,15 @@ export default function ConnectionsTab({ t }) {
                             onClick={() => doTest(c.id)}>
                       Test
                     </Button>
-                    <Tooltip title="Let agents actually act on this account. Separate from Test on purpose — this is the one that can spend money.">
-                      <Stack direction="row" alignItems="center">
-                        <Switch size="small" checked={!!c.live_enabled} disabled={busy}
-                                onChange={(e) => toggleLive(c.id, e.target.checked)} />
-                        <Typography variant="caption" sx={{ color: t.sub }}>Live</Typography>
-                      </Stack>
-                    </Tooltip>
+                    {canGoLive && (
+                      <Tooltip title="Let agents actually act on this account. Separate from Test on purpose — this is the one that can spend money.">
+                        <Stack direction="row" alignItems="center">
+                          <Switch size="small" checked={!!c.live_enabled} disabled={busy}
+                                  onChange={(e) => toggleLive(c.id, e.target.checked)} />
+                          <Typography variant="caption" sx={{ color: t.sub }}>Live</Typography>
+                        </Stack>
+                      </Tooltip>
+                    )}
                     <IconButton size="small" disabled={busy}
                                 onClick={() => remove(c.id, c.label)}>
                       <DeleteIcon fontSize="small" />
@@ -289,7 +349,8 @@ export default function ConnectionsTab({ t }) {
                   </Stack>
                 </Stack>
               </Paper>
-            ))}
+              );
+            })}
           </Stack>
         )}
       </Paper>
@@ -345,6 +406,27 @@ export default function ConnectionsTab({ t }) {
                           sx={{ bgcolor: FB_BLUE, textTransform: "none",
                                 fontWeight: 600, "&:hover": { bgcolor: "#166FE5" } }}>
                     Connect Meta Ads
+                  </Button>
+                </Tooltip>
+              );
+            }
+            // IndiaMART has no OAuth at all — one key, pasted once. It gets its
+            // own button rather than the generic dialog because that dialog
+            // cannot show the piece that makes the integration real-time: the
+            // push URL to register in Lead Manager.
+            if (k.kind === "indiamart") {
+              const connected = rows.some((c) => c.kind === "indiamart");
+              return (
+                <Tooltip key={k.kind}
+                         title="Buyer enquiries from IndiaMART Lead Manager, in their own tab">
+                  <Button variant={connected ? "outlined" : "contained"} disabled={busy}
+                          startIcon={<IndiamartIcon />}
+                          onClick={() => setIndiamartForm({ crm_key: "", mobile: "" })}
+                          sx={connected
+                            ? { textTransform: "none" }
+                            : { bgcolor: IM_BLUE, textTransform: "none",
+                                fontWeight: 600, "&:hover": { bgcolor: "#262984" } }}>
+                    {connected ? "IndiaMART key" : "Connect IndiaMART"}
                   </Button>
                 </Tooltip>
               );
@@ -490,6 +572,110 @@ export default function ConnectionsTab({ t }) {
           )}
         </DialogActions>
       </Dialog>
+
+      {/* One-time IndiaMART setup. Same reasoning as the Google dialog below:
+          the credential is stored encrypted server-side, so changing it later is
+          a form submission rather than an .env edit and a redeploy. */}
+      <Dialog open={!!indiamartForm} onClose={() => setIndiamartForm(null)}
+              fullWidth maxWidth="sm">
+        <DialogTitle>
+          <Stack direction="row" spacing={1.25} alignItems="center">
+            <IndiamartIcon sx={{ color: IM_BLUE }} />
+            <span>Connect IndiaMART Lead Manager</span>
+          </Stack>
+        </DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" sx={{ color: t.sub, mb: 2 }}>
+            Enquiries land in the <strong>IndiaMART</strong> tab, where you can
+            call the buyer or send them a product on WhatsApp. Get the key from{" "}
+            <strong>IndiaMART seller panel → Lead Manager → Import/Export Leads
+            → API</strong>, then paste it below. You do this once.
+          </Typography>
+
+          <Stack spacing={2} mt={1}>
+            <TextField
+              label="CRM key" fullWidth type="password" autoFocus
+              placeholder="Paste the key from Lead Manager"
+              value={indiamartForm?.crm_key || ""}
+              onChange={(e) =>
+                setIndiamartForm({ ...indiamartForm, crm_key: e.target.value })}
+              helperText="Stored encrypted on the server. Never shown again after saving."
+            />
+            <TextField
+              label="IndiaMART registered mobile" fullWidth required
+              placeholder="9311886444"
+              value={indiamartForm?.mobile || ""}
+              onChange={(e) =>
+                setIndiamartForm({ ...indiamartForm, mobile: e.target.value })}
+              helperText="Not sent to IndiaMART — it identifies the account here, so re-entering the key later updates this connection instead of adding a second one."
+            />
+
+            {!secretsConfigured && (
+              <Alert severity="error">
+                MKT_SECRET_KEY is not set on the server, so the key cannot be
+                stored securely. Set it in <code>backend/.env</code> first.
+              </Alert>
+            )}
+
+            <Alert severity="info">
+              IndiaMART allows <strong>one API call every 5 minutes</strong> and
+              locks the key for 15 minutes if that is exceeded — so leads are
+              fetched on a shared timer, not on every page load. A key that goes
+              7 days without a call expires at their end.
+            </Alert>
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setIndiamartForm(null)}>Cancel</Button>
+          <Button variant="contained" onClick={submitIndiamart}
+                  disabled={busy || !indiamartForm?.crm_key?.trim()
+                            || !indiamartForm?.mobile?.trim() || !secretsConfigured}>
+            {busy ? "Saving…" : "Save & test"}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* The push URL only exists once a key is stored, so it lives here rather
+          than in the dialog above — registering it is the step that turns a
+          5-minute poll into a real-time feed, and it is easy to forget. */}
+      {indiamart?.push_url && (
+        <Paper variant="outlined" sx={{ p: 2.5, borderColor: t.border, bgcolor: t.card }}>
+          <Stack direction="row" spacing={1.25} alignItems="center" mb={1}>
+            <IndiamartIcon sx={{ color: IM_BLUE }} fontSize="small" />
+            <Typography variant="subtitle1" sx={{ fontWeight: 700, flex: 1 }}>
+              IndiaMART real-time push
+            </Typography>
+            <Chip size="small"
+                  color={indiamart?.sync?.last_success_at ? "success" : "default"}
+                  label={indiamart?.sync?.last_success_at ? "syncing" : "not synced yet"} />
+          </Stack>
+          <Typography variant="body2" sx={{ color: t.sub, mb: 1.5 }}>
+            Optional but worth doing. Paste this into <strong>Lead Manager →
+            CRM Integration → Push API</strong> and IndiaMART delivers each
+            enquiry the moment it arrives, instead of the dashboard waiting for
+            its next 5-minute poll. The random part of the URL is what proves a
+            lead really came from IndiaMART — treat it as a password.
+          </Typography>
+          <Stack direction="row" spacing={1} alignItems="center">
+            <Box component="code" sx={{
+              flex: 1, minWidth: 0, p: 1, borderRadius: 1, bgcolor: t.slot,
+              fontSize: 13, wordBreak: "break-all",
+            }}>
+              {indiamart.push_url}
+            </Box>
+            <Tooltip title={copied ? "Copied" : "Copy"}>
+              <IconButton size="small" onClick={copyPushUrl}>
+                <CopyIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
+          </Stack>
+          {indiamart?.sync?.last_error && (
+            <Typography variant="caption" color="error" display="block" mt={1}>
+              Last sync error: {indiamart.sync.last_error}
+            </Typography>
+          )}
+        </Paper>
+      )}
 
       {/* One-time Google OAuth client entry. Kept out of .env deliberately: the
           pair is stored encrypted server-side so setup never needs a redeploy. */}

@@ -307,6 +307,10 @@ def ensure_chat_session_columns(db: Session) -> None:
         "lead_source": "VARCHAR(20) NULL",
         "affiliate_name": "VARCHAR(150) NULL",
         "affiliate_lead_id": "INT NULL",
+        # The same attribution for the other inbound lead source: set when a
+        # session was opened by sending the shop_now template to an IndiaMART
+        # enquiry (services/indiamart_leads.py). lead_source = 'indiamart'.
+        "indiamart_lead_id": "BIGINT NULL",
         # Adaptive literacy layer — does this customer prefer numbered options or
         # free typing? Learned from behavior (menu picks / short garbled replies vs
         # fluent multi-word queries). NULL = unknown → treated as 'options' (rural

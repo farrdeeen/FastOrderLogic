@@ -78,6 +78,9 @@ export const FLAG_COLORS = {
   new: { bg: "#E3F2FD", border: "#1E88E5", text: "#0D47A1" },
   order: { bg: "#E8F5E9", border: "#43A047", text: "#1B5E20" },
   affiliate: { bg: "#F3E5F5", border: "#8E24AA", text: "#4A148C" },
+  // The other inbound lead source, in IndiaMART's own indigo so the two are
+  // never mistaken for each other at a glance.
+  indiamart: { bg: "#E8EAF6", border: "#3949AB", text: "#1A237E" },
   default: { bg: "#F5F5F5", border: "#BDBDBD", text: "#424242" },
 };
 
@@ -295,6 +298,7 @@ export const chatStyles = {
       color: WA.greenDark,
     },
     affiliate: { background: "#F3E5F5", borderColor: "#8E24AA", color: "#4A148C" },
+    indiamart: { background: "#E8EAF6", borderColor: "#3949AB", color: "#1A237E" },
   },
 
   convList: {
@@ -1002,6 +1006,7 @@ export const CHAT_FILTERS = [
   { id: "orders", label: "Has Order", activeVariant: "orders" },
   { id: "resolved", label: "Resolved", activeVariant: "resolved" },
   { id: "affiliate", label: "Affiliate Leads", activeVariant: "affiliate" },
+  { id: "indiamart", label: "IndiaMART Leads", activeVariant: "indiamart" },
   // Customer category (from the customer tables; set by the AI on order size or by the admin)
   { id: "wholesaler", label: "🏭 Wholesalers", activeVariant: "urgent" },
   { id: "retailer", label: "🏪 Retailers", activeVariant: "orders" },

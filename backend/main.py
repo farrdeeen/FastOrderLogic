@@ -38,6 +38,9 @@ from routes.marketing import ws_router as marketing_ws_router
 from routes.marketing_oauth import router as marketing_oauth_router
 from routes.wholesale_pricing import router as wholesale_pricing_router
 from routes.leads import router as leads_router
+from routes.indiamart import router as indiamart_router
+from routes.indiamart import push_router as indiamart_push_router
+from services.indiamart_leads import start_indiamart_poller
 
 
 
@@ -84,6 +87,12 @@ app.include_router(marketing_ws_router)
 app.include_router(marketing_oauth_router)
 app.include_router(wholesale_pricing_router)
 app.include_router(leads_router)
+# The push endpoint carries its secret in the path and so cannot sit behind the
+# marketing page permission the rest of the IndiaMART API uses — separate router,
+# registered first so its literal /push/{identifier} is matched before anything
+# parameterised. See routes/indiamart.py.
+app.include_router(indiamart_push_router)
+app.include_router(indiamart_router)
 
 @app.get("/")
 def home():
@@ -115,6 +124,19 @@ async def on_startup():
     start_chat_followup_poller()
     start_affiliate_lead_poller()
     start_daily_chat_summary_scheduler()
+
+    # IndiaMART leads. The push webhook is the fast path; this poller is the
+    # backstop. Safe in every gunicorn worker because a lease row decides which
+    # one of them may actually call IndiaMART — their limit is one hit per five
+    # minutes and the penalty is a 15-minute lockout.
+    try:
+        from services import indiamart_leads
+
+        indiamart_leads.ensure_schema()
+        start_indiamart_poller()
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("IndiaMART lead sync failed to start: %s", exc)
 
     # Pre-warm the product catalogue so first WhatsApp message is fast
     try:

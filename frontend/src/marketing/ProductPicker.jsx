@@ -20,7 +20,23 @@ import {
 } from "@mui/icons-material";
 import { listProducts, resolveMediaUrl, rupees } from "./marketingApi";
 
-export default function ProductPicker({ t, selected, onChange, max = 8 }) {
+// `title` and `hint` are overridable because the second caller — picking the one
+// product to send an IndiaMART lead on WhatsApp — is making a different decision
+// from briefing an agent, and the default copy would be actively misleading there.
+export default function ProductPicker({
+  t,
+  selected,
+  onChange,
+  max = 8,
+  title = "Products for this task",
+  hint = "Optional. Picking products pins the agent to them — it works from their real specifications, benefits and photographs instead of choosing for itself. Two related products can share one creative, as a series.",
+  // The compact inner scroller is right when the picker sits inside a longer
+  // form, and wrong inside a full-screen mobile dialog, where it becomes a
+  // 300px window scrolling inside an 800px sheet — two scrollbars, one and a
+  // half rows of thumbnails visible. Callers in that position pass "none" and
+  // let the dialog do the scrolling.
+  gridMaxHeight = 300,
+}) {
   const [query, setQuery] = useState("");
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -62,6 +78,13 @@ export default function ProductPicker({ t, selected, onChange, max = 8 }) {
       if (next.has(id)) {
         next.delete(id);
         setChosen((c) => c.filter((p) => p.product_id !== id));
+      } else if (max === 1) {
+        // Single-select is a choice, not a list of one. Making the reader
+        // deselect before they can pick a different product means their second
+        // tap does nothing at all, which reads as a broken grid.
+        next.clear();
+        next.add(id);
+        setChosen([product]);
       } else {
         if (next.size >= max) return;
         next.add(id);
@@ -79,7 +102,9 @@ export default function ProductPicker({ t, selected, onChange, max = 8 }) {
     onChange?.([]);
   };
 
-  const atLimit = selectedIds.size >= max;
+  // Single-select swaps rather than blocks, so nothing is ever "at the limit"
+  // there — dimming the other cards would be a lie about what a tap does.
+  const atLimit = max > 1 && selectedIds.size >= max;
 
   return (
     // minWidth:0 so the picker can shrink inside a dialog or flex parent rather
@@ -87,7 +112,7 @@ export default function ProductPicker({ t, selected, onChange, max = 8 }) {
     <Box sx={{ minWidth: 0, maxWidth: "100%", overflowX: "hidden" }}>
       <Stack direction="row" alignItems="center" spacing={1} mb={1}>
         <Typography variant="subtitle2" sx={{ fontWeight: 700, flex: 1, minWidth: 0 }}>
-          Products for this task
+          {title}
         </Typography>
         {selectedIds.size > 0 && (
           <>
@@ -101,9 +126,7 @@ export default function ProductPicker({ t, selected, onChange, max = 8 }) {
       </Stack>
 
       <Typography variant="caption" sx={{ color: t.sub, display: "block", mb: 1.5 }}>
-        Optional. Picking products pins the agent to them — it works from their
-        real specifications, benefits and photographs instead of choosing for
-        itself. Two related products can share one creative, as a series.
+        {hint}
       </Typography>
 
       <TextField
@@ -143,7 +166,7 @@ export default function ProductPicker({ t, selected, onChange, max = 8 }) {
           forces its track wider than a third of the row and the whole grid
           overflows its container horizontally. */}
       <Box sx={{
-        mt: 1.5, maxHeight: 300, overflowY: "auto", overflowX: "hidden",
+        mt: 1.5, maxHeight: gridMaxHeight, overflowY: "auto", overflowX: "hidden",
         display: "grid", gap: 1, pr: 0.5,
         gridTemplateColumns: {
           xs: "repeat(2, minmax(0, 1fr))",

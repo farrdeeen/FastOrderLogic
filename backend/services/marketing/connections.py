@@ -116,6 +116,24 @@ KIND_SPECS: Dict[str, Dict[str, Any]] = {
         "supports_live_toggle": True,
         "docs": "Templates need Meta approval, and recipients must have opted in.",
     },
+    config.CONN_INDIAMART: {
+        "label": "IndiaMART Leads",
+        "summary": "Bring buyer enquiries from IndiaMART Lead Manager into the "
+                   "IndiaMART tab, and message them on WhatsApp.",
+        "account_label": "IndiaMART registered mobile",
+        "account_hint": "9311886444",
+        # The CRM key IS the credential — IndiaMART's pull API takes nothing else,
+        # so a leaked key is a leak of every lead the account has ever received.
+        # Hence the same encrypted store as the ad tokens rather than a config file.
+        "secret_fields": ["crm_key"],
+        # Nothing autonomous acts on this: leads are worked by a person in the
+        # IndiaMART tab, so there is no "let an agent spend on it" decision to make.
+        "agents": [],
+        "supports_live_toggle": False,
+        "docs": "Get the key from Lead Manager → Import/Export Leads → API. "
+                "One call every 5 minutes is IndiaMART's own limit, and a key "
+                "goes stale after 7 days with no calls.",
+    },
     config.CONN_MCP: {
         "label": "MCP Server",
         "summary": "Expose an external tool server to the agents.",
@@ -353,6 +371,9 @@ def test(connection_id: str) -> Tuple[bool, str]:
     if kind == config.CONN_FACEBOOK:
         return _test_facebook_page(connection_id, conn)
 
+    if kind == config.CONN_INDIAMART:
+        return _test_indiamart(connection_id)
+
     # Credentials are present but this kind has no live verifier yet. Mark it
     # connected so the row is usable, and say plainly that it is unverified.
     store.set_connection_status(connection_id, STATUS_CONNECTED, None)
@@ -429,6 +450,26 @@ def _test_facebook_page(connection_id: str, conn: dict) -> Tuple[bool, str]:
         f"Connected to “{name}”. {detail} Switch it to Live when you want agents "
         "to publish there."
     )
+
+
+def _test_indiamart(connection_id: str) -> Tuple[bool, str]:
+    """Ask IndiaMART for a lead window and report what actually came back.
+
+    A real call rather than "credentials stored": the key is the only thing that
+    can be wrong, IndiaMART tells us plainly when it is, and a key that silently
+    does not work looks identical to an account with no enquiries — which is the
+    one failure nobody would think to investigate.
+
+    The call goes through the same 5-minute lease the poller uses, so pressing
+    Test cannot be the thing that gets the key locked out for 15 minutes.
+    """
+    from services import indiamart_leads
+
+    ok, message = indiamart_leads.verify_key(connection_id)
+    store.set_connection_status(
+        connection_id, STATUS_CONNECTED if ok else STATUS_ERROR, None if ok else message
+    )
+    return ok, message
 
 
 # ── MCP tool discovery for the runtime ────────────────────────────────────────
