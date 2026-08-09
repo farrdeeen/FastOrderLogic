@@ -1152,6 +1152,47 @@ def _shop_now_fields(product: dict, image_url: str = "") -> dict:
     return fields
 
 
+def _existing_conversation(db: Session, phone: str) -> Optional[dict]:
+    """The conversation this number already has, if any.
+
+    `customer_name` is NOT a column on chat_sessions. It is DERIVED, from the
+    customer / offline_customer tables — list_conversations COALESCEs a subquery
+    over both, and /conversations/by-id calls get_customer_record. Selecting it
+    here as though it were a column made the preview endpoint fail with "Unknown
+    column 'customer_name' in 'field list'" on every single call: the card never
+    rendered, so Send stayed disabled and the dialog could not be got past.
+
+    Kept as its own function so a test can run this query against a table built
+    from the real column set, which is the only thing that would have caught it —
+    the guard tests all pass a db that refuses to be touched.
+    """
+    row = db.execute(
+        text(
+            "SELECT id, phone_number, wa_contact_name "
+            "FROM chat_sessions WHERE phone_number = :ph"
+        ),
+        {"ph": phone},
+    ).mappings().first()
+    if not row:
+        return None
+
+    # Saved name beats the WhatsApp profile name, matching the sidebar and
+    # /conversations/by-id. A lookup failure here must not sink the preview —
+    # the WhatsApp name is a perfectly good answer.
+    saved_name = ""
+    try:
+        from services.customer_category import get_customer_record
+
+        saved_name = (get_customer_record(db, phone) or {}).get("name") or ""
+    except Exception as exc:
+        logger.debug("shop_now preview: saved-name lookup failed for %s: %s", phone, exc)
+
+    return {
+        "session_id": row["id"],
+        "name": saved_name or row["wa_contact_name"] or "",
+    }
+
+
 def _recent_shop_now_sku(db: Session, session_id: int, sku: str) -> bool:
     """Was this exact product already sent to this chat moments ago?"""
     import json as _json
@@ -1207,21 +1248,8 @@ async def preview_shop_now(
 
     # Tell the staffer up front whether this number already has a conversation —
     # the template lands in that thread rather than starting a new one.
-    existing = None
     normalized = normalize_phone(phone or "")
-    if normalized:
-        row = db.execute(
-            text(
-                "SELECT id, phone_number, wa_contact_name, customer_name "
-                "FROM chat_sessions WHERE phone_number = :ph"
-            ),
-            {"ph": normalized},
-        ).mappings().first()
-        if row:
-            existing = {
-                "session_id": row["id"],
-                "name": row["customer_name"] or row["wa_contact_name"] or "",
-            }
+    existing = _existing_conversation(db, normalized) if normalized else None
 
     return {
         "product": _product_result(product, image_url=fields["image_url"]),

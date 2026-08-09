@@ -33,9 +33,18 @@ never written to us. So every guard has to hold *before* anything leaves:
   5. NO GUARD MAY DEPEND ON THE DATABASE. Phone, product and completeness are all
      checked before the first DB call, so a bad request can never create a chat
      session as a side effect. The tests below pass a db that detonates on use.
+     The blind spot in that: SQL the guards never reach is SQL nothing here runs.
+     The preview shipped selecting `customer_name` off chat_sessions, which is a
+     DERIVED field and not a column, so every preview 500'd and the dialog could
+     not be got past — with every test above still green. Hence section 7.
 
   6. A DOUBLE-CLICK IS NOT TWO MESSAGES. Scoped to the same product, so sending a
      second, different product straight after still works.
+
+  7. THE PREVIEW'S SQL RUNS AGAINST THE REAL COLUMN SET. Built here in SQLite from
+     the columns production actually has (verified against the live schema), so a
+     query naming a field that isn't there fails in this file rather than on a
+     staffer's screen.
 
 Run: python tests/test_shop_now_marketing.py
 """
@@ -52,6 +61,7 @@ os.environ.setdefault("DB_USER", "test")
 os.environ.setdefault("DB_NAME", "test")
 
 from fastapi import HTTPException  # noqa: E402
+from sqlalchemy import text  # noqa: E402
 
 import routes.chat as chat  # noqa: E402
 
@@ -82,6 +92,48 @@ class ExplodingDB:
 
     def execute(self, *_a, **_kw):
         raise AssertionError("database touched before the request was validated")
+
+
+# The columns chat_sessions ACTUALLY has, read off the live table on 2026-08-09.
+# `customer_name` is deliberately absent — it is derived from the customer /
+# offline_customer tables, and believing otherwise is what broke the preview.
+LIVE_CHAT_SESSION_COLUMNS = [
+    "id", "phone_number", "customer_id", "offline_customer_id", "wa_contact_name",
+    "last_message", "last_message_at", "status", "created_at", "updated_at",
+    "is_human", "flag", "preferred_language", "last_followup_at",
+    "current_product_sku", "current_product_name", "lead_source", "affiliate_name",
+    "affiliate_lead_id", "interaction_style", "style_score", "wholesale_sku",
+    "wholesale_qty", "wholesale_stage", "wholesale_unit_price",
+    "wholesale_free_delivery", "indiamart_lead_id",
+]
+
+
+def sqlite_sessions_db(rows=()):
+    """A chat_sessions table with production's exact columns, via SQLAlchemy.
+
+    SQLite, so it runs anywhere — the point is the COLUMN SET, not the engine.
+    Any query naming a field production does not have fails here too.
+    """
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    engine = create_engine("sqlite://")
+    db = sessionmaker(bind=engine)()
+    cols = ", ".join(
+        f"{c} INTEGER PRIMARY KEY" if c == "id" else f"{c} TEXT"
+        for c in LIVE_CHAT_SESSION_COLUMNS
+    )
+    db.execute(text(f"CREATE TABLE chat_sessions ({cols})"))
+    for sid, phone, wa_name in rows:
+        db.execute(
+            text(
+                "INSERT INTO chat_sessions (id, phone_number, wa_contact_name) "
+                "VALUES (:i, :p, :w)"
+            ),
+            {"i": sid, "p": phone, "w": wa_name},
+        )
+    db.commit()
+    return db
 
 
 # A catalogue row in the shape services/product_catalogue._normalise_product emits.
@@ -277,6 +329,31 @@ def run():
     except HTTPException as exc:
         check("the refusal says what is missing",
               "image" in exc.detail and "price" in exc.detail)
+
+    print("\n── The preview's lookup, against production's real columns ──")
+    db = sqlite_sessions_db(rows=[(2337, "918603344411", "Chandan")])
+
+    found = chat._existing_conversation(db, "918603344411")
+    check("a number that already has a chat is reported, not 500'd",
+          (found or {}).get("session_id") == 2337)
+    check("and falls back to the WhatsApp name when nothing is saved",
+          (found or {}).get("name") == "Chandan")
+    check("a number with no chat starts a new one",
+          chat._existing_conversation(db, "919000000001") is None)
+
+    # The regression itself: the shipped query named a field chat_sessions has
+    # never had, so it threw on every call — including for brand-new numbers.
+    try:
+        db.execute(
+            text("SELECT id, phone_number, wa_contact_name, customer_name "
+                 "FROM chat_sessions WHERE phone_number = :ph"),
+            {"ph": "918603344411"},
+        ).first()
+        check("selecting customer_name off chat_sessions is caught here", False)
+    except Exception:
+        db.rollback()
+        check("selecting customer_name off chat_sessions is caught here", True)
+    db.close()
 
     print("\n── The double-click guard ──")
 
