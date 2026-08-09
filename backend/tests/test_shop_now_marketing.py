@@ -23,7 +23,12 @@ never written to us. So every guard has to hold *before* anything leaves:
 
   4. INCOMPLETE PRODUCTS DO NOT SEND. A catalogue row with no photo, price or slug
      cannot fill the template; that has to be a refusal with a readable reason,
-     not a half-built card.
+     not a half-built card. But "incomplete" must mean the same thing on both
+     steps: the product picker resolves its thumbnails through
+     get_product_images_by_sku, which falls back to the product_images table, so
+     the preview has to look there too. It once didn't, and a product with a DB
+     photo but no catalogue photo showed staff a thumbnail, then dead-ended at the
+     preview with Send greyed out and no way forward.
 
   5. NO GUARD MAY DEPEND ON THE DATABASE. Phone, product and completeness are all
      checked before the first DB call, so a bad request can never create a chat
@@ -122,17 +127,50 @@ BROKEN = {
     "link": "",
 }
 
-CATALOGUE = [SCANNER, PRINTER, BROKEN]
+# Sendable in every respect EXCEPT that the catalogue carries no photo for it —
+# the shape that used to dead-end at the preview. Its photo lives in the
+# product_images table, which is where the picker already found the thumbnail.
+NO_CATALOGUE_PHOTO = {
+    "id": 4,
+    "name": "Barcode Ribbon R2",
+    "sku": "RBN-R2",
+    "slug": "barcode-ribbon-r2",
+    "price_amount": 900.0,
+    "sale_price_amount": None,
+    "on_sale": False,
+    "delivery_cost": 0,
+    "image_url": "",
+    "og_image_url": "",
+    "link": "https://store.example/shop/barcode-ribbon-r2",
+}
+
+CATALOGUE = [SCANNER, PRINTER, BROKEN, NO_CATALOGUE_PHOTO]
+
+# Stands in for the product_images table. BROKEN is absent on purpose: a product
+# with no photo anywhere must still be refused.
+DB_PHOTOS = {"RBN-R2": ["https://store.example/product_images/ribbon.png"]}
 
 
 async def _fake_catalogue(*_a, **_kw):
     return CATALOGUE
 
 
+async def _fake_images_by_sku(sku, product_name=""):
+    return list(DB_PHOTOS.get(sku, []))
+
+
+def _fake_public_url(raw_url):
+    # The real one rewrites paths onto the store root; identity keeps this test
+    # local and independent of how the host is configured.
+    return raw_url
+
+
 def run():
     import services.product_catalogue as catalogue_module
 
     catalogue_module.get_catalogue = _fake_catalogue
+    catalogue_module.get_product_images_by_sku = _fake_images_by_sku
+    catalogue_module.public_product_image_url = _fake_public_url
 
     print("\n── Template parameters Meta will accept ──")
     check("newlines are flattened", "\n" not in chat._template_safe("a\nb"))
@@ -165,6 +203,22 @@ def run():
     check("an incomplete product names everything it lacks",
           set(broken["missing"]) == {"image", "price", "product page"})
     check("and builds no half-formed button URL", broken["order_now_suffix"] == "")
+
+    print("\n── The photo the header carries ──")
+    check("the catalogue photo wins when there is one",
+          asyncio.run(chat._shop_now_image_url(SCANNER)) == SCANNER["image_url"])
+
+    ribbon_photo = asyncio.run(chat._shop_now_image_url(NO_CATALOGUE_PHOTO))
+    check("a product with no catalogue photo falls back to product_images",
+          ribbon_photo == DB_PHOTOS["RBN-R2"][0])
+    check("so the picker's thumbnail no longer dead-ends at the preview",
+          chat._shop_now_fields(NO_CATALOGUE_PHOTO, ribbon_photo)["missing"] == [])
+    check("and that photo is what the template header will carry",
+          chat._shop_now_fields(NO_CATALOGUE_PHOTO, ribbon_photo)["image_url"]
+          == ribbon_photo)
+    check("a product with no photo anywhere is still refused",
+          asyncio.run(chat._shop_now_image_url(BROKEN)) == ""
+          and "image" in chat._shop_now_fields(BROKEN, "")["missing"])
 
     print("\n── Finding the product ──")
     found = asyncio.run(chat._resolve_catalogue_product(product_id="2"))

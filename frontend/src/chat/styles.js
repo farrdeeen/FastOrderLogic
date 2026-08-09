@@ -89,6 +89,10 @@ export const FLAG_COLORS = {
   // The other inbound lead source, in IndiaMART's own indigo so the two are
   // never mistaken for each other at a glance.
   indiamart: { bg: "#E8EAF6", border: "#3949AB", text: "#1A237E" },
+  // Staff reached out first (the sidebar's "+" marketing template) rather than
+  // the lead arriving from somewhere. Teal keeps it clear of the two inbound
+  // sources above, which is the distinction that actually matters here.
+  admin: { bg: "#E0F2F1", border: "#00897B", text: "#004D40" },
   default: { bg: "#F5F5F5", border: "#BDBDBD", text: "#424242" },
 };
 

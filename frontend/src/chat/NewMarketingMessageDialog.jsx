@@ -128,7 +128,8 @@ export default function NewMarketingMessageDialog({ onClose, onSent }) {
         setPreview(data);
         if (data?.missing?.length) {
           setError(
-            `This product has no ${data.missing.join(", ")} in the store catalogue, so the template cannot be sent.`,
+            `This product has no ${data.missing.join(", ")} in the store catalogue, ` +
+              "so the template cannot be sent. Pick a different product.",
           );
         }
       } catch (err) {
@@ -150,21 +151,42 @@ export default function NewMarketingMessageDialog({ onClose, onSent }) {
     if (!preview || preview.missing?.length) return;
     setSending(true);
     setError(null);
+
+    let result;
     try {
-      const result = await sendShopNowTemplate({
+      result = await sendShopNowTemplate({
         phone: digits,
         name: name.trim(),
         sku: selected?.sku || "",
         productId: selected?.id ? String(selected.id) : "",
       });
-      onSent?.(result);
-      onClose?.();
     } catch (err) {
       setError(errorText(err, "Could not send the message. Please try again."));
+      return;
     } finally {
       setSending(false);
     }
+
+    // Past this line the template has already gone out and cannot be unsent.
+    // `onSent` dispatches `chat:open-session-by-id`, which runs ChatPage's
+    // listener SYNCHRONOUSLY — inside the try above, one throw in there would
+    // have left this dialog open reading "could not send", and staff would
+    // resend a message the customer already has. Opening the new chat is a
+    // convenience; failing at it must never look like a failed send.
+    try {
+      onSent?.(result);
+    } catch {
+      // The conversation list refreshes on its own; nothing to recover here.
+    }
+    onClose?.();
   };
+
+  // A preview that came back unsendable — or never came back at all — is a dead
+  // end on this screen: no amount of waiting lights the Send button up, because
+  // the product itself is what the server refused. Offer the one move that gets
+  // anywhere (a different product) rather than a greyed-out button and no exit.
+  const previewBlocked =
+    step === "preview" && !loadingPreview && (!preview || preview.missing?.length > 0);
 
   const stepTitle =
     step === "number"
@@ -358,7 +380,11 @@ export default function NewMarketingMessageDialog({ onClose, onSent }) {
                     </Typography>
                   )}
                 </>
-              ) : null}
+              ) : error ? null : (
+                // Neither a card nor a reason to show is a blank panel, which
+                // reads as a broken screen rather than a step that failed.
+                <Typography sx={S.muted}>The preview could not be built.</Typography>
+              )}
             </>
           )}
 
@@ -380,17 +406,30 @@ export default function NewMarketingMessageDialog({ onClose, onSent }) {
               Choose product
             </Box>
           )}
-          {step === "preview" && (
+          {step === "preview" && previewBlocked && (
+            <Box
+              component="button"
+              type="button"
+              onClick={() => {
+                setError(null);
+                setPreview(null);
+                setStep("product");
+              }}
+              sx={S.primaryBtn}
+            >
+              <ArrowLeft size={14} />
+              Choose another product
+            </Box>
+          )}
+          {step === "preview" && !previewBlocked && (
             <Box
               component="button"
               type="button"
               onClick={handleSend}
-              disabled={sending || loadingPreview || !preview || preview.missing?.length > 0}
+              disabled={sending || loadingPreview || !preview}
               sx={{
                 ...S.primaryBtn,
-                ...(sending || loadingPreview || !preview || preview.missing?.length
-                  ? S.btnDisabled
-                  : {}),
+                ...(sending || loadingPreview || !preview ? S.btnDisabled : {}),
               }}
             >
               <Send size={14} />

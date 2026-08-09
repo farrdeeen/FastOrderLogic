@@ -145,22 +145,38 @@ export async function sendChatProduct(sessionId, product) {
 // purpose: a marketing template cannot be unsent, so the price on screen must be
 // the one that will actually go out, not a client-side guess.
 
+// The shared axiosInstance sets no timeout, so a stalled connection leaves the
+// dialog spinning with no way forward. Both of these are the only thing on
+// screen while they run, so they need a bound.
+//
+// The send bound is 60s deliberately: it sits inside the server's 90s
+// SHOP_NOW_RESEND_COOLDOWN_SECONDS, so if a send times out here but actually
+// went through, the staffer's retry is caught by the server dedupe (409) rather
+// than putting a second marketing template on the customer's phone.
+const PREVIEW_TIMEOUT_MS = 45000;
+const SEND_TIMEOUT_MS = 60000;
+
 // GET /chat/marketing/shop-now/preview
 export async function previewShopNowTemplate({ sku = "", productId = "", phone = "" }) {
   const res = await api.get("/chat/marketing/shop-now/preview", {
     params: { sku, product_id: productId, phone },
+    timeout: PREVIEW_TIMEOUT_MS,
   });
   return res.data;
 }
 
 // POST /chat/marketing/shop-now/send
 export async function sendShopNowTemplate({ phone, name = "", sku = "", productId = "" }) {
-  const res = await api.post("/chat/marketing/shop-now/send", {
-    phone,
-    name,
-    sku,
-    product_id: productId,
-  });
+  const res = await api.post(
+    "/chat/marketing/shop-now/send",
+    {
+      phone,
+      name,
+      sku,
+      product_id: productId,
+    },
+    { timeout: SEND_TIMEOUT_MS },
+  );
   return res.data;
 }
 

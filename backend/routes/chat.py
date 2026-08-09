@@ -1072,11 +1072,42 @@ async def _resolve_catalogue_product(sku: str = "", product_id: str = "") -> Opt
     return None
 
 
-def _shop_now_fields(product: dict) -> dict:
+async def _shop_now_image_url(product: dict) -> str:
+    """The photo the template header will carry.
+
+    The catalogue entry is the first choice, but a product can be missing one
+    there and still have photos in `product_images` — and the product PICKER on
+    the previous step already falls back to those, via get_product_images_by_sku.
+    Without the same fallback here, such a product showed a thumbnail when staff
+    picked it and then dead-ended at the preview: "no image in the store
+    catalogue", Send greyed out, no way forward and nothing to do about it.
+
+    Both URLs come out of product_catalogue's own normaliser, so what Meta is
+    asked to fetch is the same address the WhatsApp agent sends photos from.
+    """
+    from services.product_catalogue import (
+        get_product_images_by_sku,
+        public_product_image_url,
+    )
+
+    direct = (product.get("image_url") or product.get("og_image_url") or "").strip()
+    if direct:
+        return public_product_image_url(direct)
+
+    images = await get_product_images_by_sku(
+        (product.get("sku") or "").strip(),
+        product_name=(product.get("name") or "").strip(),
+    )
+    return images[0] if images else ""
+
+
+def _shop_now_fields(product: dict, image_url: str = "") -> dict:
     """Exactly what the template will carry — shared by preview and send.
 
     The preview a staffer approves and the message that actually goes out are
-    built here and nowhere else, so they cannot drift apart.
+    built here and nowhere else, so they cannot drift apart. `image_url` is
+    resolved by _shop_now_image_url (async, so it cannot happen inline here) and
+    passed in by both callers; omitting it falls back to the catalogue photo.
 
     `offer_price` is the product price plus its delivery cost, matching what
     affiliate_lead_poller quotes: the number is what lands on the customer's bill,
@@ -1086,7 +1117,9 @@ def _shop_now_fields(product: dict) -> dict:
     from services.product_catalogue import format_price
 
     slug = (product.get("slug") or "").strip()
-    image_url = (product.get("image_url") or product.get("og_image_url") or "").strip()
+    image_url = (
+        image_url or product.get("image_url") or product.get("og_image_url") or ""
+    ).strip()
     amount = (
         product.get("sale_price_amount")
         if product.get("on_sale")
@@ -1170,7 +1203,7 @@ async def preview_shop_now(
     if not product:
         raise HTTPException(status_code=404, detail="Product not found in the store catalogue")
 
-    fields = _shop_now_fields(product)
+    fields = _shop_now_fields(product, await _shop_now_image_url(product))
 
     # Tell the staffer up front whether this number already has a conversation —
     # the template lands in that thread rather than starting a new one.
@@ -1229,7 +1262,7 @@ async def send_shop_now_marketing(
     if not product:
         raise HTTPException(status_code=404, detail="Product not found in the store catalogue")
 
-    fields = _shop_now_fields(product)
+    fields = _shop_now_fields(product, await _shop_now_image_url(product))
     if fields["missing"]:
         raise HTTPException(
             status_code=400,
@@ -1273,6 +1306,22 @@ async def send_shop_now_marketing(
     if (wa_resp or {}).get("status") == "skipped":
         reason = (wa_resp or {}).get("reason", "WhatsApp is not configured")
         raise HTTPException(status_code=503, detail=f"WhatsApp send skipped: {reason}")
+
+    # Tag the conversation with where it came from, the way the affiliate and
+    # IndiaMART flows do, so the sidebar shows "Admin Lead" against it.
+    #
+    # Only when the session has no source yet. An affiliate's lead that staff
+    # later send a template to is still the affiliate's: orders.py attributes
+    # commission off exactly this column (lead_source = 'affiliate'), so
+    # overwriting it here would quietly cost someone their credit for a sale.
+    db.execute(
+        text(
+            "UPDATE chat_sessions SET lead_source = 'admin', updated_at = :now "
+            "WHERE id = :sid AND (lead_source IS NULL OR lead_source = '')"
+        ),
+        {"now": datetime.now(), "sid": session["id"]},
+    )
+    db.commit()
 
     wa_id = _wa_message_id(wa_resp)
     message_id = save_message(

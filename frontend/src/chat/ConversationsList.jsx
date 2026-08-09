@@ -70,6 +70,7 @@ function getBadges(conv) {
   if (conv.status === "resolved") badges.push("resolved");
   if (conv.lead_source === "affiliate") badges.push("affiliate");
   if (conv.lead_source === "indiamart") badges.push("indiamart");
+  if (conv.lead_source === "admin") badges.push("admin");
   return badges;
 }
 
@@ -453,6 +454,8 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
                           ? `Lead by Affiliate${conv.affiliate_name ? ` (${conv.affiliate_name})` : ""}`
                           : b === "indiamart"
                           ? "IndiaMART lead"
+                          : b === "admin"
+                          ? "Admin Lead"
                           : b}
                       </span>
                     ))}
