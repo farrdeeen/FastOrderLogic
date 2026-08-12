@@ -166,7 +166,17 @@ def ensure_tables() -> None:
                 {"t": table, "c": column},
             ).scalar()
             if not exists:
-                db.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {definition}"))
+                try:
+                    db.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {definition}"))
+                except Exception as exc:
+                    # Two gunicorn workers can both pass the exists-check before
+                    # either commits (check-then-ALTER has no lock), so the loser
+                    # hits MySQL 1060 "Duplicate column name" — the column is
+                    # there either way. Anything else re-raises to the outer
+                    # handler, which rolls back and logs it properly.
+                    if "1060" not in str(exc) and "Duplicate column" not in str(exc):
+                        raise
+                    db.rollback()
         # Seed the single settings row (id=1) with the env default ceiling.
         db.execute(
             text(

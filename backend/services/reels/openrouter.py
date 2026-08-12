@@ -50,7 +50,11 @@ def _headers() -> Dict[str, str]:
         "Authorization": f"Bearer {config.OPENROUTER_API_KEY}",
         # OpenRouter attribution headers (optional but recommended).
         "HTTP-Referer": config.PUBLIC_BASE_URL or "https://mtm-store.com",
-        "X-Title": "mTm DaSh — Product Reels",
+        # Plain ASCII hyphen, not an em-dash: HTTP header values are encoded as
+        # latin-1 by http.client, and a non-latin-1 character here raises
+        # UnicodeEncodeError before the request ever reaches the socket — which
+        # is why a crash here shows zero activity on OpenRouter's own side.
+        "X-Title": "mTm DaSh - Product Reels",
     }
 
 
