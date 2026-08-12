@@ -133,7 +133,11 @@ def build_default_prompt(
         "same shape, colour, logo and printed text — across every shot; do not "
         "invent or alter the product design. Use clean, well-lit product-in-use "
         "scenes and smooth, natural camera work; choose the shots, transitions "
-        "and pacing yourself."
+        "and pacing yourself. Any text, label or packaging visible on the "
+        "product must show only its real existing wording exactly as in the "
+        "reference photos, in sharp focus — never invent new on-screen text, "
+        "and never render it blurry or misspelled; if it can't be shown sharp "
+        "and correct, keep it out of frame or angled away instead."
     ]
     for brief in product_briefs or []:
         name = (brief.get("name") or "").strip()
@@ -150,8 +154,8 @@ def build_default_prompt(
     script = (script or "").strip()
     if script:
         lines.append(
-            f'The narrator speaks in clear, natural {language_name}, saying '
-            f'exactly: "{script}"'
+            f'The narrator speaks in clear, natural, correctly-pronounced '
+            f'{language_name}, at a measured pace, saying exactly: "{script}"'
         )
     return " ".join(lines)
 
