@@ -153,6 +153,49 @@ def test_matching_is_exact_only():
     assert "Raivens GPS Antenna" in names, names
 
 
+def test_price_falls_back_to_packet_amount():
+    """A product never booked into stock has no inward device_transaction row,
+    so _load_prices returns nothing for it. Without a fallback the order was
+    written with subtotal 0 against a real total — the arithmetic disagreed
+    with itself. The packet amount is spread across the units instead."""
+    class NoPrices(FakeSession):
+        def execute(self, statement, params=None):
+            if "device_transaction" in str(statement):
+                return _Result([])
+            return super().execute(statement, params)
+
+    header = ["Consignee NAME", "Consignee MOBILE NO.", "Address", "STATE", "PINCODE",
+              "ITEM NAME * Quantity", "Amount on Packet"]
+
+    # 3 units, ₹7800 packet -> ₹2600 each, and the lines now total the packet.
+    result = parse_sheet(NoPrices(), [
+        header,
+        ["Mr. Test", "9876543210", "Somewhere", "Odisha", "768048",
+         "Pax D180 Classic Pinpad Device * 3", 7800],
+    ])
+    item = result["drafts"][0]["items"][0]
+    assert item["unit_price"] == 2600.0, item
+    assert item["price_source"] == "packet_amount"
+    assert item["unit_price"] * item["qty"] == 7800
+
+    # Mixed products split by unit count, not by line.
+    mixed = parse_sheet(NoPrices(), [
+        header,
+        ["Mr. Test", "9876543210", "Somewhere", "Odisha", "768048",
+         "Raivens GPS * 1\nRaivens GPS Antenna * 1", 4550],
+    ])
+    assert [i["unit_price"] for i in mixed["drafts"][0]["items"]] == [2275.0, 2275.0]
+
+    # A real catalogue price always wins — the fallback must not overwrite it.
+    priced = parse_sheet(FakeSession(), [
+        header,
+        ["Mr. Test", "9876543210", "Somewhere", "Odisha", "768048",
+         "Pax D180 Classic Pinpad Device * 3", 7800],
+    ])
+    assert priced["drafts"][0]["items"][0]["unit_price"] == 1000.0
+    assert "price_source" not in priced["drafts"][0]["items"][0]
+
+
 def test_duplicate_item_lines_merge():
     """Two lines naming one product become one line — two order_items rows for
     the same SKU would fight over the same device_transaction serials."""
@@ -232,6 +275,7 @@ if __name__ == "__main__":
     test_remarks()
     test_sheet_date()
     test_matching_is_exact_only()
+    test_price_falls_back_to_packet_amount()
     test_duplicate_item_lines_merge()
     sheet = sys.argv[1] if len(sys.argv) > 1 else None
     if sheet:

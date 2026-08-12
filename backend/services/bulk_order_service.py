@@ -360,6 +360,33 @@ def _build_items(record, products, catalogue, prices) -> list:
     return list(merged.values()) + unmatched
 
 
+def _price_from_packet(items: list, amount: float) -> None:
+    """Fall back to the packet amount when the catalogue priced nothing.
+
+    _load_prices reads the last inward device_transaction, and a product that
+    has never been booked into stock has no row there — so every line came back
+    at 0 and the order was written with subtotal 0 against a real total. That is
+    not a price, it is a missing one, and it makes the order's own arithmetic
+    disagree with itself.
+
+    Spread the packet amount across the units instead. Only fires when *nothing*
+    was priced, so a catalogue price always wins, and the review grid shows the
+    result before anything is created — the operator can still overwrite it.
+    """
+    priced = [i for i in items if i["product_id"]]
+    if not priced or amount <= 0:
+        return
+    if any(i["unit_price"] > 0 for i in priced):
+        return
+    units = sum(i["qty"] for i in priced)
+    if units <= 0:
+        return
+    unit = round(amount / units, 2)
+    for item in priced:
+        item["unit_price"] = unit
+        item["price_source"] = "packet_amount"
+
+
 def _build_draft(record, products, catalogue, states, prices) -> dict:
     issues = []
     name = _clean(record.get("name"))
@@ -393,6 +420,8 @@ def _build_draft(record, products, catalogue, states, prices) -> dict:
         amount = 0.0
     if amount <= 0:
         issues.append("Amount on packet is missing")
+
+    _price_from_packet(items, amount)
 
     return {
         "po_number": _clean(record.get("po_number")),

@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSock
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import text, or_, func, String
+from sqlalchemy.exc import IntegrityError
 from typing import Optional, List, Set
 from datetime import datetime, timedelta
 from auth.clerk_auth import get_current_user as require_user
@@ -16,6 +17,7 @@ from models import Order
 from sqlalchemy import Table, MetaData
 from services.chat_service import notify_order_shipped
 from services.order_notification_poller import notify_order_created_and_mark
+from services.order_keys import ORDER_KEY_RETRIES, next_order_keys
 from services.order_preferences import ensure_order_preference_columns, order_allows_whatsapp
 from services.chat_service import normalize_phone
 
@@ -112,6 +114,8 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
 
 
 # ================================
@@ -334,16 +338,7 @@ async def create_order(data: OrderCreate, db: Session = Depends(get_db)):
     else:
         raise HTTPException(400, "Customer is required")
 
-    last_suffix = db.execute(text("""
-        SELECT CAST(SUBSTRING_INDEX(order_id, '#', -1) AS UNSIGNED) AS suffix
-        FROM orders WHERE order_id REGEXP '^[0-9]{5}#[0-9]{5}$'
-        ORDER BY suffix DESC LIMIT 1
-    """)).scalar()
-
-    next_suffix = (last_suffix + 1) if last_suffix else 1
-    order_id = f"{prefix}#{next_suffix:05d}"
     now = datetime.now()
-    order_index = int(now.timestamp())
 
     total_qty = sum(item.qty for item in data.items)
     delivery_per_unit = 0
@@ -353,18 +348,40 @@ async def create_order(data: OrderCreate, db: Session = Depends(get_db)):
     payment_type_normalized = (data.payment_type or "").strip().lower()
     payment_status = "paid" if payment_type_normalized == "prepaid" else "pending"
 
-    order = Order(
-        order_id=order_id, customer_id=data.customer_id,
-        offline_customer_id=data.offline_customer_id,
-        address_id=data.address_id, total_items=data.total_items,
-        subtotal=data.subtotal, gst=data.gst,
-        delivery_charge=data.delivery_charge, total_amount=data.total_amount,
-        channel=data.channel.lower(), payment_status=payment_status,
-        delivery_status="NOT_SHIPPED", created_at=now, updated_at=now,
-        order_index=order_index, payment_type=data.payment_type
-    )
-    db.add(order)
-    db.commit()
+    # Both order_id and order_index are read-then-write, so a losing race shows
+    # up as a duplicate-key error rather than bad data. Re-derive and retry.
+    order = None
+    order_id = ""
+    for attempt in range(ORDER_KEY_RETRIES):
+        order_id, order_index = next_order_keys(db, prefix)
+        candidate = Order(
+            order_id=order_id, customer_id=data.customer_id,
+            offline_customer_id=data.offline_customer_id,
+            address_id=data.address_id, total_items=data.total_items,
+            subtotal=data.subtotal, gst=data.gst,
+            delivery_charge=data.delivery_charge, total_amount=data.total_amount,
+            channel=data.channel.lower(), payment_status=payment_status,
+            delivery_status="NOT_SHIPPED", created_at=now, updated_at=now,
+            order_index=order_index, payment_type=data.payment_type
+        )
+        db.add(candidate)
+        try:
+            db.commit()
+            order = candidate
+            break
+        except IntegrityError as exc:
+            db.rollback()
+            logger.warning(
+                "Order key collision on %s (attempt %s/%s): %s",
+                order_id, attempt + 1, ORDER_KEY_RETRIES, exc.orig,
+            )
+
+    if order is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Could not allocate a unique order id — please retry",
+        )
+
     db.refresh(order)
 
     if has_send_whatsapp_column:

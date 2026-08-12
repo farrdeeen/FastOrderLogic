@@ -813,6 +813,19 @@ export default function BulkOrdersPage({ onBack, onOrdersCreated }) {
                   ))}
                 </ul>
               )}
+              {/* Created, but worth knowing: the mobile was already on file
+                  under a different name, so the customer record is shared. */}
+              {result.created.some((c) => c.note) && (
+                <ul style={{ margin: "6px 0 0", paddingLeft: 18, color: "var(--f-amber,#b45309)" }}>
+                  {result.created
+                    .filter((c) => c.note)
+                    .map((c, i) => (
+                      <li key={i}>
+                        Row {c.row} ({c.name}): {c.note}
+                      </li>
+                    ))}
+                </ul>
+              )}
             </div>
           )}
 

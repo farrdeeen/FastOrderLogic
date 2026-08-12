@@ -247,8 +247,15 @@ async def commit_drafts(payload: CommitPayload, db: Session = Depends(get_db)):
 
     for draft in payload.drafts:
         try:
-            order_id, customer_name = await _create_one(db, draft, payload, po_number, party)
-            created.append({"row": draft.row, "order_id": order_id, "name": customer_name})
+            order_id, customer_name, reused_as = await _create_one(
+                db, draft, payload, po_number, party
+            )
+            entry = {"row": draft.row, "order_id": order_id, "name": customer_name}
+            if reused_as:
+                # Same mobile already on file under a different name. The order
+                # is correct — say so rather than let it look like a clean run.
+                entry["note"] = f"mobile already on file as “{reused_as}” — customer record shared"
+            created.append(entry)
         except HTTPException as exc:
             db.rollback()
             failed.append({"row": draft.row, "name": draft.name, "error": str(exc.detail)})
@@ -280,19 +287,31 @@ async def _create_one(
 
     customer_name = customer_name_for(draft.name, party)
 
-    # Matched on mobile *and* the composed name, not mobile alone: the same
-    # person dispatching for two different parties is two customer records, each
-    # carrying its own party suffix. Re-running one batch still reuses its rows.
-    customer_id = db.execute(
+    # offline_customer.mobile is UNIQUE, so one mobile is exactly one customer.
+    # Matching on the composed name as well (as this first did) misses the
+    # existing row and then trips that index on the insert — which is how a
+    # whole batch failed once. Two consignees who genuinely share a number
+    # therefore share the customer record; dispatch sheets do contain that,
+    # where a fallback number was pasted onto several rows. It costs nothing
+    # operationally: the per-dispatch name, mobile and destination live on the
+    # address, and that is what the slip and the courier actually use.
+    existing = db.execute(
         text(
-            "SELECT customer_id FROM offline_customer "
+            "SELECT customer_id, name FROM offline_customer "
             "WHERE RIGHT(REGEXP_REPLACE(mobile, '[^0-9]', ''), 10) = :mobile "
-            "AND name = :name ORDER BY customer_id LIMIT 1"
+            "ORDER BY customer_id LIMIT 1"
         ),
-        {"mobile": mobile, "name": customer_name},
-    ).scalar()
+        {"mobile": mobile},
+    ).mappings().first()
 
-    if not customer_id:
+    reused_as = ""
+    if existing:
+        customer_id = existing["customer_id"]
+        # Reported back, not silently swallowed — and the stored name is left
+        # alone, since renaming a customer would rewrite their older orders too.
+        if one_line(existing["name"]) != customer_name:
+            reused_as = existing["name"] or ""
+    else:
         result = db.execute(
             text("INSERT INTO offline_customer (name, mobile) VALUES (:name, :mobile)"),
             {"name": customer_name, "mobile": mobile},
@@ -300,23 +319,77 @@ async def _create_one(
         customer_id = result.lastrowid
         db.commit()
 
-    # A fresh address every time on purpose: the sheet carries where *this*
-    # dispatch goes, and a consignee's previous address is often a different site.
-    address = create_customer_address(
-        AddressCreate(
-            offline_customer_id=customer_id,
-            name=customer_name,
-            mobile=mobile,
-            pincode=re.sub(r"\D", "", draft.pincode),
-            locality=(draft.locality or "").strip() or " ",
-            address_line=(draft.address_line or "").strip(),
-            city=(draft.city or "").strip(),
-            state_id=draft.state_id,
-            landmark=(draft.landmark or "").strip() or None,
-            address_type="HOME",
-        ),
-        db,
-    )
+    # From here on this row owns rows in the DB. If the order insert fails, they
+    # have to go — the failed run that prompted this fix left ~45 orphan
+    # customers and addresses behind for rows that never became orders.
+    made_customer_id = None if existing else customer_id
+    made_address_id = None
+
+    try:
+        # A fresh address every time on purpose: the sheet carries where *this*
+        # dispatch goes, and a consignee's previous address is often a different site.
+        address = create_customer_address(
+            AddressCreate(
+                offline_customer_id=customer_id,
+                name=customer_name,
+                mobile=mobile,
+                pincode=re.sub(r"\D", "", draft.pincode),
+                locality=(draft.locality or "").strip() or " ",
+                address_line=(draft.address_line or "").strip(),
+                city=(draft.city or "").strip(),
+                state_id=draft.state_id,
+                landmark=(draft.landmark or "").strip() or None,
+                address_type="HOME",
+            ),
+            db,
+        )
+        made_address_id = address["address_id"]
+        return await _finish_order(
+            db, draft, payload, po_number, party, customer_id, address, items,
+            customer_name, reused_as,
+        )
+    except Exception:
+        _discard_partial_row(db, made_address_id, made_customer_id)
+        raise
+
+
+def _discard_partial_row(db: Session, address_id, customer_id) -> None:
+    """Undo the address/customer this row created before it failed.
+
+    Both are already committed by the time we get here, so this is a delete, not
+    a rollback. Each is guarded on nothing referencing it: a row can fail *after*
+    its order landed (the order_items loop, say), and deleting the address out
+    from under a real order would be worse than the orphan this cleans up.
+    """
+    db.rollback()
+    try:
+        if address_id:
+            db.execute(
+                text(
+                    "DELETE FROM address WHERE address_id = :aid "
+                    "AND NOT EXISTS (SELECT 1 FROM orders WHERE address_id = :aid)"
+                ),
+                {"aid": address_id},
+            )
+        if customer_id:
+            db.execute(
+                text(
+                    "DELETE FROM offline_customer WHERE customer_id = :cid "
+                    "AND NOT EXISTS (SELECT 1 FROM orders WHERE offline_customer_id = :cid) "
+                    "AND NOT EXISTS (SELECT 1 FROM address WHERE offline_customer_id = :cid)"
+                ),
+                {"cid": customer_id},
+            )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.warning("bulk orders: could not clean up a failed row: %s", exc)
+
+
+async def _finish_order(
+    db: Session, draft: Draft, payload: CommitPayload, po_number: str, party: str,
+    customer_id: int, address: dict, items: list, customer_name: str, reused_as: str,
+) -> tuple:
 
     # Merge again here, not only in the parser: the reviewer can resolve two
     # unmatched lines to the same product. Two order_items rows for one product
@@ -380,7 +453,7 @@ async def _create_one(
         },
     )
     db.commit()
-    return order_id, customer_name
+    return order_id, customer_name, reused_as
 
 
 # ── Bulk order list ──────────────────────────────────────────────────────────
