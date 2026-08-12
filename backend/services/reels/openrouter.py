@@ -99,6 +99,33 @@ def generate_video(
     generate_audio: bool = True,
     seed: Optional[int] = None,
 ) -> VideoResult:
+    """Submit one reel to Seedance and return the finished clip. Every caller
+    (pipeline.py) only catches OpenRouterError, so this is the one seam that
+    MUST turn any failure — a bad response, a network error, an encoding bug
+    like the em-dash-in-a-header one that shipped 2026-08-13 — into that type.
+    Without this, an unanticipated exception skips the pipeline's "mark the
+    reel failed" step entirely and leaves it wedged in 'generating' forever
+    with no error message, which is exactly what happened live before this."""
+    try:
+        return _generate_video(
+            prompt, reference_image_urls, seconds, resolution, aspect_ratio,
+            generate_audio, seed,
+        )
+    except OpenRouterError:
+        raise
+    except Exception as exc:
+        raise OpenRouterError(f"video generate: unexpected {type(exc).__name__}: {exc}") from exc
+
+
+def _generate_video(
+    prompt: str,
+    reference_image_urls: List[str],
+    seconds: Optional[int],
+    resolution: Optional[str],
+    aspect_ratio: Optional[str],
+    generate_audio: bool,
+    seed: Optional[int],
+) -> VideoResult:
     """Submit one reel to Seedance with every reference photo (data URIs or
     public URLs) as `input_references`, and return the finished clip.
 

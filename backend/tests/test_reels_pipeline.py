@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PIL import Image, ImageDraw  # noqa: E402
 
 from services.reels import config, drift, pipeline  # noqa: E402
+from services.reels import openrouter  # noqa: E402
 
 PASS, FAIL = 0, []
 
@@ -104,6 +105,23 @@ def run():
               drift.passes(score_close_only) and not drift.passes(score_far_only))
         check("an unmeasurable score (None) never passes",
               drift.passes(None) is False)
+
+    print("\n── generate_video() never lets a stray exception past OpenRouterError ──")
+    print("   (the 2026-08-13 incident: a UnicodeEncodeError from an em-dash in a")
+    print("    header skipped the pipeline's except-clause entirely and left the")
+    print("    reel wedged in 'generating' forever with no error recorded)")
+    orig_impl = openrouter._generate_video
+    for bug in (UnicodeEncodeError("latin-1", "x", 0, 1, "boom"), ConnectionError("dns fail"), ValueError("bad json")):
+        openrouter._generate_video = lambda *a, _bug=bug, **k: (_ for _ in ()).throw(_bug)
+        try:
+            openrouter.generate_video("prompt", ["data:image/jpeg;base64,x"])
+            check(f"{type(bug).__name__} -> OpenRouterError", False, "no exception raised at all")
+        except openrouter.OpenRouterError:
+            check(f"{type(bug).__name__} is converted to OpenRouterError", True)
+        except Exception as exc:  # noqa: BLE001
+            check(f"{type(bug).__name__} -> OpenRouterError", False,
+                  f"escaped as {type(exc).__name__} instead — pipeline.py won't catch this")
+    openrouter._generate_video = orig_impl
 
     print(f"\n{'=' * 58}\n{PASS} passed, {len(FAIL)} failed")
     if FAIL:
