@@ -81,6 +81,9 @@ export default function PaymentReconSection({ isMobile }) {
         selections: picked.map((p) => ({
           transaction_id: p.transaction_id,
           invoice_id: p.invoice_id,
+          amount: p.amount,
+          date: p.date,
+          reference_number: p.matched_key,
         })),
         mark_sent: markSent,
       });

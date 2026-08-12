@@ -968,6 +968,9 @@ def print_quote(order_id: str, db: Session = Depends(get_db)):
 class ReconcileSelection(BaseModel):
     transaction_id: str
     invoice_id: str
+    amount: float
+    date: Optional[str] = None
+    reference_number: Optional[str] = None
 
 
 class ReconcileApplyRequest(BaseModel):

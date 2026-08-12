@@ -598,7 +598,18 @@ def scan(db: Session, session, headers: dict, max_pages: int = 5) -> dict:
 def apply_matches(session, headers: dict, selections: Iterable[dict],
                   mark_sent: bool = False) -> dict:
     """
-    Each selection is {"transaction_id": ..., "invoice_id": ...}.
+    Each selection is {"transaction_id", "invoice_id", "amount", "date",
+    "reference_number"}.
+
+    `/banktransactions/uncategorized/{id}/match` against an invoice only
+    succeeds when the transaction amount equals the invoice's full balance —
+    Zoho rejects anything else with code 108002 ("total amount does not match"),
+    which silently killed every split/instalment payment. The correct path for
+    a partial amount is the same one Zoho's own UI takes: categorize the
+    uncategorized line AS a customer payment, applied to the customer and then
+    to the invoice for whatever part of the balance it covers. That is a single
+    call and works for a full payment too (amount_applied == balance), so every
+    selection goes through it — no separate branch for splits.
 
     A wrong match lands in the books and has to be unmatched by hand in Zoho, so
     callers are expected to have shown the operator exactly what they are about
@@ -612,13 +623,14 @@ def apply_matches(session, headers: dict, selections: Iterable[dict],
     for sel in selections:
         txn_id = sel.get("transaction_id")
         invoice_id = sel.get("invoice_id")
+        amount = float(sel.get("amount") or 0)
 
-        if not txn_id or not invoice_id:
+        if not txn_id or not invoice_id or amount <= 0:
             results.append({
                 "transaction_id": txn_id,
                 "invoice_id": invoice_id,
                 "ok": False,
-                "error": "transaction_id and invoice_id are both required",
+                "error": "transaction_id, invoice_id and a positive amount are required",
             })
             continue
 
@@ -634,17 +646,34 @@ def apply_matches(session, headers: dict, selections: Iterable[dict],
             except ValueError:
                 sent_json = {"code": -1, "message": sent.text[:200]}
             # code 0 is success; an invoice already sent errors harmlessly and
-            # must not abort the match that follows.
+            # must not abort the payment that follows.
             if sent_json.get("code") not in (0, None):
                 logger.info("Mark-sent on %s returned: %s", invoice_id, sent_json.get("message"))
 
+        inv_json = _get(session, f"{ZOHO_API_BASE}/invoices/{invoice_id}", headers)
+        invoice = inv_json.get("invoice") if inv_json.get("code") == 0 else None
+        if not invoice:
+            results.append({
+                "transaction_id": txn_id, "invoice_id": invoice_id, "ok": False,
+                "error": "Invoice not found in Zoho",
+            })
+            continue
+
+        balance = float(invoice.get("balance") or 0)
+        # Never apply more to the invoice than it is actually owed — the rest of
+        # a bigger bank transaction is left unapplied on the customer, same as
+        # Zoho would leave it on an overpaid match.
+        applied = round(min(amount, balance), 2) if balance > 0 else amount
+
         res = session.post(
-            f"{ZOHO_API_BASE}/banktransactions/uncategorized/{txn_id}/match",
+            f"{ZOHO_API_BASE}/banktransactions/uncategorized/{txn_id}/categorize/customerpayments",
             headers=headers,
             json={
-                "transactions_to_be_matched": [
-                    {"transaction_id": invoice_id, "transaction_type": "invoice"}
-                ]
+                "customer_id": invoice.get("customer_id"),
+                "amount": amount,
+                "date": sel.get("date") or datetime.now().strftime("%Y-%m-%d"),
+                "reference_number": sel.get("reference_number") or "",
+                "invoices": [{"invoice_id": invoice_id, "amount_applied": applied}],
             },
             timeout=30,
         )
@@ -657,13 +686,14 @@ def apply_matches(session, headers: dict, selections: Iterable[dict],
         ok = j.get("code") == 0
         if not ok:
             logger.error(
-                "Match failed txn=%s invoice=%s: %s", txn_id, invoice_id, j
+                "Categorize failed txn=%s invoice=%s: %s", txn_id, invoice_id, j
             )
 
         results.append({
             "transaction_id": txn_id,
             "invoice_id": invoice_id,
             "ok": ok,
+            "applied": applied if ok else None,
             "message": j.get("message"),
             "code": j.get("code"),
         })
