@@ -123,6 +123,36 @@ def run():
                   f"escaped as {type(exc).__name__} instead — pipeline.py won't catch this")
     openrouter._generate_video = orig_impl
 
+    print("\n── _download() sends the API key to OpenRouter, never to a third party ──")
+    print("   (the 2026-08-13 incident: the finished-clip URL is OpenRouter's own")
+    print("    authenticated /content endpoint; fetching it with no Authorization")
+    print("    header 401'd and threw away three already-billed generations)")
+    orig_key = config.OPENROUTER_API_KEY
+    config.OPENROUTER_API_KEY = "test-key-not-real"
+    orig_get = openrouter.requests.get
+    seen = {}
+
+    def fake_get(url, headers=None, timeout=None):
+        seen["url"], seen["headers"] = url, headers or {}
+        class R:
+            status_code = 200
+            content = b"video-bytes"
+        return R()
+
+    openrouter.requests.get = fake_get
+    try:
+        openrouter._download(f"{config.OPENROUTER_BASE_URL}/videos/abc/content?index=0")
+        check("OpenRouter's own content URL gets the Authorization header",
+              "Bearer test-key-not-real" == seen["headers"].get("Authorization"),
+              seen["headers"])
+
+        openrouter._download("https://some-other-cdn.example.com/clip.mp4")
+        check("a different host never receives the API key",
+              "Authorization" not in seen["headers"], seen["headers"])
+    finally:
+        openrouter.requests.get = orig_get
+        config.OPENROUTER_API_KEY = orig_key
+
     print(f"\n{'=' * 58}\n{PASS} passed, {len(FAIL)} failed")
     if FAIL:
         print("FAILED:", *FAIL, sep="\n  - ")

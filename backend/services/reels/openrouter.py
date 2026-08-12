@@ -22,6 +22,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import requests
 
@@ -233,7 +234,17 @@ def _poll_video(job_id: str, seconds: int) -> VideoResult:
 
 
 def _download(url: str) -> bytes:
-    resp = requests.get(url, timeout=config.HTTP_TIMEOUT_SECONDS)
+    """Confirmed live 2026-08-13: the finished-clip URL OpenRouter actually
+    returns is their own authenticated /videos/{id}/content endpoint, not an
+    unsigned CDN link — fetching it without the API key 401s, which silently
+    threw away three real, already-billed generations before this was caught.
+    Only attach the key on OpenRouter's own host: a genuinely pre-signed URL on
+    a different domain (e.g. an S3 bucket) must NOT receive it — that would leak
+    the key to a third party for no reason.
+    """
+    same_host = urlparse(url).netloc == urlparse(config.OPENROUTER_BASE_URL).netloc
+    headers = _headers() if same_host else {}
+    resp = requests.get(url, headers=headers, timeout=config.HTTP_TIMEOUT_SECONDS)
     if resp.status_code >= 400:
         raise OpenRouterError(f"asset download {resp.status_code} for {url[:120]}")
     return resp.content
