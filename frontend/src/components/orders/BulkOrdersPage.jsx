@@ -77,19 +77,50 @@ function draftIssues(draft) {
   return issues;
 }
 
+/* The above, plus what can only be seen across rows.
+ *
+ * offline_customer.mobile is UNIQUE, so two rows carrying the same number are
+ * one customer — and committing both would give that customer two orders out of
+ * one batch. Dispatch sheets do produce this: a fallback number gets pasted onto
+ * several consignees, and only one of them owns it.
+ *
+ * Flagged rather than silently merged or silently dropped. Both consignees have
+ * a real parcel to ship, so the fix is to correct the number in the grid (which
+ * clears the flag), not to lose one of them. */
+function rowIssues(draft, allDrafts) {
+  const issues = draftIssues(draft);
+  const mobile = oneLine(draft.mobile);
+  if (mobile.length === 10) {
+    const others = allDrafts.filter(
+      (d) => d !== draft && oneLine(d.mobile) === mobile,
+    );
+    if (others.length) {
+      issues.push(
+        `Mobile ${mobile} is also on row ${others.map((o) => o.row).join(", ")}` +
+          " — one customer cannot take two orders in a batch",
+      );
+    }
+  }
+  return issues;
+}
+
 const draftBlocked = (draft) => draftIssues(draft).length > 0;
 
 /* ═══════════════════════ Review grid ═══════════════════════════════════════ */
-function ReviewRow({ draft, index, products, states, party, poNumber, poDate, onChange, onToggle }) {
+function ReviewRow({
+  draft, index, products, states, party, poNumber, poDate, issues, onChange, onToggle,
+}) {
   const set = (patch) => onChange(index, { ...draft, ...patch });
   const setItem = (i, patch) =>
     set({ items: draft.items.map((it, n) => (n === i ? { ...it, ...patch } : it)) });
+  // A sheet line that names something we do not sell (packaging, a freebie, a
+  // typo) used to block the whole consignee. Drop the line, keep the dispatch.
+  const removeItem = (i) => set({ items: draft.items.filter((_, n) => n !== i) });
 
   const computed = draft.items.reduce(
     (sum, it) => sum + Number(it.unit_price || 0) * Number(it.qty || 0),
     0,
   );
-  const issues = draftIssues(draft);
   const blocked = issues.length > 0;
   const mismatch = draft.amount > 0 && Math.abs(computed - draft.amount) > 1;
 
@@ -104,7 +135,10 @@ function ReviewRow({ draft, index, products, states, party, poNumber, poDate, on
       <td style={{ padding: 6, verticalAlign: "top", textAlign: "center" }}>
         <input
           type="checkbox"
-          checked={!draft.skip}
+          // Blocked wins over the stored skip flag: a cross-row problem (a
+          // duplicate mobile) can appear after parse, and a ticked box on a row
+          // the commit will drop is a lie.
+          checked={!draft.skip && !blocked}
           disabled={blocked}
           onChange={() => onToggle(index)}
           title={blocked ? "Fix the highlighted fields to include this row" : "Include in batch"}
@@ -236,6 +270,15 @@ function ReviewRow({ draft, index, products, states, party, poNumber, poDate, on
               onChange={(e) => setItem(i, { unit_price: Number(e.target.value) || 0 })}
               title="Unit price"
             />
+            <button
+              type="button"
+              className="f-btn f-btn-danger f-btn-sm"
+              style={{ padding: "2px 7px" }}
+              onClick={() => removeItem(i)}
+              title="Remove this line from the order"
+            >
+              ✕
+            </button>
           </div>
           {/* The sheet's own wording, always shown beside the resolved product.
               Matching is exact-after-normalisation, so a difference here is a
@@ -598,7 +641,17 @@ export default function BulkOrdersPage({ onBack, onOrdersCreated }) {
     setDrafts((prev) => prev.map((d, i) => (i === index ? { ...d, skip: !d.skip } : d)));
   }, []);
 
-  const includedDrafts = useMemo(() => drafts.filter((d) => !d.skip), [drafts]);
+  // Keyed by row so ReviewRow and the commit guard read the same verdict.
+  const issuesByRow = useMemo(() => {
+    const map = new Map();
+    drafts.forEach((d) => map.set(d.row, rowIssues(d, drafts)));
+    return map;
+  }, [drafts]);
+
+  const includedDrafts = useMemo(
+    () => drafts.filter((d) => !d.skip && !(issuesByRow.get(d.row) || []).length),
+    [drafts, issuesByRow],
+  );
 
   const commit = async () => {
     if (!includedDrafts.length) return toast.error("No rows selected");
@@ -854,6 +907,7 @@ export default function BulkOrdersPage({ onBack, onOrdersCreated }) {
                         party={party}
                         poNumber={poNumber}
                         poDate={poDate}
+                        issues={issuesByRow.get(draft.row) || []}
                         onChange={updateDraft}
                         onToggle={toggleDraft}
                       />

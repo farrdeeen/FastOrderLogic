@@ -245,11 +245,29 @@ async def commit_drafts(payload: CommitPayload, db: Session = Depends(get_db)):
     party = one_line(payload.party)[:120]
     created, failed = [], []
 
+    # offline_customer.mobile is UNIQUE, so two rows with the same number are one
+    # customer, and committing both hands that customer two orders out of a single
+    # batch. The review grid flags it first; this is the gate that actually holds,
+    # since the grid can be bypassed by calling the API directly.
+    seen_mobiles: dict = {}
+
     for draft in payload.drafts:
+        mobile = re.sub(r"\D", "", draft.mobile or "")[-10:]
+        if mobile and mobile in seen_mobiles:
+            failed.append({
+                "row": draft.row,
+                "name": draft.name,
+                "error": f"mobile {mobile} already used by row {seen_mobiles[mobile]} "
+                         "in this batch — one customer cannot take two orders",
+            })
+            continue
+
         try:
             order_id, customer_name, reused_as = await _create_one(
                 db, draft, payload, po_number, party
             )
+            if mobile:
+                seen_mobiles[mobile] = draft.row
             entry = {"row": draft.row, "order_id": order_id, "name": customer_name}
             if reused_as:
                 # Same mobile already on file under a different name. The order

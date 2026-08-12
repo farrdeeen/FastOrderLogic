@@ -17,6 +17,105 @@ import OfflinePOD from "./OfflinePOD";
 import CourierPushModal from "./CourierPushModal";
 import TrackingModal from "./TrackingModal";
 import { courierTheme, DEFAULT_COURIER } from "./courierTheme";
+import { printBulkSlips } from "./bulkSlipHtml";
+
+/* ─── Pick a branding template, then print ───────────────────────────────────
+   The templated slip is the one the bulk page prints: template logo, from
+   address, to address, barcode, item details — no mtm-store.com branding. This
+   makes it reachable for a single order too, without touching Print POD, which
+   still prints the standard slip exactly as before.
+   ─────────────────────────────────────────────────────────────────────────── */
+function TemplatePickModal({ open, templates, onClose, onPrint }) {
+  const [templateId, setTemplateId] = useState("");
+  const [size, setSize] = useState("A5");
+
+  useEffect(() => {
+    if (open && templates.length) setTemplateId((c) => c || String(templates[0].template_id));
+  }, [open, templates]);
+
+  if (!open) return null;
+
+  const chosen = templates.find((t) => String(t.template_id) === String(templateId));
+
+  return (
+    <div className="track-modal-overlay" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="track-modal" style={{ maxWidth: 460 }}>
+        <div className="track-modal-header">
+          <div style={{ fontWeight: 600, fontSize: 14 }}>🏷️ Print with Template</div>
+          <button className="lb-close" onClick={onClose}>✕</button>
+        </div>
+        <div style={{ padding: 18 }}>
+          {templates.length === 0 ? (
+            <div style={{ fontSize: 12.5, color: "var(--text3)", lineHeight: 1.6 }}>
+              No templates yet. Create one under <strong>Bulk Orders → Batch
+              Workspace → ⚙ Templates</strong> (logo + warehouse address), then
+              come back here.
+            </div>
+          ) : (
+            <>
+              <div className="form-field" style={{ marginBottom: 12 }}>
+                <label className="form-label">Template</label>
+                <select
+                  className="form-select"
+                  value={templateId}
+                  onChange={(e) => setTemplateId(e.target.value)}
+                >
+                  {templates.map((t) => (
+                    <option key={t.template_id} value={t.template_id}>{t.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="form-field" style={{ marginBottom: 12 }}>
+                <label className="form-label">Paper size</label>
+                <select
+                  className="form-select"
+                  value={size}
+                  onChange={(e) => setSize(e.target.value)}
+                >
+                  <option value="A5">A5 — full slip with item details</option>
+                  <option value="A6">A6 — compact label, stops after addresses</option>
+                </select>
+              </div>
+              {chosen?.warehouse_address && (
+                <div
+                  style={{
+                    fontSize: 11.5,
+                    color: "var(--text3)",
+                    whiteSpace: "pre-line",
+                    background: "var(--surface2)",
+                    border: "1px solid var(--border)",
+                    borderRadius: "var(--radius)",
+                    padding: "8px 10px",
+                  }}
+                >
+                  <strong>From:</strong>{"\n"}{chosen.warehouse_address}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+        <div
+          style={{
+            display: "flex",
+            gap: 8,
+            justifyContent: "flex-end",
+            padding: "12px 18px",
+            borderTop: "1px solid var(--border)",
+          }}
+        >
+          <button className="lb-btn lb-btn-secondary" onClick={onClose}>Cancel</button>
+          <button
+            className="lb-btn lb-btn-primary"
+            disabled={!chosen}
+            onClick={() => onPrint(chosen, size)}
+          >
+            🖨️ Print
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 /* ─── Derive order lifecycle status automatically ──────────────────────────
    Rules (checked in order):
@@ -132,6 +231,11 @@ export default function OrderLightbox({
 
   const [showPOD, setShowPOD] = useState(false);
   const [podData, setPodData] = useState(null);
+
+  // Templated slip — a second print path beside Print POD, not a replacement.
+  const [showTemplatePick, setShowTemplatePick] = useState(false);
+  const [slipTemplates, setSlipTemplates] = useState([]);
+  const [templatePrinting, setTemplatePrinting] = useState(false);
 
   // Courier push / track modals
   const [showPush, setShowPush] = useState(false);
@@ -744,6 +848,37 @@ export default function OrderLightbox({
         seller: {},
       });
       setShowPOD(true);
+    }
+  };
+
+  /* Templates are fetched when the button is pressed, not on open — most times
+     this lightbox opens nobody is printing a branded slip. */
+  const openTemplatePick = async () => {
+    setTemplatePrinting(true);
+    try {
+      const res = await api.get("/bulk-orders/templates");
+      setSlipTemplates(res.data || []);
+    } catch {
+      setSlipTemplates([]);
+      toast.error("Could not load slip templates");
+    } finally {
+      setTemplatePrinting(false);
+      setShowTemplatePick(true);
+    }
+  };
+
+  const printWithTemplate = async (template, size) => {
+    try {
+      const res = await api.get(
+        `/delhivery/pod-data/${encodeURIComponent(order.order_id)}`,
+      );
+      if (!printBulkSlips({ slips: [res.data], template, size })) {
+        toast.error("Popup blocked — allow popups for this site");
+        return;
+      }
+      setShowTemplatePick(false);
+    } catch {
+      toast.error("Could not load the slip data for this order");
     }
   };
 
@@ -1847,6 +1982,14 @@ export default function OrderLightbox({
             >
               ⬇️ Download POD
             </button>
+            <button
+              className="lb-btn lb-btn-secondary"
+              onClick={openTemplatePick}
+              disabled={templatePrinting}
+              title="Pick a branding template (logo + warehouse address), then print"
+            >
+              {templatePrinting ? "…" : "🏷️ Print with Template"}
+            </button>
 
             {/* ── Courier: Push (no AWB) or Track (has AWB) ── */}
             {hasAwb ? (
@@ -1959,6 +2102,13 @@ export default function OrderLightbox({
       {showPOD && podData && (
         <OfflinePOD data={podData} onClose={() => setShowPOD(false)} />
       )}
+
+      <TemplatePickModal
+        open={showTemplatePick}
+        templates={slipTemplates}
+        onClose={() => setShowTemplatePick(false)}
+        onPrint={printWithTemplate}
+      />
 
       {showPush && (
         <CourierPushModal
