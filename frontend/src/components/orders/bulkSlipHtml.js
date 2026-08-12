@@ -92,20 +92,19 @@ function slipBody(data, template, cfg, index) {
     ? `<div class="bs-items">
          <div class="bs-title">Item Details</div>
          <table>
-           <thead><tr><th>#</th><th>Product</th><th>SKU</th><th>Qty</th></tr></thead>
+           <thead><tr><th>#</th><th>Product</th><th>Qty</th></tr></thead>
            <tbody>
              ${items
                .map(
                  (it, i) => `<tr>
                    <td>${i + 1}</td>
                    <td>${esc(it.product_name || "")}</td>
-                   <td class="bs-mono">${esc(it.sku_id || "—")}</td>
                    <td style="text-align:center">${esc(it.quantity)}</td>
                  </tr>`,
                )
                .join("")}
              <tr class="bs-total">
-               <td colspan="3"><strong>Total qty</strong></td>
+               <td colspan="2"><strong>Total qty</strong></td>
                <td style="text-align:center"><strong>${esc(totalQty)}</strong></td>
              </tr>
            </tbody>
