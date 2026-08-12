@@ -638,14 +638,19 @@ async def schedule_pickup(payload: PickupPayload):
 
 
 # ─── 8. GET ORDER POD DATA (for offline print) ───────────────────────────────
-@router.get("/pod-data/{order_id}")
-async def get_pod_data(order_id: str, db: Session = Depends(get_db)):
-    """Return all data needed to render an offline POD / shipping label."""
+def build_pod_payload(db: Session, order_id: str) -> Optional[dict]:
+    """Everything needed to render a shipping label, or None if no such order.
+
+    Split out of the route so the bulk-slip endpoint can build a whole batch of
+    labels in one request instead of one HTTP call per order — the printed
+    output must stay byte-identical between the two, so they share this.
+    """
     order = db.query(Order).filter(Order.order_id == order_id).first()
     if not order:
-        raise HTTPException(404, "Order not found")
+        return None
 
     customer = None
+    row = None
     if order.customer_id:
         row = db.execute(
             text("SELECT name, mobile, email FROM customer WHERE customer_id=:cid"),
@@ -705,3 +710,12 @@ async def get_pod_data(order_id: str, db: Session = Depends(get_db)):
         "address":   dict(address._mapping) if address else None,
         "items":     [dict(row._mapping) for row in items],
     }
+
+
+@router.get("/pod-data/{order_id}")
+async def get_pod_data(order_id: str, db: Session = Depends(get_db)):
+    """Return all data needed to render an offline POD / shipping label."""
+    payload = build_pod_payload(db, order_id)
+    if not payload:
+        raise HTTPException(404, "Order not found")
+    return payload

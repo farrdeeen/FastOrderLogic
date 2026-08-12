@@ -234,8 +234,13 @@ export const FORM_CSS = `
   }
   .f-input.mono { font-family: var(--f-mono); }
   .f-input.right { text-align: right; }
-  .f-input.error { border-color: var(--f-red); }
-  .f-input.error:focus { box-shadow: 0 0 0 2px rgba(220,38,38,.12); }
+  /* .error was only ever defined for .f-input, but the forms have always put it
+     on selects and textareas too — an unset state or a blank note showed no red
+     at all. One rule for all three fixes every caller. */
+  .f-input.error, .f-select.error, .f-textarea.error { border-color: var(--f-red); }
+  .f-input.error:focus, .f-select.error:focus, .f-textarea.error:focus {
+    box-shadow: 0 0 0 2px rgba(220,38,38,.12);
+  }
 
   .f-select {
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%239a9790' stroke-width='2'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");

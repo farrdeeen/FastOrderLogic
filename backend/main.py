@@ -40,6 +40,7 @@ from routes.pricing import router as pricing_router
 from routes.leads import router as leads_router
 from routes.indiamart import router as indiamart_router
 from routes.indiamart import push_router as indiamart_push_router
+from routes.bulk_orders import router as bulk_orders_router
 from services.indiamart_leads import start_indiamart_poller
 
 
@@ -97,6 +98,7 @@ app.include_router(leads_router)
 # parameterised. See routes/indiamart.py.
 app.include_router(indiamart_push_router)
 app.include_router(indiamart_router)
+app.include_router(bulk_orders_router)
 
 @app.get("/")
 def home():
@@ -113,6 +115,21 @@ async def on_startup():
     except Exception as exc:
         import logging
         logging.getLogger(__name__).warning("Brain schema provisioning failed: %s", exc)
+
+    # Bulk orders: dispatch_templates plus orders.bulk_po / orders.bulk_party.
+    # Provisioned here as well as lazily so a deploy applies the DDL on boot
+    # rather than on whoever opens the page first.
+    try:
+        from database import SessionLocal as _Session
+        from routes.bulk_orders import ensure_schema as ensure_bulk_schema
+        _db = _Session()
+        try:
+            ensure_bulk_schema(_db)
+        finally:
+            _db.close()
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Bulk order schema provisioning failed: %s", exc)
 
     # Watches the price-book version counter so an edit on another gunicorn
     # worker still reaches this worker's dashboards.

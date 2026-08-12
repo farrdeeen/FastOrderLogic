@@ -36,6 +36,9 @@ import { AccessProvider } from "./auth/AccessContext";
 
 // ── Forms now live in components/forms/ ──────────────────────────────────────
 import CreateOrderForm from "./components/forms/CreateOrderForm";
+// Only reached from the Orders page and only by users who can create orders, so
+// its review grid and slip renderer stay out of the main bundle.
+const BulkOrdersPage = lazy(() => import("./components/orders/BulkOrdersPage"));
 
 import {
   Dialog,
@@ -394,6 +397,7 @@ function AppInner() {
     orders: "📦 Orders Management",
     chat: "💬 Chat Support",
     "create-order": "🆕 Create New Order",
+    "bulk-orders": "📥 Bulk Orders",
     "device-entry": "Bulk Device In/Out",
     "serial-search": "🔎 Serial & Order Search",
     knowledge: "🧠 AI Knowledge Base",
@@ -944,6 +948,14 @@ function AppInner() {
                       ➕ Create Order
                     </Button>
                   )}
+                  {canAccess("create-order") && (
+                    <Button
+                      variant="contained"
+                      onClick={() => setActivePage("bulk-orders")}
+                    >
+                      📥 Bulk Order
+                    </Button>
+                  )}
                   {canAccess("device-entry") && (
                     <Button
                       variant="contained"
@@ -997,6 +1009,24 @@ function AppInner() {
                   }}
                   onBack={() => setActivePage("orders")}
                 />
+              </div>
+            </Fade>
+
+            {/* ═══════════ BULK ORDERS PAGE ═══════════
+                Gated on create-order: entering orders in bulk is entering
+                orders, so it needs no permission of its own. */}
+            <Fade
+              in={activePage === "bulk-orders" && canAccess("create-order")}
+              mountOnEnter
+              unmountOnExit
+            >
+              <div style={{ width: "100%", minWidth: 0 }}>
+                <Suspense fallback={<PageBoot />}>
+                  <BulkOrdersPage
+                    onBack={() => setActivePage("orders")}
+                    onOrdersCreated={() => fetchAllOrders(filters)}
+                  />
+                </Suspense>
               </div>
             </Fade>
 
