@@ -99,6 +99,7 @@ def generate_video(
     aspect_ratio: Optional[str] = None,
     generate_audio: bool = True,
     seed: Optional[int] = None,
+    anchor_first_frame: bool = True,
 ) -> VideoResult:
     """Submit one reel to Seedance and return the finished clip. Every caller
     (pipeline.py) only catches OpenRouterError, so this is the one seam that
@@ -110,7 +111,7 @@ def generate_video(
     try:
         return _generate_video(
             prompt, reference_image_urls, seconds, resolution, aspect_ratio,
-            generate_audio, seed,
+            generate_audio, seed, anchor_first_frame,
         )
     except OpenRouterError:
         raise
@@ -126,17 +127,32 @@ def _generate_video(
     aspect_ratio: Optional[str],
     generate_audio: bool,
     seed: Optional[int],
+    anchor_first_frame: bool,
 ) -> VideoResult:
-    """Submit one reel to Seedance with every reference photo (data URIs or
-    public URLs) as `input_references`, and return the finished clip.
+    """Submit one reel to Seedance and return the finished clip.
 
-    Seedance decides the shots, transitions and camera work itself from the
-    prompt + references — the app does not template or sequence anything.
+    Two mutually exclusive conditioning modes, because OpenRouter's docs are
+    explicit that they cannot be combined: "If both fields are provided,
+    `frame_images` takes precedence and the request is treated as
+    image-to-video" — i.e. passing both SILENTLY DISCARDS every
+    input_reference.
+
+      anchor_first_frame=True  → `frame_images` first_frame = the real product
+        photo. The video literally begins on that exact image, which is by far
+        the strongest product-fidelity constraint available and the reason a
+        product reel must use it: reference-only conditioning treats the photo
+        as loose inspiration and lets the model redraw the product's form.
+        Cost: only the anchor photo conditions the render; the rest are dropped.
+
+      anchor_first_frame=False → `input_references` (all photos, style/content
+        guidance). More creative freedom, weaker identity lock.
+
     `generate_audio=True` asks Seedance to produce the narration itself (the
-    prompt is expected to state the language and the exact line to say); there
-    is no separate TTS pass or mux step in this design.
+    prompt states the language and the exact line); there is no separate TTS
+    pass or mux step in this design.
     """
     seconds = seconds or config.VIDEO_DURATION_SECONDS
+    usable = [url for url in reference_image_urls if url]
     payload: Dict[str, Any] = {
         "model": config.VIDEO_MODEL,
         "prompt": prompt,
@@ -144,12 +160,19 @@ def _generate_video(
         "resolution": resolution or config.DEFAULT_VIDEO_QUALITY,
         "aspect_ratio": aspect_ratio or config.VIDEO_ASPECT_RATIO,
         "generate_audio": generate_audio,
-        "input_references": [
-            {"type": "image_url", "image_url": {"url": url}}
-            for url in reference_image_urls
-            if url
-        ],
     }
+    if anchor_first_frame and usable:
+        payload["frame_images"] = [
+            {
+                "type": "image_url",
+                "image_url": {"url": usable[0]},
+                "frame_type": "first_frame",
+            }
+        ]
+    else:
+        payload["input_references"] = [
+            {"type": "image_url", "image_url": {"url": url}} for url in usable
+        ]
     if seed is not None:
         payload["seed"] = seed
 

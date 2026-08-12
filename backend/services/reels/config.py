@@ -70,6 +70,16 @@ DEFAULT_NARRATION_LANGUAGE = _env_str("REELS_DEFAULT_LANGUAGE", "hi")
 # Seedance owns the whole shot list and how the reference photos are used across
 # it (Section: "let Seedance generate everything").
 VIDEO_DURATION_SECONDS = _env_int("REELS_VIDEO_DURATION_SECONDS", 30)
+
+# Pin the video's FIRST FRAME to the real product photo (OpenRouter
+# `frame_images`/first_frame) instead of passing the photos as loose
+# `input_references`. On for product reels by design: reference-only
+# conditioning treats the photo as inspiration and lets Seedance redraw the
+# product's form/label, which is exactly the drift seen on the 2026-08-13
+# outputs. The two modes CANNOT be combined — OpenRouter drops every
+# input_reference when frame_images is present — so anchoring means only the
+# hero photo conditions the render. Fidelity wins for a product reel.
+ANCHOR_FIRST_FRAME = _env_bool("REELS_ANCHOR_FIRST_FRAME", True)
 VIDEO_ASPECT_RATIO = _env_str("REELS_VIDEO_ASPECT_RATIO", "9:16")  # vertical reel
 VIDEO_FPS = _env_int("REELS_VIDEO_FPS", 24)
 

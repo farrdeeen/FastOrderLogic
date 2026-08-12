@@ -65,8 +65,10 @@ def run():
     check("carries the exact narration line, quoted", '"Meet the DaSh Smart Printer."' in prompt)
     check("states the chosen language", "Hindi" in prompt)
     check("states the duration", f"{config.VIDEO_DURATION_SECONDS}-second" in prompt)
-    check("instructs the model not to alter the product",
-          "do not invent or alter the product design" in prompt)
+    check("locks the product's physical form against redesign",
+          "MUST NOT BE REDESIGNED" in prompt)
+    check("forbids the model rendering any text of its own (the misspelling source)",
+          "Render NO text of your own" in prompt)
 
     empty_prompt = pipeline.build_default_prompt("en", "", [])
     check("still a usable instruction with no product and no narration",
@@ -122,6 +124,48 @@ def run():
             check(f"{type(bug).__name__} -> OpenRouterError", False,
                   f"escaped as {type(exc).__name__} instead — pipeline.py won't catch this")
     openrouter._generate_video = orig_impl
+
+    print("\n── first-frame anchoring: the product-fidelity lock ──")
+    print("   (OpenRouter drops EVERY input_reference when frame_images is present,")
+    print("    so sending both would silently discard the anchor's companions)")
+    orig_post = openrouter.requests.post
+    sent = {}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        sent.clear()
+        sent.update(json or {})
+        class R:
+            status_code = 200
+            @staticmethod
+            def json():
+                return {"status": "completed", "unsigned_urls": [],
+                        "usage": {"cost": 3.0}}
+        return R()
+
+    openrouter.requests.post = fake_post
+    saved_key = config.OPENROUTER_API_KEY
+    config.OPENROUTER_API_KEY = "test-key-not-real"
+    try:
+        openrouter.generate_video("p", ["img-A", "img-B"], anchor_first_frame=True)
+        check("anchored: sends frame_images", "frame_images" in sent, sent.keys())
+        check("anchored: NEVER also sends input_references (would be dropped)",
+              "input_references" not in sent, sent.keys())
+        check("anchored: pins first_frame to the FIRST (hero product) photo",
+              sent.get("frame_images", [{}])[0].get("frame_type") == "first_frame"
+              and sent["frame_images"][0]["image_url"]["url"] == "img-A",
+              sent.get("frame_images"))
+
+        openrouter.generate_video("p", ["img-A", "img-B"], anchor_first_frame=False)
+        check("unanchored: sends every photo as input_references",
+              len(sent.get("input_references", [])) == 2 and "frame_images" not in sent,
+              sent.keys())
+
+        openrouter.generate_video("p", [], anchor_first_frame=True)
+        check("no photos at all: no frame_images, never a malformed empty anchor",
+              "frame_images" not in sent, sent.keys())
+    finally:
+        openrouter.requests.post = orig_post
+        config.OPENROUTER_API_KEY = saved_key
 
     print("\n── _download() sends the API key to OpenRouter, never to a third party ──")
     print("   (the 2026-08-13 incident: the finished-clip URL is OpenRouter's own")
