@@ -6,11 +6,14 @@ EXISTS on first use — the same pattern services/chat_summary_service.py uses �
 a fresh deploy needs no manual migration step (the .sql file in backend/migrations
 is documentation only).
 
-Three tables:
-    reels           — one row per generated reel (status, final URL, ₹ spend)
-    reel_segments   — one row per middle segment (source photo, template, drift
-                      score, per-segment status + cost) — the unit of regeneration
-    reel_assets     — the fixed intro/outro clips (never AI-generated per request)
+Core tables:
+    reels        — one row per reel: the approval-gated prompt/script/language/
+                   quality choices, status, final URL, drift score, ₹ spend.
+                   One reel = one Seedance generation; there is no per-shot
+                   sub-record because Seedance owns the whole shot list.
+    reel_photos  — the reference images (uploaded screenshots and/or a picked
+                   catalogue product's own photos) a reel's generation is
+                   conditioned on.
 
 Raw SQL (not ORM) to match how the pollers in this codebase talk to the DB and to
 keep the feature's schema fully self-contained here.
@@ -34,55 +37,39 @@ _PROVISIONED = False
 _DDL = [
     """
     CREATE TABLE IF NOT EXISTS reels (
-        id                VARCHAR(36) PRIMARY KEY,
-        user_id           VARCHAR(64) NULL,
-        title             VARCHAR(200) NULL,
-        script            TEXT NULL,
-        status            VARCHAR(24) NOT NULL DEFAULT 'pending',
-        pre_overlay_url   VARCHAR(500) NULL,
-        final_video_url   VARCHAR(500) NULL,
-        total_cost        DECIMAL(10,4) NOT NULL DEFAULT 0,
-        budget_ceiling    DECIMAL(10,2) NULL,
-        over_budget       TINYINT(1) NOT NULL DEFAULT 0,
-        error             TEXT NULL,
-        created_at        DATETIME NOT NULL,
-        updated_at        DATETIME NOT NULL,
+        id                 VARCHAR(36) PRIMARY KEY,
+        user_id            VARCHAR(64) NULL,
+        title              VARCHAR(200) NULL,
+        script             TEXT NULL,
+        prompt             TEXT NULL,
+        narration_language VARCHAR(8) NULL,
+        video_quality      VARCHAR(8) NULL,
+        product_ids        VARCHAR(200) NULL,
+        status             VARCHAR(24) NOT NULL DEFAULT 'pending_approval',
+        pre_overlay_url    VARCHAR(500) NULL,
+        final_video_url    VARCHAR(500) NULL,
+        drift_score        DECIMAL(6,4) NULL,
+        total_cost         DECIMAL(10,4) NOT NULL DEFAULT 0,
+        budget_ceiling     DECIMAL(10,2) NULL,
+        over_budget        TINYINT(1) NOT NULL DEFAULT 0,
+        error              TEXT NULL,
+        created_at         DATETIME NOT NULL,
+        updated_at         DATETIME NOT NULL,
         INDEX idx_reels_user (user_id),
         INDEX idx_reels_status (status)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     """,
+    # The reference images (uploaded screenshots and/or a picked product's own
+    # catalogue photos) a reel's single Seedance generation is conditioned on.
     """
-    CREATE TABLE IF NOT EXISTS reel_segments (
-        id                   VARCHAR(36) PRIMARY KEY,
-        reel_id              VARCHAR(36) NOT NULL,
-        seg_order            INT NOT NULL,
-        raw_photo_url        VARCHAR(500) NULL,
-        source_photo_url     VARCHAR(500) NULL,
-        prompt_template      VARCHAR(50) NULL,
-        prompt_flavor        VARCHAR(500) NULL,
-        script_line          TEXT NULL,
-        generated_video_url  VARCHAR(500) NULL,
-        audio_url            VARCHAR(500) NULL,
-        muxed_video_url      VARCHAR(500) NULL,
-        drift_score          DECIMAL(6,4) NULL,
-        duration_seconds     INT NULL,
-        status               VARCHAR(24) NOT NULL DEFAULT 'pending',
-        cost                 DECIMAL(10,4) NOT NULL DEFAULT 0,
-        retry_count          INT NOT NULL DEFAULT 0,
-        error                TEXT NULL,
-        created_at           DATETIME NOT NULL,
-        updated_at           DATETIME NOT NULL,
-        INDEX idx_seg_reel (reel_id, seg_order)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS reel_assets (
-        id          VARCHAR(36) PRIMARY KEY,
-        asset_type  VARCHAR(10) NOT NULL,
-        video_url   VARCHAR(500) NOT NULL,
-        is_active   TINYINT(1) NOT NULL DEFAULT 1,
-        created_at  DATETIME NOT NULL,
-        INDEX idx_asset_type (asset_type, is_active)
+    CREATE TABLE IF NOT EXISTS reel_photos (
+        id                VARCHAR(36) PRIMARY KEY,
+        reel_id           VARCHAR(36) NOT NULL,
+        seg_order         INT NOT NULL,
+        raw_photo_url     VARCHAR(500) NULL,
+        source_photo_url  VARCHAR(500) NULL,
+        created_at        DATETIME NOT NULL,
+        INDEX idx_photo_reel (reel_id, seg_order)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     """,
     # Single-row runtime settings: the spend kill switch + user-set ceiling.
@@ -149,6 +136,11 @@ _DDL = [
 # provisioning (CREATE TABLE IF NOT EXISTS won't add columns to a live table).
 _COLUMN_GUARDS = [
     ("reels", "pre_overlay_url", "VARCHAR(500) NULL AFTER final_video_url"),
+    ("reels", "prompt", "TEXT NULL"),
+    ("reels", "narration_language", "VARCHAR(8) NULL"),
+    ("reels", "video_quality", "VARCHAR(8) NULL"),
+    ("reels", "product_ids", "VARCHAR(200) NULL"),
+    ("reels", "drift_score", "DECIMAL(6,4) NULL"),
 ]
 
 
@@ -207,8 +199,14 @@ def create_reel(
     user_id: Optional[str],
     title: Optional[str],
     script: Optional[str],
+    prompt: Optional[str],
+    narration_language: str,
+    video_quality: str,
+    product_ids: Optional[str],
     budget_ceiling: Optional[float],
 ) -> str:
+    """Create a reel in 'pending_approval' — no spend happens until an explicit
+    approve (see routes.approve_reel / pipeline.enqueue_reel)."""
     ensure_tables()
     reel_id = new_id()
     now = _now()
@@ -217,10 +215,14 @@ def create_reel(
         db.execute(
             text(
                 """
-                INSERT INTO reels (id, user_id, title, script, status,
-                                   total_cost, budget_ceiling, created_at, updated_at)
-                VALUES (:id, :user_id, :title, :script, 'pending',
-                        0, :budget_ceiling, :created_at, :updated_at)
+                INSERT INTO reels (id, user_id, title, script, prompt,
+                                   narration_language, video_quality, product_ids,
+                                   status, total_cost, budget_ceiling,
+                                   created_at, updated_at)
+                VALUES (:id, :user_id, :title, :script, :prompt,
+                        :narration_language, :video_quality, :product_ids,
+                        'pending_approval', 0, :budget_ceiling,
+                        :created_at, :updated_at)
                 """
             ),
             {
@@ -228,6 +230,10 @@ def create_reel(
                 "user_id": user_id,
                 "title": title,
                 "script": script,
+                "prompt": prompt,
+                "narration_language": narration_language,
+                "video_quality": video_quality,
+                "product_ids": product_ids,
                 "budget_ceiling": budget_ceiling,
                 "created_at": now,
                 "updated_at": now,
@@ -289,11 +295,16 @@ def list_reels(user_id: Optional[str] = None, limit: int = 50) -> List[Dict[str,
 
 
 def recompute_reel_cost(reel_id: str) -> float:
-    """Sum segment costs into the reel total and flag if over the ₹ ceiling."""
+    """Sum this reel's real billing events into the reel total and flag if over
+    the ₹ ceiling. The ledger (reel_billing_events) is the source of truth —
+    there is no per-segment cost to sum anymore."""
     db = SessionLocal()
     try:
         total = db.execute(
-            text("SELECT COALESCE(SUM(cost), 0) FROM reel_segments WHERE reel_id = :id"),
+            text(
+                "SELECT COALESCE(SUM(cost_inr), 0) FROM reel_billing_events "
+                "WHERE reel_id = :id"
+            ),
             {"id": reel_id},
         ).scalar() or 0
         ceiling = db.execute(
@@ -313,115 +324,44 @@ def recompute_reel_cost(reel_id: str) -> float:
         db.close()
 
 
-# ── Segments ──────────────────────────────────────────────────────────────────
+# ── Reference photos ──────────────────────────────────────────────────────────
+# Uploaded screenshots and/or a picked product's own catalogue photos — the set
+# of images the reel's one Seedance generation is conditioned on.
 
-def create_segment(reel_id: str, seg_order: int, **fields: Any) -> str:
+def create_photo(reel_id: str, seg_order: int, raw_photo_url: Optional[str],
+                  source_photo_url: Optional[str]) -> str:
     ensure_tables()
-    seg_id = new_id()
-    now = _now()
-    cols = {
-        "id": seg_id,
-        "reel_id": reel_id,
-        "seg_order": seg_order,
-        "status": fields.pop("status", "pending"),
-        "created_at": now,
-        "updated_at": now,
-    }
-    cols.update(fields)
-    col_names = ", ".join(cols.keys())
-    placeholders = ", ".join(f":{k}" for k in cols)
+    photo_id = new_id()
     db = SessionLocal()
     try:
         db.execute(
-            text(f"INSERT INTO reel_segments ({col_names}) VALUES ({placeholders})"),
-            cols,
+            text(
+                "INSERT INTO reel_photos (id, reel_id, seg_order, raw_photo_url, "
+                "source_photo_url, created_at) "
+                "VALUES (:id, :reel_id, :seg_order, :raw, :source, :now)"
+            ),
+            {
+                "id": photo_id, "reel_id": reel_id, "seg_order": seg_order,
+                "raw": raw_photo_url, "source": source_photo_url, "now": _now(),
+            },
         )
         db.commit()
-        return seg_id
+        return photo_id
     finally:
         db.close()
 
 
-def update_segment(seg_id: str, **fields: Any) -> None:
-    if not fields:
-        return
-    fields["updated_at"] = _now()
-    sets = ", ".join(f"{k} = :{k}" for k in fields)
-    params = dict(fields)
-    params["id"] = seg_id
-    db = SessionLocal()
-    try:
-        db.execute(text(f"UPDATE reel_segments SET {sets} WHERE id = :id"), params)
-        db.commit()
-    finally:
-        db.close()
-
-
-def get_segment(seg_id: str) -> Optional[Dict[str, Any]]:
-    db = SessionLocal()
-    try:
-        row = db.execute(
-            text("SELECT * FROM reel_segments WHERE id = :id"), {"id": seg_id}
-        ).mappings().first()
-        return dict(row) if row else None
-    finally:
-        db.close()
-
-
-def list_segments(reel_id: str) -> List[Dict[str, Any]]:
+def list_photos(reel_id: str) -> List[Dict[str, Any]]:
     ensure_tables()
     db = SessionLocal()
     try:
         rows = db.execute(
             text(
-                "SELECT * FROM reel_segments WHERE reel_id = :id ORDER BY seg_order ASC"
+                "SELECT * FROM reel_photos WHERE reel_id = :id ORDER BY seg_order ASC"
             ),
             {"id": reel_id},
         ).mappings().all()
         return [dict(r) for r in rows]
-    finally:
-        db.close()
-
-
-# ── Fixed intro/outro assets ──────────────────────────────────────────────────
-
-def upsert_asset(asset_type: str, video_url: str) -> str:
-    """Register (and activate) a fixed intro/outro clip, deactivating older ones
-    of the same type so there is exactly one active intro and one active outro."""
-    ensure_tables()
-    now = _now()
-    asset_id = new_id()
-    db = SessionLocal()
-    try:
-        db.execute(
-            text("UPDATE reel_assets SET is_active = 0 WHERE asset_type = :t"),
-            {"t": asset_type},
-        )
-        db.execute(
-            text(
-                "INSERT INTO reel_assets (id, asset_type, video_url, is_active, created_at) "
-                "VALUES (:id, :t, :url, 1, :now)"
-            ),
-            {"id": asset_id, "t": asset_type, "url": video_url, "now": now},
-        )
-        db.commit()
-        return asset_id
-    finally:
-        db.close()
-
-
-def get_active_asset(asset_type: str) -> Optional[Dict[str, Any]]:
-    ensure_tables()
-    db = SessionLocal()
-    try:
-        row = db.execute(
-            text(
-                "SELECT * FROM reel_assets WHERE asset_type = :t AND is_active = 1 "
-                "ORDER BY created_at DESC LIMIT 1"
-            ),
-            {"t": asset_type},
-        ).mappings().first()
-        return dict(row) if row else None
     finally:
         db.close()
 

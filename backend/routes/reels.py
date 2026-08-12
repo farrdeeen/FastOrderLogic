@@ -1,19 +1,26 @@
 """
 routes/reels.py
 ───────────────
-Super-admin API for the AI Product Intro Video (reel) feature. Every route here
-is gated by require_marketing — hiding the nav item is not access control, so
-the server enforces it too (mirrors routes/knowledge.py).
+Super-admin API for the AI Product Reels feature. Every route here is gated by
+require_marketing — hiding the nav item is not access control, so the server
+enforces it too (mirrors routes/knowledge.py).
+
+Creating a reel never spends money: it only preprocesses reference photos and
+drafts a prompt. Generation — the one billable step — starts only from the
+explicit `POST /reels/{id}/approve`, after the admin has read (and, if they
+chose, edited) the exact instruction Seedance will be given.
 
 Endpoints
-    GET    /reels/config                          — budgets, thresholds, live flag
-    GET    /reels/motion-templates                — the pre-approved motion library
-    GET    /reels/models                          — live OpenRouter video catalogue
-    POST   /reels                                 — upload photos + script → create reel
-    GET    /reels                                 — list this user's reels
-    GET    /reels/{id}                            — full reel + segments
-    GET    /reels/{id}/status                     — overall + per-segment progress
-    POST   /reels/{id}/segments/{sid}/regenerate  — re-run ONE segment only
+    GET    /reels/config             — durations, quality/language options, ceilings
+    GET    /reels/models             — live OpenRouter video catalogue
+    POST   /reels                    — upload photos / pick products → draft a reel
+    PATCH  /reels/{id}                — edit the prompt/narration/language/quality
+                                        (pre-spend only; resets to pending_approval)
+    POST   /reels/{id}/approve       — the spend trigger: starts generation
+    POST   /reels/{id}/reject        — decline a draft, no spend
+    GET    /reels                    — list this user's reels
+    GET    /reels/{id}                — full reel + its reference photos
+    GET    /reels/{id}/status        — status/cost/drift for polling
 """
 
 import json
@@ -21,6 +28,7 @@ import logging
 from pathlib import Path
 from typing import List, Optional
 
+import requests
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
@@ -36,25 +44,41 @@ router = APIRouter(
     dependencies=[Depends(require_marketing)],
 )
 
+# Statuses in which the reel is not actively being generated — safe to edit or
+# re-approve. Anything else (generating/drift_check/assembling/compositing) is
+# mid-flight and must not be touched.
+_EDITABLE_STATUSES = {"pending_approval", "needs_review", "failed", "rejected", "ready"}
+# "ready" is approvable too — a re-roll of an already-successful reel (same or
+# edited prompt) is a legitimate ask, and the visible "~₹X" cost on the button
+# is the real spend gate here, not the status.
+_APPROVABLE_STATUSES = {"pending_approval", "needs_review", "failed", "ready"}
+
 
 # ── Static config for the UI ──────────────────────────────────────────────────
 
 @router.get("/config")
 def reels_config(_=Depends(require_marketing)):
     return {
-        "resolution": config.VIDEO_RESOLUTION,
-        "segment_seconds": config.SEGMENT_SECONDS,
+        "duration_seconds": config.VIDEO_DURATION_SECONDS,
+        "aspect_ratio": config.VIDEO_ASPECT_RATIO,
         "min_photos": config.MIN_PHOTOS,
         "max_photos": config.MAX_PHOTOS,
+        "quality_options": [
+            {"id": qid, "label": q["label"]} for qid, q in config.QUALITY_OPTIONS.items()
+        ],
+        "default_quality": config.DEFAULT_VIDEO_QUALITY,
+        "language_options": [
+            {"id": lid, "label": label} for lid, label in config.NARRATION_LANGUAGES.items()
+        ],
+        "default_language": config.DEFAULT_NARRATION_LANGUAGE,
+        "estimated_cost_inr": config.estimate_cost_inr(),
         "budget_ceiling_inr": config.BUDGET_CEILING_INR,
-        "budget_target_low_inr": config.BUDGET_TARGET_LOW_INR,
         "drift_threshold": config.DRIFT_THRESHOLD,
         "video_model": config.VIDEO_MODEL,
-        "tts_model": config.TTS_MODEL,
     }
 
 
-# ── Spend kill switch ─────────────────────────────────────────────────────────
+# ── Spend kill switch (unchanged) ──────────────────────────────────────────────
 
 class KillSwitchUpdate(BaseModel):
     kill_switch: Optional[bool] = None
@@ -93,7 +117,7 @@ def set_kill_switch(body: KillSwitchUpdate, user=Depends(require_marketing)):
     return _kill_switch_state()
 
 
-# ── Text-overlay models + reusable styles (registered before /{reel_id}) ──────
+# ── Text-overlay models + reusable styles (unchanged; registered before /{reel_id}) ──
 
 _VALID_POSITIONS = {
     "top-left", "top-center", "top-right", "center",
@@ -162,21 +186,10 @@ def create_overlay_style(body: StyleBody, _=Depends(require_marketing)):
     return {"id": style_id, "styles": store.list_styles()}
 
 
-@router.get("/motion-templates")
-def motion_templates(_=Depends(require_marketing)):
-    return {
-        "default": config.DEFAULT_MOTION_TEMPLATE,
-        "templates": [
-            {"id": tid, "label": t["label"], "description": t["description"]}
-            for tid, t in config.MOTION_TEMPLATES.items()
-        ],
-    }
-
-
 @router.get("/models")
 def video_models(_=Depends(require_marketing)):
     """Proxy OpenRouter's video model catalogue so an operator can confirm the
-    slug + live per-second pricing before arming generation (spec Section 2)."""
+    slug + live per-second pricing before arming generation."""
     try:
         return {"models": list_video_models()}
     except OpenRouterError as exc:
@@ -185,38 +198,35 @@ def video_models(_=Depends(require_marketing)):
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def _parse_list(raw: Optional[str], length: int) -> List[str]:
-    """Parse a JSON array (or comma list) form field into exactly `length` items,
-    padding with '' so callers can index safely."""
-    items: List[str] = []
-    if raw:
-        raw = raw.strip()
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, list):
-                items = [str(x) if x is not None else "" for x in parsed]
-        except (json.JSONDecodeError, ValueError):
-            items = [part.strip() for part in raw.split(",")]
-    items = items[:length]
-    items += [""] * (length - len(items))
-    return items
-
-
 def _reel_response(reel_id: str) -> dict:
     reel = store.get_reel(reel_id)
     if not reel:
         raise HTTPException(status_code=404, detail="Reel not found")
-    segments = store.list_segments(reel_id)
-    return {"reel": _reel_public(reel), "segments": [_segment_public(s) for s in segments]}
+    photos = store.list_photos(reel_id)
+    return {"reel": _reel_public(reel), "photos": [_photo_public(p) for p in photos]}
 
 
 def _reel_public(reel: dict) -> dict:
+    product_ids = []
+    if reel.get("product_ids"):
+        try:
+            product_ids = json.loads(reel["product_ids"])
+        except (TypeError, ValueError):
+            product_ids = []
     return {
         "id": reel["id"],
         "title": reel.get("title"),
+        "script": reel.get("script"),
+        "prompt": reel.get("prompt"),
+        "narration_language": reel.get("narration_language"),
+        "video_quality": reel.get("video_quality"),
+        "product_ids": product_ids,
         "status": reel.get("status"),
+        "editable": reel.get("status") in _EDITABLE_STATUSES,
+        "approvable": reel.get("status") in _APPROVABLE_STATUSES,
         "pre_overlay_url": reel.get("pre_overlay_url"),
         "final_video_url": reel.get("final_video_url"),
+        "drift_score": float(reel["drift_score"]) if reel.get("drift_score") is not None else None,
         "total_cost": float(reel.get("total_cost") or 0),
         "budget_ceiling": float(reel["budget_ceiling"]) if reel.get("budget_ceiling") is not None else None,
         "over_budget": bool(reel.get("over_budget")),
@@ -225,43 +235,29 @@ def _reel_public(reel: dict) -> dict:
     }
 
 
-def _segment_public(seg: dict) -> dict:
+def _photo_public(photo: dict) -> dict:
     return {
-        "id": seg["id"],
-        "order": seg["seg_order"],
-        "status": seg.get("status"),
-        "prompt_template": seg.get("prompt_template"),
-        "prompt_flavor": seg.get("prompt_flavor"),
-        "script_line": seg.get("script_line"),
-        "source_photo_url": seg.get("source_photo_url"),
-        "generated_video_url": seg.get("generated_video_url"),
-        "muxed_video_url": seg.get("muxed_video_url"),
-        "drift_score": float(seg["drift_score"]) if seg.get("drift_score") is not None else None,
-        "cost": float(seg.get("cost") or 0),
-        "retry_count": seg.get("retry_count") or 0,
-        "error": seg.get("error"),
+        "id": photo["id"],
+        "order": photo["seg_order"],
+        "raw_photo_url": photo.get("raw_photo_url"),
+        "source_photo_url": photo.get("source_photo_url"),
     }
 
 
-async def _save_canonical(reel_id: str, order: int, upload: UploadFile) -> dict:
-    """Validate one upload, store the raw file, and produce its canonical version.
-    Returns {raw_photo_url, source_photo_url}."""
-    if upload.content_type not in config.ALLOWED_PHOTO_TYPES:
-        raise HTTPException(status_code=400, detail=f"Unsupported image type: {upload.content_type}")
-    data = await upload.read()
+def _canonicalize(reel_id: str, order: int, data: bytes) -> dict:
+    """Preprocess one photo's raw bytes into its canonical framing and register
+    both files. Shared by uploaded screenshots and pulled catalogue photos."""
     if not data:
-        raise HTTPException(status_code=400, detail="Empty image upload")
+        raise HTTPException(status_code=400, detail="Empty image")
     if len(data) > config.MAX_PHOTO_BYTES:
         raise HTTPException(status_code=400, detail="Image too large")
-
-    suffix = Path(upload.filename or "photo.jpg").suffix.lower() or ".jpg"
-    raw = pipeline.raw_path(reel_id, order, suffix)
+    raw = pipeline.raw_path(reel_id, order, ".jpg")
     raw.write_bytes(data)
     canonical = pipeline.canonical_path(reel_id, order)
     try:
         preprocess.make_canonical(data, canonical)
     except Exception as exc:
-        logger.warning("reels: preprocessing failed for %s seg %s: %s", reel_id, order, exc)
+        logger.warning("reels: preprocessing failed for %s photo %s: %s", reel_id, order, exc)
         raise HTTPException(status_code=400, detail="Could not process image")
     return {
         "raw_photo_url": config.public_url(raw),
@@ -269,54 +265,166 @@ async def _save_canonical(reel_id: str, order: int, upload: UploadFile) -> dict:
     }
 
 
-# ── Create a reel ─────────────────────────────────────────────────────────────
+async def _resolve_product_photos(product_ids: List[int]) -> tuple:
+    """Pull each selected catalogue product's own photos (like ContentTab's
+    creative rendering) so the reel is anchored to the store's real product
+    images. Returns (photo_bytes_list, product_briefs_for_the_prompt)."""
+    from services.marketing import products as mkt_products
+
+    records = mkt_products.detail(product_ids)
+    photo_bytes: List[bytes] = []
+    for record in records:
+        for url in (record.get("images") or [])[: mkt_products.MAX_REFERENCE_IMAGES]:
+            try:
+                resp = requests.get(url, timeout=config.HTTP_TIMEOUT_SECONDS)
+                if resp.status_code < 400 and resp.content:
+                    photo_bytes.append(resp.content)
+            except requests.RequestException as exc:
+                logger.warning("reels: could not fetch product photo %s: %s", url, exc)
+    return photo_bytes, records
+
+
+# ── Create a reel (draft only — no spend) ──────────────────────────────────────
 
 @router.post("")
 @router.post("/")
 async def create_reel(
-    photos: List[UploadFile] = File(...),
-    script: str = Form(""),
     title: str = Form(""),
-    templates: str = Form(""),      # JSON array of motion-template ids, per photo
-    flavors: str = Form(""),        # JSON array of flavour text, per photo
-    script_lines: str = Form(""),   # JSON array of Hindi VO lines, per photo
+    script: str = Form(...),  # the narration line Seedance will speak
+    narration_language: str = Form(config.DEFAULT_NARRATION_LANGUAGE),
+    video_quality: str = Form(config.DEFAULT_VIDEO_QUALITY),
+    product_ids: str = Form(""),   # JSON array of catalogue product ids
+    prompt: str = Form(""),        # optional override; blank = server drafts one
+    photos: List[UploadFile] = File(default=[]),
     user=Depends(require_marketing),
 ):
-    n = len(photos)
-    if n < config.MIN_PHOTOS or n > config.MAX_PHOTOS:
+    script = script.strip()
+    if not script:
+        raise HTTPException(status_code=400, detail="Add the narration line the video should speak.")
+
+    try:
+        parsed_product_ids = [int(x) for x in json.loads(product_ids or "[]")]
+    except (json.JSONDecodeError, ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="product_ids must be a JSON array of ids")
+
+    language = config.valid_language(narration_language)
+    quality = config.valid_quality(video_quality)
+
+    product_photo_bytes: List[bytes] = []
+    product_briefs: List[dict] = []
+    if parsed_product_ids:
+        product_photo_bytes, product_briefs = await _resolve_product_photos(parsed_product_ids)
+
+    upload_bytes: List[bytes] = []
+    for upload in photos:
+        if upload.content_type not in config.ALLOWED_PHOTO_TYPES:
+            raise HTTPException(status_code=400, detail=f"Unsupported image type: {upload.content_type}")
+        data = await upload.read()
+        if data:
+            upload_bytes.append(data)
+
+    all_photos = product_photo_bytes + upload_bytes
+    if len(all_photos) < config.MIN_PHOTOS:
         raise HTTPException(
             status_code=400,
-            detail=f"Upload between {config.MIN_PHOTOS} and {config.MAX_PHOTOS} product photos (got {n}).",
+            detail=f"Need at least {config.MIN_PHOTOS} reference photo(s) — pick a product and/or "
+                   f"upload screenshots ({len(all_photos)} available).",
         )
+    if len(all_photos) > config.MAX_PHOTOS:
+        all_photos = all_photos[: config.MAX_PHOTOS]
 
-    tmpls = _parse_list(templates, n)
-    flavs = _parse_list(flavors, n)
-    lines = _parse_list(script_lines, n)
+    final_prompt = prompt.strip() or pipeline.build_default_prompt(language, script, product_briefs)
 
     user_id = user.get("sub") if isinstance(user, dict) else None
     reel_id = store.create_reel(
         user_id=user_id,
-        title=(title or "").strip() or None,
-        script=(script or "").strip() or None,
+        title=title.strip() or None,
+        script=script,
+        prompt=final_prompt,
+        narration_language=language,
+        video_quality=quality,
+        product_ids=json.dumps(parsed_product_ids) if parsed_product_ids else None,
         budget_ceiling=config.BUDGET_CEILING_INR,
     )
 
-    # Preprocess every photo → canonical, then create the segment rows.
-    for order, upload in enumerate(photos):
-        urls = await _save_canonical(reel_id, order, upload)
-        store.create_segment(
-            reel_id,
-            order,
-            raw_photo_url=urls["raw_photo_url"],
-            source_photo_url=urls["source_photo_url"],
-            prompt_template=pipeline.valid_template(tmpls[order] or None),
-            prompt_flavor=(flavs[order] or "").strip() or None,
-            script_line=(lines[order] or "").strip() or None,
-            duration_seconds=config.SEGMENT_SECONDS,
-            status="pending",
-        )
+    for order, data in enumerate(all_photos):
+        urls = _canonicalize(reel_id, order, data)
+        store.create_photo(reel_id, order, urls["raw_photo_url"], urls["source_photo_url"])
 
+    return _reel_response(reel_id)
+
+
+# ── Edit the draft (pre-spend only) ────────────────────────────────────────────
+
+class ReelPatch(BaseModel):
+    title: Optional[str] = None
+    script: Optional[str] = None
+    prompt: Optional[str] = None
+    narration_language: Optional[str] = None
+    video_quality: Optional[str] = None
+
+
+@router.patch("/{reel_id}")
+def patch_reel(reel_id: str, body: ReelPatch, _=Depends(require_marketing)):
+    reel = store.get_reel(reel_id)
+    if not reel:
+        raise HTTPException(status_code=404, detail="Reel not found")
+    if reel.get("status") not in _EDITABLE_STATUSES:
+        raise HTTPException(status_code=400, detail="This reel is generating and can't be edited right now.")
+
+    updates: dict = {}
+    if body.title is not None:
+        updates["title"] = body.title.strip() or None
+    if body.script is not None:
+        script = body.script.strip()
+        if not script:
+            raise HTTPException(status_code=400, detail="Narration can't be empty.")
+        updates["script"] = script
+    if body.prompt is not None:
+        prompt = body.prompt.strip()
+        if not prompt:
+            raise HTTPException(status_code=400, detail="Prompt can't be empty.")
+        updates["prompt"] = prompt
+    if body.narration_language is not None:
+        updates["narration_language"] = config.valid_language(body.narration_language)
+    if body.video_quality is not None:
+        updates["video_quality"] = config.valid_quality(body.video_quality)
+
+    if updates:
+        # Any change to what will be generated re-opens the approval gate — the
+        # admin authorises spend on the version they last read, not a stale one.
+        updates["status"] = "pending_approval"
+        updates["error"] = None
+        store.update_reel(reel_id, **updates)
+    return _reel_response(reel_id)
+
+
+# ── Approve (spend trigger) / reject ───────────────────────────────────────────
+
+@router.post("/{reel_id}/approve")
+def approve_reel(reel_id: str, _=Depends(require_marketing)):
+    reel = store.get_reel(reel_id)
+    if not reel:
+        raise HTTPException(status_code=404, detail="Reel not found")
+    if reel.get("status") not in _APPROVABLE_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Reel is already {reel.get('status')}.")
+    store.update_reel(reel_id, status="pending", final_video_url=None, error=None)
     pipeline.enqueue_reel(reel_id)
+    return _reel_response(reel_id)
+
+
+class RejectBody(BaseModel):
+    reason: Optional[str] = None
+
+
+@router.post("/{reel_id}/reject")
+def reject_reel(reel_id: str, body: RejectBody = RejectBody(), _=Depends(require_marketing)):
+    reel = store.get_reel(reel_id)
+    if not reel:
+        raise HTTPException(status_code=404, detail="Reel not found")
+    if reel.get("status") != "pending_approval":
+        raise HTTPException(status_code=400, detail="Only a reel awaiting approval can be rejected.")
+    store.update_reel(reel_id, status="rejected", error=body.reason or None)
     return _reel_response(reel_id)
 
 
@@ -340,68 +448,19 @@ def reel_status(reel_id: str, _=Depends(require_marketing)):
     reel = store.get_reel(reel_id)
     if not reel:
         raise HTTPException(status_code=404, detail="Reel not found")
-    segments = store.list_segments(reel_id)
-    ready = sum(1 for s in segments if s["status"] == "ready")
     return {
         "status": reel.get("status"),
         "final_video_url": reel.get("final_video_url"),
         "total_cost": float(reel.get("total_cost") or 0),
         "over_budget": bool(reel.get("over_budget")),
+        "drift_score": float(reel["drift_score"]) if reel.get("drift_score") is not None else None,
         "error": reel.get("error"),
-        "segments_total": len(segments),
-        "segments_ready": ready,
-        "segments": [
-            {
-                "id": s["id"],
-                "order": s["seg_order"],
-                "status": s.get("status"),
-                "drift_score": float(s["drift_score"]) if s.get("drift_score") is not None else None,
-                "retry_count": s.get("retry_count") or 0,
-                "error": s.get("error"),
-            }
-            for s in segments
-        ],
     }
 
 
-# ── Regenerate exactly one segment (follow-up edit) ───────────────────────────
-
-@router.post("/{reel_id}/segments/{segment_id}/regenerate")
-async def regenerate_segment(
-    reel_id: str,
-    segment_id: str,
-    template: str = Form(""),
-    flavor: str = Form(""),
-    script_line: str = Form(""),
-    photo: Optional[UploadFile] = File(None),
-    _=Depends(require_marketing),
-):
-    seg = store.get_segment(segment_id)
-    if not seg or seg["reel_id"] != reel_id:
-        raise HTTPException(status_code=404, detail="Segment not found")
-
-    updates: dict = {"status": "pending", "error": None}
-    if template:
-        updates["prompt_template"] = pipeline.valid_template(template)
-    if flavor is not None and flavor != "":
-        updates["prompt_flavor"] = flavor.strip() or None
-    if script_line is not None and script_line != "":
-        updates["script_line"] = script_line.strip() or None
-    if photo is not None:
-        urls = await _save_canonical(reel_id, seg["seg_order"], photo)
-        updates["raw_photo_url"] = urls["raw_photo_url"]
-        updates["source_photo_url"] = urls["source_photo_url"]
-
-    store.update_segment(segment_id, **updates)
-    pipeline.enqueue_segment_regen(segment_id)
-    return _reel_response(reel_id)
-
-
-# ── Editable on-screen text overlays (Addendum 8) ─────────────────────────────
-# Every mutation here triggers ONLY the ffmpeg compositing step — never a segment
-# regeneration, never an OpenRouter call, never a billing event. (The overlay
-# models + /overlay-styles routes are defined higher up so the literal
-# /overlay-styles path is registered before the /{reel_id} catch-all.)
+# ── Editable on-screen text overlays (unchanged) ───────────────────────────────
+# Every mutation here triggers ONLY the ffmpeg compositing step — never a new
+# generation, never an OpenRouter call, never a billing event.
 
 @router.get("/{reel_id}/text-overlays")
 def list_text_overlays(reel_id: str, _=Depends(require_marketing)):

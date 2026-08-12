@@ -1,8 +1,14 @@
 // src/reels/ProductReelsPage.jsx
-// Super-admin-only workspace for the AI Product Intro Video (reel) feature.
-// One component, four flow states: list → create → processing → playback (with an
-// in-place single-segment edit). Granular per-segment progress is shown during
-// generation (acceptance criterion #7), never a single opaque spinner.
+// Super-admin-only workspace for the AI Product Reels feature. Five flow states:
+// list → create (pick products/photos, write the narration) → review (the exact
+// Seedance prompt, editable, approve = spend) → processing (poll) → playback
+// (with an in-place revise-and-regenerate).
+//
+// Creating a reel never spends money — it only preprocesses reference photos and
+// drafts a prompt. Generation is Seedance's single call: it composes every shot
+// itself from the reference photos and narrates the script itself
+// (generate_audio=true), so there is no per-segment progress list and no fixed
+// intro/outro to manage — just one video coming back.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -13,14 +19,15 @@ import {
 import {
   Movie as MovieIcon, CloudUpload as UploadIcon, Add as AddIcon,
   Delete as DeleteIcon, PlayCircle as PlayIcon, Edit as EditIcon,
-  Refresh as RefreshIcon, ArrowBack as BackIcon, CheckCircle as CheckIcon,
-  ReportProblem as WarnIcon, PowerSettingsNew as PowerIcon,
-  TextFields as TextIcon,
+  Refresh as RefreshIcon, ArrowBack as BackIcon,
+  PowerSettingsNew as PowerIcon, TextFields as TextIcon,
+  Check as ApproveIcon, Close as RejectIcon,
 } from "@mui/icons-material";
 import { useThemeController } from "../dashboard/theme";
+import ProductPicker from "../marketing/ProductPicker";
 import {
-  getReelsConfig, getMotionTemplates, listReels, getReel, getReelStatus,
-  createReel, regenerateSegment, resolveMediaUrl, statusLabel, isTerminal,
+  getReelsConfig, listReels, getReel, getReelStatus, createReel, patchReel,
+  approveReel, rejectReel, resolveMediaUrl, statusLabel, isTerminal,
   getKillSwitch, setKillSwitch, listOverlays, addOverlay, updateOverlay,
   deleteOverlay, listStyles,
 } from "./reelsApi";
@@ -48,12 +55,11 @@ const tokens = (dark) =>
     ? { text: "#e9eef8", sub: "#aab6cf", border: "rgba(148,163,184,0.18)", card: "#111a2c", slot: "rgba(148,163,184,0.06)" }
     : { text: "#1e293b", sub: "#64748b", border: "#e5e7eb", card: "#ffffff", slot: "#f8fafc" };
 
-const uid = () => Math.random().toString(36).slice(2);
-
 function statusColor(status) {
   if (status === "ready") return "success";
-  if (status === "failed" || status === "halted") return "error";
+  if (status === "failed" || status === "halted" || status === "rejected") return "error";
   if (status === "needs_review") return "warning";
+  if (status === "pending_approval") return "info";
   return "primary";
 }
 
@@ -63,120 +69,78 @@ const POSITIONS = [
   "bottom-left", "bottom-center", "bottom-right",
 ];
 
-// ── Per-photo upload slot ─────────────────────────────────────────────────────
-function UploadSlot({ slot, index, templates, t, onChange, onRemove, removable }) {
-  const previewUrl = useMemo(
-    () => (slot.file ? URL.createObjectURL(slot.file) : ""),
-    [slot.file],
-  );
-  useEffect(() => () => previewUrl && URL.revokeObjectURL(previewUrl), [previewUrl]);
+// ── Extra screenshot uploads (no per-photo metadata — Seedance owns the shots) ─
+function PhotoUploadGrid({ files, onChange, t, max }) {
+  const urls = useMemo(() => files.map((f) => URL.createObjectURL(f)), [files]);
+  useEffect(() => () => urls.forEach((u) => URL.revokeObjectURL(u)), [urls]);
+
+  const addFiles = (fileList) => onChange([...files, ...Array.from(fileList)].slice(0, Math.max(files.length, max)));
+  const remove = (idx) => onChange(files.filter((_, i) => i !== idx));
 
   return (
-    <Paper
-      variant="outlined"
-      sx={{ p: 1.5, borderRadius: 2, borderColor: t.border, background: t.slot }}
-    >
-      <Stack direction="row" spacing={1.5} alignItems="flex-start">
-        <Box sx={{ position: "relative" }}>
-          <Box
-            component="label"
-            sx={{
-              width: 96, height: 96, borderRadius: 2, overflow: "hidden",
-              border: `1px dashed ${t.border}`, display: "flex", alignItems: "center",
-              justifyContent: "center", cursor: "pointer", background: t.card,
-            }}
-          >
-            {previewUrl ? (
-              <img src={previewUrl} alt={`Product ${index + 1}`} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
-            ) : (
-              <Stack alignItems="center" spacing={0.5} sx={{ color: t.sub }}>
-                <UploadIcon fontSize="small" />
-                <Typography sx={{ fontSize: 11 }}>Photo {index + 1}</Typography>
-              </Stack>
-            )}
-            <input
-              type="file"
-              accept="image/png,image/jpeg,image/webp"
-              hidden
-              onChange={(e) => onChange(slot.key, { file: e.target.files?.[0] || null })}
-            />
-          </Box>
+    <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
+      {files.map((f, i) => (
+        <Box key={i} sx={{ position: "relative", width: 84, height: 84 }}>
+          <Box component="img" src={urls[i]} alt={`Screenshot ${i + 1}`}
+               sx={{ width: "100%", height: "100%", objectFit: "cover", borderRadius: 2, border: `1px solid ${t.border}` }} />
+          <IconButton size="small" onClick={() => remove(i)}
+                      sx={{ position: "absolute", top: -8, right: -8, width: 22, height: 22,
+                            bgcolor: t.card, border: `1px solid ${t.border}`,
+                            "&:hover": { bgcolor: t.card } }}>
+            <DeleteIcon sx={{ fontSize: 13 }} />
+          </IconButton>
         </Box>
-
-        <Box sx={{ flex: 1, minWidth: 0 }}>
-          <Stack direction="row" alignItems="center" justifyContent="space-between">
-            <Typography sx={{ fontSize: 13, fontWeight: 700, color: t.text }}>
-              Segment {index + 1}
-            </Typography>
-            {removable && (
-              <IconButton size="small" onClick={() => onRemove(slot.key)} sx={{ color: t.sub }}>
-                <DeleteIcon fontSize="small" />
-              </IconButton>
-            )}
-          </Stack>
-          <TextField
-            select fullWidth size="small" label="Camera motion" value={slot.template}
-            onChange={(e) => onChange(slot.key, { template: e.target.value })}
-            sx={{ mt: 1 }}
-          >
-            {templates.map((tm) => (
-              <MenuItem key={tm.id} value={tm.id}>{tm.label}</MenuItem>
-            ))}
-          </TextField>
-          <TextField
-            fullWidth size="small" label="Scene notes (optional)" value={slot.flavor}
-            onChange={(e) => onChange(slot.key, { flavor: e.target.value })}
-            placeholder="soft light, wooden desk" sx={{ mt: 1 }}
-          />
-          <TextField
-            fullWidth size="small" label="Hindi voiceover line" value={slot.scriptLine}
-            onChange={(e) => onChange(slot.key, { scriptLine: e.target.value })}
-            multiline maxRows={3} sx={{ mt: 1 }}
-          />
+      ))}
+      {files.length < max && (
+        <Box component="label" sx={{
+          width: 84, height: 84, borderRadius: 2, border: `1px dashed ${t.border}`,
+          display: "flex", alignItems: "center", justifyContent: "center",
+          cursor: "pointer", color: t.sub, background: t.slot,
+        }}>
+          <UploadIcon fontSize="small" />
+          <input type="file" accept="image/png,image/jpeg,image/webp" multiple hidden
+                 onChange={(e) => e.target.files?.length && addFiles(e.target.files)} />
         </Box>
-      </Stack>
-    </Paper>
+      )}
+    </Stack>
   );
 }
 
-// ── Create flow ───────────────────────────────────────────────────────────────
-function CreateView({ cfg, templates, t, onCreated, onCancel }) {
-  const defaultTemplate = templates[0]?.id || "gentle_push_in";
-  const makeSlot = () => ({ key: uid(), file: null, template: defaultTemplate, flavor: "", scriptLine: "" });
+// ── Create flow (draft only — no spend) ────────────────────────────────────────
+function CreateView({ cfg, t, onCreated, onCancel }) {
   const [title, setTitle] = useState("");
   const [script, setScript] = useState("");
-  const [slots, setSlots] = useState(() => Array.from({ length: cfg?.min_photos || 5 }, makeSlot));
+  const [prompt, setPrompt] = useState("");
+  const [language, setLanguage] = useState(cfg?.default_language || "hi");
+  const [quality, setQuality] = useState(cfg?.default_quality || "720p");
+  const [productIds, setProductIds] = useState([]);
+  const [photos, setPhotos] = useState([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
-  const maxPhotos = cfg?.max_photos || 6;
-  const minPhotos = cfg?.min_photos || 5;
-  const withPhotos = slots.filter((s) => s.file).length;
-
-  const updateSlot = (key, patch) =>
-    setSlots((prev) => prev.map((s) => (s.key === key ? { ...s, ...patch } : s)));
-  const removeSlot = (key) => setSlots((prev) => prev.filter((s) => s.key !== key));
-  const addSlot = () => setSlots((prev) => (prev.length < maxPhotos ? [...prev, makeSlot()] : prev));
+  const maxPhotos = cfg?.max_photos || 10;
+  const minPhotos = cfg?.min_photos || 1;
+  const photoSlotsLeft = Math.max(0, maxPhotos - productIds.length);
 
   const submit = async () => {
     setError("");
-    const filled = slots.filter((s) => s.file);
-    if (filled.length < minPhotos) {
-      setError(`Add at least ${minPhotos} product photos (${filled.length} added).`);
+    if (!script.trim()) {
+      setError("Add the narration line the video should speak.");
+      return;
+    }
+    if (productIds.length === 0 && photos.length === 0) {
+      setError(`Pick at least one product and/or upload a screenshot (min ${minPhotos} reference photo).`);
       return;
     }
     setSubmitting(true);
     try {
       const data = await createReel({
-        title,
-        script,
-        segments: filled.map((s) => ({
-          file: s.file, template: s.template, flavor: s.flavor, scriptLine: s.scriptLine,
-        })),
+        title, script, narrationLanguage: language, videoQuality: quality,
+        productIds, prompt, photos,
       });
       onCreated(data.reel.id);
     } catch (e) {
-      setError(e?.response?.data?.detail || "Could not start generation.");
+      setError(e?.response?.data?.detail || "Could not create the reel.");
     } finally {
       setSubmitting(false);
     }
@@ -189,28 +153,47 @@ function CreateView({ cfg, templates, t, onCreated, onCancel }) {
         <Typography sx={{ fontSize: 20, fontWeight: 800, color: t.text }}>New product reel</Typography>
       </Stack>
 
-      <Stack direction={{ xs: "column", sm: "row" }} spacing={1.5} sx={{ mb: 2 }}>
-        <TextField fullWidth size="small" label="Reel title" value={title} onChange={(e) => setTitle(e.target.value)} />
-      </Stack>
-      <TextField
-        fullWidth size="small" label="Full Hindi script (optional — for your reference)"
-        value={script} onChange={(e) => setScript(e.target.value)} multiline minRows={2} sx={{ mb: 2 }}
+      <TextField fullWidth size="small" label="Reel title (optional)" value={title}
+                 onChange={(e) => setTitle(e.target.value)} sx={{ mb: 2.5 }} />
+
+      <ProductPicker
+        t={t} selected={productIds} onChange={setProductIds}
+        title="Products for this reel"
+        hint="Picked products' own catalogue photos become Seedance's reference images, so the video is anchored to the real product — same as the Content Creator's picker."
       />
 
-      <Typography sx={{ fontSize: 13, fontWeight: 700, color: t.sub, mb: 1 }}>
-        Product photos — {withPhotos}/{maxPhotos} added (min {minPhotos}). Each photo becomes one ~{cfg?.segment_seconds || 10}s segment.
+      <Typography sx={{ fontSize: 13, fontWeight: 700, color: t.sub, mt: 2.5, mb: 1 }}>
+        Extra screenshots (optional) — {photos.length}/{photoSlotsLeft}
       </Typography>
-      <Stack spacing={1.25}>
-        {slots.map((slot, i) => (
-          <UploadSlot
-            key={slot.key} slot={slot} index={i} templates={templates} t={t}
-            onChange={updateSlot} onRemove={removeSlot} removable={slots.length > minPhotos}
-          />
-        ))}
+      <PhotoUploadGrid files={photos} onChange={setPhotos} t={t} max={photoSlotsLeft} />
+
+      <TextField
+        fullWidth multiline minRows={2} sx={{ mt: 2.5 }}
+        label="Narration — exactly what the video should say"
+        value={script} onChange={(e) => setScript(e.target.value)}
+        placeholder="e.g. Meet the DaSh Smart Printer — fast, reliable billing for every counter."
+      />
+      <TextField
+        fullWidth multiline minRows={3} sx={{ mt: 2 }}
+        label="Creative brief (optional — leave blank and we'll draft one)"
+        value={prompt} onChange={(e) => setPrompt(e.target.value)}
+        placeholder="Seedance decides the shots either way — describe a mood, setting or angle only if you have one in mind."
+      />
+
+      <Stack direction={{ xs: "column", sm: "row" }} spacing={1.5} sx={{ mt: 2 }}>
+        <TextField select fullWidth size="small" label="Narration language" value={language}
+                   onChange={(e) => setLanguage(e.target.value)}>
+          {(cfg?.language_options || []).map((l) => (
+            <MenuItem key={l.id} value={l.id}>{l.label}</MenuItem>
+          ))}
+        </TextField>
+        <TextField select fullWidth size="small" label="Video quality" value={quality}
+                   onChange={(e) => setQuality(e.target.value)}>
+          {(cfg?.quality_options || []).map((q) => (
+            <MenuItem key={q.id} value={q.id}>{q.label}</MenuItem>
+          ))}
+        </TextField>
       </Stack>
-      {slots.length < maxPhotos && (
-        <Button startIcon={<AddIcon />} onClick={addSlot} sx={{ mt: 1.5 }}>Add another segment</Button>
-      )}
 
       {error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert>}
 
@@ -221,15 +204,192 @@ function CreateView({ cfg, templates, t, onCreated, onCancel }) {
           variant="contained" onClick={submit} disabled={submitting}
           startIcon={submitting ? <CircularProgress size={16} color="inherit" /> : <MovieIcon />}
         >
-          {submitting ? "Starting…" : "Generate reel"}
+          {submitting ? "Preparing…" : "Continue to review"}
         </Button>
       </Stack>
     </Box>
   );
 }
 
-// ── Processing flow (granular per-segment) ────────────────────────────────────
-function ProcessingView({ reelId, t, onReady, onBack, scopedSegmentId }) {
+// ── The prompt review/approve card (shown fresh, and again on "Revise") ───────
+// Approving is the moment money is spent, so the exact instruction Seedance will
+// generate from — and the exact line it will narrate — has to be readable and
+// fixable right here, not summarised. Mirrors marketing/CreativePromptEditor.
+function ReviewCard({ reel, photos, cfg, t, onSaved, onApproved, onRejected }) {
+  const [script, setScript] = useState(reel.script || "");
+  const [prompt, setPrompt] = useState(reel.prompt || "");
+  const [language, setLanguage] = useState(reel.narration_language || cfg?.default_language || "hi");
+  const [quality, setQuality] = useState(reel.video_quality || cfg?.default_quality || "720p");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    setScript(reel.script || "");
+    setPrompt(reel.prompt || "");
+    setLanguage(reel.narration_language || cfg?.default_language || "hi");
+    setQuality(reel.video_quality || cfg?.default_quality || "720p");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reel.id]);
+
+  const dirty =
+    script !== (reel.script || "") ||
+    prompt !== (reel.prompt || "") ||
+    language !== (reel.narration_language || "") ||
+    quality !== (reel.video_quality || "");
+
+  const currentPatch = { script, prompt, narration_language: language, video_quality: quality };
+
+  const save = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const data = await patchReel(reel.id, currentPatch);
+      onSaved(data.reel);
+    } catch (e) {
+      setError(e?.response?.data?.detail || "Could not save changes.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const approve = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      if (dirty) await patchReel(reel.id, currentPatch);
+      const data = await approveReel(reel.id);
+      onApproved(data.reel);
+    } catch (e) {
+      setError(e?.response?.data?.detail || "Could not start generation.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const reject = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const data = await rejectReel(reel.id);
+      onRejected(data.reel);
+    } catch (e) {
+      setError(e?.response?.data?.detail || "Could not reject.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Paper variant="outlined" sx={{ p: 2, borderRadius: 2, borderColor: t.border, bgcolor: t.card }}>
+      {photos?.length > 0 && (
+        <Stack direction="row" spacing={1} sx={{ overflowX: "auto", pb: 1.5 }}>
+          {photos.map((p) => (
+            <Box key={p.id} component="img" src={resolveMediaUrl(p.source_photo_url)} alt=""
+                 sx={{ width: 64, height: 64, objectFit: "cover", borderRadius: 1.5, flexShrink: 0,
+                       border: `1px solid ${t.border}` }} />
+          ))}
+        </Stack>
+      )}
+
+      <Typography variant="caption" sx={{ color: t.sub, display: "block", mb: 1.5 }}>
+        {reel.editable
+          ? "This is the exact instruction Seedance will generate from, and the exact line it will narrate. Change anything that looks wrong before you approve — nothing is spent until then."
+          : "This reel has already been generated; its prompt is kept as the record of what produced the video."}
+      </Typography>
+
+      <TextField
+        fullWidth multiline minRows={4} maxRows={12} label="Creative prompt"
+        value={prompt} disabled={!reel.editable || busy}
+        onChange={(e) => setPrompt(e.target.value)}
+        sx={{ mb: 1.5, "& textarea": { fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12.5, lineHeight: 1.6 } }}
+      />
+      <TextField
+        fullWidth multiline minRows={2} label="Narration"
+        value={script} disabled={!reel.editable || busy}
+        onChange={(e) => setScript(e.target.value)} sx={{ mb: 1.5 }}
+      />
+
+      <Stack direction={{ xs: "column", sm: "row" }} spacing={1.5} sx={{ mb: 1.5 }}>
+        <TextField select fullWidth size="small" label="Narration language" value={language}
+                   disabled={!reel.editable || busy} onChange={(e) => setLanguage(e.target.value)}>
+          {(cfg?.language_options || []).map((l) => (
+            <MenuItem key={l.id} value={l.id}>{l.label}</MenuItem>
+          ))}
+        </TextField>
+        <TextField select fullWidth size="small" label="Video quality" value={quality}
+                   disabled={!reel.editable || busy} onChange={(e) => setQuality(e.target.value)}>
+          {(cfg?.quality_options || []).map((q) => (
+            <MenuItem key={q.id} value={q.id}>{q.label}</MenuItem>
+          ))}
+        </TextField>
+      </Stack>
+
+      {error && <Alert severity="error" sx={{ mb: 1.5 }}>{error}</Alert>}
+
+      {reel.editable && (
+        <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap alignItems="center">
+          <Button size="small" variant="outlined" disabled={!dirty || busy} onClick={save}>
+            Save changes
+          </Button>
+          {reel.approvable && (
+            <Button size="small" variant="contained" color="success" startIcon={<ApproveIcon />}
+                    disabled={busy} onClick={approve}>
+              Approve &amp; generate · ~₹{(cfg?.estimated_cost_inr || 0).toFixed(2)}
+            </Button>
+          )}
+          {reel.status === "pending_approval" && (
+            <Button size="small" variant="outlined" color="error" startIcon={<RejectIcon />}
+                    disabled={busy} onClick={reject}>
+              Reject
+            </Button>
+          )}
+          {dirty && (
+            <Typography variant="caption" sx={{ color: "warning.main" }}>
+              Unsaved — approving now will also save these changes.
+            </Typography>
+          )}
+        </Stack>
+      )}
+    </Paper>
+  );
+}
+
+function ReviewView({ reelId, cfg, t, onBack, onApproved }) {
+  const [detail, setDetail] = useState(null);
+  const [error, setError] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      setDetail(await getReel(reelId));
+    } catch (e) {
+      setError(e?.response?.data?.detail || "Could not load the reel.");
+    }
+  }, [reelId]);
+  useEffect(() => { load(); }, [load]);
+
+  return (
+    <Box>
+      <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 2 }}>
+        <IconButton onClick={onBack} sx={{ color: t.sub }}><BackIcon /></IconButton>
+        <Typography sx={{ fontSize: 20, fontWeight: 800, color: t.text }}>Review before generating</Typography>
+      </Stack>
+      {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
+      {!detail ? (
+        <Stack alignItems="center" py={6}><CircularProgress /></Stack>
+      ) : (
+        <ReviewCard
+          reel={detail.reel} photos={detail.photos} cfg={cfg} t={t}
+          onSaved={(r) => setDetail((d) => ({ ...d, reel: r }))}
+          onApproved={() => onApproved(reelId)}
+          onRejected={onBack}
+        />
+      )}
+    </Box>
+  );
+}
+
+// ── Processing flow (one job, no per-segment list) ─────────────────────────────
+function ProcessingView({ reelId, t, onReady, onBack }) {
   const [status, setStatus] = useState(null);
   const timer = useRef(null);
 
@@ -252,113 +412,31 @@ function ProcessingView({ reelId, t, onReady, onBack, scopedSegmentId }) {
     return () => clearInterval(timer.current);
   }, [poll]);
 
-  const segments = status?.segments || [];
-  const ready = status?.segments_ready || 0;
-  const total = status?.segments_total || segments.length || 0;
-  const pct = total ? Math.round((ready / total) * 100) : 0;
-
   return (
     <Box>
       <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 2 }}>
         <IconButton onClick={onBack} sx={{ color: t.sub }}><BackIcon /></IconButton>
-        <Typography sx={{ fontSize: 20, fontWeight: 800, color: t.text }}>
-          {scopedSegmentId ? "Updating segment…" : "Generating reel…"}
+        <Typography sx={{ fontSize: 20, fontWeight: 800, color: t.text }}>Generating…</Typography>
+      </Stack>
+      <Paper variant="outlined" sx={{ p: 4, borderRadius: 2, borderColor: t.border, textAlign: "center" }}>
+        <CircularProgress sx={{ mb: 2 }} />
+        <Typography sx={{ fontSize: 15, fontWeight: 700, color: t.text }}>
+          {statusLabel(status?.status)}
         </Typography>
-      </Stack>
-
-      <Paper variant="outlined" sx={{ p: 2, borderRadius: 2, borderColor: t.border, mb: 2 }}>
-        <Stack direction="row" justifyContent="space-between" sx={{ mb: 1 }}>
-          <Typography sx={{ fontSize: 14, fontWeight: 700, color: t.text }}>
-            {ready} of {total} segments ready
-          </Typography>
-          <Chip size="small" label={statusLabel(status?.status)} color={statusColor(status?.status)} />
-        </Stack>
-        <LinearProgress variant="determinate" value={pct} sx={{ height: 8, borderRadius: 4 }} />
+        <Typography variant="caption" sx={{ color: t.sub, display: "block", mt: 0.5 }}>
+          Seedance composes every shot and the narration itself — this usually takes a few minutes.
+        </Typography>
+        {status?.drift_score != null && (
+          <Chip sx={{ mt: 1.5 }} size="small" variant="outlined"
+                label={`fidelity ${Math.round(status.drift_score * 100)}%`} />
+        )}
       </Paper>
-
-      <Stack spacing={1}>
-        {segments.map((s) => (
-          <Paper key={s.id} variant="outlined" sx={{ p: 1.5, borderRadius: 2, borderColor: t.border }}>
-            <Stack direction="row" alignItems="center" justifyContent="space-between">
-              <Stack direction="row" spacing={1.5} alignItems="center">
-                {s.status === "ready" ? (
-                  <CheckIcon color="success" fontSize="small" />
-                ) : s.status === "failed" ? (
-                  <WarnIcon color="error" fontSize="small" />
-                ) : s.status === "needs_review" ? (
-                  <WarnIcon color="warning" fontSize="small" />
-                ) : (
-                  <CircularProgress size={16} />
-                )}
-                <Typography sx={{ fontSize: 13, fontWeight: 700, color: t.text }}>
-                  Segment {s.order + 1}
-                </Typography>
-              </Stack>
-              <Stack direction="row" spacing={1} alignItems="center">
-                {s.drift_score != null && (
-                  <Tooltip title="Product-fidelity similarity vs your photo">
-                    <Chip size="small" variant="outlined" label={`fidelity ${Math.round(s.drift_score * 100)}%`} />
-                  </Tooltip>
-                )}
-                {s.retry_count > 0 && <Chip size="small" variant="outlined" label={`retry ${s.retry_count}`} />}
-                <Chip size="small" label={statusLabel(s.status)} color={statusColor(s.status)} />
-              </Stack>
-            </Stack>
-            {s.error && <Typography sx={{ fontSize: 12, color: "#f87171", mt: 0.5 }}>{s.error}</Typography>}
-          </Paper>
-        ))}
-      </Stack>
-
       {status?.error && <Alert severity="warning" sx={{ mt: 2 }}>{status.error}</Alert>}
     </Box>
   );
 }
 
-// ── Edit one segment ──────────────────────────────────────────────────────────
-function EditSegmentPanel({ reelId, segment, templates, t, onSubmitted, onCancel }) {
-  const [template, setTemplate] = useState(segment.prompt_template || templates[0]?.id || "");
-  const [flavor, setFlavor] = useState(segment.prompt_flavor || "");
-  const [scriptLine, setScriptLine] = useState(segment.script_line || "");
-  const [file, setFile] = useState(null);
-  const [busy, setBusy] = useState(false);
-
-  const submit = async () => {
-    setBusy(true);
-    try {
-      await regenerateSegment(reelId, segment.id, { template, flavor, scriptLine, file });
-      onSubmitted();
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Paper variant="outlined" sx={{ p: 2, borderRadius: 2, borderColor: t.border, mt: 2 }}>
-      <Typography sx={{ fontSize: 15, fontWeight: 800, color: t.text, mb: 1.5 }}>
-        Edit segment {segment.order + 1} — only this segment regenerates
-      </Typography>
-      <Stack spacing={1.5}>
-        <TextField select size="small" label="Camera motion" value={template} onChange={(e) => setTemplate(e.target.value)}>
-          {templates.map((tm) => <MenuItem key={tm.id} value={tm.id}>{tm.label}</MenuItem>)}
-        </TextField>
-        <TextField size="small" label="Scene notes" value={flavor} onChange={(e) => setFlavor(e.target.value)} />
-        <TextField size="small" label="Hindi voiceover line" value={scriptLine} onChange={(e) => setScriptLine(e.target.value)} multiline maxRows={3} />
-        <Button component="label" startIcon={<UploadIcon />} variant="outlined" size="small">
-          {file ? file.name : "Replace product photo (optional)"}
-          <input type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(e) => setFile(e.target.files?.[0] || null)} />
-        </Button>
-      </Stack>
-      <Stack direction="row" spacing={1} justifyContent="flex-end" sx={{ mt: 2 }}>
-        <Button onClick={onCancel} disabled={busy}>Cancel</Button>
-        <Button variant="contained" onClick={submit} disabled={busy} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : <RefreshIcon />}>
-          Regenerate segment
-        </Button>
-      </Stack>
-    </Paper>
-  );
-}
-
-// ── Text-overlay editor (zero-cost compositing layer, Addendum 8) ─────────────
+// ── Text-overlay editor (zero-cost compositing layer, unchanged) ──────────────
 function OverlayEditor({ reelId, t, overlays, styles, compositing, onChange }) {
   const [draft, setDraft] = useState({ text_content: "", position: "bottom-center", style_id: "", start_time_ms: 0, end_time_ms: 0 });
   const [busy, setBusy] = useState(false);
@@ -430,10 +508,10 @@ function OverlayEditor({ reelId, t, overlays, styles, compositing, onChange }) {
   );
 }
 
-// ── Playback flow ─────────────────────────────────────────────────────────────
-function PlaybackView({ reelId, t, templates, onBack, onEditStart }) {
+// ── Playback flow, with an in-place revise-and-regenerate ─────────────────────
+function PlaybackView({ reelId, cfg, t, onBack, onRevised }) {
   const [detail, setDetail] = useState(null);
-  const [editing, setEditing] = useState(null);
+  const [revising, setRevising] = useState(false);
   const [overlays, setOverlays] = useState([]);
   const [styles, setStyles] = useState([]);
   const [compositing, setCompositing] = useState(false);
@@ -465,7 +543,7 @@ function PlaybackView({ reelId, t, templates, onBack, onEditStart }) {
   if (!detail) {
     return <Box sx={{ display: "flex", justifyContent: "center", py: 6 }}><CircularProgress /></Box>;
   }
-  const { reel, segments } = detail;
+  const { reel, photos } = detail;
   const finalUrl = reel.final_video_url
     ? resolveMediaUrl(reel.final_video_url) + (videoVersion ? `?v=${videoVersion}` : "")
     : "";
@@ -477,62 +555,62 @@ function PlaybackView({ reelId, t, templates, onBack, onEditStart }) {
           <IconButton onClick={onBack} sx={{ color: t.sub }}><BackIcon /></IconButton>
           <Typography sx={{ fontSize: 20, fontWeight: 800, color: t.text }}>{reel.title || "Product reel"}</Typography>
         </Stack>
-        <Stack direction="row" spacing={1} alignItems="center">
+        <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
           <Chip size="small" label={statusLabel(reel.status)} color={statusColor(reel.status)} />
-          <Tooltip title="Total OpenRouter spend for this reel (video + Hindi VO)">
+          <Tooltip title="Total OpenRouter spend for this reel">
             <Chip
               size="small" variant="outlined"
               color={reel.over_budget ? "error" : "default"}
               label={`₹${reel.total_cost.toFixed(2)}${reel.budget_ceiling ? ` / ₹${reel.budget_ceiling}` : ""}`}
             />
           </Tooltip>
+          {reel.drift_score != null && (
+            <Tooltip title="Product-fidelity similarity vs your reference photos">
+              <Chip size="small" variant="outlined" label={`fidelity ${Math.round(reel.drift_score * 100)}%`} />
+            </Tooltip>
+          )}
         </Stack>
       </Stack>
 
       {finalUrl ? (
         <Box sx={{ borderRadius: 2, overflow: "hidden", background: "#000", mb: 2 }}>
-          <video src={finalUrl} controls style={{ width: "100%", maxHeight: 460, display: "block" }} />
+          <video src={finalUrl} controls style={{ width: "100%", maxHeight: 640, display: "block" }} />
         </Box>
       ) : (
-        <Alert severity="info" sx={{ mb: 2 }}>
-          {reel.error || "The assembled reel is not available yet."}
+        <Alert severity="info" sx={{ mb: 2 }}>{reel.error || "The video is not available yet."}</Alert>
+      )}
+      {reel.status === "needs_review" && (
+        <Alert severity="warning" sx={{ mb: 2 }}>
+          The product-fidelity check came back below threshold — check the video actually matches your
+          product before using it.
         </Alert>
       )}
 
-      <Typography sx={{ fontSize: 13, fontWeight: 700, color: t.sub, mb: 1 }}>
-        Segments — edit any one to regenerate just that part
-      </Typography>
+      <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 1 }}>
+        <Typography sx={{ fontSize: 13, fontWeight: 700, color: t.sub, flex: 1 }}>Reference photos</Typography>
+        {reel.editable && (
+          <Button size="small" startIcon={<EditIcon />} onClick={() => setRevising((v) => !v)}>
+            {revising ? "Hide" : "Revise & regenerate"}
+          </Button>
+        )}
+      </Stack>
       <Stack direction="row" spacing={1} sx={{ overflowX: "auto", pb: 1 }}>
-        {segments.map((s) => (
-          <Paper
-            key={s.id} variant="outlined"
-            sx={{ p: 1, borderRadius: 2, borderColor: editing?.id === s.id ? "primary.main" : t.border, minWidth: 132, flexShrink: 0 }}
-          >
-            <Box sx={{ width: 116, height: 116, borderRadius: 1.5, overflow: "hidden", background: t.slot, position: "relative" }}>
-              {s.source_photo_url ? (
-                <img src={resolveMediaUrl(s.source_photo_url)} alt={`Segment ${s.order + 1}`} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
-              ) : null}
-              {s.muxed_video_url && (
-                <PlayIcon sx={{ position: "absolute", top: "50%", left: "50%", transform: "translate(-50%,-50%)", color: "#fff", fontSize: 34, opacity: 0.85 }} />
-              )}
-            </Box>
-            <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ mt: 0.5 }}>
-              <Typography sx={{ fontSize: 12, fontWeight: 700, color: t.text }}>#{s.order + 1}</Typography>
-              <IconButton size="small" onClick={() => { setEditing(s); onEditStart?.(); }} sx={{ color: t.sub }}>
-                <EditIcon fontSize="small" />
-              </IconButton>
-            </Stack>
-            <Chip size="small" sx={{ mt: 0.25 }} label={statusLabel(s.status)} color={statusColor(s.status)} />
-          </Paper>
+        {photos.map((p) => (
+          <Box key={p.id} component="img" src={resolveMediaUrl(p.source_photo_url)} alt=""
+               sx={{ width: 72, height: 72, objectFit: "cover", borderRadius: 1.5, flexShrink: 0,
+                     border: `1px solid ${t.border}` }} />
         ))}
       </Stack>
 
-      {editing && (
-        <EditSegmentPanel
-          reelId={reelId} segment={editing} templates={templates} t={t}
-          onCancel={() => setEditing(null)}
-          onSubmitted={() => { const seg = editing; setEditing(null); onEditStart?.(seg.id); }}
-        />
+      {revising && (
+        <Box sx={{ mt: 1.5 }}>
+          <ReviewCard
+            reel={reel} photos={photos} cfg={cfg} t={t}
+            onSaved={(r) => setDetail((d) => ({ ...d, reel: r }))}
+            onApproved={() => { setRevising(false); onRevised(); }}
+            onRejected={() => setRevising(false)}
+          />
+        </Box>
       )}
 
       {reel.pre_overlay_url && (
@@ -545,7 +623,7 @@ function PlaybackView({ reelId, t, templates, onBack, onEditStart }) {
   );
 }
 
-// ── Spend kill switch (global, super-admin) ───────────────────────────────────
+// ── Spend kill switch (global, super-admin — unchanged) ────────────────────────
 function KillSwitchPanel({ t, state, onChange }) {
   const [ceiling, setCeiling] = useState(state?.spend_ceiling_inr ?? "");
   const [busy, setBusy] = useState(false);
@@ -608,13 +686,11 @@ export default function ProductReelsPage() {
   const muiTheme = useMemo(() => makeMuiTheme(dark), [dark]);
 
   const [cfg, setCfg] = useState(null);
-  const [templates, setTemplates] = useState([]);
   const [reels, setReels] = useState([]);
   const [killState, setKillState] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [view, setView] = useState("list"); // list | create | processing | playback
+  const [view, setView] = useState("list"); // list | create | review | processing | playback
   const [activeReelId, setActiveReelId] = useState(null);
-  const [scopedSegmentId, setScopedSegmentId] = useState(null);
 
   const refreshList = useCallback(async () => {
     try { setReels(await listReels()); } catch { /* ignore */ }
@@ -629,9 +705,7 @@ export default function ProductReelsPage() {
   useEffect(() => {
     (async () => {
       try {
-        const [c, tm] = await Promise.all([getReelsConfig(), getMotionTemplates()]);
-        setCfg(c);
-        setTemplates(tm.templates || []);
+        setCfg(await getReelsConfig());
         await Promise.all([refreshList(), refreshKill()]);
       } finally {
         setLoading(false);
@@ -640,7 +714,8 @@ export default function ProductReelsPage() {
   }, [refreshList, refreshKill]);
 
   const openReel = (id) => { setActiveReelId(id); setView("playback"); };
-  const goProcessing = (id, segId = null) => { setActiveReelId(id); setScopedSegmentId(segId); setView("processing"); };
+  const goReview = (id) => { setActiveReelId(id); setView("review"); };
+  const goProcessing = (id) => { setActiveReelId(id); setView("processing"); };
 
   if (loading) {
     return (
@@ -656,7 +731,7 @@ export default function ProductReelsPage() {
         <KillSwitchPanel t={t} state={killState} onChange={changeKill} />
         {killState?.kill_switch && (
           <Alert severity="warning" sx={{ mb: 2 }}>
-            New reels and segment regenerations are blocked while the kill switch is engaged.
+            New reels and regenerations are blocked while the kill switch is engaged.
           </Alert>
         )}
 
@@ -668,7 +743,8 @@ export default function ProductReelsPage() {
                 <Box>
                   <Typography sx={{ fontSize: 20, fontWeight: 800, color: t.text }}>AI Product Reels</Typography>
                   <Typography sx={{ fontSize: 13, color: t.sub }}>
-                    60-second product intros with Hindi voiceover · 720p · fixed intro/outro reused
+                    {cfg?.duration_seconds || 30}-second product reels · Seedance composes every shot and
+                    narrates in Hindi or English · nothing is generated until you approve it
                   </Typography>
                 </Box>
               </Stack>
@@ -682,7 +758,9 @@ export default function ProductReelsPage() {
               <Paper variant="outlined" sx={{ p: 4, borderRadius: 2, borderColor: t.border, textAlign: "center" }}>
                 <MovieIcon sx={{ fontSize: 42, color: t.sub, mb: 1 }} />
                 <Typography sx={{ fontSize: 15, fontWeight: 700, color: t.text }}>No reels yet</Typography>
-                <Typography sx={{ fontSize: 13, color: t.sub, mb: 2 }}>Upload 5–6 product photos to generate your first reel.</Typography>
+                <Typography sx={{ fontSize: 13, color: t.sub, mb: 2 }}>
+                  Pick a product and/or upload screenshots to draft your first reel.
+                </Typography>
                 <Button variant="contained" startIcon={<AddIcon />} onClick={() => setView("create")}>New reel</Button>
               </Paper>
             ) : (
@@ -691,7 +769,7 @@ export default function ProductReelsPage() {
                   <Paper
                     key={r.id} variant="outlined"
                     sx={{ p: 1.5, borderRadius: 2, borderColor: t.border, display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer" }}
-                    onClick={() => openReel(r.id)}
+                    onClick={() => (r.status === "pending_approval" ? goReview(r.id) : openReel(r.id))}
                   >
                     <Stack direction="row" spacing={1.5} alignItems="center" sx={{ minWidth: 0 }}>
                       <PlayIcon sx={{ color: "primary.main" }} />
@@ -714,25 +792,33 @@ export default function ProductReelsPage() {
 
         {view === "create" && (
           <CreateView
-            cfg={cfg} templates={templates} t={t}
+            cfg={cfg} t={t}
             onCancel={() => setView("list")}
-            onCreated={(id) => { refreshList(); goProcessing(id); }}
+            onCreated={(id) => { refreshList(); goReview(id); }}
+          />
+        )}
+
+        {view === "review" && activeReelId && (
+          <ReviewView
+            reelId={activeReelId} cfg={cfg} t={t}
+            onBack={() => { setView("list"); refreshList(); }}
+            onApproved={() => { goProcessing(activeReelId); refreshList(); }}
           />
         )}
 
         {view === "processing" && activeReelId && (
           <ProcessingView
-            reelId={activeReelId} t={t} scopedSegmentId={scopedSegmentId}
-            onBack={() => { setScopedSegmentId(null); setView("list"); refreshList(); }}
-            onReady={() => { setScopedSegmentId(null); openReel(activeReelId); refreshList(); }}
+            reelId={activeReelId} t={t}
+            onBack={() => { setView("list"); refreshList(); }}
+            onReady={() => { openReel(activeReelId); refreshList(); }}
           />
         )}
 
         {view === "playback" && activeReelId && (
           <PlaybackView
-            reelId={activeReelId} t={t} templates={templates}
+            reelId={activeReelId} cfg={cfg} t={t}
             onBack={() => { setView("list"); refreshList(); }}
-            onEditStart={(segId) => { if (segId) goProcessing(activeReelId, segId); }}
+            onRevised={() => goProcessing(activeReelId)}
           />
         )}
       </Box>

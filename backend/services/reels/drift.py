@@ -1,11 +1,14 @@
 """
 services/reels/drift.py
 ───────────────────────
-Post-generation drift check — the automated product-fidelity QA gate (Section
-3.4). After a segment is generated we compare the canonical source photo against
-a few sampled frames of the generated clip and produce a similarity score in
-[0, 1]. Below `config.DRIFT_THRESHOLD` the pipeline auto-retries once, then flags
-the segment for manual review instead of auto-publishing it.
+Post-generation drift check — the automated product-fidelity QA gate. After a
+reel is generated we compare EVERY canonical reference photo against a few
+sampled frames of the generated clip and take the best match — a reel is
+conditioned on several photos, and Seedance is free to lean on any subset of
+them for a given shot, so scoring against only one reference photo would flag
+perfectly faithful reels whose sampled frame simply favoured a different
+picture. Below `config.DRIFT_THRESHOLD` the pipeline auto-retries once, then
+flags the reel for manual review instead of auto-publishing it.
 
 Similarity here is a perceptual dHash Hamming comparison computed with Pillow
 only — no CLIP/torch, so the locked dependency set is untouched. dHash is robust
@@ -81,13 +84,13 @@ def extract_frames(video_path: Path, n: int, work_dir: Path) -> List[Path]:
     return sorted(work_dir.glob("frame_*.jpg"))
 
 
-def score_segment(canonical_photo: Path, generated_video: Path) -> Optional[float]:
-    """Best (highest) perceptual similarity between the canonical photo and any
-    sampled frame of the generated clip, in [0, 1]. None if it can't be measured
-    (missing ffmpeg / unreadable assets) — the pipeline records that as unverified
-    rather than a pass."""
-    base = _image_hash(canonical_photo)
-    if base is None:
+def score_reel(canonical_photos: List[Path], generated_video: Path) -> Optional[float]:
+    """Best (highest) perceptual similarity between ANY canonical reference photo
+    and ANY sampled frame of the generated clip, in [0, 1]. None if it can't be
+    measured (missing ffmpeg / unreadable assets / no photos) — the pipeline
+    records that as unverified rather than a pass."""
+    bases = [h for h in (_image_hash(p) for p in canonical_photos) if h is not None]
+    if not bases:
         return None
 
     with tempfile.TemporaryDirectory(prefix="reel_drift_") as tmp:
@@ -100,7 +103,8 @@ def score_segment(canonical_photo: Path, generated_video: Path) -> Optional[floa
             fh = _image_hash(frame)
             if fh is None:
                 continue
-            best = max(best, _similarity(base, fh, nbits))
+            for base in bases:
+                best = max(best, _similarity(base, fh, nbits))
     return round(best, 4)
 
 

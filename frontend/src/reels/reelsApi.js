@@ -1,7 +1,7 @@
 // src/reels/reelsApi.js
-// API surface for the AI Product Intro Video (reel) feature. Thin wrappers over
-// the shared authenticated axios instance — every call hits the super-admin-only
-// /reels router on the backend.
+// API surface for the AI Product Reels feature. Thin wrappers over the shared
+// authenticated axios instance — every call hits the super-admin-only /reels
+// router on the backend.
 
 import api from "../api/axiosInstance";
 
@@ -9,7 +9,7 @@ const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 
 // Backend media URLs come back root-relative (/media/...) unless a public base is
 // configured; prefix the API origin so <video>/<img> can load them. Mirrors the
-// resolver in chat/ChatWindow.jsx.
+// resolver in marketing/marketingApi.js.
 export function resolveMediaUrl(url) {
   if (!url) return "";
   if (/^(blob:|data:)/i.test(url)) return url;
@@ -70,11 +70,6 @@ export async function createStyle(body) {
   return data.styles || [];
 }
 
-export async function getMotionTemplates() {
-  const { data } = await api.get("/reels/motion-templates");
-  return data;
-}
-
 export async function listReels() {
   const { data } = await api.get("/reels");
   return data.reels || [];
@@ -90,57 +85,70 @@ export async function getReelStatus(reelId) {
   return data;
 }
 
-// segments: [{ file, template, flavor, scriptLine }]
-export async function createReel({ title, script, segments }) {
+// Creates a DRAFT only — nothing is generated and nothing is spent until
+// approveReel() is called. `productIds` pulls a picked catalogue product's own
+// photos in as reference images, same as ContentTab's product picker; `photos`
+// are extra uploaded screenshots. At least one of the two must add up to the
+// server's minimum reference-photo count.
+export async function createReel({
+  title, script, narrationLanguage, videoQuality, productIds, prompt, photos,
+}) {
   const form = new FormData();
   form.append("title", title || "");
   form.append("script", script || "");
-  form.append("templates", JSON.stringify(segments.map((s) => s.template || "")));
-  form.append("flavors", JSON.stringify(segments.map((s) => s.flavor || "")));
-  form.append("script_lines", JSON.stringify(segments.map((s) => s.scriptLine || "")));
-  segments.forEach((s) => form.append("photos", s.file));
+  form.append("narration_language", narrationLanguage || "hi");
+  form.append("video_quality", videoQuality || "720p");
+  form.append("product_ids", JSON.stringify(productIds || []));
+  form.append("prompt", prompt || "");
+  (photos || []).forEach((f) => form.append("photos", f));
   const { data } = await api.post("/reels", form, {
     headers: { "Content-Type": "multipart/form-data" },
   });
   return data;
 }
 
-// Regenerate ONE segment. Optional new photo/template/flavor/scriptLine.
-export async function regenerateSegment(reelId, segmentId, { template, flavor, scriptLine, file } = {}) {
-  const form = new FormData();
-  if (template != null) form.append("template", template);
-  if (flavor != null) form.append("flavor", flavor);
-  if (scriptLine != null) form.append("script_line", scriptLine);
-  if (file) form.append("photo", file);
-  const { data } = await api.post(
-    `/reels/${reelId}/segments/${segmentId}/regenerate`,
-    form,
-    { headers: { "Content-Type": "multipart/form-data" } },
-  );
+// Edit the prompt/narration/language/quality while the reel is still a draft (or
+// after needs_review/failed/ready, before re-approving). Any change re-opens the
+// approval gate server-side.
+export async function patchReel(reelId, patch) {
+  const { data } = await api.patch(`/reels/${reelId}`, patch);
   return data;
 }
 
-// Human labels for the granular per-segment / reel status values the pipeline
-// writes, so the UI never shows a raw enum.
+// The spend trigger — generation starts only from here.
+export async function approveReel(reelId) {
+  const { data } = await api.post(`/reels/${reelId}/approve`);
+  return data;
+}
+
+export async function rejectReel(reelId, reason) {
+  const { data } = await api.post(`/reels/${reelId}/reject`, { reason: reason || null });
+  return data;
+}
+
+// Human labels for the granular status values the pipeline writes, so the UI
+// never shows a raw enum.
 export const STATUS_LABELS = {
+  pending_approval: "Waiting for your approval",
   pending: "Queued",
   generating: "Generating video",
   drift_check: "Checking product fidelity",
-  tts: "Adding Hindi voiceover",
-  muxing: "Merging audio",
-  assembling: "Assembling reel",
+  assembling: "Finishing the video",
   compositing: "Applying text overlays",
   ready: "Ready",
   needs_review: "Needs review",
   failed: "Failed",
   halted: "Halted (spend limit)",
+  rejected: "Rejected",
 };
 
 export function statusLabel(status) {
   return STATUS_LABELS[status] || status || "—";
 }
 
-// Terminal reel states (stop polling). `compositing` is transient (overlay edit).
+// Terminal states a processing-screen poll should stop on. `compositing` is
+// transient (overlay edit); `pending_approval`/`rejected` are reached directly,
+// never mid-poll.
 export function isTerminal(status) {
   return ["ready", "failed", "needs_review", "halted"].includes(status);
 }

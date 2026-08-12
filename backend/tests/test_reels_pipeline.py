@@ -1,0 +1,116 @@
+"""
+tests/test_reels_pipeline.py
+─────────────────────────────
+FULLY LOCAL checks for the reworked reel pipeline (Seedance reference-to-video,
+single-shot generation, multi-photo drift scoring). No DB, no network, no
+OpenRouter calls — this is a sanity net for the pure logic, not a live-API test;
+the actual Seedance call is exercised on the server after deploy.
+
+Run:  backend$ python3 tests/test_reels_pipeline.py
+"""
+
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from PIL import Image, ImageDraw  # noqa: E402
+
+from services.reels import config, drift, pipeline  # noqa: E402
+
+PASS, FAIL = 0, []
+
+
+def check(name: str, cond: bool, detail: str = ""):
+    global PASS
+    if cond:
+        PASS += 1
+        print(f"  ✅ {name}")
+    else:
+        FAIL.append(name)
+        print(f"  ❌ {name}  {detail}")
+
+
+def _pattern(path: Path, box) -> None:
+    """A simple two-tone square with a dark rectangle at `box` — dHash reacts to
+    the edges, so this differentiates images the way a solid colour swatch
+    (no internal gradient) never would."""
+    img = Image.new("RGB", (64, 64), (240, 240, 240))
+    ImageDraw.Draw(img).rectangle(box, fill=(20, 20, 20))
+    img.save(path, format="JPEG", quality=95)
+
+
+def run():
+    print("── Config validators never let a bad value through ──")
+    check("valid_quality falls back to the default on garbage",
+          config.valid_quality("999p") == config.DEFAULT_VIDEO_QUALITY)
+    check("valid_quality passes through a real option",
+          config.valid_quality("480p") == "480p")
+    check("valid_language falls back to the default on garbage",
+          config.valid_language("fr") == config.DEFAULT_NARRATION_LANGUAGE)
+    check("valid_language passes through a real option",
+          config.valid_language("en") == "en")
+    check("estimate_cost_inr scales with duration",
+          config.estimate_cost_inr(60) > config.estimate_cost_inr(30) > 0)
+
+    print("\n── The default prompt states product fidelity + the exact narration ──")
+    prompt = pipeline.build_default_prompt(
+        "hi", "Meet the DaSh Smart Printer.",
+        [{"name": "DaSh Smart Printer", "short_description": "A fast thermal printer.",
+          "key_benefits": ["Fast", "Reliable"]}],
+    )
+    check("names the product", "DaSh Smart Printer" in prompt)
+    check("carries the exact narration line, quoted", '"Meet the DaSh Smart Printer."' in prompt)
+    check("states the chosen language", "Hindi" in prompt)
+    check("states the duration", f"{config.VIDEO_DURATION_SECONDS}-second" in prompt)
+    check("instructs the model not to alter the product",
+          "do not invent or alter the product design" in prompt)
+
+    empty_prompt = pipeline.build_default_prompt("en", "", [])
+    check("still a usable instruction with no product and no narration",
+          len(empty_prompt) > 20 and "English" not in empty_prompt)
+
+    print("\n── Drift scoring picks the BEST match across every reference photo ──")
+    with tempfile.TemporaryDirectory(prefix="reel_test_") as tmp:
+        tmp = Path(tmp)
+        close, far, frame = tmp / "close.jpg", tmp / "far.jpg", tmp / "frame.jpg"
+        _pattern(close, [4, 4, 40, 40])    # near-identical box to the frame
+        _pattern(far, [24, 24, 60, 60])    # box in the opposite corner
+        _pattern(frame, [6, 6, 42, 42])    # the "generated" frame
+
+        # Isolate score_reel's photo-selection logic from ffmpeg frame extraction
+        # (which needs a real video file) by handing it an already-extracted frame.
+        orig_extract = drift.extract_frames
+        drift.extract_frames = lambda video_path, n, work_dir: [frame]
+        try:
+            score_close_only = drift.score_reel([close], tmp / "fake.mp4")
+            score_both = drift.score_reel([far, close], tmp / "fake.mp4")
+            score_far_only = drift.score_reel([far], tmp / "fake.mp4")
+            score_none = drift.score_reel([], tmp / "fake.mp4")
+        finally:
+            drift.extract_frames = orig_extract
+
+        check("a near-identical reference photo scores clearly higher than an unrelated one",
+              score_close_only is not None and score_far_only is not None
+              and score_close_only > score_far_only,
+              f"close={score_close_only} far={score_far_only}")
+        check("with several reference photos, the BEST one wins, not the first in the list",
+              score_both == score_close_only,
+              f"{score_both} != {score_close_only}")
+        check("no reference photos at all -> unmeasurable (None), never silently 0",
+              score_none is None)
+        check("passes() honours the configured threshold",
+              drift.passes(score_close_only) and not drift.passes(score_far_only))
+        check("an unmeasurable score (None) never passes",
+              drift.passes(None) is False)
+
+    print(f"\n{'=' * 58}\n{PASS} passed, {len(FAIL)} failed")
+    if FAIL:
+        print("FAILED:", *FAIL, sep="\n  - ")
+        sys.exit(1)
+    print("ALL GREEN ✅")
+
+
+if __name__ == "__main__":
+    run()

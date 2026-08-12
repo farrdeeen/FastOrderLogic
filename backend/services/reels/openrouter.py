@@ -1,18 +1,21 @@
 """
 services/reels/openrouter.py
 ────────────────────────────
-The single OpenRouter client that funds BOTH video generation and Hindi TTS from
-one API key (acceptance criterion #1). Uses `requests` (a pinned dependency) so
-the CI-locked requirement set is untouched, and runs on worker threads so its
-blocking polls never stall the event loop.
+The single OpenRouter client that funds the whole reel (video generation, with
+Seedance's own narration audio) from one API key. Uses `requests` (a pinned
+dependency) so the CI-locked requirement set is untouched, and runs on worker
+threads so its blocking polls never stall the event loop.
 
-IMPORTANT — live schema/pricing: OpenRouter's video + speech endpoints and their
-per-second/per-character pricing shift. The spec is explicit: confirm the model
-slug and live price via `list_video_models()` before trusting the defaults in
-config.py. Response parsing here is deliberately defensive (multiple field-name
-fallbacks) and every network path degrades to a typed error the pipeline records
-rather than crashing. Spend protection lives in the pipeline (the kill switch),
-not here — this module is pure transport.
+Talks to OpenRouter's real, shipped video-generation API (POST /videos, poll
+GET /videos/{id}) — see https://openrouter.ai/docs/guides/overview/multimodal/
+video-generation. Response parsing is deliberately defensive (falls back across
+a couple of plausible field names) because a provider-side schema tweak should
+degrade to a clear error the pipeline records, not a crash — but the primary
+field names below (`polling_url`, `unsigned_urls`, `usage.cost`) are the ones
+OpenRouter's own docs specify, not a guess. Confirm the model slug and live
+price via `list_video_models()` before trusting config.py's defaults; spend
+protection itself lives in pipeline.py (the kill switch), not here — this
+module is pure transport.
 """
 
 import logging
@@ -38,14 +41,6 @@ class VideoResult:
     duration_seconds: int = 0
     cost_usd: float = 0.0
     raw: Dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class TTSResult:
-    audio_bytes: bytes = b""
-    content_type: str = "audio/mpeg"
-    cost_usd: float = 0.0
-    model_used: str = ""
 
 
 def _headers() -> Dict[str, str]:
@@ -89,48 +84,53 @@ def _dig(d: Any, *keys: str) -> Any:
     return None
 
 
-# ── Video generation (dual-frame conditioning) ────────────────────────────────
+# ── Video generation (reference-to-video: Seedance owns the whole shot list) ──
 
 def generate_video(
     prompt: str,
-    first_frame: str,
-    last_frame: Optional[str] = None,
+    reference_image_urls: List[str],
     seconds: Optional[int] = None,
+    resolution: Optional[str] = None,
+    aspect_ratio: Optional[str] = None,
+    generate_audio: bool = True,
     seed: Optional[int] = None,
 ) -> VideoResult:
-    """Submit a segment to the video model with first/last-frame conditioning and
-    return the finished clip.
+    """Submit one reel to Seedance with every reference photo (data URIs or
+    public URLs) as `input_references`, and return the finished clip.
 
-    `first_frame` / `last_frame` are data URIs (or public URLs) of the SAME
-    canonical product photo — dual-frame anchoring is the strongest app-side drift
-    constraint we have (Section 3.2). Audio is OFF: dialogue comes from the
-    separate Hindi TTS track, muxed later, so we never pay for audio twice.
+    Seedance decides the shots, transitions and camera work itself from the
+    prompt + references — the app does not template or sequence anything.
+    `generate_audio=True` asks Seedance to produce the narration itself (the
+    prompt is expected to state the language and the exact line to say); there
+    is no separate TTS pass or mux step in this design.
     """
-    seconds = seconds or config.SEGMENT_SECONDS
+    seconds = seconds or config.VIDEO_DURATION_SECONDS
     payload: Dict[str, Any] = {
         "model": config.VIDEO_MODEL,
         "prompt": prompt,
-        "resolution": config.VIDEO_RESOLUTION,   # 720p only
         "duration": seconds,
-        "fps": config.VIDEO_FPS,
-        "audio": False,                          # mux Hindi VO separately
-        "first_frame_image": first_frame,        # dual-frame conditioning
-        "last_frame_image": last_frame or first_frame,
+        "resolution": resolution or config.DEFAULT_VIDEO_QUALITY,
+        "aspect_ratio": aspect_ratio or config.VIDEO_ASPECT_RATIO,
+        "generate_audio": generate_audio,
+        "input_references": [
+            {"type": "image_url", "image_url": {"url": url}}
+            for url in reference_image_urls
+            if url
+        ],
     }
     if seed is not None:
         payload["seed"] = seed
 
     resp = requests.post(
-        _url(config.VIDEO_GENERATE_ENDPOINT),
+        _url(config.VIDEO_CREATE_ENDPOINT),
         headers=_headers(),
         json=payload,
         timeout=config.HTTP_TIMEOUT_SECONDS,
     )
     if resp.status_code >= 400:
-        raise OpenRouterError(f"video generate {resp.status_code}: {resp.text[:300]}")
+        raise OpenRouterError(f"video create {resp.status_code}: {resp.text[:300]}")
     body = resp.json()
 
-    # OpenRouter may return the finished asset inline OR a job id to poll.
     job_id = _dig(body, "id", "job_id", "task_id", "generation_id")
     status = str(_dig(body, "status") or "").lower()
     inline_url = _extract_video_url(body)
@@ -138,10 +138,14 @@ def generate_video(
         return _finalize_video(body, seconds)
     if job_id:
         return _poll_video(str(job_id), seconds)
-    raise OpenRouterError(f"video generate: unrecognised response {str(body)[:300]}")
+    raise OpenRouterError(f"video create: unrecognised response {str(body)[:300]}")
 
 
 def _extract_video_url(body: Dict[str, Any]) -> Optional[str]:
+    urls = _dig(body, "unsigned_urls", "urls")
+    if isinstance(urls, list) and urls:
+        first = urls[0]
+        return first if isinstance(first, str) else _dig(first, "url")
     url = _dig(body, "video_url", "url", "output_url")
     if url:
         return url
@@ -157,14 +161,20 @@ def _extract_video_url(body: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _extract_cost_usd(body: Dict[str, Any], seconds: int) -> float:
+    usage = _dig(body, "usage")
+    reported = _dig(usage, "cost") if usage else _dig(body, "cost", "total_cost")
+    if reported is not None:
+        return round(float(reported), 6)
+    return round(seconds * config.VIDEO_USD_PER_SECOND_ESTIMATE, 6)
+
+
 def _finalize_video(body: Dict[str, Any], seconds: int) -> VideoResult:
     url = _extract_video_url(body)
-    reported = _dig(body, "cost", "total_cost")
-    cost = float(reported) if reported is not None else seconds * config.VIDEO_USD_PER_SECOND
     result = VideoResult(
         video_url=url,
         duration_seconds=seconds,
-        cost_usd=round(cost, 6),
+        cost_usd=_extract_cost_usd(body, seconds),
         raw=body,
     )
     if url:
@@ -174,7 +184,7 @@ def _finalize_video(body: Dict[str, Any], seconds: int) -> VideoResult:
 
 def _poll_video(job_id: str, seconds: int) -> VideoResult:
     deadline = time.time() + config.JOB_POLL_TIMEOUT_SECONDS
-    status_path = f"{config.VIDEO_GENERATE_ENDPOINT}/{job_id}"
+    status_path = config.video_status_endpoint(job_id)
     while time.time() < deadline:
         time.sleep(config.JOB_POLL_INTERVAL_SECONDS)
         resp = requests.get(
@@ -196,42 +206,3 @@ def _download(url: str) -> bytes:
     if resp.status_code >= 400:
         raise OpenRouterError(f"asset download {resp.status_code} for {url[:120]}")
     return resp.content
-
-
-# ── Hindi text-to-speech ──────────────────────────────────────────────────────
-
-def synthesize_speech(text: str, voice: Optional[str] = None) -> TTSResult:
-    """POST /audio/speech for one segment's Hindi line. Tries Kokoro first, falls
-    back to gpt-4o-mini-tts if Kokoro errors, so a bad voice doesn't block a reel.
-    Returns raw audio bytes (muxed into the segment later)."""
-    text = (text or "").strip()
-    if not text:
-        return TTSResult(audio_bytes=b"", cost_usd=0.0, model_used="")
-
-    for model in (config.TTS_MODEL, config.TTS_FALLBACK_MODEL):
-        try:
-            payload = {
-                "model": model,
-                "input": text,
-                "voice": voice or config.TTS_VOICE,
-                "response_format": "mp3",
-            }
-            resp = requests.post(
-                _url(config.TTS_ENDPOINT),
-                headers=_headers(),
-                json=payload,
-                timeout=config.HTTP_TIMEOUT_SECONDS,
-            )
-            if resp.status_code >= 400:
-                raise OpenRouterError(f"tts {model} {resp.status_code}: {resp.text[:200]}")
-            cost = (len(text) / 1000.0) * config.TTS_USD_PER_1K_CHARS
-            return TTSResult(
-                audio_bytes=resp.content,
-                content_type=resp.headers.get("Content-Type", "audio/mpeg"),
-                cost_usd=round(cost, 6),
-                model_used=model,
-            )
-        except OpenRouterError as exc:
-            logger.warning("reels.tts: %s failed (%s); trying next model", model, exc)
-            continue
-    raise OpenRouterError("all TTS models failed")

@@ -1,11 +1,11 @@
 """
 services/reels/config.py
 ────────────────────────
-Every tunable knob for the reel feature in one place. Model slugs and per-second
-pricing SHIFT on OpenRouter — the spec is explicit about confirming them live via
-`GET /api/v1/videos/models` before trusting a hardcoded number — so all of these
-are environment-overridable and the pipeline records the price it actually used
-per segment (see store.Segment.cost) rather than assuming this file is current.
+Every tunable knob for the reel feature in one place. Seedance's model slug and
+per-second price shift on OpenRouter — confirm both live via GET /videos/models
+before trusting a hardcoded number — so all of these are environment-overridable,
+and the pipeline records the price it actually paid (OpenRouter's own
+`usage.cost` on the finished job) rather than trusting this file's estimate.
 
 Nothing here performs I/O; it is pure configuration read once at import time.
 """
@@ -40,53 +40,85 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-# ── OpenRouter: the single funding/billing source for BOTH video + TTS ────────
+# ── OpenRouter: the single funding/billing source for the whole reel ──────────
 # We deliberately reuse the same OPENROUTER_API_KEY the chat agent already uses,
-# so there is exactly one key funding everything (acceptance criterion #1).
+# so there is exactly one key funding everything.
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 OPENROUTER_BASE_URL = _env_str("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
 
-# Video generation. Seedance 2.0 is chosen for reference-image consistency; the
-# "-fast" tier keeps us in the budget lane. Confirm the live slug + $/sec via the
-# models endpoint before trusting the price below.
-VIDEO_MODEL = _env_str("REELS_VIDEO_MODEL", "bytedance/seedance-2.0-fast")
+# Video generation — OpenRouter's real async video API (POST /videos, poll
+# GET /videos/{id}). Seedance 2.5 is ByteDance's current top-tier model: it takes
+# a text prompt plus up to 50 reference images/video/audio assets and returns ONE
+# finished clip with its own shot composition and (optionally) generated audio —
+# there is no per-shot orchestration left for this app to do.
+VIDEO_MODEL = _env_str("REELS_VIDEO_MODEL", "bytedance/seedance-2.5")
+VIDEO_CREATE_ENDPOINT = "/videos"
 VIDEO_MODELS_ENDPOINT = "/videos/models"
-VIDEO_GENERATE_ENDPOINT = "/videos/generations"
 
-# Hindi voiceover. Kokoro lists Hindi among supported languages; fall back to
-# gpt-4o-mini-tts if the Hindi voice quality doesn't hold up in a real clip.
-TTS_MODEL = _env_str("REELS_TTS_MODEL", "hexgrad/kokoro-82m")
-TTS_FALLBACK_MODEL = _env_str("REELS_TTS_FALLBACK_MODEL", "openai/gpt-4o-mini-tts")
-TTS_VOICE = _env_str("REELS_TTS_VOICE", "hf_alpha")  # a Hindi-capable Kokoro voice
-TTS_ENDPOINT = "/audio/speech"
 
-# 720p ONLY. No 1080p / premium tiers (hard constraint).
-VIDEO_RESOLUTION = _env_str("REELS_VIDEO_RESOLUTION", "720p")
-VIDEO_WIDTH = _env_int("REELS_VIDEO_WIDTH", 1280)
-VIDEO_HEIGHT = _env_int("REELS_VIDEO_HEIGHT", 720)
+def video_status_endpoint(job_id: str) -> str:
+    return f"/videos/{job_id}"
+
+
+# Narration is produced BY Seedance itself (generate_audio=true in the request) —
+# the prompt states the language and the exact line to say, rather than a
+# separate TTS model synthesising a track to mux on afterwards.
+NARRATION_LANGUAGES = {"hi": "Hindi", "en": "English"}
+DEFAULT_NARRATION_LANGUAGE = _env_str("REELS_DEFAULT_LANGUAGE", "hi")
+
+# One reel = one ~30s Seedance generation. No segments, no fixed intro/outro —
+# Seedance owns the whole shot list and how the reference photos are used across
+# it (Section: "let Seedance generate everything").
+VIDEO_DURATION_SECONDS = _env_int("REELS_VIDEO_DURATION_SECONDS", 30)
+VIDEO_ASPECT_RATIO = _env_str("REELS_VIDEO_ASPECT_RATIO", "9:16")  # vertical reel
 VIDEO_FPS = _env_int("REELS_VIDEO_FPS", 24)
 
-# ── Segment geometry ──────────────────────────────────────────────────────────
-# ~60s reel = intro + N middle segments + outro. Each middle segment is 8-10s.
-SEGMENT_SECONDS = _env_int("REELS_SEGMENT_SECONDS", 10)
-MIN_SEGMENTS = _env_int("REELS_MIN_SEGMENTS", 5)
-MAX_SEGMENTS = _env_int("REELS_MAX_SEGMENTS", 6)
+# Quality is a per-reel user choice, not a fixed constant — 720p is the
+# recommended default (plenty for a feed video; 1080p mostly bills for pixels a
+# phone screen never resolves).
+QUALITY_OPTIONS = {
+    "480p": {"label": "480p — draft, cheapest", "width": 854, "height": 480},
+    "720p": {"label": "720p — HD, recommended", "width": 1280, "height": 720},
+    "1080p": {"label": "1080p — highest cost", "width": 1920, "height": 1080},
+}
+DEFAULT_VIDEO_QUALITY = _env_str("REELS_DEFAULT_QUALITY", "720p")
 
-# ── Cost model (spec target: ~₹500 video + ~₹15-20 Hindi VO per reel) ──────────
-# Recorded per segment so the ₹ ceiling can be enforced/alerted mid-run. These
-# defaults are estimates; the live values come from the models endpoint.
+
+def valid_quality(quality) -> str:
+    return quality if quality in QUALITY_OPTIONS else DEFAULT_VIDEO_QUALITY
+
+
+def valid_language(language) -> str:
+    return language if language in NARRATION_LANGUAGES else DEFAULT_NARRATION_LANGUAGE
+
+
+# ── Cost model ──────────────────────────────────────────────────────────────
+# Real spend is whatever OpenRouter's `usage.cost` says once the job completes —
+# the figure below is only an upfront ESTIMATE so the approval screen can show
+# "~₹X" before any money is spent. bytedance/seedance-2.5 lists from ~$0.10/s on
+# OpenRouter as of Aug 2026 (confirm live via GET /videos/models — it moves).
 USD_TO_INR = _env_float("REELS_USD_TO_INR", 88.0)
-VIDEO_USD_PER_SECOND = _env_float("REELS_VIDEO_USD_PER_SECOND", 0.09)
-TTS_USD_PER_1K_CHARS = _env_float("REELS_TTS_USD_PER_1K_CHARS", 0.03)
+VIDEO_USD_PER_SECOND_ESTIMATE = _env_float("REELS_VIDEO_USD_PER_SECOND_ESTIMATE", 0.1028)
+
+
+def estimate_cost_inr(seconds: int = None) -> float:
+    seconds = seconds or VIDEO_DURATION_SECONDS
+    return round(seconds * VIDEO_USD_PER_SECOND_ESTIMATE * USD_TO_INR, 2)
+
+
+# Spec target: keep one reel comfortably under ₹500 all-in. Recorded per-reel so
+# the ₹ ceiling can be enforced/alerted at generation time — the live value comes
+# from OpenRouter's usage.cost, not this estimate.
 BUDGET_CEILING_INR = _env_float("REELS_BUDGET_CEILING_INR", 520.0)
 BUDGET_TARGET_LOW_INR = _env_float("REELS_BUDGET_TARGET_LOW_INR", 450.0)
 
 # ── Drift / product-fidelity QA gate ──────────────────────────────────────────
-# Perceptual similarity 0..1 between the canonical source photo and a sampled
-# frame from the generated segment. Below threshold → auto-retry once, then flag.
+# Perceptual similarity 0..1 between the canonical reference photos and sampled
+# frames from the generated video (best match across every photo x frame pair).
+# Below threshold → auto-retry once, then flag for manual review.
 DRIFT_THRESHOLD = _env_float("REELS_DRIFT_THRESHOLD", 0.70)
 DRIFT_MAX_RETRIES = _env_int("REELS_DRIFT_MAX_RETRIES", 1)
-DRIFT_SAMPLE_FRAMES = _env_int("REELS_DRIFT_SAMPLE_FRAMES", 3)
+DRIFT_SAMPLE_FRAMES = _env_int("REELS_DRIFT_SAMPLE_FRAMES", 5)
 
 # ── Job polling (video generation is async on OpenRouter's side) ──────────────
 JOB_POLL_INTERVAL_SECONDS = _env_int("REELS_JOB_POLL_INTERVAL_SECONDS", 8)
@@ -98,9 +130,8 @@ HTTP_TIMEOUT_SECONDS = _env_int("REELS_HTTP_TIMEOUT_SECONDS", 120)
 WORKER_THREADS = _env_int("REELS_WORKER_THREADS", 2)
 
 # ── Spend kill switch ─────────────────────────────────────────────────────────
-# The feature ships LIVE (it really calls OpenRouter). Spend is protected by a
-# kill switch stored in the DB (reel_settings) so it can be toggled at runtime
-# with no redeploy:
+# Spend is protected by a kill switch stored in the DB (reel_settings) so it can
+# be toggled at runtime with no redeploy:
 #   • a manual on/off switch a super-admin can flip to halt ALL generation, and
 #   • an auto-trip: once cumulative recorded spend reaches the user-set ceiling
 #     the switch engages itself and blocks further billable calls.
@@ -117,8 +148,7 @@ FFPROBE_BIN = _env_str("REELS_FFPROBE_BIN", "ffprobe")
 MEDIA_ROOT = Path(
     os.getenv("CHAT_MEDIA_ROOT", str(Path(__file__).resolve().parents[2] / "media"))
 )
-REELS_DIR = MEDIA_ROOT / "reels"          # per-reel working + output assets
-STATIC_ASSETS_DIR = REELS_DIR / "static"  # fixed intro/outro clips (pre-rendered)
+REELS_DIR = MEDIA_ROOT / "reels"  # per-reel working + output assets
 
 # Public URL prefix for anything under MEDIA_ROOT (served by routes/media.py).
 PUBLIC_BASE_URL = (
@@ -128,15 +158,12 @@ PUBLIC_BASE_URL = (
     or ""
 ).rstrip("/")
 
-# Fixed intro/outro filenames. These are pre-rendered ONCE, dropped into
-# STATIC_ASSETS_DIR out-of-band, and reused for every reel — never regenerated or
-# re-billed. Missing files are tolerated (assembly simply skips them).
-INTRO_FILENAME = _env_str("REELS_INTRO_FILENAME", "intro.mp4")
-OUTRO_FILENAME = _env_str("REELS_OUTRO_FILENAME", "outro.mp4")
-
-# ── Upload limits ─────────────────────────────────────────────────────────────
-MAX_PHOTOS = _env_int("REELS_MAX_PHOTOS", 6)
-MIN_PHOTOS = _env_int("REELS_MIN_PHOTOS", 5)
+# ── Upload limits (reference photos / screenshots) ────────────────────────────
+# A reel needs at least one reference image — from an uploaded screenshot, a
+# picked catalogue product's own photos, or both. The upper bound keeps a single
+# generation call well under Seedance 2.5's 50-asset ceiling.
+MAX_PHOTOS = _env_int("REELS_MAX_PHOTOS", 10)
+MIN_PHOTOS = _env_int("REELS_MIN_PHOTOS", 1)
 MAX_PHOTO_BYTES = _env_int("REELS_MAX_PHOTO_BYTES", 12 * 1024 * 1024)
 ALLOWED_PHOTO_TYPES = {"image/jpeg", "image/png", "image/webp"}
 
@@ -162,60 +189,6 @@ def resolve_overlay_font() -> str:
         if candidate and Path(candidate).exists():
             return candidate
     return ""
-
-
-# ── Motion-prompt library (server-enforced; NO free-form motion) ──────────────
-# Section 3.3: users pick from these conservative camera motions only. Free-form
-# "spin the product 360°", "reveal", "transform" prompts are never accepted —
-# they force the model to imagine unseen geometry and cause drift. Optional
-# descriptive flavour text is layered on top of, not instead of, these.
-MOTION_TEMPLATES = {
-    "slow_pan": {
-        "label": "Slow Pan",
-        "description": "Gentle horizontal pan across a static product.",
-        "prompt": (
-            "Static product held perfectly still and unchanged, slow smooth "
-            "horizontal camera pan, soft studio lighting, shallow depth of field, "
-            "no product rotation, no shape change, no text change on packaging."
-        ),
-    },
-    "gentle_push_in": {
-        "label": "Gentle Push-In",
-        "description": "Slow dolly push toward the product.",
-        "prompt": (
-            "Static product, slow gentle camera push-in (dolly forward), product "
-            "stays fixed and identical, clean background, soft light, no rotation, "
-            "no morphing, packaging text and logo unchanged."
-        ),
-    },
-    "parallax_background": {
-        "label": "Parallax Background",
-        "description": "Background drifts; product stays locked and static.",
-        "prompt": (
-            "Product locked static and unchanged in the foreground, subtle "
-            "parallax movement in the soft blurred background only, no product "
-            "motion, no deformation, logo and label text preserved exactly."
-        ),
-    },
-    "subtle_tilt": {
-        "label": "Subtle Tilt",
-        "description": "Slight vertical tilt revealing the product cleanly.",
-        "prompt": (
-            "Static product, very subtle vertical camera tilt, product remains "
-            "fixed, rigid and identical, studio backdrop, gentle lighting, no "
-            "spinning, no reshaping, packaging text stays exactly the same."
-        ),
-    },
-}
-DEFAULT_MOTION_TEMPLATE = "gentle_push_in"
-
-# Words a user's flavour text may never smuggle in — these request unseen
-# geometry the model would have to hallucinate (the #1 source of drift).
-BANNED_MOTION_TERMS = {
-    "rotate", "rotation", "spin", "spinning", "360", "flip", "unfold", "unbox",
-    "transform", "morph", "reveal", "explode", "disassemble", "turn around",
-    "back view", "backside", "other side", "open the box",
-}
 
 
 def public_url(path) -> str:
