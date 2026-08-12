@@ -389,28 +389,67 @@ function ReviewView({ reelId, cfg, t, onBack, onApproved }) {
 }
 
 // ── Processing flow (one job, no per-segment list) ─────────────────────────────
+// A generation genuinely can take several minutes, but the loading screen must
+// never just hang silently if something's actually wrong — a server restart or
+// crash kills the backend worker mid-flight with no chance to report an error
+// (that happened live 2026-08-13). So this tracks two failure modes on its own,
+// independent of what the backend reports: repeated poll failures (can't even
+// reach the server to check), and elapsed time (the backend's own worst-case
+// bound, so past this the reel is either done or the server-side sweep will
+// mark it failed on its next restart — either way, sitting on this screen isn't
+// telling the reader anything true anymore).
+const POLL_FAIL_WARNING_AT = 3;
+const STILL_WORKING_AFTER_MS = 4 * 60 * 1000;   // reassure, keep polling
+const GIVE_UP_POLLING_AFTER_MS = 32 * 60 * 1000; // stop hammering the server
+
 function ProcessingView({ reelId, t, onReady, onBack }) {
   const [status, setStatus] = useState(null);
+  const [pollError, setPollError] = useState("");
+  const [elapsedMs, setElapsedMs] = useState(0);
   const timer = useRef(null);
+  const tickTimer = useRef(null);
+  const startedAt = useRef(Date.now());
+  const failures = useRef(0);
 
   const poll = useCallback(async () => {
     try {
       const s = await getReelStatus(reelId);
+      failures.current = 0;
+      setPollError("");
       setStatus(s);
       if (isTerminal(s.status)) {
         clearInterval(timer.current);
+        clearInterval(tickTimer.current);
         onReady(s.status);
       }
-    } catch {
-      /* transient — keep polling */
+    } catch (e) {
+      failures.current += 1;
+      if (failures.current >= POLL_FAIL_WARNING_AT) {
+        setPollError(
+          e?.response?.data?.detail ||
+          "Can't reach the server to check progress right now.",
+        );
+      }
     }
   }, [reelId, onReady]);
 
   useEffect(() => {
     poll();
     timer.current = setInterval(poll, 4000);
-    return () => clearInterval(timer.current);
+    tickTimer.current = setInterval(() => {
+      const ms = Date.now() - startedAt.current;
+      setElapsedMs(ms);
+      if (ms >= GIVE_UP_POLLING_AFTER_MS) {
+        clearInterval(timer.current);
+        clearInterval(tickTimer.current);
+      }
+    }, 1000);
+    return () => { clearInterval(timer.current); clearInterval(tickTimer.current); };
   }, [poll]);
+
+  const stillWorking = elapsedMs >= STILL_WORKING_AFTER_MS && elapsedMs < GIVE_UP_POLLING_AFTER_MS;
+  const gaveUp = elapsedMs >= GIVE_UP_POLLING_AFTER_MS;
+  const elapsedMin = Math.floor(elapsedMs / 60000);
 
   return (
     <Box>
@@ -419,18 +458,44 @@ function ProcessingView({ reelId, t, onReady, onBack }) {
         <Typography sx={{ fontSize: 20, fontWeight: 800, color: t.text }}>Generating…</Typography>
       </Stack>
       <Paper variant="outlined" sx={{ p: 4, borderRadius: 2, borderColor: t.border, textAlign: "center" }}>
-        <CircularProgress sx={{ mb: 2 }} />
+        {!gaveUp && <CircularProgress sx={{ mb: 2 }} />}
         <Typography sx={{ fontSize: 15, fontWeight: 700, color: t.text }}>
-          {statusLabel(status?.status)}
+          {gaveUp ? "Still not done" : statusLabel(status?.status)}
         </Typography>
         <Typography variant="caption" sx={{ color: t.sub, display: "block", mt: 0.5 }}>
           Seedance composes every shot and the narration itself — this usually takes a few minutes.
         </Typography>
+        {elapsedMin > 0 && (
+          <Typography variant="caption" sx={{ color: t.sub, display: "block", mt: 0.5 }}>
+            {elapsedMin} minute{elapsedMin === 1 ? "" : "s"} elapsed
+          </Typography>
+        )}
         {status?.drift_score != null && (
           <Chip sx={{ mt: 1.5 }} size="small" variant="outlined"
                 label={`fidelity ${Math.round(status.drift_score * 100)}%`} />
         )}
       </Paper>
+
+      {pollError && (
+        <Alert severity="warning" sx={{ mt: 2 }}>
+          {pollError} Still trying in the background — you can also come back to this reel from the
+          list later; nothing here is lost by leaving.
+        </Alert>
+      )}
+      {!pollError && stillWorking && (
+        <Alert severity="info" sx={{ mt: 2 }}>
+          This is taking longer than usual. It can still finish normally — but if a generation is ever
+          truly interrupted (a server restart, for instance), it's automatically marked failed rather
+          than spinning forever, so it's always safe to check back later instead of waiting here.
+        </Alert>
+      )}
+      {gaveUp && (
+        <Alert severity="warning" sx={{ mt: 2 }}>
+          This has run far longer than a generation ever legitimately takes, so this page has stopped
+          checking. Go back to the list and reopen the reel — if it's stuck, it will already show (or
+          shortly show) as failed, ready to revise and try again.
+        </Alert>
+      )}
       {status?.error && <Alert severity="warning" sx={{ mt: 2 }}>{status.error}</Alert>}
     </Box>
   );

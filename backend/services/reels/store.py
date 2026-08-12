@@ -21,7 +21,7 @@ keep the feature's schema fully self-contained here.
 
 import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import text
@@ -33,6 +33,12 @@ from . import config
 logger = logging.getLogger(__name__)
 
 _PROVISIONED = False
+
+# A restart (deploy, crash, OOM kill) mid-generation kills the in-process worker
+# thread with no chance to mark its reel failed — that row is left showing
+# "generating" forever, and the UI spins on it forever too. Swept once per
+# process start; see config.ORPHAN_TIMEOUT_SECONDS for why the threshold is safe.
+_IN_PROGRESS_STATUSES = ("pending", "generating", "drift_check", "assembling", "compositing")
 
 _DDL = [
     """
@@ -191,6 +197,36 @@ def ensure_tables() -> None:
     except Exception as exc:  # pragma: no cover - provisioning is best-effort
         db.rollback()
         logger.warning("reels: table provisioning failed: %s", exc)
+    finally:
+        db.close()
+    if _PROVISIONED:
+        sweep_orphaned_reels()
+
+
+def sweep_orphaned_reels() -> None:
+    """Fail any reel that's been in-progress for longer than a healthy run could
+    ever take — see config.ORPHAN_TIMEOUT_SECONDS. Runs once per process start
+    (called from ensure_tables()), so a reel a crashed/restarted process was
+    mid-generating never sits showing "generating" to the UI forever."""
+    db = SessionLocal()
+    try:
+        placeholders = ", ".join(f"'{s}'" for s in _IN_PROGRESS_STATUSES)
+        cutoff = _now() - timedelta(seconds=config.ORPHAN_TIMEOUT_SECONDS)
+        result = db.execute(
+            text(
+                f"UPDATE reels SET status='failed', "
+                f"error='Interrupted before it could finish (the server restarted "
+                f"or crashed mid-generation). Revise and re-approve to try again.', "
+                f"updated_at=:now WHERE status IN ({placeholders}) AND updated_at < :cutoff"
+            ),
+            {"now": _now(), "cutoff": cutoff},
+        )
+        db.commit()
+        if result.rowcount:
+            logger.warning("reels: swept %d orphaned reel(s) stuck in-progress", result.rowcount)
+    except Exception as exc:  # pragma: no cover - best-effort, never block startup
+        db.rollback()
+        logger.warning("reels: orphan sweep failed: %s", exc)
     finally:
         db.close()
 

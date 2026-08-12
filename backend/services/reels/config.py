@@ -129,6 +129,19 @@ HTTP_TIMEOUT_SECONDS = _env_int("REELS_HTTP_TIMEOUT_SECONDS", 120)
 # expensive, rate-limited step; we don't want to fan out unbounded spend).
 WORKER_THREADS = _env_int("REELS_WORKER_THREADS", 2)
 
+# A reel stuck in an in-progress status (generating/drift_check/assembling/
+# compositing) for longer than this is guaranteed orphaned — no live worker
+# could still legitimately be processing it, since the retry loop's own
+# worst case is bounded by JOB_POLL_TIMEOUT_SECONDS x (DRIFT_MAX_RETRIES+1).
+# Only a process restart/crash mid-flight (a deploy, an OOM kill) leaves a row
+# like this, and store.sweep_orphaned_reels() marks it failed on next startup
+# so the UI never shows a permanently-spinning reel. Generous margin above the
+# worst case on purpose — this must never fire on a genuinely healthy run.
+ORPHAN_TIMEOUT_SECONDS = _env_int(
+    "REELS_ORPHAN_TIMEOUT_SECONDS",
+    JOB_POLL_TIMEOUT_SECONDS * (DRIFT_MAX_RETRIES + 1) + 600,
+)
+
 # ── Spend kill switch ─────────────────────────────────────────────────────────
 # Spend is protected by a kill switch stored in the DB (reel_settings) so it can
 # be toggled at runtime with no redeploy:
