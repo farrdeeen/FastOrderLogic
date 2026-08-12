@@ -212,6 +212,24 @@ function ReviewRow({
             placeholder="Pincode"
           />
         </div>
+        {/* Never block a row, but both print in the slip's To block, so a bad
+            parse here has to be fixable in the same place as everything else. */}
+        <div style={{ display: "flex", gap: 4, marginTop: 4 }}>
+          <input
+            className="f-input"
+            style={{ flex: 1 }}
+            value={draft.locality || ""}
+            onChange={(e) => set({ locality: e.target.value })}
+            placeholder="Post office / locality"
+          />
+          <input
+            className="f-input"
+            style={{ flex: 1 }}
+            value={draft.landmark || ""}
+            onChange={(e) => set({ landmark: e.target.value })}
+            placeholder="Landmark"
+          />
+        </div>
       </td>
 
       <td style={{ padding: 6, verticalAlign: "top", minWidth: 320 }}>
