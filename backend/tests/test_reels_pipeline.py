@@ -77,6 +77,43 @@ def run():
     empty_prompt = pipeline.build_default_prompt("en", "", [])
     check("still a usable instruction with no product and no narration",
           len(empty_prompt) > 20 and "English" not in empty_prompt)
+    check("correct article before the language name",
+          "An English voiceover" in pipeline.build_default_prompt("en", "Hello.", []))
+
+    print("\n── selected products feed the SAME catalogue facts as ContentTab ──")
+    print("   (products.detail() record; images._spec_lines() filters the junk rows")
+    print("    the live catalogue really has, e.g. 'USB Sand: Yes')")
+    rich = pipeline.build_default_prompt("hi", "Ek second mein.", [{
+        "name": "Mantra MFS100 Fingerprint Scanner", "brand": "Mantra", "model": "MFS100",
+        "short_description": "USB fingerprint scanner for Aadhaar authentication.",
+        "key_benefits": ["STQC certified", "Works with all AEPS apps"],
+        "specifications": [
+            {"key": "Resolution", "value": "500 DPI / 256 Gray Level"},
+            {"key": "USB Sand", "value": "Yes"},       # junk: boolean value
+            {"key": "Version", "value": "N1.2LBUQ"},   # junk: opaque code
+        ],
+        "use_cases": ["AEPS Cash Withdrawal", "CSP Banking"],
+        "industries": ["Banking"],
+        "compatible_with": ["Windows"],
+    }])
+    check("carries the real specifications", "Resolution: 500 DPI" in rich)
+    check("drops the boolean junk spec ('USB Sand: Yes')", "USB Sand" not in rich)
+    check("drops the opaque code spec ('Version: N1.2LBUQ')", "N1.2LBUQ" not in rich)
+    check("uses use_cases to set the scene", "AEPS Cash Withdrawal" in rich)
+    check("uses industries to cast it", "Banking" in rich)
+    check("names brand and model", "Mantra" in rich and "MFS100" in rich)
+    check("carries key benefits", "STQC certified" in rich)
+    check("forbids inventing facts beyond the catalogue",
+          "Do not add features, claims or numbers that are not listed" in rich)
+    check("specs are steered to the scene, never to on-screen text",
+          "never to write on screen" in rich)
+
+    no_product = pipeline.build_default_prompt("hi", "Ek second mein.", [])
+    check("with NO product selected it still builds a clean prompt",
+          "Mantra" not in no_product and "RENDER NO TEXT WHATSOEVER" in no_product
+          and "Ek second mein." in no_product)
+    check("a nameless product record is skipped rather than emitting a blank",
+          "The product is:" not in pipeline.build_default_prompt("hi", "x", [{"name": "  "}]))
 
     print("\n── Drift scoring picks the BEST match across every reference photo ──")
     with tempfile.TemporaryDirectory(prefix="reel_test_") as tmp:

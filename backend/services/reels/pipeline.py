@@ -139,6 +139,84 @@ def final_path(reel_id: str) -> Path:
 
 # ── Default prompt drafting (editable before approval — never sent unseen) ────
 
+def _product_lines(brief: Dict[str, Any]) -> List[str]:
+    """Everything the catalogue knows about one selected product, as prompt text.
+
+    Same source and same filtering as the Content Creator's image path
+    (services/marketing/images.py) so a product briefed here and briefed there
+    is described from identical facts — `products.detail()` supplies the record,
+    `images._spec_lines()` filters the specifications and `images._clean_lines()`
+    normalises the list columns.
+
+    Reusing `_spec_lines` is not merely tidy: product_specifications is
+    maintained for the product page and carries junk rows the live catalogue
+    proves out ("USB Sand: Yes", "Version: N1.2LBUQ" on the iSH58). Reading that
+    table raw would feed bookkeeping noise to the video model as though it were
+    a headline feature.
+
+    These facts steer WHAT IS DEPICTED — the setting, the hands, the job being
+    done — never what is written: nothing in the reel is rendered as text (see
+    the no-text rule in build_default_prompt), so a specification here is a
+    direction for the scene, not a caption.
+    """
+    name = (brief.get("name") or "").strip()
+    if not name:
+        return []
+
+    # Imported lazily: the marketing suite is optional at import time for the
+    # reels package, and a missing module must degrade to fewer facts rather
+    # than break generation outright.
+    try:
+        from services.marketing.images import _clean_lines, _spec_lines
+    except Exception:  # noqa: BLE001
+        _clean_lines = _spec_lines = None
+
+    head = name
+    for key in ("brand", "model"):
+        value = str(brief.get(key) or "").strip()
+        if value and value.lower() not in head.lower():
+            head += f" ({value})" if key == "model" else f" by {value}"
+    out = [f"The product is: {head}."]
+
+    about = (brief.get("short_description") or brief.get("description") or "").strip()
+    if about:
+        out.append(f"What it is: {' '.join(about.split())[:300]}")
+
+    if _clean_lines and _spec_lines:
+        benefits = _clean_lines(brief.get("key_benefits"), 4, width=70)
+        if benefits:
+            out.append(f"What it does well: {'; '.join(benefits)}.")
+        specs = _spec_lines(brief, 4, width=48)
+        if specs:
+            out.append(
+                f"Real specifications (for choosing what to show, never to write "
+                f"on screen): {'; '.join(specs)}."
+            )
+        # Where it is used is the single most useful steer for a usage scene —
+        # the catalogue's use_cases/industries on this store are unusually
+        # concrete ("AEPS Cash Withdrawal", "CSP Banking"). Categories back them
+        # up because a per-product use_cases list sometimes drifts from the
+        # actual buyer, which the category still gets right.
+        settings = (
+            _clean_lines(brief.get("use_cases"), 5, width=60)
+            or _clean_lines(brief.get("categories"), 3, width=60)
+        )
+        if settings:
+            out.append(f"Where it is really used — set the scenes here: {'; '.join(settings)}.")
+        trades = _clean_lines(brief.get("industries"), 3, width=60)
+        if trades:
+            out.append(f"Who uses it — cast and setting should look like: {'; '.join(trades)}.")
+        works_with = _clean_lines(brief.get("compatible_with"), 3, width=60)
+        if works_with:
+            out.append(f"Shown working alongside: {'; '.join(works_with)}.")
+
+    out.append(
+        "Every one of these facts came from the product database. Do not add "
+        "features, claims or numbers that are not listed here."
+    )
+    return out
+
+
 def build_default_prompt(
     narration_language: str, script: str, product_briefs: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
@@ -180,17 +258,7 @@ def build_default_prompt(
         "transitions and pacing yourself, and do not repeat a shot.",
     ]
     for brief in product_briefs or []:
-        name = (brief.get("name") or "").strip()
-        if not name:
-            continue
-        piece = f"Product: {name}."
-        about = (brief.get("short_description") or brief.get("description") or "").strip()
-        if about:
-            piece += f" {about[:300]}"
-        benefits = ", ".join((brief.get("key_benefits") or [])[:4])
-        if benefits:
-            piece += f" Key points: {benefits}."
-        lines.append(piece)
+        lines.extend(_product_lines(brief))
     script = (script or "").strip()
     if script:
         # The voiceover is NOT produced here — a TTS model reads it afterwards
@@ -198,8 +266,9 @@ def build_default_prompt(
         # given to Seedance so the visuals are cut to its beats, together with
         # an explicit ban on anyone speaking to camera: a talking head would
         # lip-sync against a voice that isn't there yet.
+        article = "An" if language_name[:1].upper() in "AEIOU" else "A"
         lines.append(
-            f"A {language_name} voiceover will be added over this footage "
+            f"{article} {language_name} voiceover will be added over this footage "
             f'afterwards, saying: "{script}" — pace and order the visuals to '
             "match those beats. Nobody speaks to camera and there is no "
             "dialogue, no lip-sync and no visible speaking; people may be shown "
