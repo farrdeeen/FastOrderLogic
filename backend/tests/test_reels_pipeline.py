@@ -65,10 +65,12 @@ def run():
     check("carries the exact narration line, quoted", '"Meet the DaSh Smart Printer."' in prompt)
     check("states the chosen language", "Hindi" in prompt)
     check("states the duration", f"{config.VIDEO_DURATION_SECONDS}-second" in prompt)
-    check("locks the product's physical form against redesign",
+    check("locks the product's form against redesign",
           "MUST NOT BE REDESIGNED" in prompt)
-    check("forbids the model rendering any text of its own (the misspelling source)",
-          "Render NO text of your own" in prompt)
+    check("forbids the model rendering any text (the misspelling source)",
+          "RENDER NO TEXT WHATSOEVER" in prompt)
+    check("forbids inventing a brand name or domain (it produced 'dashproai.com')",
+          "Never invent a brand, product name or domain" in prompt)
 
     empty_prompt = pipeline.build_default_prompt("en", "", [])
     check("still a usable instruction with no product and no narration",

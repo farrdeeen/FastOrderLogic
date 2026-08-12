@@ -62,7 +62,14 @@ def normalise_video(src: Path, out_path: Path, width: int, height: int) -> Path:
         "-vf", scale,
         "-r", str(config.VIDEO_FPS),
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
-        "-c:a", "aac", "-b:a", "128k",
+        # Seedance returns 32 kHz audio. Left at 32 kHz it stutters on phone
+        # players and is resampled again (badly) by Instagram/YouTube on upload,
+        # which is the "jittering" heard on the 2026-08-13 clips. 48 kHz is the
+        # rate every platform expects; async=1 stretches rather than drops
+        # samples so the voice cannot drift out of sync with the picture.
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-af", "aresample=async=1:first_pts=0",
+        "-movflags", "+faststart",
         str(out_path),
     ]
     _run(args)

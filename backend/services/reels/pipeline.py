@@ -129,24 +129,34 @@ def build_default_prompt(
     )
     lines = [
         f"Create a {config.VIDEO_DURATION_SECONDS}-second vertical product reel "
-        "from the attached product photograph. THE PRODUCT IS A REAL PHYSICAL "
-        "OBJECT AND MUST NOT BE REDESIGNED: its shape, proportions, colour, "
-        "materials, buttons, ports and logo stay pixel-faithful to the "
-        "photograph in every single shot. Do not restyle it, do not swap it "
-        "for a similar-looking product, do not change its form as the camera "
-        "moves — the same identical object throughout.",
-        # Generated lettering is the #1 source of the misspellings seen on the
-        # 2026-08-13 outputs: video models approximate glyphs. The app burns its
-        # own text on afterwards with ffmpeg (compositing.py), which is always
-        # sharp and always spelled right — so the model is told to render none.
-        "Render NO text of your own anywhere in the video: no captions, no "
-        "titles, no subtitles, no price tags, no invented signage or packaging "
-        "copy. The product's own existing markings must stay exactly as they "
-        "appear in the photograph, in sharp focus and never misspelled; if a "
-        "label cannot be shown sharp and accurate, angle it away or keep it "
-        "out of frame rather than approximating it.",
-        "Use clean, well-lit product-in-use scenes and smooth, natural camera "
-        "work; choose the shots, transitions and pacing yourself.",
+        "from the attached reference photograph. THE PRODUCT MUST NOT BE "
+        "REDESIGNED OR REINTERPRETED: whatever is in the photograph — an "
+        "object, a screen, an interface — keeps its exact form, layout, "
+        "proportions, colours and branding in every shot. Do not restyle it, "
+        "do not substitute a similar-looking product, do not let it morph as "
+        "the camera moves. The same identical thing throughout.",
+        # The 2026-08-13 outputs were ruined by generated lettering: "STOP
+        # LOSING LEEDS", "AI Powered CRR", "Woycomers" for WooCommerce, whole
+        # dashboards of gibberish — and an INVENTED brand and domain
+        # ("DashProAI", "dashproai.com") that does not exist. Video models
+        # approximate glyphs; they cannot spell. The app burns its own text on
+        # afterwards with ffmpeg (compositing.py / the On-screen text editor),
+        # which is always sharp and correctly spelled at zero cost — so the
+        # model is told to produce none at all.
+        "RENDER NO TEXT WHATSOEVER. No captions, titles, subtitles, headlines, "
+        "labels, buttons, menus, metrics, watermarks, logos, brand names or web "
+        "addresses may be drawn by you anywhere in the frame. Never invent a "
+        "brand, product name or domain. Any lettering that already exists in "
+        "the photograph must be reproduced exactly as photographed and stay "
+        "sharp; if it cannot be rendered both sharp and character-accurate, "
+        "compose the shot so it is out of frame, angled away, or thrown out of "
+        "focus — an unreadable surface is correct, invented words are not. "
+        "Where a screen or interface appears, show it only as it is in the "
+        "photograph; do not populate it with generated UI text or numbers.",
+        "Carry the story with real filmed moments — people, hands, workplaces, "
+        "light and motion — rather than with words on screen. Use clean, "
+        "well-lit scenes and smooth, natural camera work; choose the shots, "
+        "transitions and pacing yourself, and do not repeat a shot.",
     ]
     for brief in product_briefs or []:
         name = (brief.get("name") or "").strip()
