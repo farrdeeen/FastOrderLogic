@@ -113,7 +113,23 @@ const ADMIN_ROLES = ["admin"];
 const PAGE_ALIASES = {
   dashboard: ["dashboard", "home"],
   orders: ["orders", "order"],
-  "create-order": ["create-order", "create_order", "createOrder", "orders:create"],
+  // "bulk-orders" is an alias, not a page of its own: entering orders in bulk is
+  // entering orders, and the backend router is likewise gated on create-order.
+  //
+  // It has to be here rather than nowhere. App.jsx keeps a guard that bounces
+  // activePage back to firstAllowedPage() whenever canAccess(activePage) is
+  // false, and canAccessPage() returns false for any id normalizePage() does not
+  // recognise. An activePage value missing from this map is therefore not merely
+  // ungated — it is unreachable, and the click looks like a dead button.
+  "create-order": [
+    "create-order",
+    "create_order",
+    "createOrder",
+    "orders:create",
+    "bulk-orders",
+    "bulk_orders",
+    "bulkOrders",
+  ],
   "device-entry": ["device-entry", "device_entry", "deviceEntry", "bulk-device"],
   "serial-search": ["serial-search", "serial_search", "serialSearch", "serial"],
   chat: ["chat", "support", "whatsapp"],
