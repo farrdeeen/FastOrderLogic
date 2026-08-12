@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import assembly, compositing, config, drift, preprocess, store
-from .openrouter import OpenRouterError, generate_video
+from .openrouter import OpenRouterError, generate_video, synthesize_speech
 
 logger = logging.getLogger(__name__)
 
@@ -172,9 +172,17 @@ def build_default_prompt(
         lines.append(piece)
     script = (script or "").strip()
     if script:
+        # The voiceover is NOT produced here — a TTS model reads it afterwards
+        # and it is muxed on (see _synthesize_narration). The script is still
+        # given to Seedance so the visuals are cut to its beats, together with
+        # an explicit ban on anyone speaking to camera: a talking head would
+        # lip-sync against a voice that isn't there yet.
         lines.append(
-            f'The narrator speaks in clear, natural, correctly-pronounced '
-            f'{language_name}, at a measured pace, saying exactly: "{script}"'
+            f"A {language_name} voiceover will be added over this footage "
+            f'afterwards, saying: "{script}" — pace and order the visuals to '
+            "match those beats. Nobody speaks to camera and there is no "
+            "dialogue, no lip-sync and no visible speaking; people may be shown "
+            "working, reacting and using the product."
         )
     return " ".join(lines)
 
@@ -246,7 +254,10 @@ def _process_reel(reel_id: str) -> None:
                 reference_image_urls=references,
                 seconds=config.VIDEO_DURATION_SECONDS,
                 resolution=quality,
-                generate_audio=True,
+                # Silent footage on purpose — the narration is synthesised by a
+                # real TTS model below and muxed on. Seedance's own voice
+                # mispronounced words on the 2026-08-13 clips.
+                generate_audio=False,
                 # Start the video ON the real product photo — the hard identity
                 # lock. See config.ANCHOR_FIRST_FRAME for why this is not
                 # combinable with passing every photo as a loose reference.
@@ -276,12 +287,18 @@ def _process_reel(reel_id: str) -> None:
         if drift.passes(score) or attempt + 1 >= attempts:
             break
 
+    # Narration: a real TTS model reads the script verbatim. Runs AFTER the
+    # drift gate so a reel that already failed fidelity never pays for a voice.
+    narration = _synthesize_narration(reel_id, reel.get("script"))
+
     store.recompute_reel_cost(reel_id)
 
     store.update_reel(reel_id, status="assembling")
     try:
         pre = pre_overlay_path(reel_id)
-        assembly.normalise_video(generated, pre, dims["width"], dims["height"])
+        assembly.normalise_video(
+            generated, pre, dims["width"], dims["height"], audio_path=narration,
+        )
         store.update_reel(reel_id, pre_overlay_url=config.public_url(pre))
     except assembly.AssemblyError as exc:
         logger.warning("reels: normalise failed for %s: %s", reel_id, exc)
@@ -291,6 +308,45 @@ def _process_reel(reel_id: str) -> None:
     final_url = _composite_final(reel_id)
     status = "ready" if drift.passes(drift_score) else "needs_review"
     store.update_reel(reel_id, status=status, final_video_url=final_url, error=None)
+
+
+def _narration_path(reel_id: str) -> Path:
+    return reel_root(reel_id) / "narration.mp3"
+
+
+def _synthesize_narration(reel_id: str, script: Optional[str]) -> Optional[Path]:
+    """Read the reel's script aloud with a TTS model and return the audio file.
+
+    Returns None (silent reel) rather than failing the whole thing if there is
+    no script or the TTS call fails: the expensive part — the video — is
+    already generated and paid for at this point, so losing the voiceover must
+    never also lose the footage. The failure is recorded on the reel so it is
+    visible rather than silently silent.
+    """
+    script = (script or "").strip()
+    if not script:
+        return None
+    try:
+        _guard_spend()
+    except KillSwitchEngaged as exc:
+        logger.warning("reels: %s narration skipped — %s", reel_id, exc)
+        return None
+    try:
+        tts = synthesize_speech(script)
+    except OpenRouterError as exc:
+        logger.warning("reels: %s narration failed: %s", reel_id, exc)
+        store.update_reel(reel_id, error=f"Video generated, but narration failed: {exc}")
+        return None
+    if not tts.audio_bytes:
+        return None
+    path = _narration_path(reel_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(tts.audio_bytes)
+    if tts.cost_usd:
+        store.record_billing_event(
+            reel_id, None, "tts", tts.model_used, _to_inr(tts.cost_usd)
+        )
+    return path
 
 
 def _composite_final(reel_id: str) -> Optional[str]:

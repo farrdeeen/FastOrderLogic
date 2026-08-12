@@ -16,7 +16,7 @@ as a failed reel rather than letting it crash the worker or the app.
 import logging
 import subprocess
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from . import config
 
@@ -44,34 +44,58 @@ def _run(args: List[str], timeout: int = 300) -> None:
         raise AssemblyError(f"ffmpeg exit {proc.returncode}: {tail}")
 
 
-def normalise_video(src: Path, out_path: Path, width: int, height: int) -> Path:
-    """Re-encode the downloaded Seedance clip to canonical geometry/codec.
+def normalise_video(
+    src: Path, out_path: Path, width: int, height: int,
+    audio_path: Optional[Path] = None,
+) -> Path:
+    """Re-encode the Seedance clip to canonical geometry/codec, optionally
+    replacing its audio with the narration track.
 
-    Audio (Seedance's own narration, when `generate_audio` was on) passes
-    through re-encoded as AAC; a source with no audio stream simply produces a
-    video-only output — `-c:a aac` is never forced onto a stream that isn't
-    there.
+    `audio_path` is the TTS voiceover. When given it REPLACES any audio on the
+    source (the video is requested silent, so normally there is none) — the
+    narration comes from a real TTS model because Seedance's own voice
+    mispronounced words on the 2026-08-13 clips.
+
+    Mux and normalise are one ffmpeg pass on purpose: two passes would re-encode
+    the video twice for no gain.
+
+    Audio is forced to 48 kHz. Seedance returned 32 kHz, which stutters on phone
+    players and gets resampled again by Instagram/YouTube on upload — the
+    "jittering" heard on those clips. async=1 stretches rather than drops
+    samples, so the voice cannot drift out of sync with the picture.
+
+    The video is NOT cut to the narration: `-shortest` is deliberately absent so
+    a voiceover shorter than the footage leaves the tail silent rather than
+    truncating footage that was paid for, and a longer one is clipped to the
+    footage by `-map`ping the video stream's duration.
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     scale = (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
-    args = [
-        config.FFMPEG_BIN, "-y", "-i", str(src),
+    has_audio = bool(audio_path and Path(audio_path).exists())
+    args = [config.FFMPEG_BIN, "-y", "-i", str(src)]
+    if has_audio:
+        args += ["-i", str(audio_path)]
+    args += [
         "-vf", scale,
         "-r", str(config.VIDEO_FPS),
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
-        # Seedance returns 32 kHz audio. Left at 32 kHz it stutters on phone
-        # players and is resampled again (badly) by Instagram/YouTube on upload,
-        # which is the "jittering" heard on the 2026-08-13 clips. 48 kHz is the
-        # rate every platform expects; async=1 stretches rather than drops
-        # samples so the voice cannot drift out of sync with the picture.
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-        "-af", "aresample=async=1:first_pts=0",
-        "-movflags", "+faststart",
-        str(out_path),
     ]
+    if has_audio:
+        # Explicit maps: video from the clip, audio from the narration only.
+        args += [
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-af", "aresample=async=1:first_pts=0",
+        ]
+    else:
+        args += [
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-af", "aresample=async=1:first_pts=0",
+        ]
+    args += ["-movflags", "+faststart", str(out_path)]
     _run(args)
     if not out_path.exists():
         raise AssemblyError("normalise produced no output")

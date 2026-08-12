@@ -64,6 +64,8 @@ def run():
     check("names the product", "DaSh Smart Printer" in prompt)
     check("carries the exact narration line, quoted", '"Meet the DaSh Smart Printer."' in prompt)
     check("states the chosen language", "Hindi" in prompt)
+    check("bans on-camera speaking (the VO is muxed on later, would fight lip-sync)",
+          "no lip-sync" in prompt)
     check("states the duration", f"{config.VIDEO_DURATION_SECONDS}-second" in prompt)
     check("locks the product's form against redesign",
           "MUST NOT BE REDESIGNED" in prompt)
@@ -165,6 +167,38 @@ def run():
         openrouter.generate_video("p", [], anchor_first_frame=True)
         check("no photos at all: no frame_images, never a malformed empty anchor",
               "frame_images" not in sent, sent.keys())
+
+        # The pipeline requests silent footage and muxes a TTS voice on, because
+        # Seedance's own narration mispronounced words on the 2026-08-13 clips.
+        openrouter.generate_video("p", ["img-A"], generate_audio=False)
+        check("can request SILENT video (narration comes from the TTS model)",
+              sent.get("generate_audio") is False, sent.get("generate_audio"))
+
+        print("\n── narration: TTS says exactly the script, and falls back ──")
+        calls = []
+
+        def fake_tts_post(url, headers=None, json=None, timeout=None):
+            calls.append((url, json))
+            class R:
+                status_code = 500 if len(calls) == 1 else 200
+                content = b"" if len(calls) == 1 else b"ID3-audio-bytes"
+                text = "boom"
+                headers = {"Content-Type": "audio/mpeg"}
+            return R()
+
+        openrouter.requests.post = fake_tts_post
+        res = openrouter.synthesize_speech("Meet the DaSh Smart Printer.")
+        check("sends the script verbatim as `input`",
+              calls[-1][1]["input"] == "Meet the DaSh Smart Printer.", calls[-1][1].get("input"))
+        check("hits the /audio/speech endpoint", calls[-1][0].endswith("/audio/speech"), calls[-1][0])
+        check("falls back to the second model when the first errors",
+              calls[0][1]["model"] != calls[1][1]["model"] and res.audio_bytes == b"ID3-audio-bytes",
+              [c[1]["model"] for c in calls])
+        check("records a cost so the ledger sees the narration", res.cost_usd > 0, res.cost_usd)
+
+        calls.clear()
+        check("empty script never calls out at all",
+              openrouter.synthesize_speech("   ").audio_bytes == b"" and not calls)
     finally:
         openrouter.requests.post = orig_post
         config.OPENROUTER_API_KEY = saved_key

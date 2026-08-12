@@ -36,6 +36,14 @@ class OpenRouterError(RuntimeError):
 
 
 @dataclass
+class TTSResult:
+    audio_bytes: bytes = b""
+    content_type: str = "audio/mpeg"
+    cost_usd: float = 0.0
+    model_used: str = ""
+
+
+@dataclass
 class VideoResult:
     video_bytes: Optional[bytes] = None
     video_url: Optional[str] = None
@@ -254,6 +262,59 @@ def _poll_video(job_id: str, seconds: int) -> VideoResult:
         if status in {"failed", "error", "canceled", "cancelled"}:
             raise OpenRouterError(f"video job {job_id} failed: {str(body)[:200]}")
     raise OpenRouterError(f"video job {job_id} timed out after {config.JOB_POLL_TIMEOUT_SECONDS}s")
+
+
+# ── Narration (a real TTS model, not the video model's approximation) ────────
+
+def synthesize_speech(script: str, voice: Optional[str] = None) -> TTSResult:
+    """Read `script` aloud via OpenRouter's OpenAI-compatible /audio/speech.
+
+    This exists because Seedance's own `generate_audio` mispronounced words on
+    the 2026-08-13 clips — a video model approximates speech the way it
+    approximates lettering. A TTS model utters exactly the characters given, so
+    the narration is deterministic and the voice is selectable.
+
+    Falls back to a second model if the first errors, so one bad voice endpoint
+    doesn't cost the whole (already-paid-for) reel its audio. Returns an empty
+    result for empty input rather than calling out.
+    """
+    script = (script or "").strip()
+    if not script:
+        return TTSResult()
+
+    last_error: Optional[str] = None
+    for model in (config.TTS_MODEL, config.TTS_FALLBACK_MODEL):
+        if not model:
+            continue
+        try:
+            payload = {
+                "model": model,
+                "input": script,
+                "voice": voice or config.TTS_VOICE,
+                "response_format": "mp3",
+            }
+            if config.TTS_INSTRUCTIONS:
+                payload["instructions"] = config.TTS_INSTRUCTIONS
+            resp = requests.post(
+                _url(config.TTS_ENDPOINT),
+                headers=_headers(),
+                json=payload,
+                timeout=config.HTTP_TIMEOUT_SECONDS,
+            )
+            if resp.status_code >= 400:
+                raise OpenRouterError(f"tts {model} {resp.status_code}: {resp.text[:200]}")
+            if not resp.content:
+                raise OpenRouterError(f"tts {model} returned no audio")
+            return TTSResult(
+                audio_bytes=resp.content,
+                content_type=resp.headers.get("Content-Type", "audio/mpeg"),
+                cost_usd=round((len(script) / 1000.0) * config.TTS_USD_PER_1K_CHARS, 6),
+                model_used=model,
+            )
+        except Exception as exc:  # noqa: BLE001 - try the next model, then report
+            last_error = f"{type(exc).__name__}: {exc}"
+            logger.warning("reels.tts: %s failed (%s); trying next model", model, last_error)
+    raise OpenRouterError(f"all TTS models failed — last error: {last_error}")
 
 
 def _download(url: str) -> bytes:

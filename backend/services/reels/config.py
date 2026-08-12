@@ -60,11 +60,32 @@ def video_status_endpoint(job_id: str) -> str:
     return f"/videos/{job_id}"
 
 
-# Narration is produced BY Seedance itself (generate_audio=true in the request) —
-# the prompt states the language and the exact line to say, rather than a
-# separate TTS model synthesising a track to mux on afterwards.
+# Narration is produced by a DEDICATED TTS model and muxed onto silent video —
+# NOT by Seedance. Letting the video model speak was tried live on 2026-08-13
+# and it mispronounces words for the same reason it misspells them: it
+# approximates speech rather than reading the script. A TTS model says exactly
+# the characters it is given, in a chosen voice, for a fraction of a rupee.
 NARRATION_LANGUAGES = {"hi": "Hindi", "en": "English"}
 DEFAULT_NARRATION_LANGUAGE = _env_str("REELS_DEFAULT_LANGUAGE", "hi")
+
+# OpenRouter's TTS endpoint is OpenAI-Audio-compatible (POST /audio/speech).
+TTS_ENDPOINT = "/audio/speech"
+TTS_MODEL = _env_str("REELS_TTS_MODEL", "openai/gpt-4o-mini-tts")
+TTS_FALLBACK_MODEL = _env_str("REELS_TTS_FALLBACK_MODEL", "hexgrad/kokoro-82m")
+TTS_VOICE = _env_str("REELS_TTS_VOICE", "alloy")
+# Steers delivery on models that accept it (gpt-4o-mini-tts); harmlessly ignored
+# by those that don't. Pronunciation of Indian brand/product names is the whole
+# reason this feature moved off the video model's own voice.
+TTS_INSTRUCTIONS = _env_str(
+    "REELS_TTS_INSTRUCTIONS",
+    "Read the text exactly as written, in a warm, confident Indian accent at a "
+    "measured pace. Pronounce every brand, product and place name clearly and "
+    "correctly. Do not add, translate, skip or improvise any words.",
+)
+# Rough estimate only — the ledger records what OpenRouter actually reports when
+# it reports anything. TTS is ~1000x cheaper than the video, so this figure
+# never meaningfully moves the reel's total.
+TTS_USD_PER_1K_CHARS = _env_float("REELS_TTS_USD_PER_1K_CHARS", 0.015)
 
 # One reel = one ~30s Seedance generation. No segments, no fixed intro/outro —
 # Seedance owns the whole shot list and how the reference photos are used across
