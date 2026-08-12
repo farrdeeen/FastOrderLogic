@@ -64,7 +64,11 @@ function hasRealAwb(data) {
 function slipBody(data, template, cfg, index) {
   const addr = data.address || {};
   const items = data.items || [];
-  const total = items.reduce((sum, i) => sum + parseFloat(i.total_price || 0), 0);
+  // The order's own total, not the sum of the lines: for a bulk dispatch the
+  // packet amount is what the consignee owes, and line prices can be derived.
+  const lineSum = items.reduce((sum, i) => sum + parseFloat(i.total_price || 0), 0);
+  const total = parseFloat(data.total_amount ?? 0) || lineSum;
+  const totalQty = items.reduce((sum, i) => sum + Number(i.quantity || 0), 0);
   const awb = hasRealAwb(data);
   const barcodeValue = awb ? barcodeValueFor(data) : "";
   const theme = awb ? courierTheme((data.courier_partner || DEFAULT_COURIER).toLowerCase()) : null;
@@ -88,7 +92,7 @@ function slipBody(data, template, cfg, index) {
     ? `<div class="bs-items">
          <div class="bs-title">Item Details</div>
          <table>
-           <thead><tr><th>#</th><th>Product</th><th>SKU</th><th>Qty</th><th>Total</th></tr></thead>
+           <thead><tr><th>#</th><th>Product</th><th>SKU</th><th>Qty</th></tr></thead>
            <tbody>
              ${items
                .map(
@@ -97,16 +101,16 @@ function slipBody(data, template, cfg, index) {
                    <td>${esc(it.product_name || "")}</td>
                    <td class="bs-mono">${esc(it.sku_id || "—")}</td>
                    <td style="text-align:center">${esc(it.quantity)}</td>
-                   <td>${esc(fmtCurrency(it.total_price))}</td>
                  </tr>`,
                )
                .join("")}
              <tr class="bs-total">
-               <td colspan="3"></td><td><strong>Total</strong></td>
-               <td><strong>${esc(fmtCurrency(total))}</strong></td>
+               <td colspan="3"><strong>Total qty</strong></td>
+               <td style="text-align:center"><strong>${esc(totalQty)}</strong></td>
              </tr>
            </tbody>
          </table>
+         <div class="bs-amount">Total Amount: <strong>${esc(fmtCurrency(total))}</strong></div>
        </div>`
     : "";
 
@@ -204,6 +208,7 @@ export function buildBulkSlipHtml({ slips, template, size = "A5" }) {
     .bs-items td { padding: 2px 4px; border-bottom: 1px solid #ddd; }
     .bs-mono { font-family: 'DM Mono', monospace; }
     .bs-total td { border-top: 2px solid #000; font-weight: 700; }
+    .bs-amount { margin-top: 2mm; text-align: right; font-size: 1.05em; }
   </style>
 </head>
 <body>
