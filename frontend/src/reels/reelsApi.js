@@ -19,6 +19,18 @@ export function resolveMediaUrl(url) {
   return `${base}${slash}${url}`;
 }
 
+// A save-to-disk URL for a finished reel. routes/media.py serves mp4 inline by
+// default (so the <video> player works) and only forces a file-save dialog when
+// asked with ?dl=1 — so the player and the download button need different URLs
+// off the same path.
+export function downloadUrl(mediaUrl, filename) {
+  const base = resolveMediaUrl(mediaUrl);
+  if (!base) return "";
+  const sep = base.includes("?") ? "&" : "?";
+  const name = (filename || "reel").replace(/[^\w.-]+/g, "_").slice(0, 60);
+  return `${base}${sep}dl=1&filename=${encodeURIComponent(`${name}.mp4`)}`;
+}
+
 export async function getReelsConfig() {
   const { data } = await api.get("/reels/config");
   return data;

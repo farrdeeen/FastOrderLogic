@@ -112,6 +112,49 @@ def run():
         check("an unmeasurable score (None) never passes",
               drift.passes(None) is False)
 
+    print("\n── the spend ceiling actually CAPS, it doesn't just notice overshoot ──")
+    print("   (until 2026-08-13 it only checked spent >= ceiling, authorising every")
+    print("    call while under the line — a ₹500 cap let spend reach ₹542)")
+    from services.reels import store as reel_store
+
+    real_settings, real_spend, real_engage = (
+        reel_store.get_settings, reel_store.total_spend_inr, reel_store.engage_kill_switch,
+    )
+    engaged = []
+    reel_store.engage_kill_switch = lambda reason: engaged.append(reason)
+
+    def scenario(spent, ceiling, kill=0, estimate=0.0):
+        reel_store.get_settings = lambda: {
+            "kill_switch": kill, "kill_reason": "manual halt", "spend_ceiling_inr": ceiling,
+        }
+        reel_store.total_spend_inr = lambda: spent
+        try:
+            pipeline._guard_spend(estimate)
+            return None
+        except pipeline.KillSwitchEngaged as exc:
+            return str(exc)
+
+    try:
+        one_reel = config.estimate_cost_inr()
+        check("blocks the SECOND reel that would breach a ₹500 cap",
+              scenario(spent=one_reel, ceiling=500.0, estimate=one_reel) is not None,
+              f"one reel ≈ ₹{one_reel}, two ≈ ₹{one_reel * 2}")
+        check("allows the first reel when there is room",
+              scenario(spent=0.0, ceiling=500.0, estimate=one_reel) is None)
+        check("blocking for lack of room does NOT permanently engage the kill switch",
+              not engaged)
+        check("exhausted budget DOES auto-engage the switch",
+              scenario(spent=500.0, ceiling=500.0, estimate=one_reel) is not None and engaged)
+        check("a manually engaged kill switch blocks everything, cost irrelevant",
+              scenario(spent=0.0, ceiling=99999.0, kill=1, estimate=0.0) is not None)
+        check("no ceiling set (0) never blocks on budget",
+              scenario(spent=99999.0, ceiling=0.0, estimate=one_reel) is None)
+        check("the block message names the numbers so the admin can act",
+              "ceiling" in (scenario(spent=400.0, ceiling=500.0, estimate=one_reel) or "").lower())
+    finally:
+        reel_store.get_settings, reel_store.total_spend_inr = real_settings, real_spend
+        reel_store.engage_kill_switch = real_engage
+
     print("\n── generate_video() never lets a stray exception past OpenRouterError ──")
     print("   (the 2026-08-13 incident: a UnicodeEncodeError from an em-dash in a")
     print("    header skipped the pipeline's except-clause entirely and left the")

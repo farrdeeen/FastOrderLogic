@@ -48,10 +48,24 @@ class KillSwitchEngaged(RuntimeError):
     (manually or auto-tripped by the ceiling). Halts generation without spending."""
 
 
-def _guard_spend() -> None:
-    """Called immediately before the OpenRouter (billable) call. Blocks if the
-    kill switch is on, and AUTO-ENGAGES it the moment recorded spend reaches the
-    user-set ceiling — so cost can never run past the limit the user set.
+def _guard_spend(estimated_inr: float = 0.0) -> None:
+    """Called immediately before every OpenRouter (billable) call. Blocks if the
+    kill switch is on, or if THIS call would take recorded spend past the
+    user-set ceiling.
+
+    `estimated_inr` is what the call about to be made is expected to cost, and
+    passing it is what makes the ceiling an actual cap. Checking only
+    `spent >= ceiling` (as this did until 2026-08-13) authorises every call
+    while spend is still under the line and therefore always overshoots by up
+    to the price of one generation — with a ₹500 ceiling and ~₹271 per reel,
+    spend reached ₹542 before anything stopped. Pre-authorising the estimate
+    means the ceiling holds.
+
+    A call blocked for exceeding the ceiling does NOT engage the kill switch —
+    the budget simply has no room for that particular job, and permanently
+    halting the feature over it would be wrong. The switch auto-engages only
+    when spend has genuinely reached the ceiling, i.e. there is no room left
+    for anything.
 
     Two ceilings apply, and the tighter one wins:
       • the reel-only ceiling in reel_settings (kept so an admin can cap video
@@ -64,11 +78,18 @@ def _guard_spend() -> None:
         raise KillSwitchEngaged(settings.get("kill_reason") or "Kill switch is engaged")
     ceiling = settings.get("spend_ceiling_inr")
     if ceiling is not None and float(ceiling) > 0:
+        ceiling = float(ceiling)
         spent = store.total_spend_inr()
-        if spent >= float(ceiling):
-            reason = f"Spend ceiling reached: ₹{spent:.2f} ≥ ₹{float(ceiling):.2f}"
+        if spent >= ceiling:
+            reason = f"Spend ceiling reached: ₹{spent:.2f} ≥ ₹{ceiling:.2f}"
             store.engage_kill_switch(reason)
             raise KillSwitchEngaged(reason)
+        if estimated_inr and (spent + estimated_inr) > ceiling:
+            raise KillSwitchEngaged(
+                f"Spend ceiling would be exceeded: ₹{spent:.2f} already spent "
+                f"+ ~₹{estimated_inr:.2f} for this generation > ₹{ceiling:.2f} "
+                f"ceiling. Raise the ceiling to run it."
+            )
 
     # The shared wallet. A halt here is reported with its own reason so the admin
     # can tell "reels hit its cap" apart from "the whole AI wallet is stopped".
@@ -243,7 +264,9 @@ def _process_reel(reel_id: str) -> None:
     attempts = config.DRIFT_MAX_RETRIES + 1
     for attempt in range(attempts):
         try:
-            _guard_spend()
+            # Pre-authorise this generation's own estimated cost, so the ceiling
+            # caps spend instead of merely noticing it afterwards.
+            _guard_spend(config.estimate_cost_inr())
         except KillSwitchEngaged as exc:
             store.update_reel(reel_id, status="halted", error=f"Halted: {exc}")
             return
@@ -327,7 +350,9 @@ def _synthesize_narration(reel_id: str, script: Optional[str]) -> Optional[Path]
     if not script:
         return None
     try:
-        _guard_spend()
+        _guard_spend(
+            round((len(script) / 1000.0) * config.TTS_USD_PER_1K_CHARS * config.USD_TO_INR, 4)
+        )
     except KillSwitchEngaged as exc:
         logger.warning("reels: %s narration skipped — %s", reel_id, exc)
         return None

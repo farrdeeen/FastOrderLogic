@@ -22,12 +22,13 @@ import {
   Refresh as RefreshIcon, ArrowBack as BackIcon,
   PowerSettingsNew as PowerIcon, TextFields as TextIcon,
   Check as ApproveIcon, Close as RejectIcon,
+  Download as DownloadIcon, OpenInNew as OpenIcon,
 } from "@mui/icons-material";
 import { useThemeController } from "../dashboard/theme";
 import ProductPicker from "../marketing/ProductPicker";
 import {
   getReelsConfig, listReels, getReel, getReelStatus, createReel, patchReel,
-  approveReel, rejectReel, resolveMediaUrl, statusLabel, isTerminal,
+  approveReel, rejectReel, resolveMediaUrl, downloadUrl, statusLabel, isTerminal,
   getKillSwitch, setKillSwitch, listOverlays, addOverlay, updateOverlay,
   deleteOverlay, listStyles,
 } from "./reelsApi";
@@ -615,10 +616,19 @@ function PlaybackView({ reelId, cfg, t, onBack, onRevised }) {
 
   return (
     <Box>
-      <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ mb: 2 }}>
-        <Stack direction="row" alignItems="center" spacing={1}>
-          <IconButton onClick={onBack} sx={{ color: t.sub }}><BackIcon /></IconButton>
-          <Typography sx={{ fontSize: 20, fontWeight: 800, color: t.text }}>{reel.title || "Product reel"}</Typography>
+      <Stack
+        direction={{ xs: "column", sm: "row" }}
+        alignItems={{ xs: "flex-start", sm: "center" }}
+        justifyContent="space-between" spacing={1} sx={{ mb: 2 }}
+      >
+        <Stack direction="row" alignItems="center" spacing={1} sx={{ minWidth: 0, maxWidth: "100%" }}>
+          <IconButton onClick={onBack} sx={{ color: t.sub, flexShrink: 0 }}><BackIcon /></IconButton>
+          <Typography sx={{
+            fontSize: { xs: 17, sm: 20 }, fontWeight: 800, color: t.text,
+            overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+          }}>
+            {reel.title || "Product reel"}
+          </Typography>
         </Stack>
         <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
           <Chip size="small" label={statusLabel(reel.status)} color={statusColor(reel.status)} />
@@ -638,9 +648,39 @@ function PlaybackView({ reelId, cfg, t, onBack, onRevised }) {
       </Stack>
 
       {finalUrl ? (
-        <Box sx={{ borderRadius: 2, overflow: "hidden", background: "#000", mb: 2 }}>
-          <video src={finalUrl} controls style={{ width: "100%", maxHeight: 640, display: "block" }} />
-        </Box>
+        <>
+          {/* 9:16 footage is tall — a full-width vertical video on a phone is
+              taller than the screen, pushing the controls and the buttons below
+              out of reach. Capped against the viewport on xs, fixed on desktop.
+              The rule lives in sx (not the style prop) so it can be responsive. */}
+          <Box sx={{
+            borderRadius: 2, overflow: "hidden", background: "#000", mb: 1.5,
+            display: "flex", justifyContent: "center",
+            "& video": {
+              width: "100%", display: "block", objectFit: "contain",
+              maxHeight: { xs: "60vh", sm: 560, md: 640 },
+            },
+          }}>
+            <video src={finalUrl} controls playsInline preload="metadata" />
+          </Box>
+          <Stack direction={{ xs: "column", sm: "row" }} spacing={1} sx={{ mb: 2 }}>
+            <Button
+              variant="contained" startIcon={<DownloadIcon />}
+              href={downloadUrl(reel.final_video_url, reel.title || "reel")}
+              // Same-origin file served with Content-Disposition: attachment —
+              // no new tab, straight to the browser's downloads.
+              download
+            >
+              Download video
+            </Button>
+            <Button
+              variant="outlined" startIcon={<OpenIcon />}
+              href={finalUrl} target="_blank" rel="noopener noreferrer"
+            >
+              Open in new tab
+            </Button>
+          </Stack>
+        </>
       ) : (
         <Alert severity="info" sx={{ mb: 2 }}>{reel.error || "The video is not available yet."}</Alert>
       )}
@@ -792,7 +832,9 @@ export default function ProductReelsPage() {
 
   return (
     <ThemeProvider theme={muiTheme}>
-      <Box sx={{ maxWidth: 960, mx: "auto", pb: 6 }}>
+      {/* minWidth:0 + overflowX hidden so nothing inside (a long product name,
+          the reference-photo strip) can push the page wider than the phone. */}
+      <Box sx={{ maxWidth: 960, mx: "auto", pb: 6, minWidth: 0, overflowX: "hidden" }}>
         <KillSwitchPanel t={t} state={killState} onChange={changeKill} />
         {killState?.kill_switch && (
           <Alert severity="warning" sx={{ mb: 2 }}>
@@ -802,20 +844,29 @@ export default function ProductReelsPage() {
 
         {view === "list" && (
           <Box>
-            <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ mb: 2 }}>
-              <Stack direction="row" spacing={1.25} alignItems="center">
-                <MovieIcon sx={{ color: "primary.main" }} />
-                <Box>
-                  <Typography sx={{ fontSize: 20, fontWeight: 800, color: t.text }}>AI Product Reels</Typography>
+            <Stack
+              direction={{ xs: "column", sm: "row" }}
+              alignItems={{ xs: "stretch", sm: "center" }}
+              justifyContent="space-between" spacing={1.5} sx={{ mb: 2 }}
+            >
+              <Stack direction="row" spacing={1.25} alignItems="flex-start" sx={{ minWidth: 0 }}>
+                <MovieIcon sx={{ color: "primary.main", mt: 0.25, flexShrink: 0 }} />
+                <Box sx={{ minWidth: 0 }}>
+                  <Typography sx={{ fontSize: { xs: 18, sm: 20 }, fontWeight: 800, color: t.text }}>
+                    AI Product Reels
+                  </Typography>
                   <Typography sx={{ fontSize: 13, color: t.sub }}>
-                    {cfg?.duration_seconds || 30}-second product reels · Seedance composes every shot and
-                    narrates in Hindi or English · nothing is generated until you approve it
+                    {cfg?.duration_seconds || 30}-second product reels · voiceover in Hindi or
+                    English · nothing is generated until you approve it
                   </Typography>
                 </Box>
               </Stack>
-              <Stack direction="row" spacing={1}>
+              <Stack direction="row" spacing={1} sx={{ flexShrink: 0 }}>
                 <IconButton onClick={refreshList} sx={{ color: t.sub }}><RefreshIcon /></IconButton>
-                <Button variant="contained" startIcon={<AddIcon />} onClick={() => setView("create")}>New reel</Button>
+                <Button fullWidth variant="contained" startIcon={<AddIcon />}
+                        onClick={() => setView("create")} sx={{ whiteSpace: "nowrap" }}>
+                  New reel
+                </Button>
               </Stack>
             </Stack>
 
@@ -833,21 +884,34 @@ export default function ProductReelsPage() {
                 {reels.map((r) => (
                   <Paper
                     key={r.id} variant="outlined"
-                    sx={{ p: 1.5, borderRadius: 2, borderColor: t.border, display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer" }}
+                    sx={{
+                      p: 1.5, borderRadius: 2, borderColor: t.border, display: "flex",
+                      alignItems: "center", justifyContent: "space-between",
+                      gap: 1, cursor: "pointer",
+                    }}
                     onClick={() => (r.status === "pending_approval" ? goReview(r.id) : openReel(r.id))}
                   >
-                    <Stack direction="row" spacing={1.5} alignItems="center" sx={{ minWidth: 0 }}>
-                      <PlayIcon sx={{ color: "primary.main" }} />
+                    <Stack direction="row" spacing={1.5} alignItems="center" sx={{ minWidth: 0, flex: 1 }}>
+                      <PlayIcon sx={{ color: "primary.main", flexShrink: 0 }} />
                       <Box sx={{ minWidth: 0 }}>
                         <Typography sx={{ fontSize: 14, fontWeight: 700, color: t.text, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {r.title || "Untitled reel"}
                         </Typography>
-                        <Typography sx={{ fontSize: 12, color: t.sub }}>
-                          {new Date(r.created_at).toLocaleString()} · ₹{r.total_cost.toFixed(2)}
+                        {/* Date only on wider screens — the full locale string
+                            plus the cost squeezes the title to nothing on a phone. */}
+                        <Typography sx={{ fontSize: 12, color: t.sub, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          <Box component="span" sx={{ display: { xs: "none", sm: "inline" } }}>
+                            {new Date(r.created_at).toLocaleString()} ·{" "}
+                          </Box>
+                          <Box component="span" sx={{ display: { xs: "inline", sm: "none" } }}>
+                            {new Date(r.created_at).toLocaleDateString()} ·{" "}
+                          </Box>
+                          ₹{r.total_cost.toFixed(2)}
                         </Typography>
                       </Box>
                     </Stack>
-                    <Chip size="small" label={statusLabel(r.status)} color={statusColor(r.status)} />
+                    <Chip size="small" label={statusLabel(r.status)} color={statusColor(r.status)}
+                          sx={{ flexShrink: 0, maxWidth: { xs: 120, sm: "none" } }} />
                   </Paper>
                 ))}
               </Stack>
