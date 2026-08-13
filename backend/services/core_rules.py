@@ -354,7 +354,11 @@ _LOOSE_SPECS: list[dict] = [
             "not one, ask once more politely.\n"
             "- If the buyer says they do not have GST, accept it and continue — say the invoice "
             "will be made without GST. Never block the order over it.\n"
-            "- Include \"gst_number\" in the order JSON when you have it."
+            "- The moment they give a GST number, ask for the firm's name as printed on the GST "
+            "certificate: \"Firm ka naam kya likhna hai invoice par?\" The GST invoice is raised "
+            "to the firm, not to the person.\n"
+            "- Include \"gst_number\" AND \"business_name\" (the firm name) in the order JSON when "
+            "you have them. Keep \"name\" as the person receiving the parcel."
         ),
     },
     {

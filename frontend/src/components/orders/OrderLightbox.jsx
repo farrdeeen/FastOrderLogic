@@ -201,6 +201,13 @@ export default function OrderLightbox({
   );
   const [confirmReject, setConfirmReject] = useState(false);
 
+  // GST details — an order can arrive from any channel without them, and the
+  // buyer only asks for a GST invoice later. Editable until the invoice exists.
+  const [gstEditing, setGstEditing] = useState(false);
+  const [gstValue, setGstValue] = useState("");
+  const [businessName, setBusinessName] = useState("");
+  const [gstSaving, setGstSaving] = useState(false);
+
   const [emailEditing, setEmailEditing] = useState(false);
   const [emailValue, setEmailValue] = useState("");
   const [mobileEditing, setMobileEditing] = useState(false);
@@ -260,7 +267,14 @@ export default function OrderLightbox({
     if (details?.invoice_number != null)
       setInvoiceFieldVal(details.invoice_number || "");
     if (details?.send_whatsapp != null) setWhatsappOn(!!details.send_whatsapp);
-  }, [details]);
+    if (details?.customer && !gstEditing) {
+      setGstValue(details.customer.gst_number || "");
+      // With a GSTIN on file the customer's name IS the legal entity name —
+      // that is the whole convention, so seed the field from it.
+      if (details.customer.gst_number)
+        setBusinessName(details.customer.name || "");
+    }
+  }, [details]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     setLocalOrderTotal(details?.total_amount ?? order.total_amount ?? 0);
@@ -764,6 +778,36 @@ export default function OrderLightbox({
     }
   };
 
+  const saveGst = async () => {
+    const gst = gstValue.trim().toUpperCase();
+    const legalName = businessName.trim();
+    if (gst && !/^[0-9A-Z]{15}$/.test(gst)) {
+      toast.warn("GSTIN must be exactly 15 letters/digits");
+      return;
+    }
+    if (gst && !legalName) {
+      toast.warn("Enter the business legal name — the invoice is raised to it");
+      return;
+    }
+    setGstSaving(true);
+    try {
+      await api.put(`/orders/${encodeURIComponent(order.order_id)}/update-gst`, {
+        gst_number: gst,
+        business_name: legalName,
+      });
+      setGstValue(gst);
+      toast.success(
+        gst ? "GST details saved — invoice will use the business name" : "GST cleared",
+      );
+      setGstEditing(false);
+      onAction && onAction(order.order_id, "refresh");
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Failed to save GST details");
+    } finally {
+      setGstSaving(false);
+    }
+  };
+
   const saveMobile = async () => {
     try {
       await api.put(
@@ -1094,7 +1138,18 @@ export default function OrderLightbox({
                 <div className="lb-info-grid">
                   <div className="lb-info-card">
                     <div className="lb-info-label">Customer</div>
-                    <div className="lb-info-value">{cust?.name || "—"}</div>
+                    <div className="lb-info-value">
+                      {cust?.name || "—"}
+                      {gstValue && (
+                        <span
+                          className="badge badge-blue"
+                          style={{ fontSize: 10, marginLeft: 6 }}
+                          title="GST buyer — this is the business legal name"
+                        >
+                          GST
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <div className="lb-info-card">
                     <div className="lb-info-label">Mobile</div>
@@ -1203,6 +1258,137 @@ export default function OrderLightbox({
                       <div className="lb-info-value">
                         <FulfillmentBadge status={details.fulfillment_status} />
                       </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* ── GST invoicing ──
+                    Orders arrive from channels that never ask for GST, and the
+                    buyer asks for a GST invoice afterwards. Zoho invoices the
+                    customer's name, so a GST buyer's name has to become the
+                    legal entity name — set both here BEFORE pressing Invoice. */}
+                <div style={{ marginTop: 10 }}>
+                  {gstEditing ? (
+                    <div
+                      style={{
+                        border: "1px solid var(--border)",
+                        borderRadius: "var(--radius)",
+                        padding: 12,
+                        background: "var(--surface2)",
+                      }}
+                    >
+                      <div className="remarks-utr-row" style={{ marginBottom: 8 }}>
+                        <div className="form-field">
+                          <label className="form-label">GSTIN</label>
+                          <input
+                            className="form-input"
+                            style={{
+                              fontFamily: "'DM Mono',monospace",
+                              fontSize: 12.5,
+                            }}
+                            value={gstValue}
+                            maxLength={15}
+                            placeholder="15 characters — blank to clear"
+                            onChange={(e) =>
+                              setGstValue(e.target.value.toUpperCase())
+                            }
+                            autoFocus
+                          />
+                        </div>
+                        <div className="form-field">
+                          <label className="form-label">Business Legal Name</label>
+                          <input
+                            className="form-input"
+                            value={businessName}
+                            placeholder="As printed on the GST certificate"
+                            onChange={(e) => setBusinessName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") saveGst();
+                              if (e.key === "Escape") setGstEditing(false);
+                            }}
+                          />
+                        </div>
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: "var(--text3)",
+                          marginBottom: 8,
+                        }}
+                      >
+                        The invoice is raised to the business name — it replaces
+                        the customer's own name. The delivery address keeps the
+                        person.
+                      </div>
+                      <div style={{ display: "flex", gap: 7 }}>
+                        <button
+                          className="lb-btn lb-btn-primary lb-btn-sm"
+                          onClick={saveGst}
+                          disabled={gstSaving}
+                        >
+                          {gstSaving ? "Saving…" : "Save"}
+                        </button>
+                        <button
+                          className="lb-btn lb-btn-secondary lb-btn-sm"
+                          onClick={() => {
+                            setGstEditing(false);
+                            setGstValue(details?.customer?.gst_number || "");
+                            setBusinessName(
+                              details?.customer?.gst_number
+                                ? details?.customer?.name || ""
+                                : "",
+                            );
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      onClick={isFulfilled ? undefined : () => setGstEditing(true)}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        padding: "9px 11px",
+                        background: "var(--surface2)",
+                        border: "1px solid var(--border)",
+                        borderRadius: "var(--radius)",
+                        fontSize: 12.5,
+                        cursor: isFulfilled ? "default" : "pointer",
+                        opacity: isFulfilled ? 0.7 : 1,
+                      }}
+                      title={
+                        isFulfilled
+                          ? "Invoice already raised — change it in Zoho"
+                          : "Set GSTIN and business legal name before invoicing"
+                      }
+                    >
+                      <span
+                        style={{ color: "var(--text3)", fontSize: 11.5 }}
+                      >
+                        GST Invoice
+                      </span>
+                      {gstValue ? (
+                        <span
+                          style={{
+                            fontFamily: "'DM Mono',monospace",
+                            color: "var(--green)",
+                          }}
+                        >
+                          {gstValue}
+                        </span>
+                      ) : (
+                        <span style={{ color: "var(--text3)" }}>
+                          {isFulfilled ? "—" : "Not set — click to add GSTIN"}
+                        </span>
+                      )}
+                      {!isFulfilled && (
+                        <span className="edit-icon" style={{ marginLeft: "auto" }}>
+                          ✏️
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>

@@ -317,8 +317,12 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
     remarks = " | ".join(remark_parts) or None
 
     # ── 2. Offline customer (name + mobile + email) ────────────────────────────
+    # A GST buyer's customer row carries the legal entity name — Zoho invoices
+    # that as contact_name. `name` (the person) still goes on the address below,
+    # so the courier slip keeps someone to ask for at the door.
     offline_customer_id = _get_or_create_offline_customer(
-        name=name, mobile=mobile, email=email, db=db, gst_number=v.get("gst_number", ""))
+        name=name, mobile=mobile, email=email, db=db,
+        gst_number=v.get("gst_number", ""), business_name=v.get("business_name", ""))
 
     # ── Dedup: don't re-place an order the customer already has ─────────────────
     # Any-channel dedup: if this customer already ordered the SAME product recently
@@ -713,6 +717,10 @@ def _validate_order_data(data: dict) -> dict:
         # Wholesale buyers are invoiced against their GSTIN. Optional: a wholesaler
         # without one still gets an order, just without GST on the invoice.
         "gst_number":   _clean_gstin(data.get("gst_number")),
+        # The legal entity on the GST certificate, which is who the invoice is
+        # actually raised to. Only meaningful alongside a GSTIN — a retail buyer
+        # has none, and `name` stays the person for them.
+        "business_name": str(data.get("business_name") or "").strip(),
     }
 
 
@@ -787,11 +795,18 @@ def _fetch_product_by_name(name: str, db: Session) -> Optional[Dict]:
 
 
 def _get_or_create_offline_customer(name: str, mobile: str, db: Session, email: str = "",
-                                    gst_number: str = "") -> int:
+                                    gst_number: str = "", business_name: str = "") -> int:
     """
     Mirrors wix_sync create_or_get_offline_customer.
     offline_customer schema: customer_id, name, mobile, email, gst_number.
+
+    With a GSTIN, the row's `name` is the business legal name rather than the
+    person — that is the name Zoho puts on the invoice. No extra column.
     """
+    # Only a GST order names the company; a retail buyer is their own name.
+    if gst_number and business_name:
+        name = business_name
+
     row = db.execute(
         text("SELECT customer_id, email, gst_number FROM offline_customer "
              "WHERE mobile = :mobile LIMIT 1"),
@@ -811,6 +826,14 @@ def _get_or_create_offline_customer(name: str, mobile: str, db: Session, email: 
             db.execute(
                 text("UPDATE offline_customer SET gst_number = :g WHERE customer_id = :cid"),
                 {"g": gst_number, "cid": row.customer_id},
+            )
+        # A retail buyer who comes back wanting a GST invoice is the common case,
+        # and their row still holds their personal name — which would go on the
+        # invoice. Promote it to the legal name whenever we were given one.
+        if gst_number and business_name:
+            db.execute(
+                text("UPDATE offline_customer SET name = :name WHERE customer_id = :cid"),
+                {"name": business_name, "cid": row.customer_id},
             )
         return row.customer_id
 

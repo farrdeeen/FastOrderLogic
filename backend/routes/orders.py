@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from email.mime import base
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import RedirectResponse
@@ -153,6 +154,12 @@ class EmailUpdate(BaseModel):
 
 class MobileUpdate(BaseModel):
     mobile: str
+
+class GstUpdate(BaseModel):
+    gst_number: str = ""
+    # The legal entity name printed on the GST certificate. With a GSTIN on the
+    # customer, this IS the customer's name — Zoho invoices it as contact_name.
+    business_name: str = ""
 
 class ItemPriceUpdate(BaseModel):
     item_id: int
@@ -1102,9 +1109,9 @@ def get_order_details(order_id: str, db: Session = Depends(get_db)):
     customer = None
     row = None
     if order.customer_id:
-        row = db.execute(text("SELECT name, mobile, email FROM customer WHERE customer_id=:cid"), {"cid": order.customer_id}).first()
+        row = db.execute(text("SELECT name, mobile, email, gst_number FROM customer WHERE customer_id=:cid"), {"cid": order.customer_id}).first()
     elif order.offline_customer_id:
-        row = db.execute(text("SELECT name, mobile, email FROM offline_customer WHERE customer_id=:cid"), {"cid": order.offline_customer_id}).first()
+        row = db.execute(text("SELECT name, mobile, email, gst_number FROM offline_customer WHERE customer_id=:cid"), {"cid": order.offline_customer_id}).first()
     if row:
         customer = dict(row._mapping)
 
@@ -1227,6 +1234,59 @@ def update_customer_email(order_id: str, payload: EmailUpdate, db: Session = Dep
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail="Failed to update email")
+
+
+@router.put("/{order_id}/update-gst")
+def update_customer_gst(order_id: str, payload: GstUpdate, db: Session = Depends(get_db)):
+    """
+    Set the buyer's GSTIN and legal name before the invoice is raised.
+
+    Orders arrive from channels that never asked for GST (Wix, the AI chat on a
+    retail flow), and the operator only learns the buyer wants a GST invoice
+    afterwards. Zoho reads the customer row's name as the invoice's contact_name,
+    so a GST buyer's row has to carry the legal entity name — set both here in
+    one go rather than sending staff into Zoho to fix a raised invoice.
+    """
+    order = db.query(Order).filter(Order.order_id == order_id).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    gst = payload.gst_number.strip().upper()
+    business_name = payload.business_name.strip()
+
+    # A malformed GSTIN on a filed invoice is a real tax problem, and this value
+    # is typed by hand — so reject it here rather than letting Zoho take it.
+    # Empty is allowed: that is how a GSTIN entered by mistake gets cleared.
+    if gst and not re.fullmatch(r"[0-9A-Z]{15}", gst):
+        raise HTTPException(400, "GSTIN must be exactly 15 letters/digits")
+    if gst and not business_name:
+        raise HTTPException(400, "Business legal name is required with a GSTIN")
+
+    table = "customer" if order.customer_id else "offline_customer"
+    cid = order.customer_id or order.offline_customer_id
+    if not cid:
+        raise HTTPException(status_code=400, detail="No customer associated with order")
+
+    try:
+        db.execute(
+            text(f"UPDATE {table} SET gst_number = :gst WHERE customer_id = :cid"),
+            {"gst": gst or None, "cid": cid},
+        )
+        # Only ever set a name we were given — clearing the GSTIN must not wipe
+        # the customer's name along with it.
+        if business_name:
+            db.execute(
+                text(f"UPDATE {table} SET name = :name WHERE customer_id = :cid"),
+                {"name": business_name, "cid": cid},
+            )
+        db.commit()
+        notify_order_change(order_id, "updated")
+        return {"success": True, "gst_number": gst, "business_name": business_name}
+    except HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Failed to update GST details")
 
 
 @router.put("/{order_id}/update-mobile")

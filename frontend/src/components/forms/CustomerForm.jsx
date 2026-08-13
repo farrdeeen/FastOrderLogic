@@ -32,6 +32,7 @@ const EMPTY_FORM = {
   mobile: "",
   email: "",
   gst_number: "",
+  business_name: "",
   csp_code: "",
   customer_type: "offline",
   address_line: "",
@@ -138,6 +139,15 @@ export default function CustomerForm({
     if (form.email && !/\S+@\S+\.\S+/.test(form.email))
       e.email = "Enter a valid email";
 
+    // The GST invoice is raised to the firm, so a GSTIN without its legal name
+    // would put the buyer's personal name on a tax invoice.
+    if (form.gst_number.trim()) {
+      if (!/^[0-9A-Z]{15}$/.test(form.gst_number.trim()))
+        e.gst_number = "GSTIN must be exactly 15 letters/digits";
+      if (!form.business_name.trim())
+        e.business_name = "Required — the invoice is raised to this name";
+    }
+
     if (form.pincode && !/^\d{6}$/.test(form.pincode))
       e.pincode = "Enter a valid 6-digit pincode";
 
@@ -174,6 +184,9 @@ export default function CustomerForm({
         state_id: Number.isFinite(parsedStateId) ? parsedStateId : null,
         email: form.email.trim() || null,
         gst_number: form.gst_number.trim() || null,
+        // With a GSTIN the backend files this as the customer's name — the
+        // person above stays on the address as the delivery contact.
+        business_name: form.business_name.trim() || null,
         csp_code: form.csp_code.trim() || null,
         landmark: form.landmark.trim() || null,
         alternate_phone: form.alternate_phone.trim() || null,
@@ -284,7 +297,7 @@ export default function CustomerForm({
             <div className="f-field">
               <label className="f-label">GST Number</label>
               <input
-                className="f-input mono"
+                className={`f-input mono ${errors.gst_number ? "error" : ""}`}
                 placeholder="optional"
                 value={form.gst_number}
                 maxLength={15}
@@ -292,7 +305,38 @@ export default function CustomerForm({
                   set("gst_number", e.target.value.toUpperCase())
                 }
               />
+              {errors.gst_number && (
+                <span className="f-error-msg">{errors.gst_number}</span>
+              )}
             </div>
+
+            {/* Only a GST buyer has a legal entity name, and for them it — not
+                the person above — is what the tax invoice is raised to. */}
+            {form.gst_number.trim() && (
+              <div className="f-field">
+                <label className="f-label required">Business Legal Name</label>
+                <input
+                  className={`f-input ${errors.business_name ? "error" : ""}`}
+                  placeholder="As printed on the GST certificate"
+                  value={form.business_name}
+                  onChange={(e) => set("business_name", e.target.value)}
+                />
+                {errors.business_name ? (
+                  <span className="f-error-msg">{errors.business_name}</span>
+                ) : (
+                  <span
+                    style={{
+                      fontSize: 10.5,
+                      color: "var(--f-ink3)",
+                      marginTop: 3,
+                      display: "block",
+                    }}
+                  >
+                    Goes on the invoice instead of the person's name
+                  </span>
+                )}
+              </div>
+            )}
 
             <div className="f-field">
               <label className="f-label">Alternate Phone</label>

@@ -26,6 +26,7 @@ def create_customer(data: dict, db: Session = Depends(get_db)):
     mobile          = (data.get("mobile") or "").strip()
     email           = (data.get("email") or "").strip() or None
     gst_number      = (data.get("gst_number") or "").strip() or None
+    business_name   = (data.get("business_name") or "").strip() or None
     csp_code        = (data.get("csp_code") or "").strip() or None
     customer_type   = (data.get("customer_type") or "offline").strip()
 
@@ -33,6 +34,13 @@ def create_customer(data: dict, db: Session = Depends(get_db)):
         raise HTTPException(400, "Missing required field: name")
     if not mobile:
         raise HTTPException(400, "Missing required field: mobile")
+
+    # A GST buyer is invoiced against the legal entity, not the person who
+    # walked in — Zoho puts the customer row's name straight onto the invoice as
+    # contact_name. So the customer row carries the legal name and the person
+    # stays on the address as the delivery contact. No extra column: with a
+    # GSTIN, `name` MEANS the business legal name.
+    customer_name = business_name if (gst_number and business_name) else name
 
     # ── address fields ──────────────────────────────────────────────────────
     address_line    = (data.get("address_line") or "").strip()
@@ -82,7 +90,7 @@ def create_customer(data: dict, db: Session = Depends(get_db)):
                 VALUES (:name, :mobile, :email, :gst, :csp_code)
             """)
 
-        result      = db.execute(sql, {"name": name, "mobile": mobile,
+        result      = db.execute(sql, {"name": customer_name, "mobile": mobile,
                                        "email": email, "gst": gst_number,
                                        "csp_code": csp_code})
         customer_id = result.lastrowid

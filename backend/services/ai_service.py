@@ -237,10 +237,15 @@ ORDER COLLECTION — to place an order you need ALL of: full name, mobile number
 - ONLY after the customer confirms, output EXACTLY ONE JSON block and NOTHING else — this is what actually
   places the order (the SKU goes here, never in a visible message):
 ```json
-{"name":"...","mobile":"...","email":"...","address":"...","city":"...","state":"...","pincode":"...","product_name":"...","sku":"...","quantity":1,"gst_number":"","variant":"","variant_group":"","variant_option":"","add_ons":[],"items":[]}
+{"name":"...","mobile":"...","email":"...","address":"...","city":"...","state":"...","pincode":"...","product_name":"...","sku":"...","quantity":1,"gst_number":"","business_name":"","variant":"","variant_group":"","variant_option":"","add_ons":[],"items":[]}
 ```
   `gst_number` is the buyer's 15-character GSTIN. Collect it for WHOLESALE orders (you will be told when
   this is a wholesale buyer); leave it "" for a normal retail order or when the buyer has no GST number.
+  `business_name` is the FIRM/COMPANY name exactly as printed on that GST certificate. Whenever the buyer
+  gives you a GSTIN, ask for it in the same breath ("GST ke saath firm ka naam kya likhna hai?") — the GST
+  invoice is raised to the firm, not to the person, so a GSTIN without this name puts the wrong name on a
+  tax invoice. `name` STAYS the person you are talking to (they receive the parcel); the firm name goes
+  here. Leave `business_name` "" whenever `gst_number` is "".
   The `variant` field captures a free-text variant/combo choice for the SKU-per-variant case (e.g. "without
   antenna", "SBI bank version") — used when the variant is a SEPARATE catalogue entry (rule 10). If the
   product has no variant or the customer did not specify one, leave it as "".
