@@ -687,12 +687,12 @@ export const chatStyles = {
     borderTop: `1px solid ${WA.border}`,
     flexShrink: 0,
     zIndex: 2,
+    // One row on phones too. The secondary actions live in the "+" tray, so
+    // they no longer need a strip of their own under the field.
     "@media (max-width: 768px)": {
-      flexDirection: "column",
-      alignItems: "stretch",
-      gap: "7px",
-      padding: "8px 10px 9px",
-      paddingBottom: "max(9px, env(safe-area-inset-bottom, 9px))",
+      gap: "6px",
+      padding: "7px 8px 8px",
+      paddingBottom: "max(8px, env(safe-area-inset-bottom, 8px))",
     },
   },
 
@@ -701,13 +701,8 @@ export const chatStyles = {
     alignItems: "center",
     gap: "6px",
     flexShrink: 0,
-    order: 1,
     "@media (max-width: 768px)": {
-      order: 2,
-      width: "100%",
-      justifyContent: "flex-start",
-      gap: "8px",
-      paddingLeft: "2px",
+      gap: "2px",
     },
   },
 
@@ -717,11 +712,8 @@ export const chatStyles = {
     gap: "8px",
     flex: 1,
     minWidth: 0,
-    order: 2,
     "@media (max-width: 768px)": {
-      order: 1,
-      width: "100%",
-      gap: "9px",
+      gap: "7px",
     },
   },
 
@@ -730,11 +722,8 @@ export const chatStyles = {
     height: "44px",
     flexShrink: 0,
     "@media (max-width: 768px)": {
-      width: "40px",
-      height: "40px",
-      background: WA.bgField,
-      border: `1px solid ${WA.border}`,
-      boxShadow: "0 1px 2px rgba(17,27,33,0.04)",
+      width: "42px",
+      height: "42px",
     },
   },
 

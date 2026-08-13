@@ -13,8 +13,8 @@ import {
   IndianRupee,
   Music,
   MoreVertical,
-  Paperclip,
   Package,
+  Plus,
   QrCode,
   Save,
   Search,
@@ -1472,7 +1472,18 @@ function SlashSavedReplyPanel({ query, replies, sendingReplyId, onSend }) {
   );
 }
 
-function AttachMenu({ onProduct, onPayment, onFile, onClose }) {
+// The "+" tray. On phones this is the only home for the secondary actions —
+// camera and saved replies have no composer button there, so the two items
+// below are phone-only rather than duplicating buttons that are already
+// visible on desktop.
+function AttachMenu({
+  onProduct,
+  onPayment,
+  onFile,
+  onCamera,
+  onSavedReplies,
+  onClose,
+}) {
   const itemSx = {
     border: `1px solid ${WA.borderMid}`,
     background: WA.bgHeader,
@@ -1495,6 +1506,10 @@ function AttachMenu({ onProduct, onPayment, onFile, onClose }) {
       fontSize: 12,
       lineHeight: 1.15,
     },
+  };
+  const phoneOnlyItemSx = {
+    ...itemSx,
+    "@media (min-width: 769px)": { display: "none" },
   };
 
   return (
@@ -1532,6 +1547,24 @@ function AttachMenu({ onProduct, onPayment, onFile, onClose }) {
       <Box component="button" type="button" onClick={onFile} sx={itemSx}>
         <FolderOpen size={18} color={WA.greenDark} />
         File
+      </Box>
+      <Box
+        component="button"
+        type="button"
+        onClick={onCamera}
+        sx={phoneOnlyItemSx}
+      >
+        <Camera size={18} color={WA.greenDark} />
+        Camera
+      </Box>
+      <Box
+        component="button"
+        type="button"
+        onClick={onSavedReplies}
+        sx={phoneOnlyItemSx}
+      >
+        <Bookmark size={18} color={WA.greenDark} />
+        Saved
       </Box>
       <Box
         component="button"
@@ -2985,6 +3018,11 @@ export default function ChatWindow({
             setAttachMenuOpen(false);
             fileInputRef.current?.click();
           }}
+          onCamera={() => {
+            setAttachMenuOpen(false);
+            cameraInputRef.current?.click();
+          }}
+          onSavedReplies={handleToggleSavedReplies}
           onClose={() => setAttachMenuOpen(false)}
         />
       )}
@@ -3081,6 +3119,8 @@ export default function ChatWindow({
               ...chatStyles.iconCircleBtn,
               ...chatStyles.composerToolBtn,
               background: savedRepliesOpen ? WA.border : "transparent",
+              // Phones reach saved replies through the "+" tray instead.
+              "@media (max-width: 768px)": { display: "none" },
             }}
           >
             <Bookmark size={18} strokeWidth={2.2} />
@@ -3094,7 +3134,7 @@ export default function ChatWindow({
               setPaymentPanelOpen(false);
             }}
             disabled={uploading || sending}
-            aria-label="Attach"
+            aria-label={attachMenuOpen ? "Close attach tray" : "Attach"}
             title="Attach"
             sx={{
               ...chatStyles.iconCircleBtn,
@@ -3102,26 +3142,12 @@ export default function ChatWindow({
               background: attachMenuOpen ? WA.border : "transparent",
               opacity: uploading ? 0.55 : 1,
               cursor: uploading ? "not-allowed" : "pointer",
+              // The plus turns into the close X on its own.
+              transform: attachMenuOpen ? "rotate(45deg)" : "none",
+              transition: "transform 0.18s, background 0.15s",
             }}
           >
-            <Paperclip size={19} strokeWidth={2.2} />
-          </Box>
-          <Box
-            component="button"
-            type="button"
-            onClick={() => cameraInputRef.current?.click()}
-            disabled={uploading || sending}
-            aria-label="Camera"
-            title="Camera"
-            sx={{
-              ...chatStyles.iconCircleBtn,
-              ...chatStyles.composerToolBtn,
-              opacity: uploading ? 0.55 : 1,
-              cursor: uploading ? "not-allowed" : "pointer",
-              "@media (min-width: 769px)": { display: "none" },
-            }}
-          >
-            <Camera size={19} strokeWidth={2.2} />
+            <Plus size={22} strokeWidth={2.2} />
           </Box>
         </Box>
         <Box sx={chatStyles.composerMain}>
