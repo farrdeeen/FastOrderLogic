@@ -4,6 +4,7 @@ import { Box, Typography } from "@mui/material";
 import {
   ArrowLeft,
   Bookmark,
+  Camera,
   Download,
   FileText,
   Film,
@@ -737,6 +738,212 @@ function ImagePreview({ media, onClose }) {
           boxShadow: "0 20px 80px rgba(0,0,0,0.4)",
         }}
       />
+    </Box>
+  );
+}
+
+// ── Outgoing file preview ────────────────────────────────────────────────────
+// Nothing reaches the customer's phone until Send is pressed here. Every path
+// into an upload (attach menu, drag-drop, camera) lands on this screen first,
+// so a mis-dropped file is a cancel instead of an unsendable WhatsApp message.
+function FilePreviewDialog({
+  pending,
+  caption,
+  sending,
+  onCaptionChange,
+  onSend,
+  onCancel,
+}) {
+  useEffect(() => {
+    if (!pending) return undefined;
+    const onKey = (e) => {
+      if (e.key === "Escape" && !sending) onCancel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [pending, sending, onCancel]);
+
+  if (!pending) return null;
+  const { file, url } = pending;
+  const isImage = file.type.startsWith("image/");
+  const isVideo = file.type.startsWith("video/");
+
+  return (
+    <Box
+      sx={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 1900,
+        background: "rgba(17,27,33,0.97)",
+        display: "flex",
+        flexDirection: "column",
+      }}
+    >
+      {/* Header */}
+      <Box
+        sx={{
+          display: "flex",
+          alignItems: "center",
+          gap: "10px",
+          padding: "12px 14px",
+          paddingTop: "max(12px, env(safe-area-inset-top, 12px))",
+          color: "#fff",
+          flexShrink: 0,
+        }}
+      >
+        <Box
+          component="button"
+          type="button"
+          onClick={onCancel}
+          disabled={sending}
+          aria-label="Cancel"
+          title="Cancel"
+          sx={{
+            width: 38,
+            height: 38,
+            borderRadius: "50%",
+            border: "none",
+            background: "rgba(255,255,255,0.12)",
+            color: "#fff",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            cursor: sending ? "not-allowed" : "pointer",
+            flexShrink: 0,
+          }}
+        >
+          <X size={20} />
+        </Box>
+        <Box sx={{ minWidth: 0 }}>
+          <Box
+            sx={{
+              fontSize: 14,
+              fontWeight: 700,
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+            }}
+          >
+            {file.name}
+          </Box>
+          <Box sx={{ fontSize: 12, opacity: 0.65 }}>
+            {formatBytes(file.size)}
+          </Box>
+        </Box>
+      </Box>
+
+      {/* Preview */}
+      <Box
+        sx={{
+          flex: 1,
+          minHeight: 0,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          padding: "8px 16px",
+          overflow: "auto",
+        }}
+      >
+        {isImage ? (
+          <Box
+            component="img"
+            src={url}
+            alt={file.name}
+            sx={{
+              maxWidth: "100%",
+              maxHeight: "100%",
+              objectFit: "contain",
+              borderRadius: "8px",
+            }}
+          />
+        ) : isVideo ? (
+          <Box
+            component="video"
+            src={url}
+            controls
+            playsInline
+            sx={{
+              maxWidth: "100%",
+              maxHeight: "100%",
+              borderRadius: "8px",
+              background: "#000",
+            }}
+          />
+        ) : (
+          <Box
+            sx={{
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: "12px",
+              color: "rgba(255,255,255,0.85)",
+            }}
+          >
+            <FileText size={72} strokeWidth={1.4} />
+            <Box sx={{ fontSize: 13, textAlign: "center", maxWidth: 280 }}>
+              {file.name}
+            </Box>
+          </Box>
+        )}
+      </Box>
+
+      {/* Caption + send */}
+      <Box
+        sx={{
+          display: "flex",
+          alignItems: "flex-end",
+          gap: "10px",
+          padding: "10px 14px",
+          paddingBottom: "max(12px, env(safe-area-inset-bottom, 12px))",
+          flexShrink: 0,
+        }}
+      >
+        <Box
+          component="textarea"
+          value={caption}
+          onChange={(e) => onCaptionChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              onSend();
+            }
+          }}
+          placeholder="Add a caption"
+          rows={1}
+          disabled={sending}
+          spellCheck
+          lang="en-IN"
+          autoCorrect="on"
+          autoCapitalize="sentences"
+          sx={{
+            flex: 1,
+            minWidth: 0,
+            resize: "none",
+            border: "none",
+            outline: "none",
+            borderRadius: "22px",
+            background: "rgba(255,255,255,0.12)",
+            color: "#fff",
+            padding: "12px 16px",
+            fontFamily: "inherit",
+            fontSize: "16px",
+            lineHeight: 1.35,
+            maxHeight: "108px",
+            "&::placeholder": { color: "rgba(255,255,255,0.5)" },
+          }}
+        />
+        <Box
+          component="button"
+          type="button"
+          onClick={onSend}
+          disabled={sending}
+          aria-label="Send file"
+          title="Send file"
+          sx={{ ...chatStyles.sendBtn, opacity: sending ? 0.55 : 1 }}
+        >
+          <Send size={18} strokeWidth={2.5} />
+        </Box>
+      </Box>
     </Box>
   );
 }
@@ -2023,10 +2230,14 @@ export default function ChatWindow({
   const [paymentAmount, setPaymentAmount] = useState("");
   const [sendingPayment, setSendingPayment] = useState(false);
   const [refiningInput, setRefiningInput] = useState(false);
+  const [pendingFile, setPendingFile] = useState(null); // { file, url } awaiting confirm
+  const [pendingCaption, setPendingCaption] = useState("");
+  const [dragActive, setDragActive] = useState(false);
 
   const scrollRef = useRef(null);
   const textareaRef = useRef(null);
   const fileInputRef = useRef(null);
+  const cameraInputRef = useRef(null);
   const savedReplyFileInputRef = useRef(null);
   const toastTimerRef = useRef(null);
 
@@ -2243,20 +2454,57 @@ export default function ChatWindow({
     }
   };
 
-  const handleFileChange = async (e) => {
+  // Every pick — attach menu, camera, drag-drop — stages the file for confirm
+  // instead of sending it. Only images/videos get an object URL to preview.
+  const stageFile = useCallback(
+    (file) => {
+      if (!file || !chat?.id || uploading) return;
+      setAttachMenuOpen(false);
+      setPendingFile((prev) => {
+        if (prev?.url) URL.revokeObjectURL(prev.url);
+        const previewable =
+          file.type.startsWith("image/") || file.type.startsWith("video/");
+        return { file, url: previewable ? URL.createObjectURL(file) : null };
+      });
+      setPendingCaption(input.trim());
+    },
+    [chat?.id, uploading, input],
+  );
+
+  const clearPendingFile = useCallback(() => {
+    setPendingFile((prev) => {
+      if (prev?.url) URL.revokeObjectURL(prev.url);
+      return null;
+    });
+    setPendingCaption("");
+  }, []);
+
+  // Object URLs outlive the component otherwise.
+  useEffect(() => clearPendingFile, [chat?.id, clearPendingFile]);
+
+  const handleFileChange = (e) => {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file || !chat?.id || uploading) return;
+    stageFile(file);
+  };
+
+  const handleDrop = (e) => {
+    e.preventDefault();
+    setDragActive(false);
+    stageFile(e.dataTransfer?.files?.[0]);
+  };
+
+  const handleSendPendingFile = async () => {
+    if (!pendingFile || !chat?.id || uploading) return;
 
     setUploading(true);
     setError(null);
     try {
-      const caption = input.trim();
-      const result = await uploadChatMedia(chat.id, file, caption);
-      if (caption) {
-        setInput("");
-        if (textareaRef.current) textareaRef.current.style.height = "24px";
-      }
+      const caption = pendingCaption.trim();
+      const result = await uploadChatMedia(chat.id, pendingFile.file, caption);
+      clearPendingFile();
+      setInput("");
+      if (textareaRef.current) textareaRef.current.style.height = "24px";
       await loadMessages(chat.id, false);
       if (!result?.success) {
         setError("File saved in chat, but WhatsApp send may have failed.");
@@ -2514,6 +2762,13 @@ export default function ChatWindow({
 
   return (
     <Box
+      onDragOver={(e) => {
+        // types is a plain array in modern browsers, a DOMStringList in older
+        // Safari — Array.from handles both.
+        if (!Array.from(e.dataTransfer?.types || []).includes("Files")) return;
+        e.preventDefault();
+        if (!uploading) setDragActive(true);
+      }}
       sx={{
         display: "flex",
         flexDirection: "column",
@@ -2526,7 +2781,46 @@ export default function ChatWindow({
         media={mediaPreview}
         onClose={() => setMediaPreview(null)}
       />
+      <FilePreviewDialog
+        pending={pendingFile}
+        caption={pendingCaption}
+        sending={uploading}
+        onCaptionChange={setPendingCaption}
+        onSend={handleSendPendingFile}
+        onCancel={clearPendingFile}
+      />
       <ChatToast toast={toast} onClose={() => setToast(null)} />
+
+      {/* Drop target. Covers the pane while dragging so no child steals the
+          dragleave and makes the overlay flicker. */}
+      {dragActive && (
+        <Box
+          onDragOver={(e) => e.preventDefault()}
+          onDragLeave={() => setDragActive(false)}
+          onDrop={handleDrop}
+          sx={{
+            position: "absolute",
+            inset: 0,
+            zIndex: 1700,
+            background: "rgba(17,27,33,0.72)",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: "12px",
+            color: "#fff",
+            border: `3px dashed ${WA.greenMid}`,
+            borderRadius: "10px",
+            pointerEvents: "auto",
+          }}
+        >
+          <FolderOpen size={44} strokeWidth={1.6} />
+          <Box sx={{ fontSize: 15, fontWeight: 700 }}>Drop to attach</Box>
+          <Box sx={{ fontSize: 12.5, opacity: 0.75 }}>
+            You can add a caption before it sends
+          </Box>
+        </Box>
+      )}
 
       {/* ── Header ── */}
       <Box sx={chatStyles.chatHeader}>
@@ -2758,6 +3052,16 @@ export default function ChatWindow({
           onChange={handleFileChange}
           style={{ display: "none" }}
         />
+        {/* capture= opens the rear camera on phones; desktop browsers ignore it
+            and the button is hidden there anyway. */}
+        <input
+          ref={cameraInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          onChange={handleFileChange}
+          style={{ display: "none" }}
+        />
         <input
           ref={savedReplyFileInputRef}
           type="file"
@@ -2801,6 +3105,23 @@ export default function ChatWindow({
             }}
           >
             <Paperclip size={19} strokeWidth={2.2} />
+          </Box>
+          <Box
+            component="button"
+            type="button"
+            onClick={() => cameraInputRef.current?.click()}
+            disabled={uploading || sending}
+            aria-label="Camera"
+            title="Camera"
+            sx={{
+              ...chatStyles.iconCircleBtn,
+              ...chatStyles.composerToolBtn,
+              opacity: uploading ? 0.55 : 1,
+              cursor: uploading ? "not-allowed" : "pointer",
+              "@media (min-width: 769px)": { display: "none" },
+            }}
+          >
+            <Camera size={19} strokeWidth={2.2} />
           </Box>
         </Box>
         <Box sx={chatStyles.composerMain}>
