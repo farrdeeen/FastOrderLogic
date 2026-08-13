@@ -40,6 +40,11 @@ class Order(Base):
     # encode) and the vendor it routed to. Both stay NULL for Delhivery.
     courier_wbn = Column(String(50))
     courier_vendor = Column(String(40))
+    # What the courier deducted from the wallet for this shipment — written by
+    # services/freight_sync (quote at push, re-priced weekly for Delhivery).
+    # The live column really is spelled "frieght"; do not "correct" it, other
+    # systems read that name. The attribute stays freight everywhere else.
+    freight = Column("frieght", DECIMAL(10, 2))
     created_at = Column(DateTime)
     updated_at = Column(DateTime)
     order_index = Column(Integer, unique=True, nullable=False)

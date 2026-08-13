@@ -251,6 +251,10 @@ _ORDER_SELECT_SQL = """
         -- Drives the courier colour-coding on the order ID and which partner the
         -- track click routes to. NULL means the order shipped before Ekart existed.
         o.courier_partner,
+        -- Courier wallet deduction for this shipment, beside the AWB in the
+        -- delivery cell. NULL until services/freight_sync prices it. The live
+        -- column is spelled "frieght" — aliased here so the API stays readable.
+        o.frieght AS freight,
         o.utr_number,
         o.invoice_number,
         o.created_at,

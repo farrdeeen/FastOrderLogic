@@ -131,6 +131,18 @@ async def on_startup():
         import logging
         logging.getLogger(__name__).warning("Bulk order schema provisioning failed: %s", exc)
 
+    # orders.freight — the courier wallet deduction shown next to the AWB. The
+    # column is provisioned here because the orders list SELECTs it: missing, it
+    # 500s every /orders call, not just this feature. Safe in every gunicorn
+    # worker — the weekly sweep itself is behind a MySQL GET_LOCK.
+    try:
+        from services import freight_sync
+        freight_sync.ensure_column()
+        freight_sync.start_weekly_freight_sync()
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Freight sync failed to start: %s", exc)
+
     # Watches the price-book version counter so an edit on another gunicorn
     # worker still reaches this worker's dashboards.
     try:

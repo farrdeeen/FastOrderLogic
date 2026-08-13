@@ -139,6 +139,17 @@ export const STYLES = `
     max-width: 100%;
   }
   .waybill-link:hover { color: var(--accent-dark); }
+  /* AWB + what the courier charged for it, on one line. min-width:0 so the AWB
+     keeps its ellipsis instead of pushing the amount out of the cell. */
+  .waybill-row { display: flex; align-items: baseline; gap: 5px; max-width: 100%; }
+  .waybill-row .waybill-link { min-width: 0; }
+  .freight-amt {
+    font-family: 'DM Mono', monospace;
+    font-size: 10.5px;
+    color: var(--text2);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
   .push-btn {
     display: inline-flex; align-items: center; gap: 3px;
     padding: 2px 7px;

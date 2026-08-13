@@ -1772,7 +1772,7 @@ async def send_order_confirmation_endpoint(
                    s.name AS state_name
             FROM orders o
             LEFT JOIN address          a  ON a.address_id  = o.address_id
-            LEFT JOIN states           s  ON s.id          = a.state_id
+            LEFT JOIN state            s  ON s.state_id    = a.state_id
             LEFT JOIN customer         c  ON c.customer_id  = o.customer_id
             LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
             WHERE o.order_id = :oid LIMIT 1

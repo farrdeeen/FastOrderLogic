@@ -163,6 +163,28 @@ def _subscription_error_rows(db: Session, subscription_ids: list[int]) -> list[d
     return [dict(row) for row in rows]
 
 
+# A subscription created under a different VAPID key can never be pushed to
+# again: the push service rejects it on every single attempt, forever — 400
+# VapidPkHashMismatch from Mozilla autopush, 403 "credentials … do not
+# correspond" from FCM. Retiring it is the only exit, and it costs nothing: the
+# browser re-subscribes under the current key on its next visit, because
+# pushNotifications.js compares applicationServerKey and rotates itself.
+#
+# Matched on the response text, not the bare status, so an ordinary 400/403 (a
+# malformed payload, a temporary refusal) still just records last_error and is
+# retried. Only these two verdicts are permanent.
+_DEAD_KEY_MARKERS = ("vapidpkhashmismatch", "do not correspond")
+
+
+def _is_permanently_dead(status_code, error_text: str) -> bool:
+    if status_code in (404, 410):          # endpoint gone — the pre-existing case
+        return True
+    if status_code in (400, 401, 403):
+        blob = (error_text or "").lower()
+        return any(marker in blob for marker in _DEAD_KEY_MARKERS)
+    return False
+
+
 def _send_to_subscription(db: Session, subscription: dict, payload: dict) -> dict:
     if not is_web_push_configured():
         return {"ok": False, "error": "web_push_not_configured"}
@@ -192,7 +214,7 @@ def _send_to_subscription(db: Session, subscription: dict, payload: dict) -> dic
         if response_text and response_text not in error_text:
             error_text = f"{error_text} | response={response_text}"
         logger.warning("Web push failed status=%s error=%s", status_code, error_text)
-        if status_code in (404, 410):
+        if _is_permanently_dead(status_code, error_text):
             disable_subscription(db, subscription["endpoint"], error_text)
         else:
             db.execute(
