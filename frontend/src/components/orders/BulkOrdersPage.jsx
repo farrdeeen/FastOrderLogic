@@ -644,6 +644,25 @@ export default function BulkOrdersPage({ onBack, onOrdersCreated }) {
     }
   };
 
+  /* The upload format, as a file. Server-built from the parser's own header
+     list, so it cannot drift from what /parse accepts. Same blob dance as the
+     batch export — the endpoint needs the auth header, so no plain <a href>. */
+  const downloadTemplate = async () => {
+    try {
+      const res = await api.get("/bulk-orders/template", { responseType: "blob" });
+      const url = URL.createObjectURL(res.data);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "dispatch-sheet-format.xlsx";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      toast.error(errText(err, "Could not build the format sheet"));
+    }
+  };
+
   const updateDraft = useCallback((index, next) => {
     setDrafts((prev) =>
       prev.map((d, i) =>
@@ -790,14 +809,25 @@ export default function BulkOrdersPage({ onBack, onOrdersCreated }) {
           >
             <div className="f-field" style={{ flex: "2 1 260px" }}>
               <label className="f-label">Dispatch sheet (.xlsx)</label>
-              <input
-                ref={fileRef}
-                type="file"
-                accept=".xlsx,.xlsm"
-                disabled={parsing}
-                onChange={(e) => handleFile(e.target.files?.[0])}
-                style={{ fontSize: 12 }}
-              />
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept=".xlsx,.xlsm"
+                  disabled={parsing}
+                  onChange={(e) => handleFile(e.target.files?.[0])}
+                  style={{ fontSize: 12, flex: 1, minWidth: 0 }}
+                />
+                <button
+                  type="button"
+                  className="f-btn f-btn-secondary f-btn-sm"
+                  onClick={downloadTemplate}
+                  style={{ whiteSpace: "nowrap" }}
+                  title="Download a blank sheet in the exact format this page reads, with one example row"
+                >
+                  ⬇ Format
+                </button>
+              </div>
             </div>
             <div className="f-field" style={{ flex: "2 1 220px" }}>
               <label className="f-label required">Party (this batch)</label>

@@ -45,6 +45,59 @@ _HEADERS = {
 
 _DEFAULT_GST = 18.0
 
+# The blank sheet offered for download, in the order a dispatch sheet reads.
+# Every entry must normalise into _HEADERS above — that is what makes the
+# downloaded file one this parser accepts, and test_bulk_template.py holds the
+# two together, so renaming a header here without teaching the parser fails
+# there rather than on someone's upload.
+TEMPLATE_HEADERS = [
+    "PO Number",
+    "Date (Today)",
+    "DS/KO CODE/Bank Name",
+    "Consignee Name",
+    "Consignee Mobile No.",
+    "Whatsapp No.",
+    "Address",
+    "Post Office",
+    "District",
+    "State",
+    "Pincode",
+    "Landmark",
+    "Item Name * Quantity",
+    "Amount on Packet",
+]
+
+TEMPLATE_WIDTHS = [10, 12, 20, 22, 18, 16, 34, 16, 16, 18, 10, 18, 30, 14]
+
+
+def template_row(product_names: list) -> list:
+    """One filled-in row for the template, in TEMPLATE_HEADERS order.
+
+    Multi-item on purpose: several products on one consignee is the case people
+    get wrong, and the only way to express it is one line per item inside the
+    single "Item Name * Quantity" cell (parse_items splits on newlines). The
+    product names are passed in from the live catalogue so the sample row
+    resolves when it is uploaded back, instead of teaching a name we don't sell.
+    """
+    first = product_names[0] if product_names else "Exact product name from your catalogue"
+    second = product_names[1] if len(product_names) > 1 else first
+    return [
+        "074",
+        datetime.now().strftime("%d.%m.%Y"),
+        "KO-1234 / State Bank of India",
+        "Ramesh Kumar",
+        "9876543210",
+        "9876543210",
+        "12 Main Road, Near Bus Stand",
+        "Sector 4",
+        "Morena",
+        "Madhya Pradesh",
+        "476001",
+        "Opposite SBI ATM",
+        f"{first} * 2\n{second} * 1",
+        4500,
+    ]
+
 
 def _norm(value) -> str:
     """Lowercase, collapse whitespace. Sheets are full of double spaces and

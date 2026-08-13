@@ -43,7 +43,15 @@ from routes.orders import (
     notify_order_change,
     save_serial_numbers,
 )
-from services.bulk_order_service import customer_name_for, one_line, parse_sheet, remarks_for
+from services.bulk_order_service import (
+    TEMPLATE_HEADERS,
+    TEMPLATE_WIDTHS,
+    customer_name_for,
+    one_line,
+    parse_sheet,
+    remarks_for,
+    template_row,
+)
 from services.chat_media_service import save_media_bytes
 from services.courier_tracking import tracking_for
 from services.xlsx_reader import read_rows
@@ -191,6 +199,41 @@ class BatchSerialPayload(BaseModel):
 
 class InvoicePayload(BaseModel):
     invoice_number: str
+
+
+# ── Blank sheet ──────────────────────────────────────────────────────────────
+@router.get("/template")
+def download_template(db: Session = Depends(get_db)):
+    """The upload format as a real .xlsx, with one worked example row.
+
+    Built from the parser's own header list, so what this hands out is by
+    construction a file /parse accepts. The sample names products from the live
+    catalogue because an example that fails to match on re-upload teaches the
+    wrong thing about the format.
+    """
+    names = [
+        row[0]
+        for row in db.execute(
+            text("""
+                SELECT name FROM products
+                WHERE name IS NOT NULL AND TRIM(name) <> ''
+                ORDER BY COALESCE(is_visible, 1) DESC, product_id ASC
+                LIMIT 2
+            """)
+        ).fetchall()
+    ]
+
+    blob = write_sheet(
+        TEMPLATE_HEADERS,
+        [template_row(names)],
+        sheet_name="Dispatch Sheet",
+        widths=TEMPLATE_WIDTHS,
+    )
+    return Response(
+        content=blob,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="dispatch-sheet-format.xlsx"'},
+    )
 
 
 # ── Parse ────────────────────────────────────────────────────────────────────
