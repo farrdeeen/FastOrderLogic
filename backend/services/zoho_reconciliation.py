@@ -338,6 +338,7 @@ def _evaluate(txn: dict, account: dict, order: dict, matched_by: str, matched_ke
     proposal = {
         "transaction_id": txn.get("transaction_id"),
         "account": account["key"],
+        "account_id": account["account_id"],
         "account_name": account["live_name"],
         "date": txn.get("date"),
         "amount": amount,
@@ -599,7 +600,12 @@ def apply_matches(session, headers: dict, selections: Iterable[dict],
                   mark_sent: bool = False) -> dict:
     """
     Each selection is {"transaction_id", "invoice_id", "amount", "date",
-    "reference_number"}.
+    "reference_number", "account_id"}.
+
+    account_id has to be the uncategorized transaction's own bank account —
+    Zoho rejects the categorize call with code 11086 ("Invalid account
+    chosen") if it's left out, since categorizing decides what an existing
+    bank movement WAS, not where to deposit a new payment.
 
     `/banktransactions/uncategorized/{id}/match` against an invoice only
     succeeds when the transaction amount equals the invoice's full balance —
@@ -670,6 +676,7 @@ def apply_matches(session, headers: dict, selections: Iterable[dict],
             headers=headers,
             json={
                 "customer_id": invoice.get("customer_id"),
+                "account_id": sel.get("account_id"),
                 "amount": amount,
                 "date": sel.get("date") or datetime.now().strftime("%Y-%m-%d"),
                 "reference_number": sel.get("reference_number") or "",

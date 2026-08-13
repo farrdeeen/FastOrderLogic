@@ -971,6 +971,7 @@ class ReconcileSelection(BaseModel):
     amount: float
     date: Optional[str] = None
     reference_number: Optional[str] = None
+    account_id: Optional[str] = None
 
 
 class ReconcileApplyRequest(BaseModel):

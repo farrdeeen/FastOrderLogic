@@ -84,6 +84,7 @@ export default function PaymentReconSection({ isMobile }) {
           amount: p.amount,
           date: p.date,
           reference_number: p.matched_key,
+          account_id: p.account_id,
         })),
         mark_sent: markSent,
       });
