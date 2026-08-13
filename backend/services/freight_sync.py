@@ -1,23 +1,27 @@
 """
 services/freight_sync.py
 ────────────────────────
-orders.freight — what the courier takes out of the wallet for a shipment.
+orders.frieght = the ACTUAL amount the courier took out of the wallet for a
+shipment. Not a quote, not a rate-card calculation — what was billed.
 
-It is written in two places, because the two couriers expose different things:
+EKART — solved. `/data/v2/shipment-charges/list` (POST, date range, paginated)
+is the wallet ledger: per shipment it returns `total` plus the breakdown
+(freightCharges, codCharges, taxes) and the weight Ekart actually charged, keyed
+by `orderNumber` — our own order id. Verified live 2026-08-13.
 
-  * At push (routes/couriers.push): the quote the shipment is manifested
-    against, priced at the exact dimensions it went out with. For Ekart this IS
-    the deduction — /data/v3/serviceability is the price it debits at manifest,
-    and nothing in its B2C API reports a per-shipment billed amount afterwards.
-  * Weekly: Delhivery shipments are re-priced at the weight Delhivery says it
-    charged (ChargedWeight, off its own tracking response). That is where a real
-    deduction diverges from the quote — a reweigh or a volumetric weight is the
-    whole reason the number moves.
+DELHIVERY — not available on the credential we hold. The per-AWB wallet
+transaction is `/web/api/forward_orders/sale_orders/transaction_by_awb/{awb}` on
+`ucp-app-gateway.delhivery.com`; the path exists but answers 401 to
+DELHIVERY_TOKEN, because the UCP gateway authenticates through Delhivery One's
+Keycloak SSO, not the express API token. Its express API offers only
+`/api/kinko/v1/invoice/charges`, which Delhivery's own docs call approximate —
+an estimate, so it is deliberately NOT used here. Delhivery rows keep whatever
+freight they already had until a UCP credential exists; wiring one in means
+adding a `_delhivery_actuals()` next to `_ekart_actuals()` and nothing else.
 
-Neither courier publishes a wallet ledger on the B2C plan, so these numbers are
-the couriers' own rate cards at the couriers' own charged weight, not a
-statement read. Adjustments raised after delivery (weight disputes, RTO legs)
-are not visible here.
+Re-read rather than filled-once: a charge can move after the fact (weight
+dispute, an RTO leg), so each run re-reads the whole window and writes the
+current figure. Rows the ledger has no record of are left exactly as they are.
 """
 
 import asyncio
@@ -40,15 +44,17 @@ logger = logging.getLogger(__name__)
 # freight.
 _COLUMN = "frieght"
 
-# Monday 03:00 by default — after the week's dispatches are all scanned and
-# weighed, and outside working hours so the courier APIs aren't competing with
-# the operator's compare screen.
+# Monday 03:00 by default — a full week of charges have settled by then, and it
+# is outside working hours.
 RUN_WEEKDAY = int(os.getenv("FREIGHT_SYNC_WEEKDAY", "0"))   # 0 = Monday
 RUN_HOUR = int(os.getenv("FREIGHT_SYNC_HOUR", "3"))
 
-# Delhivery's charge API is capped at 40 requests/minute and throttles the whole
-# IP for a minute once exceeded. Each order here costs three calls, so space them.
-SPACING_SECONDS = float(os.getenv("FREIGHT_SYNC_SPACING", "2"))
+# How far back each run re-reads. Wider than a week on purpose: a charge raised
+# late (dispute, RTO) still lands on the right order.
+LOOKBACK_DAYS = int(os.getenv("FREIGHT_SYNC_DAYS", "45"))
+
+EKART_CHARGES_PATH = "/data/v2/shipment-charges/list"
+_PAGE_SIZE = 100
 
 _LOCK_NAME = "fol_freight_sync"
 _TASK: Optional[asyncio.Task] = None
@@ -89,135 +95,109 @@ def ensure_column(db=None) -> None:
             db.close()
 
 
-def _store(db, order_id: str, amount: float) -> None:
-    db.execute(
-        text(f"UPDATE orders SET {_COLUMN} = :amt WHERE order_id = :oid"),
-        {"amt": round(float(amount), 2), "oid": order_id},
-    )
+# ── Ekart's wallet ledger ─────────────────────────────────────────────────────
+def parse_charge_records(records) -> dict:
+    """`{order_id or waybill: billed amount}` from a shipment-charges page.
+
+    Split out so the field names Ekart bills on are pinned by a test rather than
+    discovered again in production. A record with no total is a shipment Ekart
+    has not charged for yet, which is not the same as a zero charge — it is
+    skipped, and the next run picks it up once it is billed.
+    """
+    out = {}
+    for record in records or []:
+        try:
+            total = float(record.get("total") or 0)
+        except (TypeError, ValueError):
+            continue
+        if total <= 0:
+            continue
+        # orderNumber is our own order_id; wbn is the fallback when a shipment
+        # was manifested outside this system.
+        for key in (record.get("orderNumber"), record.get("wbn")):
+            key = str(key or "").strip()
+            if key:
+                out[key] = total
+    return out
+
+
+async def _ekart_actuals(days: int) -> tuple[dict, int]:
+    """Every Ekart charge raised in the last `days` days, and how many shipments
+    that was — the map holds two keys per shipment, so its length is not a count
+    of anything a human would recognise."""
+    from routes import ekart as ekt
+
+    now = datetime.now()
+    body = {
+        "from": (now - timedelta(days=days)).strftime("%Y-%m-%d"),
+        "to": now.strftime("%Y-%m-%d"),
+        "pageSize": _PAGE_SIZE,
+    }
+
+    charges, shipments, page, pages = {}, 0, 1, 1
+    while page <= pages:
+        response = await ekt._request(
+            "POST", EKART_CHARGES_PATH, json_body={**body, "page": page}
+        )
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Ekart charges HTTP {response.status_code}: {response.text[:200]}"
+            )
+        payload = response.json() or {}
+        records = payload.get("data") or []
+        charges.update(parse_charge_records(records))
+        shipments += len(records)
+        pages = int(payload.get("totalPages") or 1)
+        page += 1
+    return charges, shipments
+
+
+# ── writing ───────────────────────────────────────────────────────────────────
+def _apply(db, charges: dict) -> int:
+    """Store each billed amount against its order. Returns rows actually changed.
+
+    Matched on order_id OR awb_number in one statement, and only written when the
+    figure differs, so a re-read of an unchanged window is free and the 4.5k
+    values already in the column are never churned.
+    """
+    changed = 0
+    for key, amount in charges.items():
+        result = db.execute(
+            text(f"""
+                UPDATE orders
+                   SET {_COLUMN} = :amt
+                 WHERE (order_id = :key OR awb_number = :key)
+                   AND ({_COLUMN} IS NULL OR {_COLUMN} <> :amt)
+            """),
+            {"amt": round(amount, 2), "key": key},
+        )
+        changed += result.rowcount or 0
     db.commit()
+    return changed
 
 
-# ── push-time capture ─────────────────────────────────────────────────────────
-_QUOTE_FIELDS = ("order_id", "weight", "length", "breadth", "height", "payment_mode", "cod_amount")
-
-
-async def capture_push_quote(db, courier: str, payload) -> Optional[float]:
-    """Price the shipment we just manifested and store it against the order.
-
-    Never raises: the parcel exists by the time this runs, so a courier hiccup
-    on the quote must not turn a successful push into a failed request.
-    """
-    order_id = getattr(payload, "order_id", "")
-    try:
-        from routes import delhivery as dlv, ekart as ekt
-
-        args = {field: getattr(payload, field) for field in _QUOTE_FIELDS}
-        if courier == "ekart":
-            quote = await ekt.estimate(ekt.EkartEstimatePayload(**args), db)
-        else:
-            quote = await dlv.estimate_delhivery(dlv.EstimatePayload(**args), db)
-
-        cost = float(quote.get("cost") or 0)
-        if cost <= 0:            # 0 means "not quoted", not "free"
-            return None
-        ensure_column(db)
-        _store(db, order_id, cost)
-        return cost
-    except Exception as exc:
-        logger.warning("freight: could not price %s on %s: %s", order_id, courier, exc)
-        return None
-
-
-# ── weekly re-price (Delhivery) ───────────────────────────────────────────────
-def _charged_kg(value) -> Optional[float]:
-    """Delhivery's tracking ChargedWeight, normalised to kg.
-
-    The B2C APIs speak grams (the charge API's parameter is literally `cgm`) and
-    that is what tracking returns, but a few accounts report kg. Nothing we ship
-    weighs 50 kg, so anything at or above that can only be grams.
-    """
-    try:
-        weight = float(value)
-    except (TypeError, ValueError):
-        return None
-    if weight <= 0:
-        return None
-    return weight / 1000 if weight >= 50 else weight
-
-
-def _payment_mode(payment_type) -> str:
-    return "COD" if "cod" in str(payment_type or "").lower() else "Prepaid"
-
-
-async def _delhivery_freight(db, row) -> Optional[float]:
-    """Delhivery's own price for this shipment at its own charged weight.
-
-    Returns None when the parcel hasn't been weighed yet — the row keeps its NULL
-    freight and the next weekly run picks it up.
-    """
-    from routes import delhivery as dlv
-
-    track = await dlv.track_shipment(row["awb_number"])
-    kg = _charged_kg((track.get("raw") or {}).get("ChargedWeight"))
-    if kg is None:
-        return None
-
-    quote = await dlv.estimate_delhivery(
-        dlv.EstimatePayload(
-            order_id=row["order_id"],
-            weight=kg,
-            payment_mode=_payment_mode(row["payment_type"]),
-        ),
-        db,
-    )
-    return float(quote.get("cost") or 0) or None
-
-
-# Ekart is absent from this query on purpose: its freight is captured at push
-# (the quote it debits at manifest) and its API exposes no post-shipment amount
-# and no charged weight to re-price against, so a weekly re-quote would only be
-# able to guess at the dimensions.
-_PENDING_SQL = text(f"""
-    SELECT o.order_id, o.awb_number, o.payment_type
-    FROM orders o
-    WHERE o.{_COLUMN} IS NULL
-      AND o.awb_number IS NOT NULL
-      AND o.awb_number NOT IN ('', 'To be assigned')
-      AND o.created_at >= :since
-      AND COALESCE(o.courier_partner, 'delhivery') = 'delhivery'
-    ORDER BY o.created_at DESC
-    LIMIT :limit
-""")
-
-
-async def sync_once(*, limit: int = 400, days: int = 90) -> dict:
-    """Fill in every missing Delhivery freight from the last `days` days.
-
-    Only NULLs — the column already holds 4.5k values from before this existed
-    and those are not ours to overwrite. 400 covers the standing backlog (360 on
-    2026-08-13) in a single run at ~30 orders/minute.
-    """
+async def sync_once(*, days: Optional[int] = None) -> dict:
+    """Pull the courier ledgers and write what was actually charged."""
+    days = days or LOOKBACK_DAYS
     db = SessionLocal()
     try:
         ensure_column(db)
-        rows = db.execute(
-            _PENDING_SQL,
-            {"since": datetime.now() - timedelta(days=days), "limit": limit},
-        ).mappings().all()
+        try:
+            charges, shipments = await _ekart_actuals(days)
+        except Exception as exc:
+            logger.warning("freight: Ekart charge ledger unavailable: %s", exc)
+            return {"days": days, "error": str(exc)[:200], "ekart_billed": 0, "updated": 0}
 
-        filled = 0
-        for row in rows:
-            try:
-                cost = await _delhivery_freight(db, row)
-            except Exception as exc:
-                logger.warning("freight: %s could not be priced: %s", row["order_id"], exc)
-                cost = None
-            if cost:
-                _store(db, row["order_id"], cost)
-                filled += 1
-            await asyncio.sleep(SPACING_SECONDS)
-
-        return {"scanned": len(rows), "filled": filled, "unpriced": len(rows) - filled}
+        updated = _apply(db, charges)
+        # Delhivery contributes nothing until a UCP credential exists — see the
+        # module docstring. Reported explicitly so a zero here is not read as a
+        # silent failure.
+        return {
+            "days": days,
+            "ekart_billed": shipments,
+            "updated": updated,
+            "delhivery": "unavailable — needs Delhivery One (UCP) credentials",
+        }
     finally:
         db.close()
 
@@ -227,9 +207,8 @@ async def sync_once(*, limit: int = 400, days: int = 90) -> dict:
 def _single_runner():
     """True for exactly one gunicorn worker.
 
-    Every worker starts this scheduler, and Delhivery throttles the whole IP at
-    40 charge requests a minute — four workers running the same sweep is how the
-    operator loses the compare screen. GET_LOCK lives on the connection, so the
+    Every worker starts this scheduler, so without a lock the ledger would be
+    paged through once per worker. GET_LOCK lives on the connection, so the
     connection is held open for the whole run rather than borrowed per query.
     """
     conn = engine.connect()
@@ -260,8 +239,7 @@ async def _loop() -> None:
                 if not mine:
                     logger.info("freight: weekly sync already running on another worker")
                 else:
-                    result = await sync_once()
-                    logger.info("freight: weekly sync %s", result)
+                    logger.info("freight: weekly sync %s", await sync_once())
         except Exception:
             logger.exception("freight: weekly sync failed")
 

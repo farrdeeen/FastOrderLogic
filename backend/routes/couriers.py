@@ -127,25 +127,20 @@ async def push_to_courier(payload: PushPayload, db: Session = Depends(get_db)):
 
     common = payload.model_dump(exclude={"courier"})
 
+    # orders.frieght is deliberately not written here. It holds what the courier
+    # actually billed, and at push time nothing has been billed yet — Ekart's
+    # charge lands in its ledger within a day and services/freight_sync reads it
+    # from there.
     if courier == "ekart":
-        result = await ekt.push_order_to_ekart(ekt.EkartPushPayload(**common), db)
-    else:
-        result = await dlv.push_order_to_delhivery(dlv.PushOrderPayload(**common), db)
+        return await ekt.push_order_to_ekart(ekt.EkartPushPayload(**common), db)
 
-    # What this shipment costs us, priced at the dimensions it actually shipped
-    # with. Ekart debits its quote at manifest, so for Ekart this is the wallet
-    # deduction; Delhivery's stays a quote until services/freight_sync re-prices
-    # it weekly at Delhivery's own charged weight.
-    if not result.get("already_pushed"):
-        result["freight"] = await freight_sync.capture_push_quote(db, courier, payload)
-
-    return result
+    return await dlv.push_order_to_delhivery(dlv.PushOrderPayload(**common), db)
 
 
 @router.post("/freight/sync")
-async def sync_freight(limit: int = 400, days: int = 90):
-    """Run the weekly freight fill now — for backfills and for checking on live."""
-    return await freight_sync.sync_once(limit=limit, days=days)
+async def sync_freight(days: Optional[int] = None):
+    """Pull the courier charge ledgers now, instead of waiting for Monday."""
+    return await freight_sync.sync_once(days=days)
 
 
 @router.get("/track/{order_id}")

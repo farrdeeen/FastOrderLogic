@@ -1,10 +1,10 @@
-"""Freight sync: the two conversions that decide whether the stored number is right.
+"""Freight sync: what we read out of the courier's charge ledger, and when.
 
     python3 backend/tests/test_freight_sync.py
 
-No DB, no network — these are the pure bits. A wrong ChargedWeight unit prices a
-0.6 kg parcel as a 600 kg one (or the reverse), and a weekly timer that fires the
-same day it was scheduled would sweep every startup instead of once a week.
+No DB, no network. The record below is a real row from Ekart's
+/data/v2/shipment-charges/list, trimmed — it pins the field names the money
+comes out of, so a renamed field fails here instead of silently writing nothing.
 """
 
 import sys
@@ -15,29 +15,44 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from services import freight_sync as fs  # noqa: E402
 
+EKART_RECORD = {
+    "ctime": 1786541537282,
+    "chargeDate": 1786598105000,
+    "id": "LUAP0001424883",
+    "swiftId": "LUAP0001424883",
+    "wbn": "LUAP0001424883",
+    "orderNumber": "05525#06007",
+    "shipmentStatus": "Out for Pickup",
+    "zone": "D",
+    "courier": "EKART",
+    "chargedWeight": 500,
+    "freightCharges": "49.00",
+    "codCharges": "0.00",
+    "taxes": "8.82",
+    "total": "57.82",
+}
 
-def test_charged_weight_units():
-    # Grams — what Delhivery's B2C tracking actually returns.
-    assert fs._charged_kg(500) == 0.5
-    assert fs._charged_kg("1200") == 1.2
-    # Kilograms — the accounts that report kg. 49 kg would be absurd for B2C,
-    # so the boundary sits below it.
-    assert fs._charged_kg(0.5) == 0.5
-    assert fs._charged_kg(2) == 2
-    assert fs._charged_kg(49.9) == 49.9
-    assert fs._charged_kg(50) == 0.05
-    # Not weighed yet / junk → no price, the row keeps its NULL.
-    assert fs._charged_kg(None) is None
-    assert fs._charged_kg(0) is None
-    assert fs._charged_kg("") is None
-    assert fs._charged_kg("NA") is None
+
+def test_reads_the_billed_total():
+    charges = fs.parse_charge_records([EKART_RECORD])
+    # Keyed both ways: our order id, and the waybill for anything manifested
+    # outside this system.
+    assert charges["05525#06007"] == 57.82
+    assert charges["LUAP0001424883"] == 57.82
+    # The billed total, not the freight component — taxes and COD are debited too.
+    assert charges["05525#06007"] != 49.00
 
 
-def test_payment_mode():
-    assert fs._payment_mode("cod") == "COD"
-    assert fs._payment_mode("COD") == "COD"
-    assert fs._payment_mode("prepaid") == "Prepaid"
-    assert fs._payment_mode(None) == "Prepaid"
+def test_skips_what_is_not_billed_yet():
+    # No total, null total, zero: Ekart has not charged for these. Storing 0
+    # would read as "this shipment was free" and never be revisited.
+    assert fs.parse_charge_records([{"orderNumber": "A", "total": None}]) == {}
+    assert fs.parse_charge_records([{"orderNumber": "A", "total": "0.00"}]) == {}
+    assert fs.parse_charge_records([{"orderNumber": "A"}]) == {}
+    assert fs.parse_charge_records([{"total": "57.82"}]) == {}   # nothing to match on
+    assert fs.parse_charge_records([]) == {}
+    assert fs.parse_charge_records(None) == {}
+    assert fs.parse_charge_records([{"orderNumber": "A", "total": "n/a"}]) == {}
 
 
 def test_weekly_schedule():
@@ -45,19 +60,16 @@ def test_weekly_schedule():
     hour = 3600
 
     # Wednesday 12:00 → the coming Monday, five days out.
-    wed = datetime(2026, 8, 12, 12, 0)
-    assert fs._seconds_until_run(wed) == 5 * 24 * hour - 9 * hour
-
+    assert fs._seconds_until_run(datetime(2026, 8, 12, 12, 0)) == 5 * 24 * hour - 9 * hour
     # Monday 01:00 → later the same morning.
     assert fs._seconds_until_run(datetime(2026, 8, 10, 1, 0)) == 2 * hour
-
     # Monday 03:00 exactly, and after it → next week, never a same-tick refire.
     assert fs._seconds_until_run(datetime(2026, 8, 10, 3, 0)) == 7 * 24 * hour
     assert fs._seconds_until_run(datetime(2026, 8, 10, 4, 0)) == 7 * 24 * hour - hour
 
 
 if __name__ == "__main__":
-    test_charged_weight_units()
-    test_payment_mode()
+    test_reads_the_billed_total()
+    test_skips_what_is_not_billed_yet()
     test_weekly_schedule()
-    print("✅ freight sync: weight units, payment mode and weekly timer all hold")
+    print("✅ freight sync: billed totals parsed, unbilled skipped, weekly timer holds")
