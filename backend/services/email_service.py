@@ -172,8 +172,21 @@ def send_order_email(db: Session, order_id: str) -> bool:
 
         # Admin always; customer if we have a plausible email.
         cust_email = (row.get("cust_email") or "").strip()
-        admin_subject = f"[{status_label}] New order {order_id} — {amount}"
-        _send(cfg, [_ADMIN_EMAIL], admin_subject, body)
+
+        # Sales gets ONE shape of order mail whatever the channel. The store app
+        # (mtm-store/affiliate checkouts) sends "You have got new DaSh order
+        # {id} — {name}" and writes those orders straight to MySQL, so it never
+        # sees the offline and AI/WhatsApp orders that reach this function —
+        # which is most of them. Matching its subject means one mail per order,
+        # in one format, with nothing left unannounced.
+        # _one_line: the customer name now reaches a Subject: header, and a CR/LF
+        # in it is header injection.
+        admin_subject = f"You have got new DaSh order {order_id} — {_one_line(name, 120)}"
+        admin_body = (
+            f"You have got new DaSh order {order_id} from {name} "
+            f"({cust_email or 'no email'}).\n\n{body}"
+        )
+        _send(cfg, [_ADMIN_EMAIL], admin_subject, admin_body)
         logger.info("send_order_email: admin email sent for %s", order_id)
 
         if "@" in cust_email and "." in cust_email:
