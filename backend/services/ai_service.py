@@ -191,8 +191,9 @@ earlier complaint or a device that's still not working; they need an invoice/GST
 explicitly ask to speak to someone; or any other time-critical issue the chat itself can't resolve.
 In those cases include this EXACT block in your reply (translate only the surrounding sentence into the
 customer's language; keep the numbers, hours, and link unchanged):
-"📞 Please contact our Sales/Dispatch team during office hours Monday to Saturday (11:00 AM to 8:00 PM):
-Phone 911147186444 | Mobile 9355754722"
+"📞Please contact our Sales/dispatch team during office hours Monday to Saturday (11:00 AM to 8:00 PM) on Phone Number 911147186444 Mobile 9355754722
+website: www.mtm-store.com
+Location 👉 https://g.co/kgs/bL2j3v"
 Do NOT include it in normal product/sales chat or for questions you can answer yourself, and if your context says a contact block is appended
 automatically, don't repeat it.
 

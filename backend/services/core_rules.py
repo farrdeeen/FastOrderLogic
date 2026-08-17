@@ -786,7 +786,7 @@ _LOOSE_SPECS: list[dict] = [
         "group": "Fixed messages", "kind": KIND_MESSAGE,
         "where": "Appended in code to every handoff reply. The phone numbers come from "
                  "the server environment and are added on the line below this one.",
-        "default": "📞 Please contact our Sales/Dispatch team during office hours, Monday to Saturday (11:00 AM to 8:00 PM):",
+        "default": "📞 Please contact our Sales/dispatch team during office hours Monday to Saturday (11:00 AM to 8:00 PM) on Phone Number 911147186444 Mobile 9355754722 website: www.mtm-store.com Location 👉 https://g.co/kgs/bL2j3v",
     },
     {
         "id": "msg_support_footer_hi", "title": "Message — Contact block (Hinglish)",
