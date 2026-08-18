@@ -36,6 +36,9 @@ export default function ProductPicker({
   // half rows of thumbnails visible. Callers in that position pass "none" and
   // let the dialog do the scrolling.
   gridMaxHeight = 300,
+  // Which endpoint the catalogue comes from. The IndiaMART caller is reached by
+  // admins, who cannot call the marketing router at all — see listIndiamartProducts.
+  fetchProducts = listProducts,
 }) {
   const [query, setQuery] = useState("");
   const [rows, setRows] = useState([]);
@@ -53,7 +56,7 @@ export default function ProductPicker({
     debounce.current = setTimeout(() => {
       let alive = true;
       setLoading(true);
-      listProducts(query, 24)
+      fetchProducts(query, 24)
         .then((data) => alive && (setRows(data), setError("")))
         .catch((err) =>
           alive &&
@@ -67,7 +70,7 @@ export default function ProductPicker({
       };
     }, 250);
     return () => clearTimeout(debounce.current);
-  }, [query]);
+  }, [query, fetchProducts]);
 
   const selectedIds = useMemo(() => new Set(selected || []), [selected]);
 

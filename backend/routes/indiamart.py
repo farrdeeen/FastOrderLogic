@@ -27,6 +27,7 @@ Endpoints
     GET  /indiamart/leads/{id}          — one lead, including the raw payload
     PUT  /indiamart/leads/{id}          — status / notes
     POST /indiamart/leads/{id}/call     — log a click-to-call
+    GET  /indiamart/products            — catalogue for the WhatsApp picker
     POST /indiamart/leads/{id}/whatsapp — send shop_now for a chosen product
     POST /indiamart/sync                — pull now instead of waiting
     POST /indiamart/push/{identifier}   — IndiaMART's real-time lead push
@@ -45,6 +46,7 @@ from pydantic import BaseModel
 
 from auth.clerk_auth import get_current_user as require_user, require_admin
 from services import indiamart_leads
+from services.marketing import products
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +154,18 @@ def log_call(lead_id: int, user=Depends(require_user)):
         raise HTTPException(status_code=404, detail="No such lead")
     logger.info("indiamart: call logged for lead %s by %s", lead_id, _actor(user))
     return {"lead": lead}
+
+
+@router.get("/products")
+def list_products(query: str = "", limit: int = 24, _=Depends(require_admin)):
+    """The catalogue the WhatsApp dialog picks one product from.
+
+    Same module and shape as GET /marketing/products — mirrored here rather than
+    reused because that router is gated on the `marketing` page, which admin does
+    not hold. Sending a lead a product is an admin action; briefing an agent is a
+    manager one, so the two need different doors onto the same read-only list.
+    """
+    return {"products": products.search(query, limit=limit)}
 
 
 class WhatsappSend(BaseModel):

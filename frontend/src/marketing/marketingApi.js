@@ -201,6 +201,15 @@ export async function deleteConnection(connectionId) {
 // inbound enquiries rather than anything the agents produce — but the same page
 // permission gates both, so the tab lives beside them.
 
+// Same list as listProducts, through the IndiaMART router's admin gate rather
+// than the marketing page's — an admin working leads has no `marketing` access.
+export async function listIndiamartProducts(query = "", limit = 24) {
+  const { data } = await api.get("/indiamart/products", {
+    params: { query, limit },
+  });
+  return data.products || [];
+}
+
 export async function getIndiamartStatus() {
   const { data } = await api.get("/indiamart/status");
   return data;

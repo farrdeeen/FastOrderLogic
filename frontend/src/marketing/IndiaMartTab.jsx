@@ -32,7 +32,7 @@ import ProductPicker from "./ProductPicker";
 import {
   getIndiamartStatus, listIndiamartLeads, updateIndiamartLead,
   logIndiamartCall, sendIndiamartWhatsapp, syncIndiamartNow,
-  LEAD_STATUS_LABELS, leadStatusColor,
+  listIndiamartProducts, LEAD_STATUS_LABELS, leadStatusColor,
 } from "./marketingApi";
 
 const PAGE_SIZE = 25;
@@ -586,6 +586,7 @@ export default function IndiaMartTab({ t }) {
             selected={waProducts}
             onChange={setWaProducts}
             max={1}
+            fetchProducts={listIndiamartProducts}
             // Full-screen on a phone, so the sheet scrolls rather than a 300px
             // window inside it.
             gridMaxHeight={{ xs: "none", sm: 300 }}
