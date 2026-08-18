@@ -93,6 +93,18 @@ def require_page(page: str):
     return _dependency
 
 
+def require_admin(user=Depends(get_current_user)):
+    """Dependency gating a route behind admin tier and above.
+
+    Unlike require_page, this isn't about which pages a role holds — plain
+    dashboard users with page-level `fol_access` never carry `fol_is_admin`, so
+    this is the check for "admin, manager or super admin" regardless of page grants.
+    """
+    if not user.get("fol_is_admin"):
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return user
+
+
 def require_feature(feature: str):
     """Dependency factory gating a route behind a super-admin feature.
 

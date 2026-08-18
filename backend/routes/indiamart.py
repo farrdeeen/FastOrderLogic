@@ -6,17 +6,12 @@ The IndiaMART Leads tab's API, plus the webhook IndiaMART itself POSTs to.
 Two routers, because they answer to different callers:
 
   router      everything the dashboard does — list, work, call, message. Gated at
-              the router level by require_user: any signed-in dashboard user, the
-              same bar routes/dashboard.py sets, because this tab now sits on the
-              main dashboard for every user group rather than inside the
-              super-admin marketing suite.
-
-              Note what that opens up: sending a WhatsApp template is a real
-              outbound message on the business's number, and every dashboard user
-              can now send one. That is deliberate — a lead worklist nobody but a
-              super admin can act on is not a worklist — but it is a wider door
-              than the marketing suite's, and re-narrowing it is one dependency
-              swap here.
+              the router level by require_admin: admin tier and above, not every
+              signed-in dashboard user. It lives on the main dashboard (as its own
+              tab) rather than inside the marketing suite, but sending a WhatsApp
+              template is a real outbound message on the business's number, so it
+              keeps its own admin-and-above bar rather than inheriting the
+              dashboard page's wider one.
 
   push_router the endpoint IndiaMART posts each new lead to. It CANNOT be
               authenticated the way the others are: IndiaMART sends no bearer
@@ -48,7 +43,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from auth.clerk_auth import get_current_user as require_user
+from auth.clerk_auth import get_current_user as require_user, require_admin
 from services import indiamart_leads
 
 logger = logging.getLogger(__name__)
@@ -56,7 +51,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/indiamart",
     tags=["IndiaMART"],
-    dependencies=[Depends(require_user)],
+    dependencies=[Depends(require_admin)],
 )
 
 # No auth dependency — see the module docstring. Registered on a separate router

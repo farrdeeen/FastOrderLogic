@@ -26,7 +26,7 @@ import {
   completeStockRecon,
   getOrdersWsUrl,
 } from "./dashboardApi";
-import { useFeature } from "../auth/AccessContext";
+import { useFeature, useAccess } from "../auth/AccessContext";
 
 const STOCK_RECON_STORAGE_KEY = "fol_stock_recon_in_progress";
 
@@ -629,6 +629,7 @@ export default function DashboardPage({ onOpenNav }) {
   const canSeeInvoicePending = useFeature("invoice-pending");
   const canSeeStockRecon = useFeature("stock-recon");
   const canSeePaymentRecon = useFeature("payment-recon");
+  const { isAdmin } = useAccess();
   const { mode, setMode, dark } = useThemeController();
   const isMobile = useIsMobile();
   const isWide = !useIsMobile(1700); // large monitor (27") — use full screen width
@@ -966,12 +967,12 @@ export default function DashboardPage({ onOpenNav }) {
     () =>
       [
         { id: "overview", label: "Sales Overview", show: true },
-        // Second, and open to every user group: an IndiaMART enquiry goes stale on
-        // a clock the store does not control, so whoever is at a screen should be
-        // able to work it. No count in the label deliberately — see the note on
-        // the lazy import above; a badge would mean an API call on every dashboard
-        // load, for every user, to render a number most of them are not looking at.
-        { id: "indiamart", label: "IndiaMART Leads", show: true },
+        // Admin tier and above only — moved off the Marketing tab, but a lead
+        // worklist that sends outbound WhatsApp still isn't for every dashboard
+        // user. No count in the label deliberately — see the note on the lazy
+        // import above; a badge would mean an API call on every dashboard load,
+        // for every user, to render a number most of them are not looking at.
+        { id: "indiamart", label: "IndiaMART Leads", show: isAdmin },
         // Retail and wholesale together. Admins see the tab too — without the
         // edit grants it is a read-only, searchable price book.
         { id: "pricing", label: "Pricing", show: true },
@@ -1004,6 +1005,7 @@ export default function DashboardPage({ onOpenNav }) {
       canSeeInvoicePending,
       canSeeStockRecon,
       canSeePaymentRecon,
+      isAdmin,
     ],
   );
 
