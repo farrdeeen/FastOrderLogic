@@ -118,6 +118,9 @@ function toChat(conv) {
 export default function ConversationsList({ onSelectChat, activeId, onOpenNav }) {
   const [conversations, setConversations] = useState([]);
   const [search, setSearch] = useState("");
+  // The input updates on every keystroke; the query it drives is debounced so
+  // typing a name doesn't fire one request per letter.
+  const [query, setQuery] = useState("");
   const [activeFilter, setActiveFilter] = useState("all");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -133,6 +136,12 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
   });
 
   const refreshTimerRef = useRef(null);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    const t = setTimeout(() => setQuery(search.trim()), 250);
+    return () => clearTimeout(t);
+  }, [search]);
 
   useEffect(() => {
     const handleSessionUpdate = (event) => {
@@ -200,16 +209,20 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
   }, []);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     try {
-      const data = await fetchConversations({ search, limit: 100 });
+      const data = await fetchConversations({ search: query, limit: 100 });
+      // A slower earlier request must not overwrite a newer one's results.
+      if (seq !== loadSeqRef.current) return;
       setConversations(data);
       setError(null);
     } catch {
+      if (seq !== loadSeqRef.current) return;
       setError("Failed to load conversations.");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [search]);
+  }, [query]);
 
   const scheduleLoad = useCallback(() => {
     if (refreshTimerRef.current) window.clearTimeout(refreshTimerRef.current);
@@ -367,7 +380,7 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
           <Typography
             sx={{ p: 3, textAlign: "center", fontSize: 13, color: WA.textSub }}
           >
-            No conversations found
+            {query ? `No results for "${query}"` : "No conversations found"}
           </Typography>
         )}
 
@@ -428,7 +441,7 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
                       color: hasUnread ? WA.textPrimary : WA.textSub,
                     }}
                   >
-                    {conv.last_message || "No messages yet"}
+                    {conv.match_message || conv.last_message || "No messages yet"}
                   </Typography>
                   {hasUnread && (
                     <Box sx={chatStyles.unreadBadge}>

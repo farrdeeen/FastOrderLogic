@@ -260,13 +260,44 @@ def list_conversations(
         conditions.append("cs.status = :status")
         params["status"] = status
 
-    if search:
-        conditions.append("""(
-            cs.phone_number    LIKE :search OR
+    # WhatsApp-style search: the term is matched against everything the sidebar
+    # shows or holds — the SAVED customer name (which is what the row displays,
+    # so searching it must work), the WhatsApp profile name, the phone number
+    # digits-only (so "+91 98765 43210" finds "919876543210"), and the FULL
+    # message history, not just the last-message preview.
+    match_select = ""
+    term = (search or "").strip()
+    if term:
+        # Escape LIKE wildcards so a literal % or _ typed by the user matches
+        # itself rather than acting as a wildcard.
+        esc = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        params["search"] = f"%{esc}%"
+        digits = re.sub(r"\D", "", term)
+        phone_clause = ""
+        if digits:
+            params["digits"] = f"%{digits}%"
+            phone_clause = (
+                "REGEXP_REPLACE(cs.phone_number, '[^0-9]', '') LIKE :digits OR"
+            )
+        conditions.append(f"""(
+            {phone_clause}
             cs.wa_contact_name LIKE :search OR
-            cs.last_message    LIKE :search
+            cs.last_message    LIKE :search OR
+            EXISTS (SELECT 1 FROM customer c3
+                     WHERE c3.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10)) COLLATE utf8mb4_general_ci
+                       AND c3.name LIKE :search) OR
+            EXISTS (SELECT 1 FROM offline_customer o3
+                     WHERE o3.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10)) COLLATE utf8mb4_general_ci
+                       AND o3.name LIKE :search) OR
+            EXISTS (SELECT 1 FROM chat_messages cm3
+                     WHERE cm3.session_id = cs.id AND cm3.message LIKE :search)
         )""")
-        params["search"] = f"%{search}%"
+        # Show WHICH message matched, like WhatsApp does, instead of an unrelated
+        # last-message preview.
+        match_select = """,
+            (SELECT cm4.message FROM chat_messages cm4
+              WHERE cm4.session_id = cs.id AND cm4.message LIKE :search
+              ORDER BY cm4.timestamp DESC, cm4.id DESC LIMIT 1) AS match_message"""
 
     where = " AND ".join(conditions)
 
@@ -311,6 +342,7 @@ def list_conversations(
                       WHERE cm2.session_id = cs.id AND cm2.sender IN ('ai','system')
                   ), '2000-01-01')
             ) AS unread_count
+            {match_select}
         FROM chat_sessions cs
         WHERE {where}
         ORDER BY COALESCE(cs.last_message_at, cs.created_at) DESC, cs.id DESC
