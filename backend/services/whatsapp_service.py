@@ -343,6 +343,20 @@ async def send_image_message(to: str, image_url: str, caption: str = "") -> dict
     return await _post(payload)
 
 
+async def send_video_message(to: str, video_url: str, caption: str = "") -> dict:
+    """Send a video by URL via WhatsApp Cloud API."""
+    if not _check_credentials():
+        return {"status": "skipped", "reason": "credentials_missing"}
+    payload = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": _normalise_phone(to),
+        "type": "video",
+        "video": {"link": video_url, "caption": caption},
+    }
+    return await _post(payload)
+
+
 async def send_document_message(to: str, document_url: str, filename: str, caption: str = "") -> dict:
     """Send a document by URL via WhatsApp Cloud API."""
     if not _check_credentials():

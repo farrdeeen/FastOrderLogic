@@ -139,6 +139,27 @@ export async function sendChatProduct(sessionId, product) {
   return res.data;
 }
 
+// GET /chat/posts/search — posts we already published, read off our own board.
+// Fetched WHOLE, once per picker session: the server caches the parsed board by
+// its version, and the picker ranks the list locally as the staffer types, so
+// typing costs no request at all.
+export async function fetchChatPosts(platform, limit = 500) {
+  const res = await api.get("/chat/posts/search", {
+    params: { platform, limit },
+  });
+  return res.data || [];
+}
+
+// POST /chat/posts/send
+export async function sendChatPost(sessionId, post) {
+  const res = await api.post("/chat/posts/send", {
+    session_id: sessionId,
+    work_id: post?.work_id,
+    platform: post?.platform,
+  });
+  return res.data;
+}
+
 // ── shop_now marketing template ──
 // The same approved template the affiliate lead trigger fires, sent deliberately
 // by staff from the sidebar's "+" button. The preview is resolved server-side on

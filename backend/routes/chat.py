@@ -39,6 +39,7 @@ from services.whatsapp_service import (
     send_image_message,
     send_order_confirmation,
     send_text_message,
+    send_video_message,
 )
 
 logger = logging.getLogger(__name__)
@@ -153,6 +154,12 @@ class ProductSendPayload(BaseModel):
     sku: Optional[str] = None
     name: Optional[str] = None
     query: Optional[str] = None
+
+
+class PostSendPayload(BaseModel):
+    session_id: int
+    work_id: str
+    platform: str
 
 
 class PaymentRequestPayload(BaseModel):
@@ -1038,6 +1045,117 @@ async def send_chat_product(
         "message_id": message_id,
         "product": _product_result(product, image_url=image_url),
     }
+
+
+WA_MEDIA_CAPTION_LIMIT = 1024
+
+
+def _share_caption(caption: str, permalink: str) -> str:
+    """Caption + post link inside WhatsApp's 1024-char media-caption limit.
+
+    The link is given its room first and the caption absorbs the trim: a cut
+    caption still reads, a cut URL is dead.
+    """
+    caption = (caption or "").strip()
+    if not permalink:
+        return caption[:WA_MEDIA_CAPTION_LIMIT]
+    room = WA_MEDIA_CAPTION_LIMIT - len(permalink) - 2
+    if room <= 0:
+        return permalink[:WA_MEDIA_CAPTION_LIMIT]
+    return (caption[:room].rstrip() + "\n\n" + permalink) if caption else permalink
+
+
+# ─── Published social posts (Facebook / Instagram) ───────────────────────────
+#
+# Sharing a post we ALREADY published, not making a new one. Everything comes
+# off our own board (services/marketing/posts.py) — no Graph API call — so the
+# picker only ever offers posts whose media is already sitting in our media
+# tree. That media has demonstrably been fetched from the public internet
+# before, because Instagram pulls the asset from its URL at publish time, so
+# handing the same URL to WhatsApp needs no re-hosting fallback.
+
+
+@router.get("/posts/search")
+def search_chat_posts(
+    request: Request,
+    platform: str = Query("facebook"),
+    query: str = Query(""),
+    limit: int = Query(24, ge=1, le=500),
+    _=Depends(require_user),
+):
+    """Published posts for one platform.
+
+    The chat picker asks for the whole index with no query and then ranks it in
+    the browser as the staffer types, so this is normally one request per picker
+    session rather than one per keystroke.
+    """
+    from services.marketing import posts as mkt_posts
+
+    results = mkt_posts.list_published(platform, query=query, limit=limit)
+    for post in results:
+        post["media_url"] = _absolute_media_url(post["media_url"], request)
+    return results
+
+
+@router.post("/posts/send")
+async def send_chat_post(
+    request: Request,
+    payload: PostSendPayload,
+    _=Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    from services.marketing import posts as mkt_posts
+
+    session = db.execute(
+        text("SELECT id, phone_number FROM chat_sessions WHERE id = :sid"),
+        {"sid": payload.session_id},
+    ).mappings().first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    post = mkt_posts.get_published(payload.work_id, payload.platform)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    media_url = _absolute_media_url(post["media_url"], request)
+    if not media_url:
+        raise HTTPException(status_code=400, detail="This post has no photo or video.")
+
+    permalink = post.get("permalink") or ""
+    caption = _share_caption(post.get("caption") or "", permalink)
+
+    phone = session["phone_number"]
+    is_video = post["media_kind"] == "video"
+    meta = {
+        "flow": "operator_post_share",
+        "post_platform": post["platform"],
+        "post_work_id": post["work_id"],
+        "post_link": permalink,
+        "media_type": "video" if is_video else "image",
+        "mime_type": "video/mp4" if is_video else "image/*",
+        "media_url": media_url,
+        "download_url": media_url,
+        "file_name": media_url.rsplit("/", 1)[-1] or ("post.mp4" if is_video else "post.jpg"),
+    }
+
+    wa_id = None
+    success = False
+    try:
+        sender = send_video_message if is_video else send_image_message
+        wa_resp = await sender(phone, media_url, caption=caption)
+        wa_id = _wa_message_id(wa_resp)
+        meta["wa_send_status"] = "sent"
+        success = True
+    except Exception as exc:
+        logger.exception("Failed to share %s post %s to %s",
+                         post["platform"], post["work_id"], phone)
+        meta["wa_send_status"] = "failed"
+        meta["error"] = str(exc)
+
+    message_id = save_message(
+        db, payload.session_id, "ai", caption, wa_message_id=wa_id, meta=meta,
+    )
+    return {"success": success, "message_id": message_id, "post": post}
 
 
 # ─── Operator marketing template (shop_now) ──────────────────────────────────

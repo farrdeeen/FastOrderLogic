@@ -1,5 +1,5 @@
 // src/chat/ChatWindow.jsx
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { Box, Typography } from "@mui/material";
 import {
   ArrowLeft,
@@ -12,6 +12,7 @@ import {
   ImagePlus,
   IndianRupee,
   Music,
+  Megaphone,
   MoreVertical,
   Package,
   Plus,
@@ -30,20 +31,24 @@ import {
   fetchSavedReplies,
   fetchMessages,
   refineChatMessage,
+  fetchChatPosts,
   searchChatProducts,
   sendChatMessage,
   sendChatPaymentRequest,
+  sendChatPost,
   sendChatProduct,
   sendSavedReply,
   uploadChatMedia,
 } from "./chatApi";
 import { useUser } from "@clerk/clerk-react";
 import { chatStyles, avatarColor, WA } from "./styles";
+import { rankPosts } from "./postSearch";
 
 const OPERATOR_FLOWS = [
   "operator",
   "saved_reply",
   "operator_product_share",
+  "operator_post_share",
   "operator_media",
   "operator_payment_link",
   "dispatch_saved_reply",
@@ -1478,6 +1483,7 @@ function SlashSavedReplyPanel({ query, replies, sendingReplyId, onSend }) {
 // visible on desktop.
 function AttachMenu({
   onProduct,
+  onPost,
   onPayment,
   onFile,
   onCamera,
@@ -1539,6 +1545,10 @@ function AttachMenu({
       <Box component="button" type="button" onClick={onProduct} sx={itemSx}>
         <Package size={18} color={WA.greenDark} />
         Product
+      </Box>
+      <Box component="button" type="button" onClick={onPost} sx={itemSx}>
+        <Megaphone size={18} color={WA.greenDark} />
+        Post
       </Box>
       <Box component="button" type="button" onClick={onPayment} sx={itemSx}>
         <QrCode size={18} color={WA.greenDark} />
@@ -1882,6 +1892,250 @@ function ProductPickerPanel({
               </Box>
             );
           })
+        )}
+      </Box>
+    </Box>
+  );
+}
+
+// Picking one of OUR already-published Facebook/Instagram posts to forward.
+// Same shell as the product picker so it behaves identically on a phone; the
+// body is a thumbnail grid instead of a list, because a post is chosen by
+// looking at it, not by reading its caption.
+const POST_PLATFORMS = [
+  { id: "facebook", label: "Facebook" },
+  { id: "instagram", label: "Instagram" },
+];
+
+function PostPickerPanel({
+  platform,
+  query,
+  posts,
+  loading,
+  sendingPostId,
+  onPlatformChange,
+  onQueryChange,
+  onSendPost,
+  onClose,
+}) {
+  return (
+    <Box
+      sx={{
+        margin: "0 12px 8px",
+        background: WA.bgSidebar,
+        border: `1px solid ${WA.border}`,
+        borderRadius: "12px",
+        boxShadow: "0 12px 32px rgba(17,27,33,0.14)",
+        overflow: "hidden",
+        zIndex: 4,
+        flexShrink: 0,
+        display: "flex",
+        flexDirection: "column",
+        "@media (max-width: 768px)": {
+          margin: "0 10px 7px",
+          borderRadius: "14px",
+          maxHeight: "52dvh",
+        },
+      }}
+    >
+      <Box
+        sx={{
+          display: "flex",
+          alignItems: "center",
+          gap: "8px",
+          padding: "9px 10px",
+          borderBottom: `1px solid ${WA.border}`,
+          background: WA.bgHeader,
+        }}
+      >
+        <Search size={16} color={WA.textSub} />
+        <Box
+          component="input"
+          value={query}
+          onChange={(e) => onQueryChange(e.target.value)}
+          autoFocus
+          placeholder="Search posts by product or caption"
+          sx={{
+            flex: 1,
+            border: "none",
+            outline: "none",
+            background: "transparent",
+            font: "inherit",
+            fontSize: 16,
+            color: WA.textPrimary,
+            minWidth: 0,
+          }}
+        />
+        <Box
+          component="button"
+          type="button"
+          onClick={onClose}
+          aria-label="Close post picker"
+          sx={{ ...chatStyles.iconCircleBtn, width: 32, height: 32 }}
+        >
+          <X size={16} />
+        </Box>
+      </Box>
+
+      {/* Platform tabs */}
+      <Box
+        sx={{
+          display: "flex",
+          gap: "6px",
+          padding: "7px 10px",
+          borderBottom: `1px solid ${WA.border}`,
+        }}
+      >
+        {POST_PLATFORMS.map((p) => {
+          const active = platform === p.id;
+          return (
+            <Box
+              key={p.id}
+              component="button"
+              type="button"
+              onClick={() => onPlatformChange(p.id)}
+              sx={{
+                flex: 1,
+                border: `1px solid ${active ? WA.greenDark : WA.border}`,
+                background: active ? WA.greenDark : "transparent",
+                color: active ? "#fff" : WA.textSub,
+                borderRadius: "999px",
+                padding: "6px 10px",
+                fontSize: 12.5,
+                fontWeight: 700,
+                cursor: "pointer",
+                minWidth: 0,
+              }}
+            >
+              {p.label}
+            </Box>
+          );
+        })}
+      </Box>
+
+      <Box
+        sx={{
+          maxHeight: "320px",
+          overflowY: "auto",
+          padding: "8px",
+          "@media (max-width: 768px)": { maxHeight: "38dvh", flex: "1 1 auto" },
+        }}
+      >
+        {loading ? (
+          <Typography sx={{ p: "10px", fontSize: 13, color: WA.textSub }}>
+            Loading posts…
+          </Typography>
+        ) : posts.length === 0 ? (
+          <Typography sx={{ p: "10px", fontSize: 13, color: WA.textSub }}>
+            {query ? `No posts match "${query}".` : "No published posts yet."}
+          </Typography>
+        ) : (
+          <Box
+            sx={{
+              display: "grid",
+              gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+              gap: "8px",
+              "@media (max-width: 520px)": {
+                gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                gap: "7px",
+              },
+            }}
+          >
+            {posts.map((post) => {
+              const mediaUrl = resolveMediaUrl(post.media_url);
+              const isVideo = post.media_kind === "video";
+              const isSending = String(sendingPostId) === String(post.id);
+              return (
+                <Box
+                  key={post.id}
+                  component="button"
+                  type="button"
+                  onClick={() => onSendPost(post)}
+                  disabled={isSending}
+                  title={post.caption}
+                  sx={{
+                    border: `1px solid ${WA.border}`,
+                    borderRadius: "10px",
+                    overflow: "hidden",
+                    background: WA.bgHeader,
+                    padding: 0,
+                    textAlign: "left",
+                    cursor: isSending ? "wait" : "pointer",
+                    opacity: isSending ? 0.55 : 1,
+                    minWidth: 0,
+                    "&:hover": { borderColor: WA.greenDark },
+                  }}
+                >
+                  <Box sx={{ position: "relative", aspectRatio: "1 / 1" }}>
+                    <Box
+                      component={isVideo ? "video" : "img"}
+                      src={mediaUrl}
+                      {...(isVideo
+                        ? { muted: true, playsInline: true, preload: "metadata" }
+                        : { alt: post.caption || "Post", loading: "lazy" })}
+                      sx={{
+                        width: "100%",
+                        height: "100%",
+                        objectFit: "cover",
+                        display: "block",
+                        background: WA.border,
+                      }}
+                    />
+                    <Box
+                      sx={{
+                        position: "absolute",
+                        top: 4,
+                        right: 4,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "3px",
+                        background: "rgba(17,27,33,0.62)",
+                        color: "#fff",
+                        borderRadius: "6px",
+                        padding: "2px 5px",
+                        fontSize: 10,
+                        fontWeight: 700,
+                      }}
+                    >
+                      {isVideo ? <Film size={11} /> : <ImagePlus size={11} />}
+                      {isVideo ? "Video" : "Photo"}
+                    </Box>
+                    {isSending && (
+                      <Box
+                        sx={{
+                          position: "absolute",
+                          inset: 0,
+                          display: "grid",
+                          placeItems: "center",
+                          background: "rgba(255,255,255,0.65)",
+                          color: WA.greenDark,
+                          fontSize: 11,
+                          fontWeight: 700,
+                        }}
+                      >
+                        Sending…
+                      </Box>
+                    )}
+                  </Box>
+                  <Typography
+                    sx={{
+                      fontSize: 11.5,
+                      color: WA.textSub,
+                      padding: "5px 6px 6px",
+                      display: "-webkit-box",
+                      WebkitLineClamp: 2,
+                      WebkitBoxOrient: "vertical",
+                      overflow: "hidden",
+                      lineHeight: 1.3,
+                      minHeight: "2.6em",
+                    }}
+                  >
+                    {post.caption || "No caption"}
+                  </Typography>
+                </Box>
+              );
+            })}
+          </Box>
         )}
       </Box>
     </Box>
@@ -2259,6 +2513,14 @@ export default function ChatWindow({
   const [productResults, setProductResults] = useState([]);
   const [productLoading, setProductLoading] = useState(false);
   const [sendingProductKey, setSendingProductKey] = useState(null);
+  const [postPickerOpen, setPostPickerOpen] = useState(false);
+  const [postPlatform, setPostPlatform] = useState("facebook");
+  const [postQuery, setPostQuery] = useState("");
+  const [postIndex, setPostIndex] = useState([]);
+  const [postLoading, setPostLoading] = useState(false);
+  const [sendingPostId, setSendingPostId] = useState(null);
+  // platform → its full index, so switching tabs back and forth is free.
+  const postIndexRef = useRef({});
   const [paymentPanelOpen, setPaymentPanelOpen] = useState(false);
   const [paymentAmount, setPaymentAmount] = useState("");
   const [sendingPayment, setSendingPayment] = useState(false);
@@ -2366,6 +2628,39 @@ export default function ChatWindow({
       clearTimeout(timer);
     };
   }, [productPickerOpen, productQuery]);
+
+  useEffect(() => {
+    if (!postPickerOpen) return undefined;
+    const cached = postIndexRef.current[postPlatform];
+    if (cached) {
+      setPostIndex(cached);
+      return undefined;
+    }
+    let cancelled = false;
+    setPostLoading(true);
+    (async () => {
+      try {
+        const data = await fetchChatPosts(postPlatform);
+        if (cancelled) return;
+        postIndexRef.current[postPlatform] = data;
+        setPostIndex(data);
+      } catch (err) {
+        if (cancelled) return;
+        setPostIndex([]);
+        setError(err?.response?.data?.detail || "Failed to load posts.");
+      } finally {
+        if (!cancelled) setPostLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [postPickerOpen, postPlatform]);
+
+  const postResults = useMemo(
+    () => rankPosts(postIndex, postQuery),
+    [postIndex, postQuery],
+  );
 
   useEffect(() => {
     if (!chat?.id) return;
@@ -2557,14 +2852,26 @@ export default function ChatWindow({
   const openProductPicker = () => {
     setAttachMenuOpen(false);
     setPaymentPanelOpen(false);
+    setPostPickerOpen(false);
     setProductPickerOpen(true);
     setSavedRepliesOpen(false);
     setProductQuery("");
   };
 
+  const openPostPicker = () => {
+    setAttachMenuOpen(false);
+    setPaymentPanelOpen(false);
+    setProductPickerOpen(false);
+    setSavedRepliesOpen(false);
+    setPostPickerOpen(true);
+    setPostQuery("");
+    postIndexRef.current = {};
+  };
+
   const openPaymentPanel = () => {
     setAttachMenuOpen(false);
     setProductPickerOpen(false);
+    setPostPickerOpen(false);
     setSavedRepliesOpen(false);
     setPaymentPanelOpen(true);
   };
@@ -2572,6 +2879,7 @@ export default function ChatWindow({
   const handleToggleSavedReplies = () => {
     setAttachMenuOpen(false);
     setProductPickerOpen(false);
+    setPostPickerOpen(false);
     setPaymentPanelOpen(false);
     setSavedRepliesOpen((open) => {
       const next = !open;
@@ -2685,6 +2993,29 @@ export default function ChatWindow({
         err?.response?.data?.detail || "Failed to delete saved reply.";
       setError(detail);
       showToast(detail, "error");
+    }
+  };
+
+  const handleSendPost = async (post) => {
+    if (!chat?.id || !post || sendingPostId) return;
+    setSendingPostId(post.id);
+    setError("");
+    try {
+      const result = await sendChatPost(chat.id, post);
+      await loadMessages(chat.id, false);
+      setPostPickerOpen(false);
+      if (!result?.success) {
+        setError("Post saved in chat, but WhatsApp send failed.");
+        showToast("Post saved in chat, but WhatsApp send failed.", "error");
+      } else {
+        showToast("Post shared.");
+      }
+    } catch (err) {
+      const detail = err?.response?.data?.detail || "Failed to share post.";
+      setError(detail);
+      showToast(detail, "error");
+    } finally {
+      setSendingPostId(null);
     }
   };
 
@@ -3000,6 +3331,20 @@ export default function ChatWindow({
         />
       )}
 
+      {postPickerOpen && (
+        <PostPickerPanel
+          platform={postPlatform}
+          query={postQuery}
+          posts={postResults}
+          loading={postLoading}
+          sendingPostId={sendingPostId}
+          onPlatformChange={setPostPlatform}
+          onQueryChange={setPostQuery}
+          onSendPost={handleSendPost}
+          onClose={() => setPostPickerOpen(false)}
+        />
+      )}
+
       {paymentPanelOpen && (
         <PaymentRequestPanel
           amount={paymentAmount}
@@ -3013,6 +3358,7 @@ export default function ChatWindow({
       {attachMenuOpen && (
         <AttachMenu
           onProduct={openProductPicker}
+          onPost={openPostPicker}
           onPayment={openPaymentPanel}
           onFile={() => {
             setAttachMenuOpen(false);
