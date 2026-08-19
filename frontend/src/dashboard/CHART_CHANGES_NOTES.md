@@ -96,3 +96,29 @@ A dashboard-wide light/dark/system theme was added. Mechanics:
 - Effect: clean round Y ticks + a little whitespace above the tallest bar.
 - **Revert:** drop `axisMax`, change all `axisMax` references back to `max`, and
   remove the `niceMax` helper.
+
+## 2026-08-20 — Received + conversion % on the Sales-by-Channel bars
+
+Each channel bar now reads like the Total Orders bar: full (faded, `fillOpacity
+0.3`) height = orders **received**, solid part = **converted** (fulfilled), and a
+label on the bar = `received·conversion%`, colour-coded by `convColor()` — the
+same green/amber/red the other chart uses.
+
+- **Backend** (`backend/routes/dashboard.py`, `sales_overview`): the `chan` and
+  `crows` queries dropped `AND {fulfilled}` from the WHERE and now return
+  `COUNT(*)` as `received` plus `SUM(CASE WHEN {fulfilled} …)` as the converted
+  count. `channels[]` gained `received`; `channel_series[].ch[*]` gained
+  `received`. Revenue is unchanged (still paid + mTm-series only). Side effect:
+  buckets where nothing converted now appear in `channel_series` instead of
+  being dropped.
+- **Frontend** (`GroupedChannelChart`): `max` covers `received`; each bar draws a
+  faded `received` rect under the solid converted rect; the on-bar label is
+  **rotated -90°** (four bars share one column — rotating means only the font
+  size costs horizontal room), gated by `showLab = bw >= labFs * 1.25` so phones
+  and narrow cards fall back to the tooltip. Legend shows
+  `(converted/received · % · revenue)`; the tooltip gained a "Converted" row and
+  per-channel `converted/received · %`.
+- **Revert:** put `AND {fulfilled}` back in both SQL queries (and restore
+  `COUNT(*) orders` / `COUNT(*) o`), drop the `received` keys, then remove
+  `labFs`/`showLab`, the faded rect + `<text>` block, and the legend/tooltip
+  `received`+% bits.

@@ -408,17 +408,20 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
         # Revenue counts only mTm-series invoices (LIKE '%mtm%') so replacement /
         # exchange invoices — which use a different number series — don't inflate it.
         rev = "SUM(CASE WHEN LOWER(payment_status) IN ('paid','success','accepted') AND LOWER(invoice_number) LIKE '%mtm%' THEN total_amount ELSE 0 END)"
-        # The Sales-by-Channel graph counts only FULFILLED orders: mTm-series
-        # invoice, paid, and not rejected (UTR may be null/empty). (The Total Orders
-        # KPI below keeps using the unfiltered breakdown — see chan_kpi.)
+        # The Sales-by-Channel graph splits every channel bar the same way the Total
+        # Orders chart does: full height = orders RECEIVED, solid part = FULFILLED
+        # (mTm-series invoice, paid, not rejected — UTR may be null/empty), and the
+        # conversion % on top = fulfilled ÷ received. Revenue stays paid-only.
+        # (The Total Orders KPI below keeps its own unfiltered breakdown — chan_kpi.)
         fulfilled = (
             "LOWER(invoice_number) LIKE '%mtm%' "
             "AND LOWER(payment_status) IN ('paid','success','accepted') "
             "AND UPPER(COALESCE(order_status,'')) <> 'REJECTED'"
         )
         chan = db.execute(text(
-            f"SELECT {ch_case} ch, COUNT(*) orders, {rev} revenue "
-            f"FROM orders WHERE {_period_clause(period, 'created_at')} AND {fulfilled} GROUP BY ch ORDER BY orders DESC"
+            f"SELECT {ch_case} ch, COUNT(*) received, "
+            f"SUM(CASE WHEN {fulfilled} THEN 1 ELSE 0 END) orders, {rev} revenue "
+            f"FROM orders WHERE {_period_clause(period, 'created_at')} GROUP BY ch ORDER BY orders DESC"
         )).mappings().all()
 
         # Unfiltered channel counts — feeds the Total Orders KPI distribution only.
@@ -448,16 +451,18 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
         # Per-bucket per-channel series for the grouped bar chart (day or month).
         ch_bucket = "DATE(created_at)" if bucket == "day" else "DATE_FORMAT(created_at,'%Y-%m')"
         crows = db.execute(text(
-            f"SELECT {ch_bucket} b, {ch_case} ch, COUNT(*) o, {rev} r "
-            f"FROM orders WHERE {_period_clause(period, 'created_at')} AND {fulfilled} GROUP BY b, ch ORDER BY b"
+            f"SELECT {ch_bucket} b, {ch_case} ch, COUNT(*) recv, "
+            f"SUM(CASE WHEN {fulfilled} THEN 1 ELSE 0 END) o, {rev} r "
+            f"FROM orders WHERE {_period_clause(period, 'created_at')} GROUP BY b, ch ORDER BY b"
         )).mappings().all()
         CH_ORDER = ["Wix", "mTm Store", "AI Assistant", "Offline"]
         smap: dict = {}
         for r in crows:
             b = str(r["b"])
-            smap.setdefault(b, {})[r["ch"]] = {"orders": int(r["o"] or 0), "revenue": float(r["r"] or 0)}
+            smap.setdefault(b, {})[r["ch"]] = {"orders": int(r["o"] or 0), "revenue": float(r["r"] or 0),
+                                               "received": int(r["recv"] or 0)}
         channel_series = [
-            {"bucket": b, "ch": {c: smap[b].get(c, {"orders": 0, "revenue": 0}) for c in CH_ORDER}}
+            {"bucket": b, "ch": {c: smap[b].get(c, {"orders": 0, "revenue": 0, "received": 0}) for c in CH_ORDER}}
             for b in sorted(smap)
         ]
 
@@ -552,7 +557,8 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
                 # /dropoffs/payment-dropouts so this response never waits on
                 # Razorpay. Until that lands the card shows a loading dash.
             },
-            "channels": [{"channel": r["ch"], "orders": int(r["orders"] or 0), "revenue": float(r["revenue"] or 0)} for r in chan],
+            "channels": [{"channel": r["ch"], "orders": int(r["orders"] or 0), "received": int(r["received"] or 0),
+                          "revenue": float(r["revenue"] or 0)} for r in chan],
             "channels_kpi": [{"channel": r["ch"], "orders": int(r["orders"] or 0)} for r in chan_kpi],
             "items_ordered": [{"name": r["name"], "qty": int(r["qty"] or 0), "orders": int(r["orders"] or 0),
                                "qty_paid": int(r["qty_paid"] or 0), "orders_paid": int(r["orders_paid"] or 0)}

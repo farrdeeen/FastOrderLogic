@@ -1169,9 +1169,13 @@ function GroupedChannelChart({ series, bucket, totals }) {
   const axisFs = big ? 13 : 9,
     legFs = big ? 14 : 11.5;
   const n = series.length;
+  // Bars are now received-tall (faded) with the converted part solid, so the axis
+  // has to cover `received`. `?? orders` keeps a cached pre-`received` payload sane.
   const max = Math.max(
     1,
-    ...series.flatMap((s) => CHt.map((ch) => s.ch?.[ch.k]?.orders || 0)),
+    ...series.flatMap((s) =>
+      CHt.map((ch) => s.ch?.[ch.k]?.received ?? s.ch?.[ch.k]?.orders ?? 0),
+    ),
   );
   const axisMax = niceMax(max); // clean ticks + headroom (matches OrdersChart)
   const innerW = W - PL - PR,
@@ -1183,6 +1187,10 @@ function GroupedChannelChart({ series, bucket, totals }) {
   const y = (v) => PT + innerH - (v / axisMax) * innerH;
   const fmt = (b) => fmtBucketLabel(b, bucket);
   const showEvery = Math.ceil(n / (big ? 12 : 6));
+  // On-bar "received · conversion%" label. Four bars share one column, so the
+  // label is rotated: only its font size eats horizontal room, never its length.
+  const labFs = big ? 10 : 8;
+  const showLab = bw >= labFs * 1.25; // rotated text is ~1 font-size thick
   const tmap = Object.fromEntries((totals || []).map((t) => [t.channel, t]));
   const periodRevenue = (totals || []).reduce((s, t) => s + (Number(t.revenue) || 0), 0);
 
@@ -1218,6 +1226,14 @@ function GroupedChannelChart({ series, bucket, totals }) {
 
   const hb = hover != null ? series[hover.i] : null;
   const hbRevenue = hb ? CHt.reduce((s, ch) => s + (hb.ch?.[ch.k]?.revenue || 0), 0) : 0;
+  const hbOrders = hb ? CHt.reduce((s, ch) => s + (hb.ch?.[ch.k]?.orders || 0), 0) : 0;
+  const hbRecv = hb
+    ? CHt.reduce(
+        (s, ch) => s + (hb.ch?.[ch.k]?.received ?? hb.ch?.[ch.k]?.orders ?? 0),
+        0,
+      )
+    : 0;
+  const hbConv = conversionPct(hbOrders, hbRecv);
   return (
     <div
       ref={wrapRef}
@@ -1236,30 +1252,43 @@ function GroupedChannelChart({ series, bucket, totals }) {
           flexWrap: "wrap",
         }}
       >
-        {CHt.map((ch) => (
-          <span
-            key={ch.k}
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 5,
-              color: ct.legend,
-            }}
-          >
+        {CHt.map((ch) => {
+          const t = tmap[ch.k] || {};
+          const recv = t.received ?? t.orders ?? 0;
+          const pct = conversionPct(t.orders, recv);
+          return (
             <span
+              key={ch.k}
               style={{
-                width: big ? 13 : 11,
-                height: big ? 13 : 11,
-                borderRadius: 3,
-                background: ch.c,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                color: ct.legend,
               }}
-            />
-            {ch.k}
-            <span style={{ color: ct.labMuted, fontWeight: 600 }}>
-              ({num(tmap[ch.k]?.orders || 0)} · {inr(tmap[ch.k]?.revenue || 0)})
+            >
+              <span
+                style={{
+                  width: big ? 13 : 11,
+                  height: big ? 13 : 11,
+                  borderRadius: 3,
+                  background: ch.c,
+                }}
+              />
+              {ch.k}
+              <span style={{ color: ct.labMuted, fontWeight: 600 }}>
+                ({num(t.orders || 0)}/{num(recv)} ·{" "}
+                <span
+                  style={{
+                    color: pct == null ? ct.labMuted : convColor(ct, pct),
+                  }}
+                >
+                  {pct == null ? "—" : pct + "%"}
+                </span>{" "}
+                · {inr(t.revenue || 0)})
+              </span>
             </span>
-          </span>
-        ))}
+          );
+        })}
       </div>
       <div
         style={{
@@ -1309,18 +1338,55 @@ function GroupedChannelChart({ series, bucket, totals }) {
         {series.map((s, i) => (
           <g key={i}>
             {CHt.map((ch, j) => {
-              const v = s.ch?.[ch.k]?.orders || 0;
+              const c = s.ch?.[ch.k] || {};
+              const v = c.orders || 0;
+              const recv = c.received ?? v;
               const h = (v / axisMax) * innerH;
+              const hr = (recv / axisMax) * innerH;
+              const bx = x0(i) + j * (bw + 1);
+              const pct = conversionPct(v, recv);
+              const lab = pct == null ? null : `${num(recv)}·${pct}%`;
+              // Rotated -90°: the label grows upward from the bar top, so clamp its
+              // start so a full-height bar's label still ends inside the plot.
+              const ty = lab
+                ? Math.max(PT + innerH - hr - 4, PT + lab.length * labFs * 0.6)
+                : 0;
+              const tx = bx + bw / 2 + labFs * 0.35;
               return (
-                <rect
-                  key={ch.k}
-                  x={x0(i) + j * (bw + 1)}
-                  y={PT + innerH - h}
-                  width={bw}
-                  height={h}
-                  rx="1.5"
-                  fill={ch.c}
-                />
+                <g key={ch.k}>
+                  <rect
+                    x={bx}
+                    y={PT + innerH - hr}
+                    width={bw}
+                    height={hr}
+                    rx="1.5"
+                    fill={ch.c}
+                    fillOpacity="0.3"
+                  />
+                  <rect
+                    x={bx}
+                    y={PT + innerH - h}
+                    width={bw}
+                    height={h}
+                    rx="1.5"
+                    fill={ch.c}
+                  />
+                  {showLab && lab && (
+                    <text
+                      x={tx}
+                      y={ty}
+                      transform={`rotate(-90 ${tx} ${ty})`}
+                      textAnchor="start"
+                      style={{
+                        fontSize: labFs,
+                        fontWeight: 700,
+                        fill: convColor(ct, pct),
+                      }}
+                    >
+                      {lab}
+                    </text>
+                  )}
+                </g>
               );
             })}
             {i % showEvery === 0 && (
@@ -1340,9 +1406,9 @@ function GroupedChannelChart({ series, bucket, totals }) {
         <div
           style={{
             position: "absolute",
-            left: Math.min(Math.max(hover.x - 70, 0), W - (big ? 210 : 165)),
+            left: Math.min(Math.max(hover.x - 70, 0), W - (big ? 245 : 195)),
             top: Math.max(hover.y - (big ? 132 : 112), 0),
-            width: big ? 200 : 160,
+            width: big ? 235 : 185,
             pointerEvents: "none",
             zIndex: 5,
             background: ct.tipBg,
@@ -1368,35 +1434,74 @@ function GroupedChannelChart({ series, bucket, totals }) {
             <span style={{ color: "#cbd5e1" }}>Total revenue</span>
             <span style={{ fontWeight: 800 }}>{inr(hbRevenue)}</span>
           </div>
-          {CHt.map((ch) => (
-            <div
-              key={ch.k}
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                gap: 8,
-                opacity: hb.ch?.[ch.k]?.orders || 0 ? 1 : 0.5,
-              }}
-            >
-              <span
-                style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              gap: 8,
+              marginBottom: 5,
+              paddingBottom: 5,
+              borderBottom: "1px solid rgba(148,163,184,0.22)",
+            }}
+          >
+            <span style={{ color: "#cbd5e1" }}>Converted</span>
+            <span style={{ fontWeight: 800 }}>
+              {num(hbOrders)}/{num(hbRecv)}
+              {hbConv == null ? "" : ` · ${hbConv}%`}
+            </span>
+          </div>
+          {CHt.map((ch) => {
+            const c = hb.ch?.[ch.k] || {};
+            const recv = c.received ?? c.orders ?? 0;
+            const pct = conversionPct(c.orders, recv);
+            return (
+              <div
+                key={ch.k}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  opacity: recv ? 1 : 0.5,
+                }}
               >
                 <span
                   style={{
-                    width: 8,
-                    height: 8,
-                    borderRadius: 2,
-                    background: ch.c,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    whiteSpace: "nowrap",
                   }}
-                />
-                {ch.k}
-              </span>
-              <span style={{ fontWeight: 700 }}>
-                {num(hb.ch?.[ch.k]?.orders || 0)} ·{" "}
-                {inr(hb.ch?.[ch.k]?.revenue || 0)}
-              </span>
-            </div>
-          ))}
+                >
+                  <span
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: 2,
+                      background: ch.c,
+                    }}
+                  />
+                  {ch.k}
+                </span>
+                <span
+                  style={{
+                    fontWeight: 700,
+                    textAlign: "right",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {num(c.orders || 0)}/{num(recv)}
+                  {pct == null ? null : (
+                    <>
+                      {" · "}
+                      <span style={{ color: convColor(ct, pct) }}>{pct}%</span>
+                    </>
+                  )}
+                  <br />
+                  {inr(c.revenue || 0)}
+                </span>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
@@ -2274,6 +2379,7 @@ export default function SalesOverviewSection() {
           >
             <div style={{ ...themedLab(ct), marginBottom: 12 }}>
               Sales by Channel — {d?.bucket === "day" ? "per day" : "per month"}{" "}
+              — bar = received, solid = converted, % on bar = conversion rate
               (hover/tap for details)
             </div>
             <GroupedChannelChart
