@@ -159,18 +159,6 @@ def test_entries_carry_a_prebuilt_lowercase_haystack():
     assert "kurta" in post["search_text"]
 
 
-def test_caption_keeps_the_whole_link_inside_whatsapps_limit():
-    from routes.chat import _share_caption, WA_MEDIA_CAPTION_LIMIT
-
-    link = "https://www.facebook.com/" + "9" * 40
-    out = _share_caption("x" * 5000, link)
-    assert len(out) == WA_MEDIA_CAPTION_LIMIT
-    assert out.endswith(link)          # the URL is never the thing that gets cut
-    assert _share_caption("Hello", link) == "Hello\n\n" + link
-    assert _share_caption("", link) == link
-    assert _share_caption("Hello", "") == "Hello"
-
-
 if __name__ == "__main__":
     for name, fn in sorted(list(globals().items())):
         if name.startswith("test_"):

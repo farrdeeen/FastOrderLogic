@@ -1047,24 +1047,6 @@ async def send_chat_product(
     }
 
 
-WA_MEDIA_CAPTION_LIMIT = 1024
-
-
-def _share_caption(caption: str, permalink: str) -> str:
-    """Caption + post link inside WhatsApp's 1024-char media-caption limit.
-
-    The link is given its room first and the caption absorbs the trim: a cut
-    caption still reads, a cut URL is dead.
-    """
-    caption = (caption or "").strip()
-    if not permalink:
-        return caption[:WA_MEDIA_CAPTION_LIMIT]
-    room = WA_MEDIA_CAPTION_LIMIT - len(permalink) - 2
-    if room <= 0:
-        return permalink[:WA_MEDIA_CAPTION_LIMIT]
-    return (caption[:room].rstrip() + "\n\n" + permalink) if caption else permalink
-
-
 # ─── Published social posts (Facebook / Instagram) ───────────────────────────
 #
 # Sharing a post we ALREADY published, not making a new one. Everything comes
@@ -1121,8 +1103,10 @@ async def send_chat_post(
     if not media_url:
         raise HTTPException(status_code=400, detail="This post has no photo or video.")
 
+    # The customer gets the media and the post link, nothing else. The post's
+    # own caption is written for Instagram and is only shown in the picker, to
+    # help the staffer recognise which post they are sending.
     permalink = post.get("permalink") or ""
-    caption = _share_caption(post.get("caption") or "", permalink)
 
     phone = session["phone_number"]
     is_video = post["media_kind"] == "video"
@@ -1142,7 +1126,7 @@ async def send_chat_post(
     success = False
     try:
         sender = send_video_message if is_video else send_image_message
-        wa_resp = await sender(phone, media_url, caption=caption)
+        wa_resp = await sender(phone, media_url, caption=permalink)
         wa_id = _wa_message_id(wa_resp)
         meta["wa_send_status"] = "sent"
         success = True
@@ -1153,7 +1137,7 @@ async def send_chat_post(
         meta["error"] = str(exc)
 
     message_id = save_message(
-        db, payload.session_id, "ai", caption, wa_message_id=wa_id, meta=meta,
+        db, payload.session_id, "ai", permalink, wa_message_id=wa_id, meta=meta,
     )
     return {"success": success, "message_id": message_id, "post": post}
 
