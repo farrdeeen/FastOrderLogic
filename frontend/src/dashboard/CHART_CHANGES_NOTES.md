@@ -113,16 +113,17 @@ same green/amber/red the other chart uses.
   being dropped.
 - **Frontend** (`GroupedChannelChart`): `max` covers `received`; each bar draws a
   faded `received` rect under the solid converted rect, with the conversion rate
-  printed horizontally above it as a bare number (`36`, not `36%` — the "%" costs
-  another ~7px per bar and would not fit a 15-day view; the card caption says
-  what the number is). `groupW` widened `colW*0.82 → colW*0.9`, cap `big?80:48 →
-  big?110:84`, so four labels actually fit one column. `labFits()` drops a label
-  that would run into its neighbour (0.75em/glyph; measured max is 0.71), so a
-  rare `100` hides while the 2-digit ones stay, and phones/narrow cards fall back
-  to the tap tooltip. Legend shows `(converted/received · % · revenue)`; the
-  tooltip gained a "Converted" row and per-channel `converted/received · %`.
-  Verified at bw 20 / 17.2 / 12.6 / 9.9 / 7.2: zero label collisions, labels stop
-  rendering below bw 11.
+  printed horizontally above it (`36%`). `groupW` widened `colW*0.82 → colW*0.9`,
+  cap `big?80:48 → big?110:84`, so four labels can fit one column. `labFs` picks
+  the largest size from `[8, 7.5, 7]` (`[11, 10, 9]` when `big`) whose 3-glyph
+  label clears the bar's slot at 0.85em/glyph (measured max 0.836) — one size per
+  chart so the row reads evenly — and `labFits()` drops any individual label that
+  still would not fit, which is why a 4-glyph `100%` is left off dense views.
+  Below the floor nothing is drawn and the tap tooltip carries the numbers: that
+  is the phone case, and any card under ~1200px on a 15-day view. Legend shows
+  `(converted/received · % · revenue)`; the tooltip gained a "Converted" row and
+  per-channel `converted/received · %`. Verified at bar widths
+  20 / 17.2 / 12.6 / 9.9 / 7.2: zero label collisions.
 - **Revert:** put `AND {fulfilled}` back in both SQL queries (and restore
   `COUNT(*) orders` / `COUNT(*) o`), drop the `received` keys, then remove
   `labFs`/`labFits`, the faded rect + `<text>` block, and the legend/tooltip

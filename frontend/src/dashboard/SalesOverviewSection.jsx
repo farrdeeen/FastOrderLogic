@@ -1255,13 +1255,15 @@ function GroupedChannelChart({ series, bucket, totals }) {
   const fmt = (b) => fmtBucketLabel(b, bucket);
   const showEvery = Math.ceil(n / (big ? 12 : 6));
   // On-bar conversion rate — horizontal and centred, like the Total Orders chart.
-  // Four bars share one column, so the label is the bare number ("36", not "36%",
-  // which needs another ~7px per bar and would not fit a 15-day view); the card
-  // caption says what it is. Each label is drawn only when it fits its own bar
-  // (0.75em per glyph; measured max is 0.71), so phones and narrow cards fall
-  // back to the tap tooltip instead of printing numbers on top of each other.
-  const labFs = big ? 11 : 8;
-  const labFits = (txt) => txt.length * labFs * 0.75 <= bw + 1;
+  // Four bars share one column and "36%" is ~0.85em per glyph, so the font steps
+  // down until a 3-glyph label clears its bar's slot; below the floor nothing is
+  // drawn and the tap tooltip carries the numbers (that is the phone case). One
+  // size per chart so the row reads evenly — a rare 4-glyph "100%" that still
+  // doesn't fit is dropped on its own rather than shrinking every other label.
+  const labFs = (big ? [11, 10, 9] : [8, 7.5, 7]).find(
+    (fs) => 3 * fs * 0.85 <= bw + 1,
+  );
+  const labFits = (txt) => labFs && txt.length * labFs * 0.85 <= bw + 1;
   const tmap = Object.fromEntries((totals || []).map((t) => [t.channel, t]));
   const periodRevenue = (totals || []).reduce(
     (s, t) => s + (Number(t.revenue) || 0),
@@ -1423,7 +1425,7 @@ function GroupedChannelChart({ series, bucket, totals }) {
               const hr = (recv / axisMax) * innerH;
               const bx = x0(i) + j * (bw + 1);
               const pct = conversionPct(v, recv);
-              const lab = pct == null ? null : String(pct);
+              const lab = pct == null ? null : `${pct}%`;
               const fits = lab && labFits(lab);
               return (
                 <g key={ch.k}>
@@ -2661,7 +2663,7 @@ export default function SalesOverviewSection() {
           >
             <div style={{ ...themedLab(ct), marginBottom: 12 }}>
               Sales by Channel — {d?.bucket === "day" ? "per day" : "per month"}{" "}
-              — bar = received, solid = converted, number on bar = conversion %
+              — bar = received, solid = converted, % on bar = conversion rate
               (hover/tap for details)
             </div>
             <GroupedChannelChart
