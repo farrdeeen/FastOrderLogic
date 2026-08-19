@@ -536,7 +536,7 @@ function ItemsLightbox({
                     textAlign: "right",
                   }}
                 >
-                  Ordered
+                  Units
                 </span>
                 <span
                   style={{
@@ -600,7 +600,8 @@ function ItemsLightbox({
                         marginTop: 1,
                       }}
                     >
-                      {num(r.orders)} {Number(r.orders) === 1 ? "order" : "orders"}
+                      {num(r.orders)}{" "}
+                      {Number(r.orders) === 1 ? "order" : "orders"}
                       {" · "}
                       {num(r.orders_paid)} paid
                     </div>
@@ -667,7 +668,9 @@ function CustomersCard({ nc = {}, rc = {}, total = 0, big = false }) {
   const ct = chartTheme(useDashDark());
 
   const Half = ({ label, sub, orders, approved, color }) => (
-    <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 2 }}>
+    <div
+      style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 2 }}
+    >
       <span
         style={{
           fontSize: big ? 12.5 : 11,
@@ -701,7 +704,9 @@ function CustomersCard({ nc = {}, rc = {}, total = 0, big = false }) {
       <span style={{ fontSize: big ? 12.5 : 11, fontWeight: 800, color }}>
         {pctOf(approved, orders)}% approved
       </span>
-      <span style={{ fontSize: big ? 11.5 : 10, color: ct.labMuted }}>{sub}</span>
+      <span style={{ fontSize: big ? 11.5 : 10, color: ct.labMuted }}>
+        {sub}
+      </span>
     </div>
   );
 
@@ -716,7 +721,9 @@ function CustomersCard({ nc = {}, rc = {}, total = 0, big = false }) {
         minWidth: 0,
       }}
     >
-      <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>Customers</span>
+      <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>
+        Customers
+      </span>
       <div
         style={{
           display: "grid",
@@ -757,7 +764,11 @@ function CustomersCard({ nc = {}, rc = {}, total = 0, big = false }) {
           Total Customers
         </span>
         <span
-          style={{ fontSize: big ? 22 : 17, fontWeight: 800, color: ct.kpiValue }}
+          style={{
+            fontSize: big ? 22 : 17,
+            fontWeight: 800,
+            color: ct.kpiValue,
+          }}
         >
           {num(total)}
         </span>
@@ -867,7 +878,9 @@ function DropoffCard({ dropoffs = {}, period, periodLabel = "", big = false }) {
         minWidth: 0,
       }}
     >
-      <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>Drop-offs</span>
+      <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>
+        Drop-offs
+      </span>
       <div
         style={{
           display: "grid",
@@ -916,7 +929,14 @@ function DropoffCard({ dropoffs = {}, period, periodLabel = "", big = false }) {
    Carts come from the store's `carts`/`cart_items` tables; payment dropouts come
    from the Razorpay API. Either side can be missing customer details, so a row
    always leads with whatever identifies it and still lists the items. */
-function DropoffLightbox({ kind, period, periodLabel = "", onClose, ct, big = false }) {
+function DropoffLightbox({
+  kind,
+  period,
+  periodLabel = "",
+  onClose,
+  ct,
+  big = false,
+}) {
   const isCart = kind === "cart";
   const [rows, setRows] = useState(null);
   const [error, setError] = useState("");
@@ -990,12 +1010,26 @@ function DropoffLightbox({ kind, period, periodLabel = "", onClose, ct, big = fa
           }}
         >
           <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: big ? 17 : 15, fontWeight: 800, color: ct.heading }}>
+            <div
+              style={{
+                fontSize: big ? 17 : 15,
+                fontWeight: 800,
+                color: ct.heading,
+              }}
+            >
               {title}
             </div>
-            <div style={{ fontSize: big ? 12.5 : 11.5, color: ct.labMuted, marginTop: 2 }}>
+            <div
+              style={{
+                fontSize: big ? 12.5 : 11.5,
+                color: ct.labMuted,
+                marginTop: 2,
+              }}
+            >
               {periodLabel ? `${periodLabel} · ` : ""}
-              {rows ? `${num(rows.length)} ${rows.length === 1 ? "entry" : "entries"} · ` : ""}
+              {rows
+                ? `${num(rows.length)} ${rows.length === 1 ? "entry" : "entries"} · `
+                : ""}
               {blurb}
             </div>
           </div>
@@ -1020,17 +1054,43 @@ function DropoffLightbox({ kind, period, periodLabel = "", onClose, ct, big = fa
             ×
           </button>
         </div>
-        <div style={{ overflowY: "auto", padding: big ? "6px 20px 16px" : "4px 16px 14px" }}>
+        <div
+          style={{
+            overflowY: "auto",
+            padding: big ? "6px 20px 16px" : "4px 16px 14px",
+          }}
+        >
           {error ? (
-            <div style={{ padding: 24, textAlign: "center", color: "#ef4444", fontSize: 13 }}>
+            <div
+              style={{
+                padding: 24,
+                textAlign: "center",
+                color: "#ef4444",
+                fontSize: 13,
+              }}
+            >
               {error}
             </div>
           ) : rows === null ? (
-            <div style={{ padding: 24, textAlign: "center", color: ct.labMuted, fontSize: 13 }}>
+            <div
+              style={{
+                padding: 24,
+                textAlign: "center",
+                color: ct.labMuted,
+                fontSize: 13,
+              }}
+            >
               Loading…
             </div>
           ) : rows.length === 0 ? (
-            <div style={{ padding: 24, textAlign: "center", color: ct.labMuted, fontSize: 13 }}>
+            <div
+              style={{
+                padding: 24,
+                textAlign: "center",
+                color: ct.labMuted,
+                fontSize: 13,
+              }}
+            >
               Nothing dropped off in this period. 🎉
             </div>
           ) : (
@@ -1064,7 +1124,10 @@ function DropoffLightbox({ kind, period, periodLabel = "", onClose, ct, big = fa
                   >
                     {/* Guest carts and raw Razorpay attempts often have no name —
                         fall back to whatever does identify the person. */}
-                    {r.customer_name || r.phone || r.email || "Unknown customer"}
+                    {r.customer_name ||
+                      r.phone ||
+                      r.email ||
+                      "Unknown customer"}
                   </span>
                   <span
                     style={{
@@ -1102,7 +1165,9 @@ function DropoffLightbox({ kind, period, periodLabel = "", onClose, ct, big = fa
                       ) : null}
                       {r.order_id ? <span>{r.order_id}</span> : null}
                       {r.method ? <span>{r.method}</span> : null}
-                      {r.attempts > 1 ? <span>{r.attempts} attempts</span> : null}
+                      {r.attempts > 1 ? (
+                        <span>{r.attempts} attempts</span>
+                      ) : null}
                       <span>{fmtWhen(r.created_at)}</span>
                       {r.error ? (
                         <span style={{ color: "#ef4444" }}>{r.error}</span>
@@ -1112,7 +1177,9 @@ function DropoffLightbox({ kind, period, periodLabel = "", onClose, ct, big = fa
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                   {(r.items || []).length === 0 ? (
-                    <span style={{ fontSize: big ? 12.5 : 11, color: ct.labMuted }}>
+                    <span
+                      style={{ fontSize: big ? 12.5 : 11, color: ct.labMuted }}
+                    >
                       {isCart
                         ? "No items captured"
                         : "Items unknown — attempt not linked to an order"}
@@ -1181,18 +1248,25 @@ function GroupedChannelChart({ series, bucket, totals }) {
   const innerW = W - PL - PR,
     innerH = H - PT - PB;
   const colW = innerW / n;
-  const groupW = Math.min(colW * 0.82, big ? 80 : 48);
+  const groupW = Math.min(colW * 0.9, big ? 110 : 84);
   const bw = Math.max(2, groupW / CHt.length - 1);
   const x0 = (i) => PL + colW * i + (colW - groupW) / 2;
   const y = (v) => PT + innerH - (v / axisMax) * innerH;
   const fmt = (b) => fmtBucketLabel(b, bucket);
   const showEvery = Math.ceil(n / (big ? 12 : 6));
-  // On-bar "received · conversion%" label. Four bars share one column, so the
-  // label is rotated: only its font size eats horizontal room, never its length.
-  const labFs = big ? 10 : 8;
-  const showLab = bw >= labFs * 1.25; // rotated text is ~1 font-size thick
+  // On-bar conversion rate — horizontal and centred, like the Total Orders chart.
+  // Four bars share one column, so the label is the bare number ("36", not "36%",
+  // which needs another ~7px per bar and would not fit a 15-day view); the card
+  // caption says what it is. Each label is drawn only when it fits its own bar
+  // (0.75em per glyph; measured max is 0.71), so phones and narrow cards fall
+  // back to the tap tooltip instead of printing numbers on top of each other.
+  const labFs = big ? 11 : 8;
+  const labFits = (txt) => txt.length * labFs * 0.75 <= bw + 1;
   const tmap = Object.fromEntries((totals || []).map((t) => [t.channel, t]));
-  const periodRevenue = (totals || []).reduce((s, t) => s + (Number(t.revenue) || 0), 0);
+  const periodRevenue = (totals || []).reduce(
+    (s, t) => s + (Number(t.revenue) || 0),
+    0,
+  );
 
   const onMove = (e) => {
     if (hideTimer.current) {
@@ -1225,8 +1299,12 @@ function GroupedChannelChart({ series, bucket, totals }) {
   };
 
   const hb = hover != null ? series[hover.i] : null;
-  const hbRevenue = hb ? CHt.reduce((s, ch) => s + (hb.ch?.[ch.k]?.revenue || 0), 0) : 0;
-  const hbOrders = hb ? CHt.reduce((s, ch) => s + (hb.ch?.[ch.k]?.orders || 0), 0) : 0;
+  const hbRevenue = hb
+    ? CHt.reduce((s, ch) => s + (hb.ch?.[ch.k]?.revenue || 0), 0)
+    : 0;
+  const hbOrders = hb
+    ? CHt.reduce((s, ch) => s + (hb.ch?.[ch.k]?.orders || 0), 0)
+    : 0;
   const hbRecv = hb
     ? CHt.reduce(
         (s, ch) => s + (hb.ch?.[ch.k]?.received ?? hb.ch?.[ch.k]?.orders ?? 0),
@@ -1345,13 +1423,8 @@ function GroupedChannelChart({ series, bucket, totals }) {
               const hr = (recv / axisMax) * innerH;
               const bx = x0(i) + j * (bw + 1);
               const pct = conversionPct(v, recv);
-              const lab = pct == null ? null : `${num(recv)}·${pct}%`;
-              // Rotated -90°: the label grows upward from the bar top, so clamp its
-              // start so a full-height bar's label still ends inside the plot.
-              const ty = lab
-                ? Math.max(PT + innerH - hr - 4, PT + lab.length * labFs * 0.6)
-                : 0;
-              const tx = bx + bw / 2 + labFs * 0.35;
+              const lab = pct == null ? null : String(pct);
+              const fits = lab && labFits(lab);
               return (
                 <g key={ch.k}>
                   <rect
@@ -1371,12 +1444,11 @@ function GroupedChannelChart({ series, bucket, totals }) {
                     rx="1.5"
                     fill={ch.c}
                   />
-                  {showLab && lab && (
+                  {fits && (
                     <text
-                      x={tx}
-                      y={ty}
-                      transform={`rotate(-90 ${tx} ${ty})`}
-                      textAnchor="start"
+                      x={bx + bw / 2}
+                      y={Math.max(PT + innerH - hr - 3, PT + labFs)}
+                      textAnchor="middle"
                       style={{
                         fontSize: labFs,
                         fontWeight: 700,
@@ -1919,9 +1991,17 @@ function ChannelDistribution({ channels = [], big = false }) {
 const fmtTime = (iso) => {
   if (!iso) return "";
   const dt = new Date(iso);
-  return isNaN(dt) ? "" : dt.toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+  return isNaN(dt)
+    ? ""
+    : dt.toLocaleString("en-IN", {
+        day: "2-digit",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
 };
-const scoreColor = (s) => (s >= 70 ? "#10b981" : s >= 45 ? "#f59e0b" : "#ef4444");
+const scoreColor = (s) =>
+  s >= 70 ? "#10b981" : s >= 45 ? "#f59e0b" : "#ef4444";
 
 /* AI daily chat summary — generated once/day at 8 PM (services/chat_summary_
    scheduler.py), shown only on the "Today" filter in place of the (irrelevant
@@ -1930,15 +2010,26 @@ const scoreColor = (s) => (s >= 70 ? "#10b981" : s >= 45 ? "#f59e0b" : "#ef4444"
 function ChatSummaryCard({ data, loading, big }) {
   const ct = chartTheme(useDashDark());
   const isMobile = useIsMobile();
-  const boxStyle = { ...themedCard(ct), textAlign: "center", color: ct.labMuted, fontSize: 13, padding: 28 };
+  const boxStyle = {
+    ...themedCard(ct),
+    textAlign: "center",
+    color: ct.labMuted,
+    fontSize: 13,
+    padding: 28,
+  };
 
   if (loading) return <div style={boxStyle}>Loading chat summary…</div>;
   if (!data || !data.summary_date)
-    return <div style={boxStyle}>No AI chat summary yet — the first one generates today at 8 PM.</div>;
+    return (
+      <div style={boxStyle}>
+        No AI chat summary yet — the first one generates today at 8 PM.
+      </div>
+    );
   if (data.status === "failed")
     return (
       <div style={boxStyle}>
-        Chat summary generation failed for {data.summary_date}. It'll retry at the next scheduled run.
+        Chat summary generation failed for {data.summary_date}. It'll retry at
+        the next scheduled run.
       </div>
     );
 
@@ -1951,36 +2042,102 @@ function ChatSummaryCard({ data, loading, big }) {
   const notable = data.notable_sessions || [];
 
   const Chip = ({ label, value, c }) => (
-    <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-      <span style={{ fontSize: big ? 12 : 10.5, color: ct.labMuted, whiteSpace: "nowrap" }}>{label}</span>
-      <span style={{ fontSize: big ? 20 : 16, fontWeight: 800, color: c || ct.kpiValue }}>{value}</span>
+    <div
+      style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}
+    >
+      <span
+        style={{
+          fontSize: big ? 12 : 10.5,
+          color: ct.labMuted,
+          whiteSpace: "nowrap",
+        }}
+      >
+        {label}
+      </span>
+      <span
+        style={{
+          fontSize: big ? 20 : 16,
+          fontWeight: 800,
+          color: c || ct.kpiValue,
+        }}
+      >
+        {value}
+      </span>
     </div>
   );
 
   return (
-    <div style={{ ...themedCard(ct), display: "flex", flexDirection: "column", gap: big ? 16 : 12 }}>
-      <div style={{ display: "flex", flexDirection: isMobile ? "column" : "row", alignItems: isMobile ? "stretch" : "flex-start", justifyContent: "space-between", gap: 12 }}>
+    <div
+      style={{
+        ...themedCard(ct),
+        display: "flex",
+        flexDirection: "column",
+        gap: big ? 16 : 12,
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          flexDirection: isMobile ? "column" : "row",
+          alignItems: isMobile ? "stretch" : "flex-start",
+          justifyContent: "space-between",
+          gap: 12,
+        }}
+      >
         <div>
-          <div style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>Today's Chat Intelligence — AI Generated</div>
-          <div style={{ fontSize: big ? 12.5 : 11, color: ct.labMuted, marginTop: 3 }}>
+          <div style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>
+            Today's Chat Intelligence — AI Generated
+          </div>
+          <div
+            style={{
+              fontSize: big ? 12.5 : 11,
+              color: ct.labMuted,
+              marginTop: 3,
+            }}
+          >
             {data.summary_date} · generated {fmtTime(data.generated_at)}
           </div>
         </div>
         {data.score != null && (
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
             <div
               style={{
-                display: "flex", alignItems: "center", justifyContent: "center",
-                width: big ? 60 : 48, height: big ? 60 : 48, borderRadius: "50%",
-                border: `3px solid ${scoreColor(data.score)}`, flexShrink: 0,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                width: big ? 60 : 48,
+                height: big ? 60 : 48,
+                borderRadius: "50%",
+                border: `3px solid ${scoreColor(data.score)}`,
+                flexShrink: 0,
               }}
             >
-              <span style={{ fontSize: big ? 20 : 16, fontWeight: 800, color: scoreColor(data.score) }}>
+              <span
+                style={{
+                  fontSize: big ? 20 : 16,
+                  fontWeight: 800,
+                  color: scoreColor(data.score),
+                }}
+              >
                 {data.score}
               </span>
             </div>
             {data.score_reason && (
-              <span style={{ fontSize: big ? 12.5 : 11, color: ct.kpiRow, flex: "1 1 160px", minWidth: 0 }}>
+              <span
+                style={{
+                  fontSize: big ? 12.5 : 11,
+                  color: ct.kpiRow,
+                  flex: "1 1 160px",
+                  minWidth: 0,
+                }}
+              >
                 {data.score_reason}
               </span>
             )}
@@ -1988,32 +2145,97 @@ function ChatSummaryCard({ data, loading, big }) {
         )}
       </div>
 
-      <div style={{ display: "flex", gap: isMobile ? "10px 16px" : big ? 28 : 18, flexWrap: "wrap" }}>
+      <div
+        style={{
+          display: "flex",
+          gap: isMobile ? "10px 16px" : big ? 28 : 18,
+          flexWrap: "wrap",
+        }}
+      >
         <Chip label="Sessions" value={num(stats.total_sessions)} />
-        <Chip label="Orders placed & paid" value={num(stats.orders_placed_paid)} c="#10b981" />
-        <Chip label="Resolved (dispatched)" value={num(stats.resolved)} c="#10b981" />
-        <Chip label="Needs attention" value={num(stats.needs_attention)} c={stats.needs_attention > 0 ? "#f59e0b" : ct.kpiValue} />
-        <Chip label="COD requests (policy)" value={num(stats.cod_requests)} c={stats.cod_requests > 0 ? "#ef4444" : ct.kpiValue} />
+        <Chip
+          label="Orders placed & paid"
+          value={num(stats.orders_placed_paid)}
+          c="#10b981"
+        />
+        <Chip
+          label="Resolved (dispatched)"
+          value={num(stats.resolved)}
+          c="#10b981"
+        />
+        <Chip
+          label="Needs attention"
+          value={num(stats.needs_attention)}
+          c={stats.needs_attention > 0 ? "#f59e0b" : ct.kpiValue}
+        />
+        <Chip
+          label="COD requests (policy)"
+          value={num(stats.cod_requests)}
+          c={stats.cod_requests > 0 ? "#ef4444" : ct.kpiValue}
+        />
         <Chip label="Escalated" value={num(stats.escalated)} c="#f59e0b" />
-        <Chip label="AI failures" value={num(stats.ai_failures)} c={stats.ai_failures > 0 ? "#ef4444" : ct.kpiValue} />
+        <Chip
+          label="AI failures"
+          value={num(stats.ai_failures)}
+          c={stats.ai_failures > 0 ? "#ef4444" : ct.kpiValue}
+        />
         <Chip label="Awaiting reply" value={num(stats.awaiting_reply)} />
       </div>
 
       {sbTotal > 0 && (
         <div>
-          <div style={{ fontSize: big ? 12 : 10.5, fontWeight: 700, letterSpacing: 0.3, textTransform: "uppercase", color: ct.labMuted, marginBottom: 6 }}>
+          <div
+            style={{
+              fontSize: big ? 12 : 10.5,
+              fontWeight: 700,
+              letterSpacing: 0.3,
+              textTransform: "uppercase",
+              color: ct.labMuted,
+              marginBottom: 6,
+            }}
+          >
             How chats started
           </div>
-          <div style={{ display: "flex", height: big ? 10 : 8, borderRadius: 99, overflow: "hidden", background: ct.track }}>
-            <div style={{ width: `${(sb.customer / sbTotal) * 100}%`, background: "#6366f1" }} title={`Customer-initiated: ${sb.customer}`} />
-            <div style={{ width: `${(sb.template / sbTotal) * 100}%`, background: "#8b5cf6" }} title={`Template/business-initiated: ${sb.template}`} />
+          <div
+            style={{
+              display: "flex",
+              height: big ? 10 : 8,
+              borderRadius: 99,
+              overflow: "hidden",
+              background: ct.track,
+            }}
+          >
+            <div
+              style={{
+                width: `${(sb.customer / sbTotal) * 100}%`,
+                background: "#6366f1",
+              }}
+              title={`Customer-initiated: ${sb.customer}`}
+            />
+            <div
+              style={{
+                width: `${(sb.template / sbTotal) * 100}%`,
+                background: "#8b5cf6",
+              }}
+              title={`Template/business-initiated: ${sb.template}`}
+            />
           </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 12px", marginTop: 7, fontSize: big ? 12 : 11 }}>
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              gap: "4px 12px",
+              marginTop: 7,
+              fontSize: big ? 12 : 11,
+            }}
+          >
             <span style={{ color: ct.kpiRow }}>
-              Customer messaged first <b style={{ color: ct.kpiValue }}>{sb.customer}</b>
+              Customer messaged first{" "}
+              <b style={{ color: ct.kpiValue }}>{sb.customer}</b>
             </span>
             <span style={{ color: ct.kpiRow }}>
-              WhatsApp template (business-initiated) <b style={{ color: ct.kpiValue }}>{sb.template}</b>
+              WhatsApp template (business-initiated){" "}
+              <b style={{ color: ct.kpiValue }}>{sb.template}</b>
             </span>
           </div>
         </div>
@@ -2031,40 +2253,94 @@ function ChatSummaryCard({ data, loading, big }) {
       )}
 
       {paragraphs.length > 0 && (
-        <div style={{ fontSize: big ? 14.5 : 13, lineHeight: 1.55, color: ct.kpiRow }}>
+        <div
+          style={{
+            fontSize: big ? 14.5 : 13,
+            lineHeight: 1.55,
+            color: ct.kpiRow,
+          }}
+        >
           {paragraphs.map((p, i) => (
-            <p key={i} style={{ margin: i === 0 ? "0 0 8px" : "8px 0 0" }}>{p}</p>
+            <p key={i} style={{ margin: i === 0 ? "0 0 8px" : "8px 0 0" }}>
+              {p}
+            </p>
           ))}
         </div>
       )}
 
       {recs.length > 0 && (
         <div>
-          <div style={{ fontSize: big ? 12 : 10.5, fontWeight: 700, letterSpacing: 0.3, textTransform: "uppercase", color: ct.labMuted, marginBottom: 6 }}>
+          <div
+            style={{
+              fontSize: big ? 12 : 10.5,
+              fontWeight: 700,
+              letterSpacing: 0.3,
+              textTransform: "uppercase",
+              color: ct.labMuted,
+              marginBottom: 6,
+            }}
+          >
             Suggestions to improve conversion (no COD)
           </div>
-          <ul style={{ margin: 0, paddingLeft: big ? 20 : 18, fontSize: big ? 13.5 : 12, lineHeight: 1.6, color: ct.kpiRow }}>
-            {recs.map((r, i) => <li key={i}>{r}</li>)}
+          <ul
+            style={{
+              margin: 0,
+              paddingLeft: big ? 20 : 18,
+              fontSize: big ? 13.5 : 12,
+              lineHeight: 1.6,
+              color: ct.kpiRow,
+            }}
+          >
+            {recs.map((r, i) => (
+              <li key={i}>{r}</li>
+            ))}
           </ul>
         </div>
       )}
 
       {notable.length > 0 && (
         <div>
-          <div style={{ fontSize: big ? 12 : 10.5, fontWeight: 700, letterSpacing: 0.3, textTransform: "uppercase", color: ct.labMuted, marginBottom: 6 }}>
+          <div
+            style={{
+              fontSize: big ? 12 : 10.5,
+              fontWeight: 700,
+              letterSpacing: 0.3,
+              textTransform: "uppercase",
+              color: ct.labMuted,
+              marginBottom: 6,
+            }}
+          >
             Needs attention — pick up next morning
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
             {notable.map((n) => (
-              <div key={n.session_id} style={{ display: "flex", gap: 8, fontSize: big ? 13 : 11.5, flexWrap: "wrap", alignItems: "baseline" }}>
+              <div
+                key={n.session_id}
+                style={{
+                  display: "flex",
+                  gap: 8,
+                  fontSize: big ? 13 : 11.5,
+                  flexWrap: "wrap",
+                  alignItems: "baseline",
+                }}
+              >
                 <button
                   type="button"
-                  onClick={() => openChatPeek({ sessionId: n.session_id, phone: n.phone })}
+                  onClick={() =>
+                    openChatPeek({ sessionId: n.session_id, phone: n.phone })
+                  }
                   title="Read this chat"
                   style={{
-                    background: "none", border: "none", padding: 0, margin: 0,
-                    cursor: "pointer", fontFamily: "inherit", fontSize: "inherit",
-                    fontWeight: 800, color: ct.hover, textDecoration: "underline",
+                    background: "none",
+                    border: "none",
+                    padding: 0,
+                    margin: 0,
+                    cursor: "pointer",
+                    fontFamily: "inherit",
+                    fontSize: "inherit",
+                    fontWeight: 800,
+                    color: ct.hover,
+                    textDecoration: "underline",
                     flexShrink: 0,
                   }}
                 >
@@ -2288,7 +2564,9 @@ export default function SalesOverviewSection() {
               k: "Pending",
               v: `${num(o.pending)} · ${
                 Number(o.total) > 0
-                  ? 100 - pctOf(o.approved, o.total) - pctOf(o.rejected, o.total)
+                  ? 100 -
+                    pctOf(o.approved, o.total) -
+                    pctOf(o.rejected, o.total)
                   : 0
               }%`,
               c: "#f59e0b",
@@ -2352,7 +2630,11 @@ export default function SalesOverviewSection() {
 
       {/* ── "Today": AI chat summary instead of trend charts (a single day has no trend) ── */}
       {period === "today" ? (
-        <ChatSummaryCard data={chatSummary} loading={chatSummaryLoading} big={big} />
+        <ChatSummaryCard
+          data={chatSummary}
+          loading={chatSummaryLoading}
+          big={big}
+        />
       ) : loading ? (
         <div
           style={{
@@ -2379,7 +2661,7 @@ export default function SalesOverviewSection() {
           >
             <div style={{ ...themedLab(ct), marginBottom: 12 }}>
               Sales by Channel — {d?.bucket === "day" ? "per day" : "per month"}{" "}
-              — bar = received, solid = converted, % on bar = conversion rate
+              — bar = received, solid = converted, number on bar = conversion %
               (hover/tap for details)
             </div>
             <GroupedChannelChart

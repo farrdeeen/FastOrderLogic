@@ -112,13 +112,18 @@ same green/amber/red the other chart uses.
   buckets where nothing converted now appear in `channel_series` instead of
   being dropped.
 - **Frontend** (`GroupedChannelChart`): `max` covers `received`; each bar draws a
-  faded `received` rect under the solid converted rect; the on-bar label is
-  **rotated -90°** (four bars share one column — rotating means only the font
-  size costs horizontal room), gated by `showLab = bw >= labFs * 1.25` so phones
-  and narrow cards fall back to the tooltip. Legend shows
-  `(converted/received · % · revenue)`; the tooltip gained a "Converted" row and
-  per-channel `converted/received · %`.
+  faded `received` rect under the solid converted rect, with the conversion rate
+  printed horizontally above it as a bare number (`36`, not `36%` — the "%" costs
+  another ~7px per bar and would not fit a 15-day view; the card caption says
+  what the number is). `groupW` widened `colW*0.82 → colW*0.9`, cap `big?80:48 →
+  big?110:84`, so four labels actually fit one column. `labFits()` drops a label
+  that would run into its neighbour (0.75em/glyph; measured max is 0.71), so a
+  rare `100` hides while the 2-digit ones stay, and phones/narrow cards fall back
+  to the tap tooltip. Legend shows `(converted/received · % · revenue)`; the
+  tooltip gained a "Converted" row and per-channel `converted/received · %`.
+  Verified at bw 20 / 17.2 / 12.6 / 9.9 / 7.2: zero label collisions, labels stop
+  rendering below bw 11.
 - **Revert:** put `AND {fulfilled}` back in both SQL queries (and restore
   `COUNT(*) orders` / `COUNT(*) o`), drop the `received` keys, then remove
-  `labFs`/`showLab`, the faded rect + `<text>` block, and the legend/tooltip
-  `received`+% bits.
+  `labFs`/`labFits`, the faded rect + `<text>` block, and the legend/tooltip
+  `received`+% bits; restore `groupW = Math.min(colW * 0.82, big ? 80 : 48)`.
