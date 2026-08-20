@@ -1001,6 +1001,12 @@ class InvoiceLineInput(BaseModel):
     # Present for an existing line; omitted when adding one.
     line_item_id: Optional[str] = None
     item_id: str
+    # The item's name. Zoho KEEPS the line's existing name when a request does
+    # not carry one, so swapping item_id on an existing line changed the item
+    # underneath while the invoice still printed the old product — verified
+    # against live Zoho: it answers code 0 "Invoice information has been
+    # updated" either way, which is why this failed silently.
+    name: Optional[str] = None
     quantity: float
     # Gross, GST inclusive — what the customer is being asked to pay.
     amount: float
@@ -1166,6 +1172,8 @@ def update_invoice_lines(
             "quantity": line.quantity,
             "rate": _rate_from_gross(line.amount, line.quantity, tax_pct),
         }
+        if line.name:
+            entry["name"] = line.name
         if line.line_item_id:
             entry["line_item_id"] = line.line_item_id
         if line.description is not None:

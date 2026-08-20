@@ -157,6 +157,9 @@ export default function InvoiceEditLightbox({
         line_items: lines.map((l) => ({
           line_item_id: l.line_item_id || null,
           item_id: l.item_id,
+          // Zoho keeps the line's existing name unless one is sent, so without
+          // this a changed item left the old product printed on the invoice.
+          name: l.name || null,
           quantity: parseFloat(l.quantity),
           amount: parseFloat(l.amount) || 0,
           description: l.description ?? null,
@@ -257,6 +260,13 @@ export default function InvoiceEditLightbox({
                       patch(line.key, {
                         item_id: e.target.value,
                         name: picked?.name || line.name,
+                        // The description was written for the product being
+                        // replaced — it names it and carries ITS serial
+                        // numbers, so it must not ride along onto a different
+                        // item. It is not editable here, so drop it.
+                        ...(e.target.value !== line.item_id
+                          ? { description: "" }
+                          : {}),
                       });
                     }}
                   >
