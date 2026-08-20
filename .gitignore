@@ -86,3 +86,8 @@ temp/
 backend/data/
 *.sql
 data/
+
+# Claude Code local state — settings.local.json plus .claude/worktrees/, which
+# holds whole nested checkouts of this repo (~484MB). A stray `git add -A`
+# would otherwise commit the repo into itself.
+.claude/
