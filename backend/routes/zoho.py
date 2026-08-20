@@ -1199,7 +1199,77 @@ def update_invoice_lines(
         updated.get("invoice_number"), updated.get("total"),
     )
 
+    # Zoho answers code 0 even when it quietly kept part of the old line — that
+    # is how a changed item shipped for a week showing the previous product. So
+    # trust the read-back, not the reply: if what came back is not what was
+    # asked for, put the original lines back rather than returning a success
+    # that leaves the invoice half-edited.
+    drift = _line_drift(payload_lines, updated.get("line_items") or [])
+    if drift:
+        restored = _restore_lines(invoice_id, inv.get("line_items") or [])
+        logger.error(
+            "Invoice %s did not apply as requested (%s); rollback %s",
+            invoice_id, "; ".join(drift), "ok" if restored else "FAILED",
+        )
+        raise HTTPException(409, {
+            "message": (
+                "Zoho did not apply the change. The invoice was put back as it "
+                "was — nothing was half-changed."
+                if restored else
+                "Zoho did not apply the change AND could not be rolled back. "
+                f"Check invoice {updated.get('invoice_number')} in Zoho by hand."
+            ),
+            "differences": drift,
+            "rolled_back": restored,
+        })
+
     return _invoice_lines_payload(invoice_id)
+
+
+def _line_drift(requested: list[dict], applied: list[dict]) -> list[str]:
+    """Human-readable list of ways the invoice differs from what was asked."""
+    if len(requested) != len(applied):
+        return [f"sent {len(requested)} line(s), Zoho kept {len(applied)}"]
+
+    diffs = []
+    for want, got in zip(requested, applied):
+        for field in ("item_id", "name"):
+            if field in want and str(want[field]) != str(got.get(field) or ""):
+                diffs.append(
+                    f"{field}: asked {want[field]!r}, Zoho has {got.get(field)!r}"
+                )
+        if abs(float(want["quantity"]) - float(got.get("quantity") or 0)) > 0.001:
+            diffs.append(f"quantity: asked {want['quantity']}, Zoho has {got.get('quantity')}")
+        # Rate is money — compare at paise, the precision Zoho stores.
+        if abs(float(want["rate"]) - float(got.get("rate") or 0)) > 0.01:
+            diffs.append(f"rate: asked {want['rate']}, Zoho has {got.get('rate')}")
+    return diffs
+
+
+def _restore_lines(invoice_id: str, original: list[dict]) -> bool:
+    """Put an invoice's lines back exactly as they were. True if Zoho took it."""
+    if not original:
+        return False
+    try:
+        res = requests.put(
+            f"{ZOHO_API_BASE}/invoices/{invoice_id}",
+            headers=zoho_headers(),
+            json={"line_items": [
+                {
+                    "line_item_id": li.get("line_item_id"),
+                    "item_id": li.get("item_id"),
+                    "name": li.get("name"),
+                    "description": li.get("description") or "",
+                    "quantity": li.get("quantity"),
+                    "rate": li.get("rate"),
+                }
+                for li in original
+            ]},
+        ).json()
+        return "invoice" in res
+    except Exception:
+        logger.exception("Rollback of invoice %s lines failed", invoice_id)
+        return False
 
 
 def _require_super_admin(user: dict):

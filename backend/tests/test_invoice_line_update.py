@@ -53,34 +53,51 @@ class FakeResponse:
 
 
 class FakeRequests:
-    def __init__(self):
-        self.put_body = None
+    """
+    Zoho, with a switch for the behaviour that caused the outage.
+
+    obedient=True  — the PUT is reflected back, as a working Zoho would.
+    obedient=False — it answers code 0 but keeps the old line, which is what
+                     live Zoho really did when no `name` was sent.
+    """
+
+    def __init__(self, obedient=True):
+        self.obedient = obedient
+        self.puts = []
 
     def get(self, url, headers=None, params=None):
         return FakeResponse({"code": 0, "invoice": INVOICE})
 
     def put(self, url, headers=None, json=None):
-        self.put_body = json
-        # Zoho reports success whether or not a name was sent — that is exactly
-        # why the old bug was silent.
-        return FakeResponse({"code": 0, "invoice": INVOICE})
+        self.puts.append(json)
+        if not self.obedient:
+            return FakeResponse({"code": 0, "invoice": INVOICE})
+        applied = [dict(INVOICE["line_items"][0], **li) for li in json["line_items"]]
+        return FakeResponse({"code": 0, "invoice": dict(INVOICE, line_items=applied)})
 
 
-def _sent_line_for(payload_line):
+def _run(payload_lines, obedient=True):
+    """Call the endpoint; returns the fake so the caller can inspect the PUTs."""
     from routes import zoho
 
-    fake = FakeRequests()
+    fake = FakeRequests(obedient=obedient)
     real_requests, real_headers = zoho.requests, zoho.zoho_headers
     zoho.requests = fake
     zoho.zoho_headers = lambda: {}
     try:
         zoho.update_invoice_lines(
             "657895000015394002",
-            zoho.InvoiceLinesRequest(line_items=[zoho.InvoiceLineInput(**payload_line)]),
+            zoho.InvoiceLinesRequest(
+                line_items=[zoho.InvoiceLineInput(**p) for p in payload_lines]
+            ),
         )
     finally:
         zoho.requests, zoho.zoho_headers = real_requests, real_headers
-    return fake.put_body["line_items"][0]
+    return fake
+
+
+def _sent_line_for(payload_line):
+    return _run([payload_line]).puts[0]["line_items"][0]
 
 
 def test_swapping_the_item_sends_its_name_too():
@@ -121,8 +138,60 @@ def test_a_line_without_a_name_still_goes_out():
     assert "name" not in line
 
 
+def test_a_change_zoho_silently_ignores_is_rolled_back_not_reported_as_saved():
+    """The half-change guard: no silent success, and the invoice goes back."""
+    from fastapi import HTTPException
+
+    try:
+        fake = _run([{
+            "line_item_id": "657895000015394003",
+            "item_id": NEW_ITEM,
+            "name": "Access AST300 L1 Fingerprint Scanner",
+            "quantity": 1,
+            "amount": 2601.0,
+        }], obedient=False)
+    except HTTPException as exc:
+        assert exc.status_code == 409
+        assert exc.detail["rolled_back"] is True
+        assert any("item_id" in d for d in exc.detail["differences"])
+    else:                                   # pragma: no cover - guard regressed
+        raise AssertionError("a silently-ignored edit was reported as saved")
+
+
+def test_the_rollback_restores_the_original_line():
+    from fastapi import HTTPException
+    from routes import zoho
+
+    fake = FakeRequests(obedient=False)
+    real_requests, real_headers = zoho.requests, zoho.zoho_headers
+    zoho.requests, zoho.zoho_headers = fake, lambda: {}
+    try:
+        zoho.update_invoice_lines(
+            "657895000015394002",
+            zoho.InvoiceLinesRequest(line_items=[zoho.InvoiceLineInput(
+                line_item_id="657895000015394003", item_id=NEW_ITEM,
+                name="Access AST300 L1 Fingerprint Scanner",
+                quantity=1, amount=2601.0,
+            )]),
+        )
+    except HTTPException:
+        pass
+    finally:
+        zoho.requests, zoho.zoho_headers = real_requests, real_headers
+
+    # Second PUT is the rollback, and it carries the ORIGINAL item and name.
+    assert len(fake.puts) == 2, "expected an edit PUT then a rollback PUT"
+    restored = fake.puts[1]["line_items"][0]
+    assert restored["item_id"] == OLD_ITEM
+    assert restored["name"] == "Pax D180 Classic Pinpad Device"
+    assert restored["rate"] == 2204.24
+    assert restored["description"].endswith("6Q494693")
+
+
 if __name__ == "__main__":
     test_swapping_the_item_sends_its_name_too()
     test_gross_amount_is_converted_back_to_the_net_rate()
     test_a_line_without_a_name_still_goes_out()
-    print("✅ invoice line edit: a swapped item carries its name to Zoho")
+    test_a_change_zoho_silently_ignores_is_rolled_back_not_reported_as_saved()
+    test_the_rollback_restores_the_original_line()
+    print("✅ invoice line edit: name is sent, and a change Zoho drops is rolled back")

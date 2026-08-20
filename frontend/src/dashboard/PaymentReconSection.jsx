@@ -237,6 +237,16 @@ export default function PaymentReconSection({ isMobile }) {
                 {r.transaction_id}: {r.message || "no message"}
               </div>
             ))}
+          {/* A failed apply that had already marked an invoice sent leaves it
+              issued with no payment, so the invoice is put back to draft. Say
+              so — the operator would otherwise wonder why its status moved. */}
+          {(result.reverted_to_draft || []).map((r) => (
+            <div key={r.invoice_id} style={S.failLine}>
+              {r.ok
+                ? `Invoice ${r.invoice_id} put back to draft — nothing was half-applied.`
+                : `⚠ Invoice ${r.invoice_id} is still marked sent with no payment — fix it in Zoho by hand.`}
+            </div>
+          ))}
         </div>
       )}
 

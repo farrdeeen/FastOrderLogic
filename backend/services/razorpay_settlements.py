@@ -36,7 +36,7 @@ from typing import Iterable, Optional
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from services.zoho_reconciliation import prefetch_invoices
+from services.zoho_reconciliation import _revert_unpaid_sends, prefetch_invoices
 
 logger = logging.getLogger(__name__)
 
@@ -578,8 +578,14 @@ def apply_payments(session, headers: dict, selections: Iterable[dict],
     Amounts are never taken on trust from the caller: the invoice is re-read here
     and what gets applied is clamped to its outstanding balance, so a stale
     screen cannot overpay an invoice.
+
+    Marking a draft sent is a real change to the books and only ever a step
+    towards attaching the payment, so any invoice this call sends but fails to
+    pay is put back to draft — see zoho_reconciliation._revert_unpaid_sends.
     """
     results = []
+    moved_to_sent: set = set()
+    paid_ok: set = set()
 
     for sel in selections:
         pay_id = sel.get("payment_id")
@@ -610,8 +616,14 @@ def apply_payments(session, headers: dict, selections: Iterable[dict],
                 results.append({"payment_id": pay_id, "ok": False,
                                 "error": f"Invoice is {invoice.get('status')}; Zoho will not accept a payment"})
                 continue
-            session.post(f"{ZOHO_API_BASE}/invoices/{invoice_id}/status/sent",
-                         headers=headers, timeout=30)
+            sent = session.post(f"{ZOHO_API_BASE}/invoices/{invoice_id}/status/sent",
+                                headers=headers, timeout=30)
+            try:
+                # Only a real draft -> sent transition is ours to undo.
+                if sent.json().get("code") == 0:
+                    moved_to_sent.add(invoice_id)
+            except ValueError:
+                pass
             invoice = (_zoho_get(session, f"{ZOHO_API_BASE}/invoices/{invoice_id}", headers)
                        .get("invoice") or invoice)
 
@@ -642,7 +654,9 @@ def apply_payments(session, headers: dict, selections: Iterable[dict],
             body = {"code": -1, "message": res.text[:200]}
 
         ok = "payment" in body
-        if not ok:
+        if ok:
+            paid_ok.add(invoice_id)
+        else:
             logger.error("Razorpay payment post failed for %s: %s", pay_id, body)
 
         results.append({
@@ -654,9 +668,12 @@ def apply_payments(session, headers: dict, selections: Iterable[dict],
             "message": body.get("message"),
         })
 
+    reverted = _revert_unpaid_sends(session, headers, moved_to_sent - paid_ok)
+
     return {
         "posted": sum(1 for r in results if r.get("ok")),
         "skipped": sum(1 for r in results if r.get("skipped")),
         "failed": sum(1 for r in results if not r.get("ok") and not r.get("skipped")),
         "results": results,
+        "reverted_to_draft": reverted,
     }

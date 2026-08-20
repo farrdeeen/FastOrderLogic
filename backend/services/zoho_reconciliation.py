@@ -625,6 +625,11 @@ def apply_matches(session, headers: dict, selections: Iterable[dict],
     results = []
     # Several instalments can target one invoice; it only needs marking sent once.
     sent_done: set = set()
+    # Invoices this call actually moved draft -> sent, and those a payment
+    # really landed on. Anything in the first set and not the second is a
+    # half-change: status advanced, no money attached. See the rollback below.
+    moved_to_sent: set = set()
+    paid_ok: set = set()
 
     for sel in selections:
         txn_id = sel.get("transaction_id")
@@ -653,7 +658,12 @@ def apply_matches(session, headers: dict, selections: Iterable[dict],
                 sent_json = {"code": -1, "message": sent.text[:200]}
             # code 0 is success; an invoice already sent errors harmlessly and
             # must not abort the payment that follows.
-            if sent_json.get("code") not in (0, None):
+            if sent_json.get("code") == 0:
+                # Only what WE moved is ours to move back — see the rollback
+                # after the loop. An invoice that was already sent is untouched
+                # by us and must stay sent whatever happens to the payment.
+                moved_to_sent.add(invoice_id)
+            elif sent_json.get("code") is not None:
                 logger.info("Mark-sent on %s returned: %s", invoice_id, sent_json.get("message"))
 
         inv_json = _get(session, f"{ZOHO_API_BASE}/invoices/{invoice_id}", headers)
@@ -691,7 +701,9 @@ def apply_matches(session, headers: dict, selections: Iterable[dict],
             j = {"code": -1, "message": res.text[:200]}
 
         ok = j.get("code") == 0
-        if not ok:
+        if ok:
+            paid_ok.add(invoice_id)
+        else:
             logger.error(
                 "Categorize failed txn=%s invoice=%s: %s", txn_id, invoice_id, j
             )
@@ -705,8 +717,56 @@ def apply_matches(session, headers: dict, selections: Iterable[dict],
             "code": j.get("code"),
         })
 
+    reverted = _revert_unpaid_sends(session, headers, moved_to_sent - paid_ok)
+
     return {
         "applied": sum(1 for r in results if r["ok"]),
         "failed": sum(1 for r in results if not r["ok"]),
         "results": results,
+        "reverted_to_draft": reverted,
     }
+
+
+def _revert_unpaid_sends(session, headers: dict, invoice_ids) -> list[dict]:
+    """
+    Put back any invoice this call marked sent but never got a payment onto.
+
+    Marking sent is a real change to the books, and it is only ever done here as
+    a step towards attaching a payment — Zoho refuses to pay a draft. When the
+    payment then fails (code 11086 stranded a week of these), leaving the
+    invoice sent is a half-change: it looks issued and settled-pending to
+    everyone downstream while no money was ever recorded against it.
+
+    Reverting is safe precisely because the set is filtered to invoices with no
+    successful payment in this run — an instalment that DID land keeps its
+    invoice sent, since Zoho will not draft an invoice with a payment on it
+    anyway. Never reverts an invoice that was already sent before this call.
+    """
+    reverted = []
+    for invoice_id in sorted(invoice_ids):
+        try:
+            res = session.post(
+                f"{ZOHO_API_BASE}/invoices/{invoice_id}/status/draft",
+                headers=headers,
+                timeout=30,
+            )
+            body = res.json()
+        except ValueError:
+            body = {"code": -1, "message": res.text[:200]}
+        except Exception as exc:                       # network died mid-rollback
+            body = {"code": -1, "message": str(exc)}
+
+        ok = body.get("code") == 0
+        # Both outcomes are logged at WARNING or above on purpose: the live app
+        # runs at WARNING, so an info line here would never be recorded — and a
+        # rollback moves an invoice's status in the books, which must leave a
+        # trace. A FAILED rollback is the one case that genuinely leaves a
+        # half-changed invoice, so it is also reported back to the caller —
+        # someone has to put that one back by hand in Zoho.
+        (logger.warning if ok else logger.error)(
+            "Rollback sent->draft on %s: %s", invoice_id, body.get("message")
+        )
+        reverted.append({
+            "invoice_id": invoice_id, "ok": ok, "message": body.get("message"),
+        })
+    return reverted
