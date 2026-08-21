@@ -30,6 +30,7 @@ from routes.notifications import router as notifications_router
 from services.order_notification_poller import start_order_notify_poller
 from services.chat_followup_poller import start_chat_followup_poller
 from services.affiliate_lead_poller import start_affiliate_lead_poller
+from services.abandoned_cart_poller import start_abandoned_cart_poller
 from services.chat_summary_scheduler import start_daily_chat_summary_scheduler
 from routes.affiliate_webhook import router as affiliate_webhook_router
 from routes.reels import router as reels_router
@@ -157,6 +158,12 @@ async def on_startup():
     start_chat_followup_poller()
     start_affiliate_lead_poller()
     start_daily_chat_summary_scheduler()
+
+    # Abandoned-cart WhatsApp reminder. Off by default (ABANDONED_CART_POLLER_ENABLED)
+    # — it messages real customers on a marketing template, so it is opted into
+    # per environment rather than switched on by a deploy. Safe in every gunicorn
+    # worker: the cart_reminders composite primary key makes the claim atomic.
+    start_abandoned_cart_poller()
 
     # IndiaMART leads. The push webhook is the fast path; this poller is the
     # backstop. Safe in every gunicorn worker because a lease row decides which

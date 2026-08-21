@@ -220,6 +220,53 @@ async def send_shop_now_template(
     )
 
 
+async def send_abandoned_cart_template(
+    to: str,
+    customer_name: str,
+    product_name: str,
+    cart_token: str,
+) -> dict:
+    """
+    Convenience wrapper for the 'abandoned_cart' template
+    (services/abandoned_cart_poller.py).
+
+        Header : Your product awaits you in your cart      ← static, no param
+        Body   : Hello, {{1}}, / You have left {{2}} in your cart, ...
+        Button : View Cart → https://mtm-store.com/cart?ct={{1}}
+
+    The header is fixed text, so it takes no component — only a header with a
+    variable or a media placeholder needs one.
+
+    `cart_token` fills the button's own {{1}}, which is numbered per-component
+    and is unrelated to the body's {{1}}. It is the URL SUFFIX only: the base
+    "https://mtm-store.com/cart?ct=" is configured on the button in WhatsApp
+    Manager, and Meta appends this value to it.
+
+    Language is "en" (not "en_US" like order_confirmation) — matching how the
+    template is approved on WhatsApp Manager, same as shop_now.
+    """
+    return await send_template_message(
+        to=to,
+        template_name="abandoned_cart",
+        language="en",
+        components=[
+            {
+                "type": "body",
+                "parameters": [
+                    {"type": "text", "text": customer_name},
+                    {"type": "text", "text": product_name},
+                ],
+            },
+            {
+                "type": "button",
+                "sub_type": "url",
+                "index": "0",
+                "parameters": [{"type": "text", "text": cart_token}],
+            },
+        ],
+    )
+
+
 async def mark_message_read(wa_message_id: str) -> None:
     """Mark an incoming WA message as read (shows double-blue ticks)."""
     if not _check_credentials():
