@@ -11,6 +11,7 @@ import OfflinePOD from "./OfflinePOD";
 import { courierOf, courierTheme } from "./courierTheme";
 import { openChatPeek } from "../../chat/chatPeekBus";
 import { useAccess } from "../../auth/AccessContext";
+import { demoVisibleOrders } from "../../auth/accessControl";
 
 /* ─── Auto lifecycle badge ──────────────────────────────────────────────────
    Priority: invoice_number → awb_number → utr_number → Pending
@@ -550,14 +551,11 @@ export default function OrdersTable({
 
   /* ── Client-side filter + enrichment ──
      Demo accounts only ever see mTm-invoiced orders or ones with no invoice yet
-     — never another customer's un-invoiced or third-party-invoiced order. */
-  const demoOrders = useMemo(() => {
-    if (!isDemo) return orders;
-    return orders.filter((o) => {
-      const inv = (o.invoice_number || "").trim().toLowerCase();
-      return inv === "" || inv.includes("mtm/");
-    });
-  }, [orders, isDemo]);
+     — the same rule the dashboard's Today's Orders applies. */
+  const demoOrders = useMemo(
+    () => demoVisibleOrders(orders, isDemo),
+    [orders, isDemo],
+  );
 
   const filtered = useMemo(
     () => applyFilters(demoOrders, filters),

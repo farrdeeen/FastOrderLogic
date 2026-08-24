@@ -3,9 +3,11 @@
 // + refetches on focus / chat events — no page reload. Table on desktop, cards on
 // mobile.
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useMemo } from "react";
 import { fetchTodaysOrders } from "./dashboardApi";
 import { openChatPeek } from "../chat/chatPeekBus";
+import { useAccess } from "../auth/AccessContext";
+import { demoVisibleOrders } from "../auth/accessControl";
 
 const inr = (n) => "₹" + Number(n || 0).toLocaleString("en-IN", { maximumFractionDigits: 0 });
 const PAID = ["paid", "success", "accepted"];
@@ -61,6 +63,7 @@ export default function TodaysOrders() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const isMobile = useIsMobile();
+  const { isDemo } = useAccess();
 
   const load = useCallback(async () => {
     try { setData(await fetchTodaysOrders()); } catch { /* keep last */ } finally { setLoading(false); }
@@ -79,7 +82,12 @@ export default function TodaysOrders() {
     };
   }, [load]);
 
-  const orders = data?.orders || [];
+  // Demo accounts get the same mTm-invoice-or-nothing view as the Orders page —
+  // filtered here so the header count and the empty state agree with the rows.
+  const orders = useMemo(
+    () => demoVisibleOrders(data?.orders || [], isDemo),
+    [data?.orders, isDemo],
+  );
   const header = (
     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
       <h3 style={{ fontSize: 16, fontWeight: 800, color: "var(--dt-text)", margin: 0 }}>

@@ -358,6 +358,22 @@ export function accessFromServer(serverAccess, user, defaultAllowed = false) {
   return accessFromMetadata(user?.publicMetadata, defaultAllowed);
 }
 
+// The other half of the demo policy: a demo account only ever sees orders that
+// carry an mTm invoice or none yet. The field name differs by payload — the
+// orders list sends `invoice_number`, the dashboard's Today's Orders sends
+// `invoice` — so both are read here rather than in each caller.
+//
+// ponytail: display-side only, so the browser is still sent every order. Move it
+// into the SQL in routes/orders.py + routes/dashboard.py if a demo account ever
+// goes to someone outside the company.
+export function demoVisibleOrders(orders, isDemo) {
+  if (!isDemo) return orders;
+  return (orders || []).filter((o) => {
+    const inv = String(o?.invoice_number ?? o?.invoice ?? "").trim().toLowerCase();
+    return inv === "" || inv.includes("mtm/");
+  });
+}
+
 export function canAccessPage(access, pageId) {
   const page = normalizePage(pageId);
   if (!page) return false;
