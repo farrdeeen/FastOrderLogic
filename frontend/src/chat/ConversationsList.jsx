@@ -1,6 +1,6 @@
 // src/chat/ConversationsList.jsx
 import { useState, useEffect, useCallback, useRef } from "react";
-import { Box, Typography } from "@mui/material";
+import { Box, Typography, CircularProgress } from "@mui/material";
 import { Bell, Menu, Search, MessageCirclePlus, ExternalLink } from "lucide-react";
 import { fetchConversations } from "./chatApi";
 import NewMarketingMessageDialog from "./NewMarketingMessageDialog";
@@ -71,6 +71,7 @@ function getBadges(conv) {
   if (conv.lead_source === "affiliate") badges.push("affiliate");
   if (conv.lead_source === "indiamart") badges.push("indiamart");
   if (conv.lead_source === "admin") badges.push("admin");
+  if (conv.lead_source === "abandoned_cart") badges.push("cart");
   return badges;
 }
 
@@ -123,6 +124,9 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
   const [query, setQuery] = useState("");
   const [activeFilter, setActiveFilter] = useState("all");
   const [loading, setLoading] = useState(true);
+  // Distinct from `loading`: that one also covers the 60s background poll and
+  // push-triggered refreshes, which must NOT flash the search spinner.
+  const [searching, setSearching] = useState(false);
   const [error, setError] = useState(null);
   const [newMessageOpen, setNewMessageOpen] = useState(false);
   const [notificationPermission, setNotificationPermission] = useState(() => {
@@ -139,6 +143,7 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
   const loadSeqRef = useRef(0);
 
   useEffect(() => {
+    setSearching(Boolean(search.trim()));
     const t = setTimeout(() => setQuery(search.trim()), 250);
     return () => clearTimeout(t);
   }, [search]);
@@ -220,7 +225,10 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
       if (seq !== loadSeqRef.current) return;
       setError("Failed to load conversations.");
     } finally {
-      if (seq === loadSeqRef.current) setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+        setSearching(false);
+      }
     }
   }, [query]);
 
@@ -326,7 +334,11 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
       <Box sx={chatStyles.searchBox}>
         <Box sx={chatStyles.searchWrap}>
           <Box sx={chatStyles.searchIcon}>
-            <Search size={14} strokeWidth={2} />
+            {searching ? (
+              <CircularProgress size={14} thickness={5} sx={{ color: WA.textSub }} />
+            ) : (
+              <Search size={14} strokeWidth={2} />
+            )}
           </Box>
           <Box
             component="input"
@@ -469,6 +481,8 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
                           ? "IndiaMART lead"
                           : b === "admin"
                           ? "Admin Lead"
+                          : b === "cart"
+                          ? "🛒 Abandoned Cart"
                           : b}
                       </span>
                     ))}

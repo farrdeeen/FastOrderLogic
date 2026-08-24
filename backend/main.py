@@ -1,6 +1,14 @@
 from dotenv import load_dotenv
 load_dotenv()
 
+import logging
+# Every poller (wix_sync excepted — it sets its own logger to DEBUG) logs via
+# getLogger(__name__) and inherits root's default level, which is WARNING when
+# never configured. That silently drops every .info() call repo-wide — "poller
+# started", every "sent"/"dry-run" line — with no error, so a poller can run
+# correctly and still look dead. One root-level fix covers all of them.
+logging.getLogger().setLevel(logging.INFO)
+
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI
 from routes import orders

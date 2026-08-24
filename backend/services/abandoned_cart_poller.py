@@ -434,12 +434,17 @@ async def remind_cart(cart: dict) -> dict:
 
         ensure_chat_session_columns(db)
         session = get_or_create_session(db, phone, cart.get("cust_name") or "")
-        # Link the thread to the store customer — none of these sessions had a
-        # customer_id, so a reply would otherwise arrive with no order history.
+        # Link the thread to the store customer (none of these sessions had a
+        # customer_id, so a reply would otherwise arrive with no order history)
+        # and tag lead_source — same column + badge mechanism 'affiliate' and
+        # 'indiamart' already use, so ConversationsList shows staff why this
+        # chat exists without a new field.
         db.execute(
             text("""
                 UPDATE chat_sessions
-                SET customer_id = COALESCE(customer_id, :cid), updated_at = :now
+                SET customer_id = COALESCE(customer_id, :cid),
+                    lead_source = COALESCE(NULLIF(lead_source, ''), 'abandoned_cart'),
+                    updated_at = :now
                 WHERE id = :sid
             """),
             {"cid": cart["customer_id"], "now": datetime.now(), "sid": session["id"]},

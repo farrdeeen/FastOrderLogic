@@ -93,6 +93,9 @@ export const FLAG_COLORS = {
   // the lead arriving from somewhere. Teal keeps it clear of the two inbound
   // sources above, which is the distinction that actually matters here.
   admin: { bg: "#E0F2F1", border: "#00897B", text: "#004D40" },
+  // Neither inbound lead nor staff outreach — an automated nudge to someone
+  // already mid-purchase. Amber keeps it distinct from both.
+  cart: { bg: "#FFF3E0", border: "#FB8C00", text: "#E65100" },
   default: { bg: "#F5F5F5", border: "#BDBDBD", text: "#424242" },
 };
 
