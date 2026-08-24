@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import re
 from email.mime import base
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -32,14 +33,71 @@ customer_tbl = Table("customer", metadata, autoload_with=SessionLocal().bind)
 offline_customer_tbl = Table("offline_customer", metadata, autoload_with=SessionLocal().bind)
 
 
+# ── Staying live across workers ──────────────────────────────────────────────
+# Gunicorn runs several workers, each with its own memory, so the browser's
+# websocket and the request that changes an order routinely land on DIFFERENT
+# workers. An in-process broadcast therefore reaches only the clients that happen
+# to share a worker with the writer, and every other open table misses the change
+# silently — the same trap the price book documents at length in routes/pricing.py.
+#
+# Orders cannot reuse that module's single version counter: a client has to know
+# WHICH order moved so it can refetch just that row, and several different orders
+# can change between two probes. So the shared object is a small append-only event
+# log in MySQL, which every worker can read.
+_EVENT_DDL = """
+CREATE TABLE IF NOT EXISTS order_change_events (
+    id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    order_id VARCHAR(64) NULL,
+    action VARCHAR(32) NOT NULL DEFAULT 'changed',
+    created_at DATETIME NOT NULL,
+    KEY idx_order_events_created (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+"""
+
+# How often a worker holding live clients looks for events another worker wrote.
+# One indexed read of a table that is kept tiny by the pruning below.
+WATCH_INTERVAL_SECONDS = max(
+    0.2, float(os.getenv("ORDER_CHANGE_WATCH_SECONDS", "1") or 1)
+)
+
+# The log is a relay, not history: anything this old was delivered long ago.
+EVENT_RETENTION_MINUTES = 60
+
+# Pruned on a fixed cadence of writes rather than on a timer, so the cleanup is
+# driven by the very thing that makes the table grow.
+PRUNE_EVERY_EVENTS = 500
+
+_EVENT_TABLE_READY = False
+
+
+def _ensure_event_table(db) -> None:
+    """Self-provision the log (same pattern as routes/pricing.py). Once/process."""
+    global _EVENT_TABLE_READY
+    if _EVENT_TABLE_READY:
+        return
+    db.execute(text(_EVENT_DDL))
+    db.commit()
+    _EVENT_TABLE_READY = True
+
+
 class OrderChangeHub:
     def __init__(self):
         self.clients: Set[WebSocket] = set()
         self.loop = None
+        # None means "not anchored yet". The watcher pins this to the newest
+        # event before delivering anything: a client that has just connected
+        # loaded the table fresh, so replaying the log at it would refetch every
+        # order in there for nothing.
+        self.last_seen: Optional[int] = None
 
     async def connect(self, websocket: WebSocket):
         await websocket.accept()
         self.loop = asyncio.get_running_loop()
+        # Re-anchor whenever this worker goes from idle to watched. While nobody
+        # was connected the watcher skipped its probes, so the cursor is stale by
+        # exactly the backlog the new client already has in hand.
+        if not self.clients:
+            self.last_seen = None
         self.clients.add(websocket)
         await websocket.send_json({"type": "orders_connected"})
 
@@ -61,19 +119,115 @@ order_change_hub = OrderChangeHub()
 
 
 def notify_order_change(order_id: Optional[str] = None, action: str = "changed"):
-    """Fan out an order change to connected order tables."""
-    if not order_change_hub.clients:
-        return
+    """Record an order change so every worker's watcher can ring its own clients.
 
-    payload = {
-        "type": "orders_changed",
-        "action": action,
-        "order_id": order_id,
-        "updated_at": datetime.utcnow().isoformat(),
-    }
-    loop = order_change_hub.loop
-    if loop and loop.is_running():
-        asyncio.run_coroutine_threadsafe(order_change_hub.broadcast(payload), loop)
+    This deliberately does NOT also broadcast in-process. A second, faster path
+    would have to be de-duplicated against the log, and the obvious way to do
+    that — advancing this worker's cursor past its own event — silently swallows
+    anything another worker wrote in between. One path, one delivery, no races.
+    The staffer who made the change does not wait on it either way: the table
+    patches their own row optimistically the moment the action returns.
+
+    Never raises. A change that cannot be announced must still be a change that
+    was made, so a failure here is logged and dropped rather than surfaced to the
+    request that triggered it.
+    """
+    db = None
+    try:
+        # Inside the try: handing out a session is itself a thing that fails when
+        # the database is down, and that must not reach the caller either.
+        db = SessionLocal()
+        _ensure_event_table(db)
+        result = db.execute(
+            text(
+                "INSERT INTO order_change_events (order_id, action, created_at) "
+                "VALUES (:order_id, :action, :now)"
+            ),
+            {"order_id": order_id, "action": action, "now": datetime.utcnow()},
+        )
+        event_id = int(result.lastrowid or 0)
+        if event_id and event_id % PRUNE_EVERY_EVENTS == 0:
+            db.execute(
+                text("DELETE FROM order_change_events WHERE created_at < :cutoff"),
+                {
+                    "cutoff": datetime.utcnow()
+                    - timedelta(minutes=EVENT_RETENTION_MINUTES)
+                },
+            )
+        db.commit()
+    except Exception as exc:
+        logger.warning("orders: could not record change event: %s", exc)
+    finally:
+        if db is not None:
+            db.close()
+
+
+async def _watch_order_events() -> None:
+    """Deliver events written by ANY worker to the clients held by THIS one.
+
+    Only probes while someone is connected, so an idle worker costs nothing.
+    """
+    while True:
+        try:
+            await asyncio.sleep(WATCH_INTERVAL_SECONDS)
+            if not order_change_hub.clients:
+                continue
+
+            db = SessionLocal()
+            try:
+                _ensure_event_table(db)
+                if order_change_hub.last_seen is None:
+                    order_change_hub.last_seen = int(
+                        db.execute(
+                            text("SELECT COALESCE(MAX(id), 0) FROM order_change_events")
+                        ).scalar()
+                        or 0
+                    )
+                    continue
+                rows = db.execute(
+                    text(
+                        "SELECT id, order_id, action, created_at "
+                        "FROM order_change_events WHERE id > :since ORDER BY id"
+                    ),
+                    {"since": order_change_hub.last_seen},
+                ).fetchall()
+            finally:
+                db.close()
+
+            for row in rows:
+                # Advanced per row, so a send that fails midway is retried from
+                # the event it stopped on rather than skipping the rest.
+                order_change_hub.last_seen = int(row.id)
+                await order_change_hub.broadcast(
+                    {
+                        "type": "orders_changed",
+                        "action": row.action,
+                        "order_id": row.order_id,
+                        "updated_at": (
+                            row.created_at.isoformat()
+                            if hasattr(row.created_at, "isoformat")
+                            else str(row.created_at)
+                        ),
+                    }
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # pragma: no cover - the watcher must never die
+            logger.warning("orders: change watcher error: %s", exc)
+
+
+_WATCHER: Optional[asyncio.Task] = None
+
+
+def start_order_change_watcher() -> None:
+    """Called once per worker from the app startup hook."""
+    global _WATCHER
+    if _WATCHER and not _WATCHER.done():
+        return
+    try:
+        _WATCHER = asyncio.get_event_loop().create_task(_watch_order_events())
+    except Exception as exc:  # pragma: no cover
+        logger.warning("orders: could not start change watcher: %s", exc)
 
 
 @router.websocket("/ws")

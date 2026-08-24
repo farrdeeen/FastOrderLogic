@@ -161,6 +161,15 @@ async def on_startup():
         import logging
         logging.getLogger(__name__).warning("Price watcher failed to start: %s", exc)
 
+    # Same reason, for the orders table: without this, an order changed on one
+    # worker never reaches the tables held open by another.
+    try:
+        from routes.orders import start_order_change_watcher
+        start_order_change_watcher()
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Order watcher failed to start: %s", exc)
+
     start_wix_auto_sync()
     start_order_notify_poller()
     start_chat_followup_poller()
