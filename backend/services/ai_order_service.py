@@ -26,7 +26,7 @@ import os
 import re
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Optional, Dict, List
 
@@ -54,6 +54,28 @@ _DUP_ORDER_UNPAID = (
     "Aapka order {order_id} pehle se placed hai aur {amount} ka payment pending hai. "
     "Payment complete kar dein to hum turant dispatch kar denge 🙏"
 )
+
+# Has this customer already got this exact product on a recent order? Keyed on the
+# PHONE across BOTH identity tables — the same way customer_rag resolves a caller
+# for the chat context. Cutoffs are bound params rather than NOW() - INTERVAL so
+# the real query runs under SQLite in tests/test_ai_order_dedup.py.
+DEDUP_SQL = """
+    SELECT o.order_id, o.total_amount, o.payment_status
+    FROM orders o
+    JOIN order_items oi ON oi.order_id = o.order_id
+    LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
+    LEFT JOIN customer c          ON c.customer_id  = o.customer_id
+    WHERE (oc.mobile LIKE :tail OR c.mobile LIKE :tail)
+      AND oi.product_id = :pid
+      AND LOWER(COALESCE(o.order_status,'')) <> 'rejected'
+      AND (
+            o.created_at >= :recent_cutoff
+         OR (LOWER(COALESCE(o.payment_status,'')) NOT IN ('paid','success','accepted')
+             AND o.created_at >= :unpaid_cutoff)
+      )
+    ORDER BY o.created_at DESC
+    LIMIT 1
+"""
 
 
 def _unpaid_dedup_days() -> int:
@@ -87,7 +109,8 @@ def _msg(block_id: str, fallback: str, **subs) -> str:
 
 # ─── Public entry point ───────────────────────────────────────────────────────
 
-def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = None) -> dict:
+def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = None,
+                   phone: Optional[str] = None) -> dict:
     """
     Create an order in the database from AI-collected customer details.
 
@@ -131,6 +154,13 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
     pincode  = v["pincode"]
     sku      = v["sku"]
     quantity = v["quantity"]
+    # WHO this order belongs to: the channel's own verified number, NOT the
+    # `mobile` the model put in the JSON — it copies that out of whatever the chat
+    # happened to contain, and one live order took the first number out of the
+    # customer's own WhatsApp signature block and opened a second account for
+    # someone who already had one. `mobile` stays the delivery contact below.
+    _phone_digits   = re.sub(r"\D", "", str(phone or ""))[-10:]
+    identity_mobile = _phone_digits if len(_phone_digits) == 10 else mobile
     # Legacy free-text variant/combo note (e.g. "without antenna"), kept for
     # backward compatibility. Superseded by variant_group/variant_option below
     # when present, which also carry a validated price delta.
@@ -316,17 +346,19 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
         remark_parts.append(f"Extra items: {', '.join(extra_names)}")
     remarks = " | ".join(remark_parts) or None
 
-    # ── 2. Offline customer (name + mobile + email) ────────────────────────────
-    # A GST buyer's customer row carries the legal entity name — Zoho invoices
-    # that as contact_name. `name` (the person) still goes on the address below,
-    # so the courier slip keeps someone to ask for at the door.
-    offline_customer_id = _get_or_create_offline_customer(
-        name=name, mobile=mobile, email=email, db=db,
-        gst_number=v.get("gst_number", ""), business_name=v.get("business_name", ""))
-
     # ── Dedup: don't re-place an order the customer already has ─────────────────
     # Any-channel dedup: if this customer already ordered the SAME product recently
     # (offline, AI, web — paid or unpaid), don't place a duplicate.
+    #
+    # Keyed on the PHONE across both identity tables, and run BEFORE the customer
+    # row is created. Keyed on offline_customer_id instead — as it was — the guard
+    # was unfalsifiable: that row gets created from the model's own JSON moments
+    # earlier, so any customer whose account lives in `customer` (every mtm-store
+    # buyer), or whose number the model misread, got a brand-new id that by
+    # construction owned no orders, and the check passed every time. It let a live
+    # customer be sent two payment links for the same ₹29,051 printer 3 minutes
+    # apart. Running it first also stops a blocked duplicate leaving an orphan
+    # identity row behind.
     #
     # PAID and UNPAID get different windows on purpose. A paid order only blocks a
     # re-order for a day: buying the same thing again a week later is a normal
@@ -337,28 +369,17 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
     # behind the Brain-Map rule "Customer record — Asking again for an UNPAID
     # item": the rule keeps the conversation from getting here, and this keeps the
     # duplicate out of the database when the model emits the JSON anyway.
+    _now = datetime.now()
     existing = db.execute(
-        text("""
-            SELECT o.order_id, o.total_amount, o.payment_status
-            FROM orders o
-            JOIN order_items oi ON oi.order_id = o.order_id
-            WHERE o.offline_customer_id = :ocid
-              AND oi.product_id = :pid
-              AND LOWER(COALESCE(o.order_status,'')) <> 'rejected'
-              AND (
-                    o.created_at >= NOW() - INTERVAL 24 HOUR
-                 OR (LOWER(COALESCE(o.payment_status,'')) NOT IN ('paid','success','accepted')
-                     AND o.created_at >= NOW() - INTERVAL :unpaid_days DAY)
-              )
-            ORDER BY o.created_at DESC
-            LIMIT 1
-        """),
-        {"ocid": offline_customer_id, "pid": product_id, "unpaid_days": _unpaid_dedup_days()},
+        text(DEDUP_SQL),
+        {"tail": f"%{identity_mobile}", "pid": product_id,
+         "recent_cutoff": _now - timedelta(hours=24),
+         "unpaid_cutoff": _now - timedelta(days=_unpaid_dedup_days())},
     ).fetchone()
     if existing:
         paid = str(existing.payment_status or "").lower() in ("paid", "success", "accepted")
-        logger.info("AI order dedup: existing order %s (paid=%s) for customer %s product %s — not re-placing",
-                    existing.order_id, paid, offline_customer_id, product_id)
+        logger.info("AI order dedup: existing order %s (paid=%s) for %s product %s — not re-placing",
+                    existing.order_id, paid, identity_mobile, product_id)
         due = float(existing.total_amount or total_amount or 0)
         msg = (
             _msg("msg_dup_order_paid", _DUP_ORDER_PAID, order_id=existing.order_id)
@@ -372,6 +393,14 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
             "product_name": product_name, "unit_price": float(unit_price), "quantity": quantity,
             "total": float(existing.total_amount or total_amount), "message": msg,
         }
+
+    # ── 2. Offline customer (name + mobile + email) ────────────────────────────
+    # A GST buyer's customer row carries the legal entity name — Zoho invoices
+    # that as contact_name. `name` (the person) still goes on the address below,
+    # so the courier slip keeps someone to ask for at the door.
+    offline_customer_id = _get_or_create_offline_customer(
+        name=name, mobile=identity_mobile, email=email, db=db,
+        gst_number=v.get("gst_number", ""), business_name=v.get("business_name", ""))
 
     # ── 3. State lookup (mirrors wix_sync find_state_id) ──────────────────────
     state_id = _find_state_id(state, db) or 1

@@ -2866,7 +2866,7 @@ async def handle_inbound_message(
                            exc_info=True)
 
         try:
-            result        = place_ai_order(order_data, db, wholesale=_ws_settled)
+            result        = place_ai_order(order_data, db, wholesale=_ws_settled, phone=phone)
             customer_name = order_data.get("name", "Customer")
             # A duplicate (order already exists) gets the dedup reminder, not a
             # fresh "order confirmed" message.
