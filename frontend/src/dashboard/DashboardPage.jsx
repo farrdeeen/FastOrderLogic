@@ -627,11 +627,11 @@ export default function DashboardPage({ onOpenNav }) {
   // Super-admin-only surfaces. Admins keep Sales Overview and nothing else.
   const canSeeAiFailures = useFeature("ai-failures");
   const canSeeInvoicePending = useFeature("invoice-pending");
-  const { isAdmin, isDemo } = useAccess();
-  // Demo accounts never get Stock Recon, regardless of any stock-recon feature
-  // grant on their Clerk metadata — see OrdersTable.jsx for the matching order filter.
-  const canSeeStockRecon = useFeature("stock-recon") && !isDemo;
+  // Demo accounts are denied "stock-recon" inside canUseFeature — see
+  // DEMO_DENIED_FEATURES in auth/accessControl.js.
+  const canSeeStockRecon = useFeature("stock-recon");
   const canSeePaymentRecon = useFeature("payment-recon");
+  const { isAdmin } = useAccess();
   const { mode, setMode, dark } = useThemeController();
   const isMobile = useIsMobile();
   const isWide = !useIsMobile(1700); // large monitor (27") — use full screen width

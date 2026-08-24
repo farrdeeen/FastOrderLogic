@@ -5,7 +5,12 @@ import requests
 from fastapi import Depends, Request, HTTPException
 from jose import jwt, JWTError
 
-from services.access_control import access_from_metadata, fetch_clerk_metadata, metadata_from_jwt
+from services.access_control import (
+    DEMO_DENIED_FEATURES,
+    access_from_metadata,
+    fetch_clerk_metadata,
+    metadata_from_jwt,
+)
 
 
 CLERK_ISSUER = os.getenv(
@@ -73,6 +78,7 @@ def get_current_user(request: Request):
         payload["fol_features"] = access["features"]
         payload["fol_is_admin"] = access["is_admin"]
         payload["fol_is_super_admin"] = access["is_super_admin"]
+        payload["fol_is_demo"] = access["is_demo"]
         return payload
 
     except HTTPException:
@@ -112,6 +118,11 @@ def require_feature(feature: str):
     """
 
     def _dependency(user=Depends(get_current_user)):
+        # Before the super-admin short-circuit — a demo account carries
+        # fol_is_super_admin so it reaches everything else, and this is the one
+        # gate that must still bite.
+        if user.get("fol_is_demo") and feature in DEMO_DENIED_FEATURES:
+            raise HTTPException(status_code=403, detail=f"No access to {feature}")
         if user.get("fol_is_super_admin"):
             return user
         if feature in (user.get("fol_features") or []):

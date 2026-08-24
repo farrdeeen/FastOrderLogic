@@ -23,6 +23,9 @@ export const ALL_FEATURE_IDS = [
   "retail-pricing:edit",
 ];
 
+// The only features a demo account loses. Everything else matches super admin.
+export const DEMO_DENIED_FEATURES = ["stock-recon"];
+
 const FEATURE_ALIASES = {
   "dashboard:history": [
     "dashboard:history",
@@ -255,9 +258,22 @@ export function accessFromMetadata(metadata = {}, defaultAllowed = false) {
   }
 
   const role = String(meta.role || meta.fol_role || "").trim().toLowerCase();
-  // Demo is either its own role, or a flag layered on top of any other role
-  // (e.g. role=admin + demo=true) — see canAccessPage callers for the restrictions.
+  // Demo is either its own role, or a flag layered on any other role. It is the
+  // super admin's app minus DEMO_DENIED_FEATURES and minus non-mTm orders (that
+  // second one lives in components/orders/OrdersTable.jsx) — checked FIRST so a
+  // lower role carrying demo=true still gets the full demo view.
   const isDemo = role === "demo" || isTruthy(meta.demo);
+
+  if (isDemo) {
+    return {
+      allowedPages: [...ALL_PAGE_IDS],
+      features: ALL_FEATURE_IDS.filter((f) => !DEMO_DENIED_FEATURES.includes(f)),
+      isAdmin: true,
+      isManager: true,
+      isSuperAdmin: true,
+      isDemo: true,
+    };
+  }
 
   if (SUPER_ADMIN_ROLES.includes(role) || isTruthy(meta.is_super_admin)) {
     return {
@@ -285,8 +301,7 @@ export function accessFromMetadata(metadata = {}, defaultAllowed = false) {
   }
 
   // Plain `admin` (and the legacy `is_admin` flag) is now the downgraded tier.
-  // role=demo also lands here — same page set as admin, restricted further by isDemo.
-  if (ADMIN_ROLES.includes(role) || role === "demo" || isTruthy(meta.is_admin)) {
+  if (ADMIN_ROLES.includes(role) || isTruthy(meta.is_admin)) {
     return {
       allowedPages: [...ADMIN_PAGE_IDS],
       features: Array.from(new Set(extraFeatures(meta))),
@@ -352,6 +367,9 @@ export function canAccessPage(access, pageId) {
 export function canUseFeature(access, featureId) {
   const feature = normalizeFeature(featureId);
   if (!feature) return false;
+  // Before the super-admin short-circuit — a demo account carries isSuperAdmin
+  // so it sees everything else, and this is the one gate that must still bite.
+  if (access?.isDemo && DEMO_DENIED_FEATURES.includes(feature)) return false;
   if (access?.isSuperAdmin) return true;
   return Boolean(access?.features?.includes(feature));
 }

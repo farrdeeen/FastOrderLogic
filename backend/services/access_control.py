@@ -53,6 +53,10 @@ ALL_FEATURE_IDS = [
     "retail-pricing:edit",
 ]
 
+# The only features a demo account loses. Everything else matches super admin.
+# Twin of DEMO_DENIED_FEATURES in frontend/src/auth/accessControl.js.
+DEMO_DENIED_FEATURES = {"stock-recon"}
+
 FEATURE_ALIASES = {
     "dashboard:history": {"dashboard:history", "dashboard_history", "history", "reports"},
     "ai-failures": {"ai-failures", "ai_failures", "aifailures", "failures"},
@@ -204,9 +208,20 @@ def access_from_metadata(metadata: Optional[dict], default_allowed: Optional[boo
                 "is_manager": False, "is_super_admin": False, "is_demo": False}
 
     role = str(meta.get("role") or meta.get("fol_role") or "").strip().lower()
-    # Demo is either its own role, or a flag layered on top of any other role
-    # (e.g. role=admin + demo=true). Frontend mirrors this in accessControl.js.
+    # Demo is either its own role, or a flag layered on any other role. It is the
+    # super admin's app minus DEMO_DENIED_FEATURES (the order filter is UI-side).
+    # Checked FIRST so a lower role carrying demo=true still gets the demo view.
     is_demo = role == "demo" or _truthy(meta.get("demo"))
+
+    if is_demo:
+        return {
+            "allowed_pages": list(ALL_PAGE_IDS),
+            "features": [f for f in ALL_FEATURE_IDS if f not in DEMO_DENIED_FEATURES],
+            "is_admin": True,
+            "is_manager": True,
+            "is_super_admin": True,
+            "is_demo": True,
+        }
 
     if role in SUPER_ADMIN_ROLES or _truthy(meta.get("is_super_admin")):
         return {
@@ -232,8 +247,7 @@ def access_from_metadata(metadata: Optional[dict], default_allowed: Optional[boo
         }
 
     # Plain `admin` (and the legacy `is_admin` flag) is now the downgraded tier.
-    # role=demo also lands here — same page set as admin, restricted further by is_demo.
-    if role in ADMIN_ROLES or role == "demo" or _truthy(meta.get("is_admin")):
+    if role in ADMIN_ROLES or _truthy(meta.get("is_admin")):
         return {
             "allowed_pages": list(ADMIN_PAGE_IDS),
             "features": _extra_features(meta),
