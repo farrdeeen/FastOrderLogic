@@ -55,7 +55,7 @@ ALL_FEATURE_IDS = [
 
 # The only features a demo account loses. Everything else matches super admin.
 # Twin of DEMO_DENIED_FEATURES in frontend/src/auth/accessControl.js.
-DEMO_DENIED_FEATURES = {"stock-recon"}
+DEMO_DENIED_FEATURES = {"stock-recon", "invoice-pending"}
 
 FEATURE_ALIASES = {
     "dashboard:history": {"dashboard:history", "dashboard_history", "history", "reports"},

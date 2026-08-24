@@ -24,7 +24,7 @@ export const ALL_FEATURE_IDS = [
 ];
 
 // The only features a demo account loses. Everything else matches super admin.
-export const DEMO_DENIED_FEATURES = ["stock-recon"];
+export const DEMO_DENIED_FEATURES = ["stock-recon", "invoice-pending"];
 
 const FEATURE_ALIASES = {
   "dashboard:history": [
