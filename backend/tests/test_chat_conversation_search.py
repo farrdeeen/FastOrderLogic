@@ -69,9 +69,20 @@ def test_blank_search_adds_no_predicate():
     assert "match_message" not in sql
 
 
+def test_customer_name_match_is_not_a_correlated_scan():
+    # A per-row EXISTS against customer/offline_customer re-scans that whole
+    # table once per chat_sessions row (O(sessions x customers)) and was the
+    # main cause of slow search. It must stay a single joined lookup.
+    sql, _ = _list_query("Ramesh")
+    assert "EXISTS (SELECT 1 FROM customer" not in sql
+    assert "EXISTS (SELECT 1 FROM offline_customer" not in sql
+    assert "LEFT JOIN (" in sql and "name_match" in sql
+
+
 if __name__ == "__main__":
     test_search_covers_name_number_and_messages()
     test_phone_search_is_digits_only()
     test_like_wildcards_are_escaped()
     test_blank_search_adds_no_predicate()
+    test_customer_name_match_is_not_a_correlated_scan()
     print("all ok")

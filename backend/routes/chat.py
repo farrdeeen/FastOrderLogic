@@ -273,6 +273,7 @@ def list_conversations(
     # digits-only (so "+91 98765 43210" finds "919876543210"), and the FULL
     # message history, not just the last-message preview.
     match_select = ""
+    extra_join = ""
     term = (search or "").strip()
     if term:
         # Escape LIKE wildcards so a literal % or _ typed by the user matches
@@ -286,21 +287,30 @@ def list_conversations(
             phone_clause = (
                 "REGEXP_REPLACE(cs.phone_number, '[^0-9]', '') LIKE :digits OR"
             )
+        # customer/offline_customer name matches used to be a correlated EXISTS
+        # per chat_sessions row (a full re-scan of both tables for every open
+        # chat). Resolving them ONCE here and joining back by phone tail turns
+        # that O(sessions x customers) scan into O(customers) + O(sessions).
+        extra_join = """
+            LEFT JOIN (
+                SELECT RIGHT(c3.mobile, 10) COLLATE utf8mb4_general_ci AS last10
+                FROM customer c3 WHERE c3.name LIKE :search
+                UNION
+                SELECT RIGHT(o3.mobile, 10) COLLATE utf8mb4_general_ci
+                FROM offline_customer o3 WHERE o3.name LIKE :search
+            ) name_match ON name_match.last10 = RIGHT(cs.phone_number, 10)
+        """
         conditions.append(f"""(
             {phone_clause}
             cs.wa_contact_name LIKE :search OR
             cs.last_message    LIKE :search OR
-            EXISTS (SELECT 1 FROM customer c3
-                     WHERE c3.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10)) COLLATE utf8mb4_general_ci
-                       AND c3.name LIKE :search) OR
-            EXISTS (SELECT 1 FROM offline_customer o3
-                     WHERE o3.mobile LIKE CONCAT('%', RIGHT(cs.phone_number, 10)) COLLATE utf8mb4_general_ci
-                       AND o3.name LIKE :search) OR
-            EXISTS (SELECT 1 FROM chat_messages cm3
-                     WHERE cm3.session_id = cs.id AND cm3.message LIKE :search)
+            name_match.last10 IS NOT NULL OR
+            cs.id IN (SELECT DISTINCT cm3.session_id FROM chat_messages cm3
+                      WHERE cm3.message LIKE :search)
         )""")
         # Show WHICH message matched, like WhatsApp does, instead of an unrelated
-        # last-message preview.
+        # last-message preview. Only evaluated for the <=200 returned rows, so
+        # this per-row subquery (unlike the ones above) was never the bottleneck.
         match_select = """,
             (SELECT cm4.message FROM chat_messages cm4
               WHERE cm4.session_id = cs.id AND cm4.message LIKE :search
@@ -351,6 +361,7 @@ def list_conversations(
             ) AS unread_count
             {match_select}
         FROM chat_sessions cs
+        {extra_join}
         WHERE {where}
         ORDER BY COALESCE(cs.last_message_at, cs.created_at) DESC, cs.id DESC
         LIMIT :lim OFFSET :off
