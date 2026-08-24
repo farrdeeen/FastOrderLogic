@@ -250,10 +250,14 @@ export function accessFromMetadata(metadata = {}, defaultAllowed = false) {
       isAdmin: false,
       isManager: false,
       isSuperAdmin: false,
+      isDemo: false,
     };
   }
 
   const role = String(meta.role || meta.fol_role || "").trim().toLowerCase();
+  // Demo is either its own role, or a flag layered on top of any other role
+  // (e.g. role=admin + demo=true) — see canAccessPage callers for the restrictions.
+  const isDemo = role === "demo" || isTruthy(meta.demo);
 
   if (SUPER_ADMIN_ROLES.includes(role) || isTruthy(meta.is_super_admin)) {
     return {
@@ -262,6 +266,7 @@ export function accessFromMetadata(metadata = {}, defaultAllowed = false) {
       isAdmin: true,
       isManager: true,
       isSuperAdmin: true,
+      isDemo,
     };
   }
 
@@ -275,17 +280,20 @@ export function accessFromMetadata(metadata = {}, defaultAllowed = false) {
       isAdmin: true,
       isManager: true,
       isSuperAdmin: false,
+      isDemo,
     };
   }
 
   // Plain `admin` (and the legacy `is_admin` flag) is now the downgraded tier.
-  if (ADMIN_ROLES.includes(role) || isTruthy(meta.is_admin)) {
+  // role=demo also lands here — same page set as admin, restricted further by isDemo.
+  if (ADMIN_ROLES.includes(role) || role === "demo" || isTruthy(meta.is_admin)) {
     return {
       allowedPages: [...ADMIN_PAGE_IDS],
       features: Array.from(new Set(extraFeatures(meta))),
       isAdmin: true,
       isManager: false,
       isSuperAdmin: false,
+      isDemo,
     };
   }
 
@@ -305,6 +313,7 @@ export function accessFromMetadata(metadata = {}, defaultAllowed = false) {
       isAdmin: false,
       isManager: false,
       isSuperAdmin: false,
+      isDemo,
     };
   }
 
@@ -314,6 +323,7 @@ export function accessFromMetadata(metadata = {}, defaultAllowed = false) {
     isAdmin: false,
     isManager: false,
     isSuperAdmin: false,
+    isDemo,
   };
 }
 
@@ -327,6 +337,7 @@ export function accessFromServer(serverAccess, user, defaultAllowed = false) {
       isAdmin: Boolean(serverAccess.is_admin || serverAccess.isAdmin),
       isManager: Boolean(serverAccess.is_manager || serverAccess.isManager),
       isSuperAdmin: Boolean(serverAccess.is_super_admin || serverAccess.isSuperAdmin),
+      isDemo: Boolean(serverAccess.is_demo || serverAccess.isDemo),
     };
   }
   return accessFromMetadata(user?.publicMetadata, defaultAllowed);

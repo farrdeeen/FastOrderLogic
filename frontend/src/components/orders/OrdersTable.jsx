@@ -10,6 +10,7 @@ import TrackingModal from "./TrackingModal";
 import OfflinePOD from "./OfflinePOD";
 import { courierOf, courierTheme } from "./courierTheme";
 import { openChatPeek } from "../../chat/chatPeekBus";
+import { useAccess } from "../../auth/AccessContext";
 
 /* ─── Auto lifecycle badge ──────────────────────────────────────────────────
    Priority: invoice_number → awb_number → utr_number → Pending
@@ -438,6 +439,8 @@ export default function OrdersTable({
 }) {
   injectStyles();
 
+  const { isDemo } = useAccess();
+
   const [activeOrder, setActiveOrder] = useState(null);
   const [detailsCache, setDetailsCache] = useState({});
   const [loadingDetails, setLoadingDetails] = useState({});
@@ -545,10 +548,20 @@ export default function OrdersTable({
     };
   }, [isBusy, markSyncedNow, onOrdersDelete, refreshOrderFromServer]);
 
-  /* ── Client-side filter + enrichment ── */
+  /* ── Client-side filter + enrichment ──
+     Demo accounts only ever see mTm-invoiced orders or ones with no invoice yet
+     — never another customer's un-invoiced or third-party-invoiced order. */
+  const demoOrders = useMemo(() => {
+    if (!isDemo) return orders;
+    return orders.filter((o) => {
+      const inv = (o.invoice_number || "").trim().toLowerCase();
+      return inv === "" || inv.includes("mtm/");
+    });
+  }, [orders, isDemo]);
+
   const filtered = useMemo(
-    () => applyFilters(orders, filters),
-    [orders, filters],
+    () => applyFilters(demoOrders, filters),
+    [demoOrders, filters],
   );
 
   const deduped = useMemo(() => {
@@ -988,7 +1001,7 @@ export default function OrdersTable({
         <span>
           Showing {Math.min(visibleRows.length, deduped.length)} of{" "}
           {deduped.length} filtered
-          {orders.length !== deduped.length ? ` (${orders.length} total)` : ""}
+          {demoOrders.length !== deduped.length ? ` (${demoOrders.length} total)` : ""}
         </span>
         <SyncIndicator syncing={syncing} lastSync={lastSync} />
       </div>

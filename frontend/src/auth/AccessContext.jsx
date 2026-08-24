@@ -8,6 +8,7 @@ const EMPTY_ACCESS = {
   isAdmin: false,
   isManager: false,
   isSuperAdmin: false,
+  isDemo: false,
 };
 
 const AccessContext = createContext(EMPTY_ACCESS);

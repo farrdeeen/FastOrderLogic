@@ -29,6 +29,7 @@ def me(user=Depends(require_user)):
         "is_admin": access["is_admin"],
         "is_manager": access["is_manager"],
         "is_super_admin": access["is_super_admin"],
+        "is_demo": access["is_demo"],
         "role": metadata.get("role") or metadata.get("fol_role"),
         "source": source,
     }

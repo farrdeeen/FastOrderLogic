@@ -201,9 +201,12 @@ def access_from_metadata(metadata: Optional[dict], default_allowed: Optional[boo
 
     if meta.get("active") is False or _truthy(meta.get("blocked")) or _truthy(meta.get("disabled")):
         return {"allowed_pages": [], "features": [], "is_admin": False,
-                "is_manager": False, "is_super_admin": False}
+                "is_manager": False, "is_super_admin": False, "is_demo": False}
 
     role = str(meta.get("role") or meta.get("fol_role") or "").strip().lower()
+    # Demo is either its own role, or a flag layered on top of any other role
+    # (e.g. role=admin + demo=true). Frontend mirrors this in accessControl.js.
+    is_demo = role == "demo" or _truthy(meta.get("demo"))
 
     if role in SUPER_ADMIN_ROLES or _truthy(meta.get("is_super_admin")):
         return {
@@ -212,6 +215,7 @@ def access_from_metadata(metadata: Optional[dict], default_allowed: Optional[boo
             "is_admin": True,
             "is_manager": True,
             "is_super_admin": True,
+            "is_demo": is_demo,
         }
 
     # Manager sits between admin and super admin: admin's pages plus Bulk Device
@@ -224,16 +228,19 @@ def access_from_metadata(metadata: Optional[dict], default_allowed: Optional[boo
             "is_admin": True,
             "is_manager": True,
             "is_super_admin": False,
+            "is_demo": is_demo,
         }
 
     # Plain `admin` (and the legacy `is_admin` flag) is now the downgraded tier.
-    if role in ADMIN_ROLES or _truthy(meta.get("is_admin")):
+    # role=demo also lands here — same page set as admin, restricted further by is_demo.
+    if role in ADMIN_ROLES or role == "demo" or _truthy(meta.get("is_admin")):
         return {
             "allowed_pages": list(ADMIN_PAGE_IDS),
             "features": _extra_features(meta),
             "is_admin": True,
             "is_manager": False,
             "is_super_admin": False,
+            "is_demo": is_demo,
         }
 
     raw = (
@@ -257,6 +264,7 @@ def access_from_metadata(metadata: Optional[dict], default_allowed: Optional[boo
             "is_admin": False,
             "is_manager": False,
             "is_super_admin": False,
+            "is_demo": is_demo,
         }
 
     return {
@@ -265,6 +273,7 @@ def access_from_metadata(metadata: Optional[dict], default_allowed: Optional[boo
         "is_admin": False,
         "is_manager": False,
         "is_super_admin": False,
+        "is_demo": is_demo,
     }
 
 
