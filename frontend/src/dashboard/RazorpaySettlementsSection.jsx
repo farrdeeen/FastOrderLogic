@@ -12,6 +12,7 @@
 import { useMemo, useState } from "react";
 import api from "../api/axiosInstance";
 import InvoiceEditLightbox from "./InvoiceEditLightbox";
+import { groupSettlementsByDay } from "./settlementDays";
 
 const BLOCK_LABEL = {
   already_posted: "Already in Zoho",
@@ -119,6 +120,11 @@ export default function RazorpaySettlementsSection({ isMobile }) {
   const selectedCount = proposals.filter(
     (p) => selected.has(p.payment_id) && isSelectable(p),
   ).length;
+
+  const settledDays = useMemo(
+    () => groupSettlementsByDay(data?.proposals || [], data?.unmatched || []),
+    [data],
+  );
 
   const State = ({ p }) => (
     <>
@@ -257,6 +263,28 @@ export default function RazorpaySettlementsSection({ isMobile }) {
           <Stat label="Needs review" value={summary.needs_review} tone="amber" />
           <Stat label="Already in Zoho" value={summary.already_posted} tone="gray" />
           <Stat label="Unmatched" value={summary.unmatched} tone="gray" />
+        </div>
+      )}
+
+      {settledDays.length > 0 && (
+        <div style={S.dayBlock}>
+          <div style={S.dayHeading}>Settled per day</div>
+          <div style={S.dayRow}>
+            {settledDays.map((d) => (
+              <div key={d.day} style={S.dayCard}>
+                <div style={S.dayDate}>{d.day}</div>
+                <div style={S.dayTotal}>{fmtMoney(d.total)}</div>
+                <div style={S.dayMeta}>
+                  {d.count} payment{d.count === 1 ? "" : "s"}
+                </div>
+                {d.unmatched > 0 && (
+                  <div style={S.dayUnmatched}>
+                    {fmtMoney(d.unmatched)} unmatched
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -519,6 +547,23 @@ const S = {
     green: { color: "#0f9d58" }, amber: { color: "#b26a00" },
     red: { color: "#c5221f" }, gray: { color: "var(--dt-text4)" },
   },
+  dayBlock: { margin: "0 0 12px" },
+  dayHeading: {
+    fontSize: 10, fontWeight: 700, textTransform: "uppercase",
+    letterSpacing: "0.04em", color: "var(--dt-text4)", marginBottom: 6,
+  },
+  dayRow: { display: "flex", gap: 10, flexWrap: "wrap" },
+  dayCard: {
+    border: "1px solid var(--dt-border)", borderRadius: 10, padding: "8px 14px",
+    minWidth: 130, background: "var(--dt-surface2)",
+  },
+  dayDate: { fontSize: 11, color: "var(--dt-text4)", fontWeight: 600 },
+  dayTotal: {
+    fontSize: 17, fontWeight: 800, lineHeight: 1.2,
+    color: "var(--dt-text)", marginTop: 2,
+  },
+  dayMeta: { fontSize: 11, color: "var(--dt-text4)", marginTop: 2 },
+  dayUnmatched: { fontSize: 11, fontWeight: 700, color: "#b26a00", marginTop: 2 },
   cardList: { display: "flex", flexDirection: "column", gap: 10, marginTop: 8 },
   propCard: {
     border: "1px solid var(--dt-border)", borderRadius: 12, padding: 12,
