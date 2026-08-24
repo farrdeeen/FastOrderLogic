@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import api from "../../api/axiosInstance";
 import { toast } from "./ToastSystem";
+import { seedFrom } from "./addressForm";
 
 function normaliseStates(raw = []) {
   return raw
@@ -11,24 +12,15 @@ function normaliseStates(raw = []) {
     .filter((s) => s.state_id !== null && s.state_id !== undefined && s.name);
 }
 
-export default function AddAddressForm({ order, onSaved, onCancel }) {
+// `address` present = edit that row in place; absent = create a new one. Editing
+// is the common case for a typo, and retyping a whole address to fix a pincode
+// left a near-duplicate in the customer's list every time.
+export default function AddAddressForm({ order, address = null, onSaved, onCancel }) {
+  const isEdit = !!address?.address_id;
   const [states, setStates] = useState([]);
   const [loadingStates, setLoadingStates] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [form, setForm] = useState({
-    name: "",
-    mobile: "",
-    pincode: "",
-    locality: "",
-    address_line: "",
-    city: "",
-    state_id: "",
-    landmark: "",
-    alternate_phone: "",
-    address_type: "HOME",
-    email: "",
-    gst: "",
-  });
+  const [form, setForm] = useState(() => seedFrom(address));
 
   useEffect(() => {
     const tryFetch = (url) =>
@@ -66,17 +58,33 @@ export default function AddAddressForm({ order, onSaved, onCancel }) {
       return;
     }
     setSaving(true);
+    // The owner is sent on an edit too: the server checks the address really
+    // belongs to this customer before writing, so a stale picker cannot rewrite
+    // someone else's address.
+    const body = {
+      ...form,
+      state_id: parsedStateId,
+      customer_id: order.customer_id || null,
+      offline_customer_id: order.offline_customer_id || null,
+    };
     try {
-      const res = await api.post("/orders/addresses/create", {
-        ...form,
-        state_id: parsedStateId,
-        customer_id: order.customer_id || null,
-        offline_customer_id: order.offline_customer_id || null,
-      });
-      toast.success("Address saved and applied to order");
+      const res = isEdit
+        ? await api.put(
+            `/orders/addresses/${encodeURIComponent(address.address_id)}`,
+            body,
+          )
+        : await api.post("/orders/addresses/create", body);
+      toast.success(
+        isEdit ? "Address updated" : "Address saved and applied to order",
+      );
       onSaved(res.data);
-    } catch {
-      toast.error("Failed to create address. Please check all fields.");
+    } catch (err) {
+      toast.error(
+        err?.response?.data?.detail ||
+          (isEdit
+            ? "Failed to update address. Please check all fields."
+            : "Failed to create address. Please check all fields."),
+      );
     } finally {
       setSaving(false);
     }
@@ -94,7 +102,16 @@ export default function AddAddressForm({ order, onSaved, onCancel }) {
         gap: 12,
       }}
     >
-      <div style={{ fontWeight: 600, fontSize: 13 }}>➕ New Address</div>
+      <div style={{ fontWeight: 600, fontSize: 13 }}>
+        {isEdit ? "✏️ Edit Address" : "➕ New Address"}
+      </div>
+      {isEdit && (
+        <div style={{ fontSize: 11.5, color: "var(--text3)", lineHeight: 1.5 }}>
+          This corrects the saved address itself, so any other order using it
+          shows the corrected version too. Add a new address instead if this one
+          should stay as it is.
+        </div>
+      )}
       <div className="form-grid-2">
         <div className="form-field">
           <label className="form-label">Full Name *</label>
@@ -247,7 +264,7 @@ export default function AddAddressForm({ order, onSaved, onCancel }) {
           onClick={handleSave}
           disabled={saving}
         >
-          {saving ? "Saving…" : "Save Address"}
+          {saving ? "Saving…" : isEdit ? "Save Changes" : "Save Address"}
         </button>
       </div>
     </div>

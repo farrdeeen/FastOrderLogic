@@ -955,6 +955,86 @@ def create_customer_address(payload: AddressCreate, db: Session = Depends(get_db
 
 
 # ================================
+# UPDATE AN EXISTING ADDRESS
+# ================================
+@router.put("/addresses/{address_id}")
+def update_customer_address(
+    address_id: int,
+    payload: AddressCreate,
+    _=Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    """Correct an address in place — a typo in the pincode, a missing landmark.
+
+    The alternative staff had was retyping the whole address as a new one, which
+    left a near-duplicate in the customer's list for every small correction.
+
+    The row is SHARED: any other order already pointing at this address_id reads
+    the corrected version too. That is the point of a correction (a wrong pincode
+    was wrong on those orders as well) but it is also why the owner is checked
+    first — a stale dropdown must never be able to rewrite a different customer's
+    address.
+    """
+    existing = db.execute(
+        text(
+            "SELECT customer_id, offline_customer_id FROM address "
+            "WHERE address_id = :aid"
+        ),
+        {"aid": address_id},
+    ).first()
+    if not existing:
+        raise HTTPException(status_code=404, detail="Address not found")
+
+    owner_matches = (
+        payload.customer_id is not None
+        and existing.customer_id == payload.customer_id
+    ) or (
+        payload.offline_customer_id is not None
+        and existing.offline_customer_id == payload.offline_customer_id
+    )
+    if not owner_matches:
+        raise HTTPException(
+            status_code=403, detail="That address belongs to a different customer"
+        )
+
+    state = db.execute(
+        text("SELECT state_id FROM state WHERE state_id = :sid"),
+        {"sid": payload.state_id},
+    ).first()
+    if not state:
+        raise HTTPException(status_code=404, detail="Invalid state_id")
+
+    try:
+        db.execute(text("""
+            UPDATE address SET
+                name = :name, mobile = :mobile, pincode = :pincode,
+                locality = :locality, address_line = :address_line, city = :city,
+                state_id = :state_id, landmark = :landmark,
+                alternate_phone = :alternate_phone, address_type = :address_type,
+                email = :email, gst = :gst, updated_at = :updated_at
+            WHERE address_id = :aid
+        """), {
+            "name": payload.name, "mobile": payload.mobile,
+            "pincode": payload.pincode, "locality": payload.locality,
+            "address_line": payload.address_line, "city": payload.city,
+            "state_id": payload.state_id, "landmark": payload.landmark,
+            "alternate_phone": payload.alternate_phone,
+            "address_type": payload.address_type, "email": payload.email,
+            "gst": payload.gst, "updated_at": datetime.now(), "aid": address_id,
+        })
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Failed to update address")
+
+    address = db.execute(text("""
+        SELECT a.*, s.name AS state_name FROM address a
+        LEFT JOIN state s ON s.state_id = a.state_id WHERE a.address_id = :aid
+    """), {"aid": address_id}).first()
+    return dict(address._mapping)
+
+
+# ================================
 # UPDATE UTR NUMBER
 # ================================
 @router.put("/{order_id}/update-utr")

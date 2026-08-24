@@ -155,44 +155,42 @@ def get_customer_details(type: str, id: int, db: Session = Depends(get_db)):
 @router.get("/customers/{cust_type}/{cust_id}/addresses")
 def get_customer_addresses(cust_type: str, cust_id: int, db: Session = Depends(get_db)):
 
-    if cust_type == "online":
-        query = text("""
-            SELECT address_id, address_line, locality, city, state_id, pincode
-            FROM address
-            WHERE customer_id = :cid
-        """)
-    else:
-        query = text("""
-            SELECT address_id, address_line, locality, city, state_id, pincode
-            FROM address
-            WHERE offline_customer_id = :cid
-        """)
+    # Every editable column is returned, not just the ones the picker label uses:
+    # the order lightbox seeds its "edit this address" form straight from this
+    # list, and a field missing here would silently save back as blank.
+    owner_column = "customer_id" if cust_type == "online" else "offline_customer_id"
+    rows = db.execute(
+        text(f"""
+            SELECT a.address_id, a.name, a.mobile, a.address_line, a.locality,
+                   a.city, a.state_id, a.pincode, a.landmark, a.alternate_phone,
+                   a.address_type, a.email, a.gst, s.name AS state_name
+            FROM address a
+            LEFT JOIN state s ON s.state_id = a.state_id
+            WHERE a.{owner_column} = :cid
+        """),
+        {"cid": cust_id},
+    ).fetchall()
 
-    rows = db.execute(query, {"cid": cust_id}).fetchall()
-
-    # FIX: also resolve state name so the frontend label is complete
-    result = []
-    for r in rows:
-        state_name = ""
-        if r.state_id:
-            state_row = db.execute(
-                text("SELECT name FROM state WHERE state_id = :sid"),
-                {"sid": r.state_id}
-            ).fetchone()
-            state_name = state_row.name if state_row else ""
-
-        result.append({
+    return [
+        {
             "address_id": r.address_id,
+            "name": r.name or "",
+            "mobile": r.mobile or "",
             "address_line": r.address_line or "",
             "locality": r.locality or "",
             "city": r.city or "",
             "state_id": r.state_id,
-            "state_name": state_name,
+            "state_name": r.state_name or "",
             "pincode": r.pincode or "",
+            "landmark": r.landmark or "",
+            "alternate_phone": r.alternate_phone or "",
+            "address_type": r.address_type or "HOME",
+            "email": r.email or "",
+            "gst": r.gst or "",
             "label": f"{r.address_line}, {r.city} - {r.pincode}",
-        })
-
-    return result
+        }
+        for r in rows
+    ]
 
 
 @router.get("/states/list")

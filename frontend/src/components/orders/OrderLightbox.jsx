@@ -230,7 +230,6 @@ export default function OrderLightbox({
 
   const [editingProductItemId, setEditingProductItemId] = useState(null);
   const [availableProducts, setAvailableProducts] = useState([]);
-  const [productsLoading, setProductsLoading] = useState(false);
   const [selectedProductForEdit, setSelectedProductForEdit] = useState(null);
 
   const [showAddProduct, setShowAddProduct] = useState(false);
@@ -305,7 +304,6 @@ export default function OrderLightbox({
   const statusInfo = STATUS_BADGE[lifecycleStatus];
 
   const loadProducts = async () => {
-    setProductsLoading(true);
     try {
       const res = await api
         .get("/dropdowns/products/list", {
@@ -315,8 +313,6 @@ export default function OrderLightbox({
       setAvailableProducts(res.data || []);
     } catch {
       setAvailableProducts([]);
-    } finally {
-      setProductsLoading(false);
     }
   };
 
@@ -354,24 +350,47 @@ export default function OrderLightbox({
     }
   };
 
-  const handleAddressCreated = async (newAddress) => {
+  // A freshly created address is applied to the order; so is an edited one,
+  // because reaching the form at all means the staffer is settling THIS order's
+  // delivery address. Applying the one they just corrected is a no-op when it
+  // was already the order's own.
+  const applyAddressToOrder = async (addressId, { createdNew }) => {
     try {
       await api.put(
         `/orders/${encodeURIComponent(order.order_id)}/update-address`,
-        {
-          address_id: newAddress.address_id,
-        },
+        { address_id: addressId },
       );
-      setAddressMode("view");
-      onAction && onAction(order.order_id, "refresh");
     } catch {
       toast.warn(
-        "Address created but could not be applied. Please select it manually.",
+        createdNew
+          ? "Address created but could not be applied. Please select it manually."
+          : "Address saved but could not be applied to this order.",
       );
+    } finally {
       setAddressMode("view");
       onAction && onAction(order.order_id, "refresh");
     }
   };
+
+  const handleAddressCreated = (newAddress) =>
+    applyAddressToOrder(newAddress.address_id, { createdNew: true });
+
+  const handleAddressEdited = (updated) => {
+    // Keep the picker's copy in step, so reopening it does not show the stale
+    // label for the row that was just corrected.
+    setAvailableAddresses((prev) =>
+      prev.map((a) =>
+        a.address_id === updated.address_id ? { ...a, ...updated } : a,
+      ),
+    );
+    return applyAddressToOrder(updated.address_id, { createdNew: false });
+  };
+
+  // The picker holds every editable column (see dropdowns.get_customer_addresses),
+  // so the form can be seeded without another round trip.
+  const addressBeingEdited = availableAddresses.find(
+    (a) => Number(a.address_id) === Number(selectedAddressId),
+  );
 
   const saveProduct = async (itemId) => {
     if (!selectedProductForEdit) return;
@@ -1475,12 +1494,56 @@ export default function OrderLightbox({
                               </option>
                             ))}
                           </select>
-                          <div style={{ display: "flex", gap: 7 }}>
+                          {/* Preview of the highlighted row, so the staffer can
+                              see what they are about to apply or correct — the
+                              dropdown label is only the first line of it. */}
+                          {addressBeingEdited && (
+                            <div
+                              className="lb-info-card"
+                              style={{ lineHeight: 1.6, fontSize: 12.5 }}
+                            >
+                              {addressBeingEdited.name && (
+                                <>
+                                  <strong>{addressBeingEdited.name}</strong>
+                                  {addressBeingEdited.mobile
+                                    ? ` · ${addressBeingEdited.mobile}`
+                                    : ""}
+                                  <br />
+                                </>
+                              )}
+                              {addressBeingEdited.address_line}
+                              {addressBeingEdited.locality
+                                ? `, ${addressBeingEdited.locality}`
+                                : ""}
+                              , {addressBeingEdited.city},{" "}
+                              {addressBeingEdited.state_name} —{" "}
+                              {addressBeingEdited.pincode}
+                              {addressBeingEdited.landmark && (
+                                <span> ({addressBeingEdited.landmark})</span>
+                              )}
+                            </div>
+                          )}
+                          <div
+                            style={{ display: "flex", gap: 7, flexWrap: "wrap" }}
+                          >
                             <button
                               className="lb-btn lb-btn-primary lb-btn-sm"
                               onClick={saveAddress}
+                              disabled={!selectedAddressId}
                             >
                               Save
+                            </button>
+                            <button
+                              className="lb-btn lb-btn-secondary lb-btn-sm"
+                              onClick={() => setAddressMode("edit")}
+                              disabled={!addressBeingEdited}
+                              title={
+                                addressBeingEdited
+                                  ? "Correct this address instead of retyping it"
+                                  : "Pick an address first"
+                              }
+                            >
+                              ✏️ Edit This
                             </button>
                             <button
                               className="lb-btn lb-btn-secondary lb-btn-sm"
@@ -1498,6 +1561,14 @@ export default function OrderLightbox({
                         </>
                       )}
                     </div>
+                  )}
+                  {addressMode === "edit" && addressBeingEdited && (
+                    <AddAddressForm
+                      order={order}
+                      address={addressBeingEdited}
+                      onSaved={handleAddressEdited}
+                      onCancel={() => setAddressMode("select")}
+                    />
                   )}
                   {addressMode === "add" && (
                     <AddAddressForm
