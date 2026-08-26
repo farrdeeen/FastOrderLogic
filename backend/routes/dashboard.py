@@ -160,6 +160,13 @@ _PERIODS = {"today": (1, "day"), "month": (31, "day"), "last_month": (31, "day")
 # the chart buckets by month, so the window has to be months too.
 _CAL_MONTHS = {"3m": 3}
 
+# Sales Overview only counts orders worth more than this (₹). Applied by
+# _orders_period() to every order query behind that section. One number, one
+# place — change it here and the KPIs, both graphs and the items list move
+# together. It is echoed to the UI as `min_order_value` so the page can say
+# which orders it is showing rather than quietly dropping them.
+_MIN_ORDER_VALUE = 100
+
 # ── Drop-off funnel (Abandoned carts + Razorpay payment-page dropouts) ───────
 # Two distinct stages where a buying customer is lost:
 #   1. Abandoned cart — a row in `carts` that STILL holds `cart_items`. The store
@@ -221,6 +228,17 @@ def _period_clause(period: str, col: str) -> str:
     until = _period_until(period)
     clause = f"{col} >= {_period_since(period)}"
     return f"{clause} AND {col} < {until}" if until else clause
+
+
+def _orders_period(period: str, col: str = "created_at", amt: str = "total_amount") -> str:
+    """`_period_clause` + the order-value floor.
+
+    EVERY order-derived count, chart and revenue figure in /sales-overview goes
+    through this, so the KPI cards, the two graphs and the items list can never
+    disagree about which orders exist. A NULL total_amount fails `> N` and drops
+    out, which is what we want — an order with no value is not a >₹100 order.
+    """
+    return f"{_period_clause(period, col)} AND {amt} > {_MIN_ORDER_VALUE}"
 
 
 def _period_window(period: str) -> tuple[int, int]:
@@ -363,8 +381,11 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             f"FROM om WHERE mob<>'' GROUP BY mob), "
             # 0 (not 1) is the right default: a blank-mobile order gets a synthetic
             # key that never joins `life`, and it has no fulfilled history to claim.
+            # The value floor lands HERE, on the period slice — not on `om`/`life`.
+            # New-vs-repeat is a fact about the customer's whole history; a buyer
+            # with three paid ₹60 orders has still bought from us three times.
             f"p AS (SELECT om.*, COALESCE(life.cnt,0) life FROM om LEFT JOIN life ON life.mob=om.mob "
-            f"WHERE {_period_clause(period, 'om.created_at')})"
+            f"WHERE {_orders_period(period, 'om.created_at', 'om.total_amount')})"
         )
         # Total excludes replacement/exchange orders. Approved/Rejected/Pending are
         # mutually exclusive and exhaustive over that non-replacement set so their
@@ -421,13 +442,14 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
         chan = db.execute(text(
             f"SELECT {ch_case} ch, COUNT(*) received, "
             f"SUM(CASE WHEN {fulfilled} THEN 1 ELSE 0 END) orders, {rev} revenue "
-            f"FROM orders WHERE {_period_clause(period, 'created_at')} GROUP BY ch ORDER BY orders DESC"
+            f"FROM orders WHERE {_orders_period(period)} GROUP BY ch ORDER BY orders DESC"
         )).mappings().all()
 
-        # Unfiltered channel counts — feeds the Total Orders KPI distribution only.
+        # Channel counts with no FULFILLED filter (the value floor still applies,
+        # like everywhere else) — feeds the Total Orders KPI distribution only.
         chan_kpi = db.execute(text(
             f"SELECT {ch_case} ch, COUNT(*) orders "
-            f"FROM orders WHERE {_period_clause(period, 'created_at')} GROUP BY ch ORDER BY orders DESC"
+            f"FROM orders WHERE {_orders_period(period)} GROUP BY ch ORDER BY orders DESC"
         )).mappings().all()
 
         # Items ordered in the window — product name + total qty + #orders it appears
@@ -444,7 +466,8 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             f"COUNT(DISTINCT CASE WHEN {_FULFILLED} THEN oi.order_id END) orders_paid "
             f"FROM order_items oi JOIN orders o ON o.order_id=oi.order_id "
             f"LEFT JOIN products p ON p.product_id=oi.product_id "
-            f"WHERE {_period_clause(period, 'o.created_at')} AND COALESCE(LOWER(o.channel),'') <> 'offline' "
+            f"WHERE {_orders_period(period, 'o.created_at', 'o.total_amount')} "
+            f"AND COALESCE(LOWER(o.channel),'') <> 'offline' "
             f"GROUP BY p.name ORDER BY qty DESC, orders DESC LIMIT 500"
         )).mappings().all()
 
@@ -453,7 +476,7 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
         crows = db.execute(text(
             f"SELECT {ch_bucket} b, {ch_case} ch, COUNT(*) recv, "
             f"SUM(CASE WHEN {fulfilled} THEN 1 ELSE 0 END) o, {rev} r "
-            f"FROM orders WHERE {_period_clause(period, 'created_at')} GROUP BY b, ch ORDER BY b"
+            f"FROM orders WHERE {_orders_period(period)} GROUP BY b, ch ORDER BY b"
         )).mappings().all()
         CH_ORDER = ["Wix", "mTm Store", "AI Assistant", "Offline"]
         smap: dict = {}
@@ -537,6 +560,7 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             return int(d.get(k) or 0)
         return {
             "period": period, "days": days, "bucket": bucket, "fx_usd_inr": round(fx, 2),
+            "min_order_value": _MIN_ORDER_VALUE,
             "ai": {
                 "balance_usd": bal.get("balance_usd"), "balance_inr": round((bal.get("balance_usd") or 0) * fx, 0) if bal.get("available") else None,
                 "spent_usd": round(spent_usd, 4), "spent_inr": round(spent_usd * fx, 0), "available": bal.get("available", False),

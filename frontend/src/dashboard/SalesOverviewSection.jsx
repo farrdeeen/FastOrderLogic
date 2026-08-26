@@ -2457,16 +2457,33 @@ export default function SalesOverviewSection() {
           gap: 8,
         }}
       >
-        <h3
-          style={{
-            fontSize: big ? 24 : 17,
-            fontWeight: 800,
-            color: ct.heading,
-            margin: 0,
-          }}
-        >
-          Sales Overview
-        </h3>
+        <div style={{ minWidth: 0 }}>
+          <h3
+            style={{
+              fontSize: big ? 24 : 17,
+              fontWeight: 800,
+              color: ct.heading,
+              margin: 0,
+            }}
+          >
+            Sales Overview
+          </h3>
+          {/* Every count, graph and revenue figure below skips orders at or
+              below this value — say so, or the KPIs look like they disagree
+              with the orders list. The floor lives in routes/dashboard.py
+              (_MIN_ORDER_VALUE); this only echoes what the API applied. */}
+          {d?.min_order_value > 0 && (
+            <div
+              style={{
+                fontSize: big ? 12.5 : 11,
+                color: ct.labMuted,
+                marginTop: 3,
+              }}
+            >
+              Orders above {inr(d.min_order_value)} only
+            </div>
+          )}
+        </div>
         {/* One chronological dropdown rather than a row of pills — seven periods
             no longer fit on a phone without wrapping into two lines. Users
             without `dashboard:history` have exactly one period, so they get a
