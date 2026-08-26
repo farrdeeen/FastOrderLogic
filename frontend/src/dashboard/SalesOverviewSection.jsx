@@ -255,7 +255,8 @@ function ItemsOrderedCard({ items = [], periodLabel = "", big = false }) {
   const list = items || [];
   const top = list.slice(0, 5);
   const units = list.reduce((s, r) => s + (Number(r.qty) || 0), 0);
-  // Units on orders we actually got paid for (mTm invoice, paid, not rejected).
+  // Units on orders we actually got paid for (mTm or PES invoice, paid, not
+  // rejected) — PES is the offline/counter series, see _CONVERTED_SERIES.
   const paidUnits = list.reduce((s, r) => s + (Number(r.qty_paid) || 0), 0);
 
   const Row = (r, i) => (
@@ -545,7 +546,7 @@ function ItemsLightbox({
                     textAlign: "right",
                     color: "#10b981",
                   }}
-                  title="Units on paid orders with an mTm invoice (not rejected)"
+                  title="Units on paid orders with an mTm or PES invoice (not rejected)"
                 >
                   Paid
                 </span>
@@ -732,19 +733,19 @@ function CustomersCard({ nc = {}, rc = {}, total = 0, big = false }) {
           alignItems: "start",
         }}
       >
-        {/* Segments are lifetime FULFILLED orders (paid, mTm invoice, not
-            rejected) — not "orders placed ever". See the `life` CTE in
-            routes/dashboard.py. */}
+        {/* Segments are lifetime FULFILLED orders (paid, mTm or PES invoice,
+            not rejected) — not "orders placed ever". See the `life` CTE and
+            _CONVERTED_SERIES in routes/dashboard.py. */}
         <Half
           label="New"
-          sub="≤1 paid mTm order ever"
+          sub="≤1 paid invoiced order ever"
           orders={nc.orders}
           approved={nc.orders_approved}
           color="#6366f1"
         />
         <Half
           label="Repeat"
-          sub="2+ paid mTm orders ever"
+          sub="2+ paid invoiced orders ever"
           orders={rc.orders}
           approved={rc.orders_approved}
           color="#8b5cf6"

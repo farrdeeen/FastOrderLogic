@@ -1770,19 +1770,32 @@ def reject_order(order_id: str, db: Session = Depends(get_db)):
     about it — no dispatch/tracking message, no payment reminder, no order-created
     notification (the pollers all filter on send_whatsapp = 1). The customer's chat
     itself is untouched: the AI keeps answering them normally, and it already
-    ignores rejected orders when building their context."""
+    ignores rejected orders when building their context.
+
+    OFFLINE orders also have their value zeroed. Those are the ones rejected
+    because a staffer keyed something wrong, so the amount is not real money and
+    was still landing in the dashboard's revenue. Other channels keep their value
+    — a customer-cancelled online order really was that size. The zeroing lives
+    here rather than in the lightbox because the orders table and the chat panel
+    reject through this same endpoint; a frontend-only fix would leave both of
+    them writing the old value. `order_items` is untouched, so `unreject` can
+    recompute the real total from the lines."""
     order = db.query(Order).filter(Order.order_id == order_id).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    is_offline = str(order.channel or "").strip().lower() == "offline"
     try:
         order.order_status = "REJECTED"
         order.invoice_number = "NA"
+        if is_offline:
+            order.total_amount = 0
         order.updated_at = datetime.now()
         whatsapp_muted = _set_order_whatsapp(db, order_id, False)
         db.commit()
         notify_order_change(order_id, "updated")
         return {"success": True, "message": "Order rejected successfully", "order_status": "REJECTED",
-                "invoice_number": "NA", "send_whatsapp": False, "whatsapp_muted": whatsapp_muted}
+                "invoice_number": "NA", "send_whatsapp": False, "whatsapp_muted": whatsapp_muted,
+                "total_amount": float(order.total_amount or 0), "value_zeroed": is_offline}
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail="Failed to reject order")
@@ -1790,7 +1803,19 @@ def reject_order(order_id: str, db: Session = Depends(get_db)):
 
 @router.put("/{order_id}/unreject")
 def unreject_order(order_id: str, db: Session = Depends(get_db)):
-    """Restore a rejected order and re-enable its WhatsApp notifications."""
+    """Restore a rejected order and re-enable its WhatsApp notifications.
+
+    An offline order was zeroed when it was rejected, so restoring it has to put
+    a value back. The line items are never touched by reject, so their sum is the
+    only record of what the order was worth.
+
+    ponytail: the line-item sum is not always the exact pre-reject total —
+    delivery charge, discount and hand-edited totals live on the order row, not
+    the lines, and on live data 992 of 5097 offline orders differ from their line
+    sum by more than ₹1. Restoring one of those gives the line total, not the
+    original. Give `orders` a `total_amount_before_reject` column and stash the
+    value in reject() if that matters; this deliberately does not add a column.
+    """
     order = db.query(Order).filter(Order.order_id == order_id).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -1798,12 +1823,22 @@ def unreject_order(order_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="Order is not rejected")
     try:
         order.order_status = "APPR" if order.payment_status == "paid" else "PEND"
+        # Only rebuild a total that was actually zeroed — an order left at its
+        # real value (any non-offline channel) must not be recomputed, or a
+        # legitimate delivery charge silently disappears on every restore.
+        if not (order.total_amount or 0):
+            line_total = db.execute(
+                text("SELECT SUM(total_price) FROM order_items WHERE order_id = :oid"),
+                {"oid": order_id},
+            ).scalar()
+            if line_total:
+                order.total_amount = line_total
         order.updated_at = datetime.now()
         _set_order_whatsapp(db, order_id, True)
         db.commit()
         notify_order_change(order_id, "updated")
         return {"success": True, "message": "Order restored", "order_status": order.order_status,
-                "send_whatsapp": True}
+                "send_whatsapp": True, "total_amount": float(order.total_amount or 0)}
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail="Failed to unreject order")

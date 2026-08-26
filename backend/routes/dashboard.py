@@ -137,11 +137,32 @@ _REJECTED = "LEFT(UPPER(COALESCE(o.order_status,'')),3)='REJ'"
 # Replacement/exchange orders (invoice_number "Replacement" / "NA-Replacement")
 # are logistics artefacts, not fresh sales — excluded from the Total Orders KPI.
 _REPLACEMENT = "INSTR(LOWER(o.invoice_number),'replace')>0"
-# Fulfilled = mTm-series invoice, paid, and not rejected (UTR may be null/empty).
-# Drives the "approved" (dark) portion + conversion % of the Total Orders chart so
-# it matches the Sales-by-Channel graph. (The KPI keeps the looser _APPROVED.)
+
+# ── Invoice series that count as a CONVERTED sale ───────────────────────────
+# mTm is the online series; PES is the offline/counter one (PES/26-27/… and the
+# older PES2526/…). Counting only mTm made every PES-invoiced offline order read
+# as unconverted however it was actually settled, which is what dragged the
+# Offline conversion rate down. Substring-matched, because the series prefix is
+# the only stable part — checked against live data: 'pes' never appears in an
+# invoice number that is not the PES series, and no PES row is also a
+# replacement. Add a series here and every count, chart and revenue figure moves
+# together.
+_CONVERTED_SERIES = ("mtm", "pes")
+
+
+def _converted_invoice(col: str = "invoice_number") -> str:
+    """True when `col` holds an invoice from a series that counts as a sale."""
+    return "(" + " OR ".join(
+        f"INSTR(LOWER({col}),'{s}')>0" for s in _CONVERTED_SERIES
+    ) + ")"
+
+
+# Fulfilled = converted-series invoice, paid, and not rejected (UTR may be
+# null/empty). Drives the "approved" (dark) portion + conversion % of the Total
+# Orders chart so it matches the Sales-by-Channel graph. (The KPI keeps the
+# looser _APPROVED, which accepts any non-NA invoice.)
 _FULFILLED = (
-    "INSTR(LOWER(o.invoice_number),'mtm')>0 "
+    f"{_converted_invoice('o.invoice_number')} "
     "AND LOWER(o.payment_status) IN ('paid','success','accepted') "
     "AND LEFT(UPPER(COALESCE(o.order_status,'')),3)<>'REJ'"
 )
@@ -230,15 +251,29 @@ def _period_clause(period: str, col: str) -> str:
     return f"{clause} AND {col} < {until}" if until else clause
 
 
-def _orders_period(period: str, col: str = "created_at", amt: str = "total_amount") -> str:
-    """`_period_clause` + the order-value floor.
+def _orders_period(
+    period: str,
+    col: str = "created_at",
+    amt: str = "total_amount",
+    rejected: str = "LEFT(UPPER(COALESCE(order_status,'')),3)='REJ'",
+) -> str:
+    """`_period_clause` + the order-value floor, with rejected orders exempt.
 
     EVERY order-derived count, chart and revenue figure in /sales-overview goes
     through this, so the KPI cards, the two graphs and the items list can never
     disagree about which orders exist. A NULL total_amount fails `> N` and drops
     out, which is what we want — an order with no value is not a >₹100 order.
+
+    Rejected orders are kept whatever their value: rejecting an offline order now
+    zeroes it (see routes/orders.py), and without this exemption those orders
+    would fall through the floor and vanish — taking the KPI's own "Rejected"
+    count down with them. A rejected order is work that happened; it belongs in
+    the received total as unconverted, not deleted from the page.
     """
-    return f"{_period_clause(period, col)} AND {amt} > {_MIN_ORDER_VALUE}"
+    return (
+        f"{_period_clause(period, col)} "
+        f"AND ({amt} > {_MIN_ORDER_VALUE} OR {rejected})"
+    )
 
 
 def _period_window(period: str) -> tuple[int, int]:
@@ -385,7 +420,9 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             # New-vs-repeat is a fact about the customer's whole history; a buyer
             # with three paid ₹60 orders has still bought from us three times.
             f"p AS (SELECT om.*, COALESCE(life.cnt,0) life FROM om LEFT JOIN life ON life.mob=om.mob "
-            f"WHERE {_orders_period(period, 'om.created_at', 'om.total_amount')})"
+            # `om` already carries the rejected flag as 0/1, so the floor's
+            # exemption reads it rather than re-deriving it from order_status.
+            f"WHERE {_orders_period(period, 'om.created_at', 'om.total_amount', 'om.rejected=1')})"
         )
         # Total excludes replacement/exchange orders. Approved/Rejected/Pending are
         # mutually exclusive and exhaustive over that non-replacement set so their
@@ -426,16 +463,19 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             "WHEN LOWER(channel)='offline' THEN 'Offline' WHEN LOWER(channel)='wix' THEN 'Wix' "
             "WHEN LOWER(channel) IN ('mtm-store','online','website') THEN 'mTm Store' ELSE 'Other' END"
         )
-        # Revenue counts only mTm-series invoices (LIKE '%mtm%') so replacement /
-        # exchange invoices — which use a different number series — don't inflate it.
-        rev = "SUM(CASE WHEN LOWER(payment_status) IN ('paid','success','accepted') AND LOWER(invoice_number) LIKE '%mtm%' THEN total_amount ELSE 0 END)"
+        # Revenue counts only converted-series invoices (mTm + PES) so replacement
+        # / exchange invoices — a different number series — don't inflate it.
+        rev = (
+            "SUM(CASE WHEN LOWER(payment_status) IN ('paid','success','accepted') "
+            f"AND {_converted_invoice()} THEN total_amount ELSE 0 END)"
+        )
         # The Sales-by-Channel graph splits every channel bar the same way the Total
         # Orders chart does: full height = orders RECEIVED, solid part = FULFILLED
         # (mTm-series invoice, paid, not rejected — UTR may be null/empty), and the
         # conversion % on top = fulfilled ÷ received. Revenue stays paid-only.
         # (The Total Orders KPI below keeps its own unfiltered breakdown — chan_kpi.)
         fulfilled = (
-            "LOWER(invoice_number) LIKE '%mtm%' "
+            f"{_converted_invoice()} "
             "AND LOWER(payment_status) IN ('paid','success','accepted') "
             "AND UPPER(COALESCE(order_status,'')) <> 'REJECTED'"
         )
@@ -466,7 +506,7 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             f"COUNT(DISTINCT CASE WHEN {_FULFILLED} THEN oi.order_id END) orders_paid "
             f"FROM order_items oi JOIN orders o ON o.order_id=oi.order_id "
             f"LEFT JOIN products p ON p.product_id=oi.product_id "
-            f"WHERE {_orders_period(period, 'o.created_at', 'o.total_amount')} "
+            f"WHERE {_orders_period(period, 'o.created_at', 'o.total_amount', _REJECTED)} "
             f"AND COALESCE(LOWER(o.channel),'') <> 'offline' "
             f"GROUP BY p.name ORDER BY qty DESC, orders DESC LIMIT 500"
         )).mappings().all()

@@ -108,9 +108,45 @@ def test_ui_is_told_what_was_filtered():
     assert out["min_order_value"] == dash._MIN_ORDER_VALUE
 
 
+def test_every_converted_series_counts():
+    """mTm alone left every PES-invoiced offline order reading as unconverted.
+    Both series have to appear in every query that decides "converted"."""
+    sql, _ = _run()
+    conv = [s for s in sql if "payment_status" in s and "invoice_number" in s]
+    assert conv, "no conversion query ran"
+    for s in conv:
+        for series in dash._CONVERTED_SERIES:
+            assert f"'{series}'" in s.lower(), (
+                f"conversion query missing the {series!r} series:\n{s[:300]}"
+            )
+
+
+def test_rejected_orders_survive_the_value_floor():
+    """Rejecting an offline order zeroes it. Without the exemption those rows
+    fall under the ₹100 floor and vanish — taking the KPI's own Rejected count
+    with them, which is a number already on screen."""
+    clause = dash._orders_period("15d")
+    assert "'REJ'" in clause, clause
+    # The floor and the exemption must be ORed inside one group, not ANDed —
+    # `A AND B OR C` would silently drop the date bound for rejected rows.
+    assert f"(total_amount > {dash._MIN_ORDER_VALUE} OR" in clause, clause
+
+
+def test_rejected_exemption_reaches_every_order_query():
+    sql, _ = _run()
+    order_queries = [
+        s for s in sql if ORDER_QUERY.search(s) and "NOT EXISTS" not in s
+    ]
+    for s in order_queries:
+        assert "REJ" in s.upper(), f"order query missing rejected exemption:\n{s[:300]}"
+
+
 if __name__ == "__main__":
     test_every_order_query_carries_the_floor()
+    test_every_converted_series_counts()
+    test_rejected_orders_survive_the_value_floor()
+    test_rejected_exemption_reaches_every_order_query()
     test_non_order_queries_are_left_alone()
     test_closed_period_keeps_both_date_bounds()
     test_ui_is_told_what_was_filtered()
-    print("ok — order-value floor holds across every order query")
+    print("ok — value floor, rejected exemption and converted series all hold")

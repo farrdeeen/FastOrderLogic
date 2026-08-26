@@ -8,7 +8,7 @@ import {
   InvoiceButton,
   QuoteButton,
 } from "./Badges";
-import { fmtCurrency, fmtDate } from "./helpers";
+import { fmtCurrency, fmtDateTime } from "./helpers";
 import { toast } from "./ToastSystem";
 import AddAddressForm from "./AddAddressForm";
 import AddProductPanel from "./AddProductPanel";
@@ -954,6 +954,11 @@ export default function OrderLightbox({
   const activeTheme = courierTheme(activeCourier);
 
   const cust = details?.customer || order.customer;
+  // Offline orders get rejected because staff mis-keyed them, so rejecting one
+  // also zeroes its value server-side (routes/orders.py reject_order).
+  const isOfflineOrder =
+    String(details?.channel ?? order.channel ?? "").trim().toLowerCase() ===
+    "offline";
   const currentInvoice =
     invoiceFieldVal || details?.invoice_number || order.invoice_number;
   const currentOrderStatus = details?.order_status ?? localOrderStatus;
@@ -1255,8 +1260,11 @@ export default function OrderLightbox({
                   )}
                   <div className="lb-info-card">
                     <div className="lb-info-label">Created</div>
+                    {/* Date AND time — staff reconciling a counter sale need to
+                        tell apart two orders placed the same day. fmtDateTime
+                        already exists in ./helpers for exactly this. */}
                     <div className="lb-info-value">
-                      {fmtDate(order.created_at)}
+                      {fmtDateTime(order.created_at)}
                     </div>
                   </div>
                   <div className="lb-info-card">
@@ -2320,8 +2328,13 @@ export default function OrderLightbox({
             {!isFulfilled &&
               (confirmReject ? (
                 <>
+                  {/* Rejecting an offline order also zeroes its value, so say
+                      so before the click rather than after — it is the one part
+                      of rejecting that Unreject cannot put back exactly. */}
                   <span style={{ fontSize: 12, color: "var(--red)" }}>
-                    Reject this order?
+                    {isOfflineOrder
+                      ? `Reject this order and set its value to ₹0? (was ${fmtCurrency(localOrderTotal)})`
+                      : "Reject this order?"}
                   </span>
                   <button
                     className="lb-btn lb-btn-danger"
