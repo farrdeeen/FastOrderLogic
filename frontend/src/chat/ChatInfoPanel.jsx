@@ -19,6 +19,8 @@ import {
 } from "./chatApi";
 import { chatStyles, FLAG_ACTIONS, avatarColor, WA } from "./styles";
 import HumanTogglePanel from "./HumanTogglePanel";
+import { useAccess } from "../auth/AccessContext";
+import { demoVisibleOrders } from "../auth/accessControl";
 
 // ── Small helpers ─────────────────────────────────────────────────────────────
 function InfoRow({ label, value }) {
@@ -610,6 +612,17 @@ export default function ChatInfoPanel({
   const [lastOrder, setLastOrder] = useState(null);
   const [lastOrderLoading, setLastOrderLoading] = useState(false);
   const [lastOrderError, setLastOrderError] = useState(null);
+  // Same demo policy as the Orders table and Today's Orders: a demo account only
+  // ever sees mTm-invoiced orders or ones not invoiced yet. This card showed the
+  // order's id, value, invoice number AND a working Reject button, so without
+  // this a demo account could read — and act on — an order the Orders page
+  // deliberately hides from it. Routed through demoVisibleOrders so all three
+  // surfaces share one rule; re-testing the invoice string here would be a
+  // second copy to keep in step.
+  const { isDemo } = useAccess();
+  const visibleLastOrder = lastOrder
+    ? demoVisibleOrders([lastOrder], isDemo)[0] || null
+    : null;
   const [aiCost, setAiCost] = useState(null);
 
   const currentFlag = activeFlag ?? chat?.flag ?? null;
@@ -1211,7 +1224,7 @@ export default function ChatInfoPanel({
           Last Order
         </SectionLabel>
         <LastOrderCard
-          order={lastOrder}
+          order={visibleLastOrder}
           loading={lastOrderLoading}
           error={lastOrderError}
           // Reflect the new status in the card right away. The dashboard's order
