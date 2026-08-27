@@ -129,43 +129,71 @@ _NM = "RIGHT(REGEXP_REPLACE(COALESCE(c.mobile,oc.mobile,'') COLLATE utf8mb4_0900
 # the mobile is blank/unparseable so those orders count as distinct customers
 # (instead of all collapsing into one empty-mobile "customer").
 _OKEY = f"CASE WHEN {_NM}<>'' THEN {_NM} ELSE CONCAT('o:',o.order_id) END"
-_APPROVED = (
-    "LOWER(o.payment_status) IN ('paid','success','accepted') AND o.invoice_number IS NOT NULL "
-    "AND o.invoice_number<>'' AND UPPER(o.invoice_number)<>'NA' AND INSTR(LOWER(o.invoice_number),'replace')=0"
-)
 _REJECTED = "LEFT(UPPER(COALESCE(o.order_status,'')),3)='REJ'"
 # Replacement/exchange orders (invoice_number "Replacement" / "NA-Replacement")
 # are logistics artefacts, not fresh sales — excluded from the Total Orders KPI.
 _REPLACEMENT = "INSTR(LOWER(o.invoice_number),'replace')>0"
 
-# ── Invoice series that count as a CONVERTED sale ───────────────────────────
-# mTm is the online series; PES is the offline/counter one (PES/26-27/… and the
-# older PES2526/…). Counting only mTm made every PES-invoiced offline order read
-# as unconverted however it was actually settled, which is what dragged the
-# Offline conversion rate down. Substring-matched, because the series prefix is
-# the only stable part — checked against live data: 'pes' never appears in an
-# invoice number that is not the PES series, and no PES row is also a
-# replacement. Add a series here and every count, chart and revenue figure moves
-# together.
-_CONVERTED_SERIES = ("mtm", "pes")
-
-
-def _converted_invoice(col: str = "invoice_number") -> str:
-    """True when `col` holds an invoice from a series that counts as a sale."""
-    return "(" + " OR ".join(
-        f"INSTR(LOWER({col}),'{s}')>0" for s in _CONVERTED_SERIES
-    ) + ")"
-
-
-# Fulfilled = converted-series invoice, paid, and not rejected (UTR may be
-# null/empty). Drives the "approved" (dark) portion + conversion % of the Total
-# Orders chart so it matches the Sales-by-Channel graph. (The KPI keeps the
-# looser _APPROVED, which accepts any non-NA invoice.)
-_FULFILLED = (
-    f"{_converted_invoice('o.invoice_number')} "
-    "AND LOWER(o.payment_status) IN ('paid','success','accepted') "
-    "AND LEFT(UPPER(COALESCE(o.order_status,'')),3)<>'REJ'"
+# ── What counts as a CONVERTED order ────────────────────────────────────────
+# The invoice number is NOT the test. In this business the lifecycle runs
+# packed → paid → SHIPPED (an AWB exists) → FULFILLED (an invoice exists), so
+# invoicing happens AFTER the goods leave. Gating conversion on an invoice
+# number therefore marked genuinely completed sales as unconverted — most
+# visibly offline counter sales that were paid for, serialised and collected but
+# never invoiced. An order is converted when it has physically completed:
+#
+#     paid  +  an AWB (it shipped)  +  every unit serial-numbered  +  not rejected
+#
+# "self collect" and "porter" are real AWB values (the customer collected, or a
+# local rider took it), so only a missing/blank AWB or the "To be assigned"
+# placeholder fails the shipped test.
+#
+# Serials live in `device_transaction` with in_out = 2 — NOT in
+# order_details.sr_no (legacy; nothing written to it since 2026-04-27) and NOT in
+# the `serial_numbers` table (exists but holds 0 rows). routes/orders.py derives
+# its own serial_status from the same place, so the dashboard and the order
+# lightbox now agree about which orders are serialised.
+_AWB_PRESENT = (
+    "{a}.awb_number IS NOT NULL AND TRIM({a}.awb_number) <> '' "
+    "AND LOWER(TRIM({a}.awb_number)) <> 'to be assigned'"
 )
+# Fully serialised: at least one serial, and at least as many as units ordered.
+# Matches the 'complete' arm of serial_status in routes/orders.py.
+_SERIALS_COMPLETE = "sa.total_serials > 0 AND sa.total_serials >= COALESCE(qa.total_qty, 0)"
+
+
+def _serial_joins(alias: str = "o") -> str:
+    """The two pre-aggregated joins `_converted()` needs, for `alias`.
+
+    Deliberately joins rather than correlating: device_transaction holds 163k
+    rows and a correlated COUNT per order row does not finish inside two minutes
+    over a 12-month window. Same shape as the aggregate joins in
+    routes/orders.py's _ORDER_SELECT_SQL.
+    """
+    return (
+        f" LEFT JOIN (SELECT order_id, COUNT(*) total_serials FROM device_transaction "
+        f"WHERE in_out = 2 GROUP BY order_id) sa ON sa.order_id = {alias}.order_id"
+        f" LEFT JOIN (SELECT order_id, SUM(quantity) total_qty FROM order_items "
+        f"GROUP BY order_id) qa ON qa.order_id = {alias}.order_id"
+    )
+
+
+def _converted(alias: str = "o") -> str:
+    """Paid + shipped + fully serialised + not rejected. Requires _serial_joins()."""
+    return (
+        f"LOWER({alias}.payment_status) IN ('paid','success','accepted') "
+        f"AND {_AWB_PRESENT.format(a=alias)} "
+        f"AND {_SERIALS_COMPLETE} "
+        f"AND LEFT(UPPER(COALESCE({alias}.order_status,'')),3) <> 'REJ'"
+    )
+
+
+# One definition, used by BOTH the Total Orders KPI card and every chart. They
+# used to disagree — the card accepted any non-'NA' invoice while the charts
+# demanded an mTm one, so the card counted 239 orders over 12 months that the
+# chart beneath it did not (proedge, MeTi, 'N/A', Duplicate, Redispatch…).
+_FULFILLED = _converted("o")
+_APPROVED = _FULFILLED
 # "month" = this calendar month to date (1st → now); "last_month" = the whole
 # previous calendar month (1st → 1st of this month, exclusive). Both bucket
 # day-wise. Their `days` entries are nominal only — the real window comes from
@@ -406,12 +434,13 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             f"CASE WHEN {_REJECTED} THEN 1 ELSE 0 END rejected, "
             f"CASE WHEN {_REPLACEMENT} THEN 1 ELSE 0 END replacement, {_OKEY} mob "
             f"FROM orders o LEFT JOIN customer c ON c.customer_id=o.customer_id "
-            f"LEFT JOIN offline_customer oc ON oc.customer_id=o.offline_customer_id), "
-            # Lifetime FULFILLED orders per customer (all-time, never period-scoped):
-            # mTm-series invoice + paid + not rejected. A customer only becomes
-            # "repeat" once they have 2+ of those — placing (or abandoning) more
-            # unpaid/invoice-less orders no longer promotes anyone. Replacements are
-            # excluded belt-and-braces; their invoice series is not mTm anyway.
+            f"LEFT JOIN offline_customer oc ON oc.customer_id=o.offline_customer_id"
+            f"{_serial_joins('o')}), "
+            # Lifetime CONVERTED orders per customer (all-time, never period-scoped):
+            # paid + shipped + fully serialised. A customer only becomes "repeat"
+            # once they have 2+ of those — placing (or abandoning) more orders that
+            # never shipped no longer promotes anyone. Replacements are excluded
+            # belt-and-braces; they are ₹0 and drop under the value floor anyway.
             f"life AS (SELECT mob, SUM(CASE WHEN fulfilled=1 AND replacement=0 THEN 1 ELSE 0 END) cnt "
             f"FROM om WHERE mob<>'' GROUP BY mob), "
             # 0 (not 1) is the right default: a blank-mobile order gets a synthetic
@@ -463,66 +492,66 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             "WHEN LOWER(channel)='offline' THEN 'Offline' WHEN LOWER(channel)='wix' THEN 'Wix' "
             "WHEN LOWER(channel) IN ('mtm-store','online','website') THEN 'mTm Store' ELSE 'Other' END"
         )
-        # Revenue counts only converted-series invoices (mTm + PES) so replacement
-        # / exchange invoices — a different number series — don't inflate it.
-        rev = (
-            "SUM(CASE WHEN LOWER(payment_status) IN ('paid','success','accepted') "
-            f"AND {_converted_invoice()} THEN total_amount ELSE 0 END)"
-        )
+        # Revenue is the money on CONVERTED orders — same test as the bars above
+        # them, so the revenue line and the conversion % can never tell different
+        # stories. An order that never shipped contributes nothing.
+        rev = f"SUM(CASE WHEN {_converted('o')} THEN o.total_amount ELSE 0 END)"
         # The Sales-by-Channel graph splits every channel bar the same way the Total
-        # Orders chart does: full height = orders RECEIVED, solid part = FULFILLED
-        # (mTm-series invoice, paid, not rejected — UTR may be null/empty), and the
-        # conversion % on top = fulfilled ÷ received. Revenue stays paid-only.
-        # (The Total Orders KPI below keeps its own unfiltered breakdown — chan_kpi.)
-        fulfilled = (
-            f"{_converted_invoice()} "
-            "AND LOWER(payment_status) IN ('paid','success','accepted') "
-            "AND UPPER(COALESCE(order_status,'')) <> 'REJECTED'"
-        )
+        # Orders chart does: full height = orders RECEIVED, solid part = CONVERTED
+        # (paid + shipped + fully serialised), and the conversion % on top =
+        # converted ÷ received.
+        fulfilled = _converted("o")
         chan = db.execute(text(
             f"SELECT {ch_case} ch, COUNT(*) received, "
             f"SUM(CASE WHEN {fulfilled} THEN 1 ELSE 0 END) orders, {rev} revenue "
-            f"FROM orders WHERE {_orders_period(period)} GROUP BY ch ORDER BY orders DESC"
+            f"FROM orders o{_serial_joins('o')} "
+            f"WHERE {_orders_period(period, 'o.created_at', 'o.total_amount', _REJECTED)} "
+            f"GROUP BY ch ORDER BY orders DESC"
         )).mappings().all()
 
-        # Channel counts with no FULFILLED filter (the value floor still applies,
-        # like everywhere else) — feeds the Total Orders KPI distribution only.
+        # Channel counts with no CONVERTED filter (the value floor still applies,
+        # like everywhere else) — feeds the Total Orders KPI distribution only. No
+        # serial joins here: it counts every received order, converted or not.
         chan_kpi = db.execute(text(
             f"SELECT {ch_case} ch, COUNT(*) orders "
             f"FROM orders WHERE {_orders_period(period)} GROUP BY ch ORDER BY orders DESC"
         )).mappings().all()
 
         # Items ordered in the window — product name + total qty + #orders it appears
-        # in, each also split out for FULFILLED orders only (paid, mTm invoice, not
-        # rejected — the same _FULFILLED rule as the charts). The lightbox shows
-        # ordered vs paid side by side, so "50 ordered, 8 paid" is readable at a
-        # glance. Feeds the "Items Ordered" KPI (top 5 on the card, full list in its
-        # lightbox). Excludes the Offline channel (COALESCE keeps NULL/other channels
-        # in). Capped at 500 rows so the payload stays lean on 12-month views.
+        # in, each also split out for CONVERTED orders only (paid + shipped + fully
+        # serialised — the same rule as the charts). The lightbox shows ordered vs
+        # paid side by side, so "50 ordered, 8 paid" is readable at a glance. Feeds
+        # the "Items Ordered" KPI (top 5 on the card, full list in its lightbox).
+        # Excludes the Offline channel (COALESCE keeps NULL/other channels in).
+        # Capped at 500 rows so the payload stays lean on 12-month views.
         items_ordered = db.execute(text(
             f"SELECT COALESCE(p.name,'Item') name, "
             f"SUM(oi.quantity) qty, COUNT(DISTINCT oi.order_id) orders, "
             f"SUM(CASE WHEN {_FULFILLED} THEN oi.quantity ELSE 0 END) qty_paid, "
             f"COUNT(DISTINCT CASE WHEN {_FULFILLED} THEN oi.order_id END) orders_paid "
             f"FROM order_items oi JOIN orders o ON o.order_id=oi.order_id "
-            f"LEFT JOIN products p ON p.product_id=oi.product_id "
+            f"LEFT JOIN products p ON p.product_id=oi.product_id{_serial_joins('o')} "
             f"WHERE {_orders_period(period, 'o.created_at', 'o.total_amount', _REJECTED)} "
             f"AND COALESCE(LOWER(o.channel),'') <> 'offline' "
             f"GROUP BY p.name ORDER BY qty DESC, orders DESC LIMIT 500"
         )).mappings().all()
 
         # Per-bucket per-channel series for the grouped bar chart (day or month).
-        ch_bucket = "DATE(created_at)" if bucket == "day" else "DATE_FORMAT(created_at,'%Y-%m')"
+        ch_bucket = "DATE(o.created_at)" if bucket == "day" else "DATE_FORMAT(o.created_at,'%Y-%m')"
         crows = db.execute(text(
+            # `conv`, not `o` — `o` is now the table alias and reusing it as a
+            # column label makes the statement ambiguous to read (and to grep).
             f"SELECT {ch_bucket} b, {ch_case} ch, COUNT(*) recv, "
-            f"SUM(CASE WHEN {fulfilled} THEN 1 ELSE 0 END) o, {rev} r "
-            f"FROM orders WHERE {_orders_period(period)} GROUP BY b, ch ORDER BY b"
+            f"SUM(CASE WHEN {fulfilled} THEN 1 ELSE 0 END) conv, {rev} r "
+            f"FROM orders o{_serial_joins('o')} "
+            f"WHERE {_orders_period(period, 'o.created_at', 'o.total_amount', _REJECTED)} "
+            f"GROUP BY b, ch ORDER BY b"
         )).mappings().all()
         CH_ORDER = ["Wix", "mTm Store", "AI Assistant", "Offline"]
         smap: dict = {}
         for r in crows:
             b = str(r["b"])
-            smap.setdefault(b, {})[r["ch"]] = {"orders": int(r["o"] or 0), "revenue": float(r["r"] or 0),
+            smap.setdefault(b, {})[r["ch"]] = {"orders": int(r["conv"] or 0), "revenue": float(r["r"] or 0),
                                                "received": int(r["recv"] or 0)}
         channel_series = [
             {"bucket": b, "ch": {c: smap[b].get(c, {"orders": 0, "revenue": 0, "received": 0}) for c in CH_ORDER}}
