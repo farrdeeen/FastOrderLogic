@@ -4,7 +4,8 @@
  *     node frontend/tests/demo-visible-orders.test.js
  *
  * No framework on purpose — accessControl.js imports nothing, so plain node
- * runs it. Every invoice string below is a real value from production.
+ * runs it. Invoice strings are real production values except where a comment
+ * says otherwise.
  */
 
 import assert from "node:assert/strict";
@@ -13,16 +14,24 @@ import { demoVisibleOrders } from "../src/auth/accessControl.js";
 const show = (invoice_number) =>
   demoVisibleOrders([{ invoice_number }], true).length === 1;
 
-/* ── Visible: the mTm series, in both forms it has been written ───────────── */
-// The slash-after-mTm form. This is the one the old `includes("mtm/")` matched.
+/* ── Visible: the current mTm series ──────────────────────────────────────── */
+// The slash falls straight after mTm, so the literal "mtm/" matches.
 assert.ok(show("mTm/2026-27/1333"), "current mTm series must be visible");
-// The older form — 4,362 orders spanning May 2025 to Jul 2026. The literal
-// "mtm/" test missed every one of these, which is why the rule is anchored.
-assert.ok(show("mTm2025/026-2062"), "legacy mTm series must be visible");
-assert.ok(show("mTm2026-27/0044"), "dash-form mTm series must be visible");
-// Stored with a leading tab in production. The .trim() has to survive refactors.
-assert.ok(show("\tmTm2025/026-3289"), "leading whitespace must be trimmed");
+// CONSTRUCTED, not a production value: production's only tab-prefixed invoice
+// is legacy-series and hidden either way, so this is the one way to keep the
+// .trim() covered on a visible order.
+assert.ok(show("\tmTm/2026-27/0044"), "leading whitespace must be trimmed");
 assert.ok(show("MTM/2026-27/1333"), "match must be case-insensitive");
+
+/* ── Hidden ON PURPOSE: the legacy mTm series ─────────────────────────────── */
+// mTm2025/026-#### is 4,362 real mTm orders from May 2025 to Jul 2026. Its slash
+// falls after the year, so the literal "mtm/" does not match and a demo account
+// never sees them. This is the intended narrow view, not an oversight — it was
+// broadened on 2026-08-27 and deliberately reverted the same day. If these ever
+// need to be visible, that is a policy decision, and this assertion is the thing
+// to change first.
+assert.ok(!show("mTm2025/026-2062"), "legacy mTm series stays hidden by design");
+assert.ok(!show("mTm2026-27/0044"), "dash-form mTm series stays hidden by design");
 
 /* ── Visible: not invoiced yet ────────────────────────────────────────────── */
 assert.ok(show(null), "a null invoice must be visible");
@@ -44,12 +53,14 @@ assert.ok(!show("Replacement"), "replacements must stay hidden");
 assert.ok(!show("proedge"), "another brand's series must stay hidden");
 assert.ok(!show("MeTi25/26-0012"), "MeTi series must stay hidden");
 assert.ok(!show("Redispatch"), "logistics artefacts must stay hidden");
-// Anchored at the START — a series that merely mentions mTm must not qualify.
-assert.ok(!show("PES/mTm/0001"), "mTm must be a prefix, not a substring");
+// A foreign series that happens to contain "mtm/" would pass — no such invoice
+// exists in production, and the narrow rule is anchored on the series prefix in
+// practice. Recorded here so the gap is known rather than assumed absent.
+assert.ok(show("PES/mTm/0001"), "documents the substring gap in the literal rule");
 
 /* ── The dashboard payload uses a different field name ────────────────────── */
 assert.equal(
-  demoVisibleOrders([{ invoice: "mTm2025/026-2062" }], true).length,
+  demoVisibleOrders([{ invoice: "mTm/2026-27/1333" }], true).length,
   1,
   "Today's Orders sends `invoice`, not `invoice_number`",
 );
@@ -76,7 +87,7 @@ assert.equal(
   "a PES order must not reach the chat panel's order card",
 );
 assert.equal(
-  demoVisibleOrders([chatOrder("mTm2025/026-2062")], true).length,
+  demoVisibleOrders([chatOrder("mTm/2026-27/1333")], true).length,
   1,
   "an mTm order must still reach the chat panel's order card",
 );

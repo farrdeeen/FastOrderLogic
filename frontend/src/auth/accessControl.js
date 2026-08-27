@@ -363,13 +363,15 @@ export function accessFromServer(serverAccess, user, defaultAllowed = false) {
 // orders list sends `invoice_number`, the dashboard's Today's Orders sends
 // `invoice` — so both are read here rather than in each caller.
 //
-// The test is "starts with mtm", NOT "contains mtm/". The mTm series has been
-// written two ways — `mTm/2026-27/1333` and the older `mTm2025/026-2062` — and
-// matching the literal "mtm/" hid 4,407 genuine mTm orders from demo accounts,
-// leaving them with 1,921 of 9,577 rows. Anchoring at the start covers both
-// forms and still admits nothing foreign: checked against live data, no PES, NA,
-// N/A or Replacement invoice begins with (or even contains) "mtm". The leading
-// .trim() matters — at least one invoice is stored with a leading tab.
+// The test is the literal "mtm/" and that is DELIBERATE — do not "fix" it to a
+// looser match. The mTm series has been written two ways: the current
+// `mTm/2026-27/1333`, which matches, and the older `mTm2025/026-2062`, whose
+// slash falls after the year and does not. That keeps a demo account on 1,921 of
+// 9,577 orders and hides 4,407 genuine but legacy-series mTm orders, which is
+// the intended narrow view. Broadening this was tried and reverted on
+// 2026-08-27; if it comes up again, that is the decision to revisit, not a bug
+// to repair. The leading .trim() is load-bearing — at least one invoice is
+// stored with a leading tab.
 //
 // ponytail: display-side only, so the browser is still sent every order. Move it
 // into the SQL in routes/orders.py + routes/dashboard.py if a demo account ever
@@ -378,7 +380,7 @@ export function demoVisibleOrders(orders, isDemo) {
   if (!isDemo) return orders;
   return (orders || []).filter((o) => {
     const inv = String(o?.invoice_number ?? o?.invoice ?? "").trim().toLowerCase();
-    return inv === "" || inv.startsWith("mtm");
+    return inv === "" || inv.includes("mtm/");
   });
 }
 
