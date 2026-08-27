@@ -123,59 +123,62 @@ def test_conversion_no_longer_gates_on_the_invoice_number():
             )
 
 
-def test_converted_requires_paid_shipped_and_serialised():
-    """The three legs of the new rule, and the join that makes it answerable."""
+def test_converted_is_paid_shipped_and_not_rejected():
+    """Three legs, and no fourth. The serial requirement was measured and cut:
+    it moved the 12-month count by 9 orders while costing two pre-aggregated
+    joins on every order query."""
     clause = dash._converted("o")
     assert "payment_status" in clause
     assert "awb_number" in clause and "to be assigned" in clause
-    assert "sa.total_serials" in clause and "qa.total_qty" in clause
-    joins = dash._serial_joins("o")
-    # Serials live in device_transaction(in_out=2) — NOT order_details.sr_no
-    # (nothing written since 2026-04-27) and NOT serial_numbers (0 rows).
-    assert "device_transaction" in joins and "in_out = 2" in joins
-    assert "sr_no" not in joins and "serial_numbers" not in joins
+    assert "'REJ'" in clause
+    assert "total_serials" not in clause and "device_transaction" not in clause
 
 
-def test_every_conversion_query_brings_its_joins():
-    """_converted() references sa/qa. A query using it without _serial_joins()
-    is not a wrong number — it is a hard SQL error at request time."""
+def test_no_query_carries_the_dropped_serial_joins():
+    """Leaving a join behind is not a wrong number, it is dead weight on a 163k
+    row table — and a half-removed one is a hard SQL error."""
     sql, _ = _run()
     for s in sql:
-        if "sa.total_serials" in s:
-            assert "device_transaction" in s, (
-                f"query uses the serial aggregate without joining it:\n{s[:300]}"
-            )
-            assert "qa.total_qty" not in s or "SUM(quantity)" in s, s[:300]
+        assert "total_serials" not in s, f"stale serial aggregate:\n{s[:300]}"
+        assert "qa.total_qty" not in s, f"stale quantity aggregate:\n{s[:300]}"
 
 
-def test_rejected_orders_survive_the_value_floor():
-    """Rejecting an offline order zeroes it. Without the exemption those rows
-    fall under the ₹100 floor and vanish — taking the KPI's own Rejected count
-    with them, which is a number already on screen."""
+def test_the_floor_has_no_exemptions():
+    """The total counts orders above the floor and nothing else. Rejected orders
+    were briefly exempt so zeroed offline rejects stayed visible; that is gone,
+    and a bare `> N` is the whole test."""
     clause = dash._orders_period("15d")
-    assert "'REJ'" in clause, clause
-    # The floor and the exemption must be ORed inside one group, not ANDed —
-    # `A AND B OR C` would silently drop the date bound for rejected rows.
-    assert f"(total_amount > {dash._MIN_ORDER_VALUE} OR" in clause, clause
+    assert f"total_amount > {dash._MIN_ORDER_VALUE}" in clause
+    assert "REJ" not in clause.upper(), (
+        f"the value floor grew an exemption again:\n{clause}"
+    )
 
 
-def test_rejected_exemption_reaches_every_order_query():
+def test_no_order_query_exempts_anything_from_the_floor():
     sql, _ = _run()
     order_queries = [
         s for s in sql if ORDER_QUERY.search(s) and "NOT EXISTS" not in s
     ]
     for s in order_queries:
-        assert "REJ" in s.upper(), f"order query missing rejected exemption:\n{s[:300]}"
+        # The floor must never be ORed with an escape hatch. `_converted()` and
+        # the KPI breakdown legitimately mention REJ, so this checks the shape of
+        # the floor clause itself rather than the whole statement.
+        i = s.find(f"total_amount > {dash._MIN_ORDER_VALUE}")
+        if i == -1:
+            i = s.find(f"o.total_amount > {dash._MIN_ORDER_VALUE}")
+        assert i != -1, f"order query missing the value floor:\n{s[:300]}"
+        tail = s[i : i + 90].upper()
+        assert " OR " not in tail, f"floor ORed with an exemption:\n{s[i:i+200]}"
 
 
 if __name__ == "__main__":
     test_every_order_query_carries_the_floor()
     test_conversion_no_longer_gates_on_the_invoice_number()
-    test_converted_requires_paid_shipped_and_serialised()
-    test_every_conversion_query_brings_its_joins()
-    test_rejected_orders_survive_the_value_floor()
-    test_rejected_exemption_reaches_every_order_query()
+    test_converted_is_paid_shipped_and_not_rejected()
+    test_no_query_carries_the_dropped_serial_joins()
+    test_the_floor_has_no_exemptions()
+    test_no_order_query_exempts_anything_from_the_floor()
     test_non_order_queries_are_left_alone()
     test_closed_period_keeps_both_date_bounds()
     test_ui_is_told_what_was_filtered()
-    print("ok — floor, rejected exemption, and paid+shipped+serialised conversion all hold")
+    print("ok — a bare >Rs100 floor, and paid+shipped conversion, hold across every query")

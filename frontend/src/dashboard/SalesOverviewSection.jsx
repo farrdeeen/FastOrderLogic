@@ -255,9 +255,9 @@ function ItemsOrderedCard({ items = [], periodLabel = "", big = false }) {
   const list = items || [];
   const top = list.slice(0, 5);
   const units = list.reduce((s, r) => s + (Number(r.qty) || 0), 0);
-  // Units on orders that actually completed: paid, shipped (an AWB exists) and
-  // every unit serial-numbered. No invoice is required — invoicing happens after
-  // shipping here. See _converted() in routes/dashboard.py.
+  // Units on orders that actually completed: paid and shipped (an AWB exists).
+  // No invoice is required — invoicing happens after shipping here.
+  // See _converted() in routes/dashboard.py.
   const paidUnits = list.reduce((s, r) => s + (Number(r.qty_paid) || 0), 0);
 
   const Row = (r, i) => (
@@ -547,7 +547,7 @@ function ItemsLightbox({
                     textAlign: "right",
                     color: "#10b981",
                   }}
-                  title="Units on completed orders — paid, shipped and fully serial-numbered (not rejected)"
+                  title="Units on completed orders — paid and shipped (not rejected)"
                 >
                   Paid
                 </span>
@@ -734,9 +734,9 @@ function CustomersCard({ nc = {}, rc = {}, total = 0, big = false }) {
           alignItems: "start",
         }}
       >
-        {/* Segments are lifetime CONVERTED orders (paid + shipped + fully
-            serialised, not rejected) — not "orders placed ever". See the `life`
-            CTE and _converted() in routes/dashboard.py. */}
+        {/* Segments are lifetime CONVERTED orders (paid + shipped, not
+            rejected) — not "orders placed ever". See the `life` CTE and
+            _converted() in routes/dashboard.py. */}
         <Half
           label="New"
           sub="≤1 completed order ever"

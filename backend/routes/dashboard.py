@@ -139,51 +139,34 @@ _REPLACEMENT = "INSTR(LOWER(o.invoice_number),'replace')>0"
 # packed → paid → SHIPPED (an AWB exists) → FULFILLED (an invoice exists), so
 # invoicing happens AFTER the goods leave. Gating conversion on an invoice
 # number therefore marked genuinely completed sales as unconverted — most
-# visibly offline counter sales that were paid for, serialised and collected but
-# never invoiced. An order is converted when it has physically completed:
+# visibly offline counter sales that were paid for and collected but never
+# invoiced. An order is converted when it has physically completed:
 #
-#     paid  +  an AWB (it shipped)  +  every unit serial-numbered  +  not rejected
+#     paid  +  an AWB (it shipped)  +  not rejected
 #
 # "self collect" and "porter" are real AWB values (the customer collected, or a
 # local rider took it), so only a missing/blank AWB or the "To be assigned"
 # placeholder fails the shipped test.
 #
-# Serials live in `device_transaction` with in_out = 2 — NOT in
-# order_details.sr_no (legacy; nothing written to it since 2026-04-27) and NOT in
-# the `serial_numbers` table (exists but holds 0 rows). routes/orders.py derives
-# its own serial_status from the same place, so the dashboard and the order
-# lightbox now agree about which orders are serialised.
+# There is deliberately NO serial-number leg. It was measured against live data
+# and did almost nothing — requiring full serials changed the 12-month count by
+# 9 orders (₹686k), because an order that has an AWB has essentially always been
+# serialised first. Carrying it cost two pre-aggregated joins on every one of the
+# four order queries, over a 163k-row device_transaction table. If it ever comes
+# back, the serials are in device_transaction WHERE in_out = 2 — not
+# order_details.sr_no (legacy, nothing written since 2026-04-27) and not the
+# serial_numbers table (exists, holds 0 rows).
 _AWB_PRESENT = (
     "{a}.awb_number IS NOT NULL AND TRIM({a}.awb_number) <> '' "
     "AND LOWER(TRIM({a}.awb_number)) <> 'to be assigned'"
 )
-# Fully serialised: at least one serial, and at least as many as units ordered.
-# Matches the 'complete' arm of serial_status in routes/orders.py.
-_SERIALS_COMPLETE = "sa.total_serials > 0 AND sa.total_serials >= COALESCE(qa.total_qty, 0)"
-
-
-def _serial_joins(alias: str = "o") -> str:
-    """The two pre-aggregated joins `_converted()` needs, for `alias`.
-
-    Deliberately joins rather than correlating: device_transaction holds 163k
-    rows and a correlated COUNT per order row does not finish inside two minutes
-    over a 12-month window. Same shape as the aggregate joins in
-    routes/orders.py's _ORDER_SELECT_SQL.
-    """
-    return (
-        f" LEFT JOIN (SELECT order_id, COUNT(*) total_serials FROM device_transaction "
-        f"WHERE in_out = 2 GROUP BY order_id) sa ON sa.order_id = {alias}.order_id"
-        f" LEFT JOIN (SELECT order_id, SUM(quantity) total_qty FROM order_items "
-        f"GROUP BY order_id) qa ON qa.order_id = {alias}.order_id"
-    )
 
 
 def _converted(alias: str = "o") -> str:
-    """Paid + shipped + fully serialised + not rejected. Requires _serial_joins()."""
+    """Paid + shipped + not rejected. Needs no joins beyond the orders row."""
     return (
         f"LOWER({alias}.payment_status) IN ('paid','success','accepted') "
         f"AND {_AWB_PRESENT.format(a=alias)} "
-        f"AND {_SERIALS_COMPLETE} "
         f"AND LEFT(UPPER(COALESCE({alias}.order_status,'')),3) <> 'REJ'"
     )
 
@@ -279,29 +262,23 @@ def _period_clause(period: str, col: str) -> str:
     return f"{clause} AND {col} < {until}" if until else clause
 
 
-def _orders_period(
-    period: str,
-    col: str = "created_at",
-    amt: str = "total_amount",
-    rejected: str = "LEFT(UPPER(COALESCE(order_status,'')),3)='REJ'",
-) -> str:
-    """`_period_clause` + the order-value floor, with rejected orders exempt.
+def _orders_period(period: str, col: str = "created_at", amt: str = "total_amount") -> str:
+    """`_period_clause` + the order-value floor. No exemptions.
 
     EVERY order-derived count, chart and revenue figure in /sales-overview goes
     through this, so the KPI cards, the two graphs and the items list can never
     disagree about which orders exist. A NULL total_amount fails `> N` and drops
     out, which is what we want — an order with no value is not a >₹100 order.
 
-    Rejected orders are kept whatever their value: rejecting an offline order now
-    zeroes it (see routes/orders.py), and without this exemption those orders
-    would fall through the floor and vanish — taking the KPI's own "Rejected"
-    count down with them. A rejected order is work that happened; it belongs in
-    the received total as unconverted, not deleted from the page.
+    Rejected orders were briefly exempt so that offline rejects — which are
+    zeroed at rejection time by routes/orders.py — would stay visible in the
+    KPI's "Rejected" row. That exemption is gone: the floor means what it says,
+    and the total counts orders above ₹100 and nothing else. The cost is that a
+    zeroed offline reject now disappears from the page entirely rather than
+    showing as unconverted; on live data that is 38 orders over 12 months, 17
+    over 3 months, 1 over 15 days.
     """
-    return (
-        f"{_period_clause(period, col)} "
-        f"AND ({amt} > {_MIN_ORDER_VALUE} OR {rejected})"
-    )
+    return f"{_period_clause(period, col)} AND {amt} > {_MIN_ORDER_VALUE}"
 
 
 def _period_window(period: str) -> tuple[int, int]:
@@ -434,8 +411,7 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             f"CASE WHEN {_REJECTED} THEN 1 ELSE 0 END rejected, "
             f"CASE WHEN {_REPLACEMENT} THEN 1 ELSE 0 END replacement, {_OKEY} mob "
             f"FROM orders o LEFT JOIN customer c ON c.customer_id=o.customer_id "
-            f"LEFT JOIN offline_customer oc ON oc.customer_id=o.offline_customer_id"
-            f"{_serial_joins('o')}), "
+            f"LEFT JOIN offline_customer oc ON oc.customer_id=o.offline_customer_id), "
             # Lifetime CONVERTED orders per customer (all-time, never period-scoped):
             # paid + shipped + fully serialised. A customer only becomes "repeat"
             # once they have 2+ of those — placing (or abandoning) more orders that
@@ -449,9 +425,7 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             # New-vs-repeat is a fact about the customer's whole history; a buyer
             # with three paid ₹60 orders has still bought from us three times.
             f"p AS (SELECT om.*, COALESCE(life.cnt,0) life FROM om LEFT JOIN life ON life.mob=om.mob "
-            # `om` already carries the rejected flag as 0/1, so the floor's
-            # exemption reads it rather than re-deriving it from order_status.
-            f"WHERE {_orders_period(period, 'om.created_at', 'om.total_amount', 'om.rejected=1')})"
+            f"WHERE {_orders_period(period, 'om.created_at', 'om.total_amount')})"
         )
         # Total excludes replacement/exchange orders. Approved/Rejected/Pending are
         # mutually exclusive and exhaustive over that non-replacement set so their
@@ -504,8 +478,8 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
         chan = db.execute(text(
             f"SELECT {ch_case} ch, COUNT(*) received, "
             f"SUM(CASE WHEN {fulfilled} THEN 1 ELSE 0 END) orders, {rev} revenue "
-            f"FROM orders o{_serial_joins('o')} "
-            f"WHERE {_orders_period(period, 'o.created_at', 'o.total_amount', _REJECTED)} "
+            f"FROM orders o "
+            f"WHERE {_orders_period(period, 'o.created_at', 'o.total_amount')} "
             f"GROUP BY ch ORDER BY orders DESC"
         )).mappings().all()
 
@@ -530,8 +504,8 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             f"SUM(CASE WHEN {_FULFILLED} THEN oi.quantity ELSE 0 END) qty_paid, "
             f"COUNT(DISTINCT CASE WHEN {_FULFILLED} THEN oi.order_id END) orders_paid "
             f"FROM order_items oi JOIN orders o ON o.order_id=oi.order_id "
-            f"LEFT JOIN products p ON p.product_id=oi.product_id{_serial_joins('o')} "
-            f"WHERE {_orders_period(period, 'o.created_at', 'o.total_amount', _REJECTED)} "
+            f"LEFT JOIN products p ON p.product_id=oi.product_id "
+            f"WHERE {_orders_period(period, 'o.created_at', 'o.total_amount')} "
             f"AND COALESCE(LOWER(o.channel),'') <> 'offline' "
             f"GROUP BY p.name ORDER BY qty DESC, orders DESC LIMIT 500"
         )).mappings().all()
@@ -543,8 +517,8 @@ def sales_overview(period: str = "15d", user=Depends(require_user)):
             # column label makes the statement ambiguous to read (and to grep).
             f"SELECT {ch_bucket} b, {ch_case} ch, COUNT(*) recv, "
             f"SUM(CASE WHEN {fulfilled} THEN 1 ELSE 0 END) conv, {rev} r "
-            f"FROM orders o{_serial_joins('o')} "
-            f"WHERE {_orders_period(period, 'o.created_at', 'o.total_amount', _REJECTED)} "
+            f"FROM orders o "
+            f"WHERE {_orders_period(period, 'o.created_at', 'o.total_amount')} "
             f"GROUP BY b, ch ORDER BY b"
         )).mappings().all()
         CH_ORDER = ["Wix", "mTm Store", "AI Assistant", "Offline"]
