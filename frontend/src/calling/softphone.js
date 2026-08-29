@@ -46,6 +46,7 @@ let registerer = null;
 let audioEl = null;
 let primed = false;
 let incoming = null; // the live Invitation, if one is ringing
+let outgoing = null; // a call THIS browser placed
 const listeners = new Set();
 
 function emit(event) {
@@ -209,6 +210,55 @@ export async function disconnect() {
   incoming = null;
 }
 
+/**
+ * Place a call FROM this browser — the second half of testing without a softphone.
+ *
+ * With one forwarded port there is room for the TURN relay and nothing else, so
+ * there is no SIP port a phone app could register on. There does not need to be:
+ * this browser is already registered over the websocket that rides the existing
+ * 443, so it can dial as easily as it can answer. Open the app on a second device
+ * (or a second profile), dial 9 + a number, and that device IS the customer while
+ * the first rings as staff — full two-way audio, one port.
+ */
+export async function dial(target) {
+  if (!ua) throw new Error("Softphone is not registered");
+  const { Inviter, SessionState, UserAgent } = await lib();
+  const uri = UserAgent.makeURI(`sip:${target}@${ua.configuration.uri.host}`);
+  if (!uri) throw new Error(`Cannot dial ${target}`);
+
+  primeAudio();
+  const inviter = new Inviter(ua, uri, {
+    sessionDescriptionHandlerOptions: { constraints: { audio: true, video: false } },
+  });
+  outgoing = inviter;
+  inviter.stateChange.addListener((state) => {
+    if (state === SessionState.Established) attachRemote(inviter);
+    if (state === SessionState.Terminated && outgoing === inviter) {
+      outgoing = null;
+      emit({ type: "ended" });
+    }
+  });
+  await inviter.invite();
+  emit({ type: "dialing", target });
+  return true;
+}
+
+/** Hang up a call this browser placed. */
+export async function hangupOutgoing() {
+  const { SessionState } = await lib();
+  try {
+    if (outgoing?.state === SessionState.Established) await outgoing.bye();
+    else await outgoing?.cancel();
+  } catch {
+    /* already gone */
+  }
+  outgoing = null;
+}
+
+export function isDialing() {
+  return !!outgoing;
+}
+
 /** Accept the ringing INVITE. Only ever called after the SERVER said we won. */
 export async function accept() {
   if (!incoming) return false;
@@ -244,7 +294,7 @@ export async function hangup() {
 
 /** Mute this side only. The caller keeps hearing the room fall silent, not a drop. */
 export function setMuted(muted) {
-  const pc = incoming?.sessionDescriptionHandler?.peerConnection;
+  const pc = (incoming || outgoing)?.sessionDescriptionHandler?.peerConnection;
   pc?.getSenders?.().forEach((sender) => {
     if (sender.track?.kind === "audio") sender.track.enabled = !muted;
   });

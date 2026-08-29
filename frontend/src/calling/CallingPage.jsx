@@ -122,7 +122,7 @@ function TelephonyPanel({ live }) {
 
 // ── Live tab ──────────────────────────────────────────────────────────────────
 
-function LiveTab({ live, deviceId, version, reload, available, setAvailable, sipExt, setSipExt, pendingAction, onActionHandled }) {
+function LiveTab({ live, deviceId, version, reload, available, setAvailable, sipExt, setSipExt, pendingAction, onActionHandled, phone }) {
   const [scenario, setScenario] = useState("test_customer");
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
@@ -213,11 +213,31 @@ function LiveTab({ live, deviceId, version, reload, available, setAvailable, sip
               >
                 PLACE REAL CALL
               </Button>
+              <Button
+                variant="contained"
+                color="secondary"
+                onClick={async () => {
+                  setError("");
+                  try {
+                    // This device becomes the CUSTOMER. Open the app on another
+                    // device to be the staff member who answers.
+                    await softphone.dial(`9${simNumber}`);
+                    reload();
+                  } catch (err) {
+                    setError(String(err?.message || err));
+                  }
+                }}
+                disabled={phone.state !== "registered"}
+              >
+                CALL IN AS CUSTOMER
+              </Button>
               <Typography sx={{ fontSize: 12, color: "text.secondary", maxWidth: 460, pt: 0.5 }}>
-                Goes through Asterisk exactly as a trunk call does — Stasis, customer lookup,
-                staff ringing, WebRTC audio, recording. Only the last mile is simulated. You can
-                also dial <strong>9{simNumber || "…"}</strong> from any softphone registered to
-                Asterisk for full two-way audio.
+                <strong>PLACE REAL CALL</strong> makes Asterisk ring you with a recorded caller —
+                one device, no talking back. <strong>CALL IN AS CUSTOMER</strong> dials out from
+                <em>this</em> browser, so open the app on a second device to answer as staff and you
+                have a real two-way conversation. Both go through Asterisk exactly as a trunk call
+                will — Stasis, customer lookup, ringing, recording, transcript. Only the last mile
+                is simulated.
               </Typography>
             </Stack>
           </>
@@ -1157,6 +1177,7 @@ export default function CallingPage() {
           setSipExt={setSipExt}
           pendingAction={pendingAction}
           onActionHandled={() => setPendingAction(null)}
+          phone={phone}
         />
       )}
       {tab === 1 && <HistoryTab version={version} openCall={openCall} setOpenCall={setOpenCall} />}
