@@ -132,6 +132,7 @@ _DDL = (
         recording_sha256  CHAR(64)     NULL,
         recording_seconds INT          NULL,
         audio_token       VARCHAR(64)  NULL,
+        bridge_id         VARCHAR(64)  NULL,
         updated_at        DATETIME     NOT NULL,
         PRIMARY KEY (id),
         KEY idx_calls_status (status),
@@ -210,6 +211,11 @@ _ADDED_COLUMNS = (
     # picks — so roughly half of all calls would have been dropped as "unknown
     # token". Same reason everything else here is in MySQL.
     ("calls", "audio_token", "VARCHAR(64) NULL"),
+    # The Asterisk bridge both legs must join. It lived in a per-process dict, so
+    # the worker that answered the staff leg could not see the bridge the worker
+    # that answered the caller had made — and each leg ended up alone in its own
+    # bridge, connected to nothing.
+    ("calls", "bridge_id", "VARCHAR(64) NULL"),
 )
 
 _schema_lock = threading.Lock()
@@ -501,6 +507,41 @@ def update_call(call_id: str, **fields) -> None:
         logger.warning("calling: update_call(%s) failed: %s", call_id, exc)
     finally:
         db.close()
+
+
+def ari_lease(worker: str, ttl_seconds: int = 45) -> bool:
+    """True for the ONE worker that owns the ARI event stream.
+
+    Asterisk delivers every Stasis event to every subscribed websocket, and both
+    gunicorn workers subscribe. So each event was handled twice: two call rows
+    raced, two bridges were built for one call, and the legs were split between
+    them. A lease makes exactly one worker act on events; the other stays
+    connected and idle, ready to take over within a TTL if it dies.
+
+    Same shape as the other schedulers in this app — a claim row with a watermark,
+    not GET_LOCK, because a pooled connection can drop a lock without noticing."""
+    ensure_schema()
+    from services import brain_db
+
+    key = "calling_ari_owner"
+    now_ts = now()
+    try:
+        current = brain_db.get_json(key, None) or {}
+        held_by = current.get("worker")
+        since = current.get("at")
+        fresh = False
+        if since:
+            try:
+                fresh = (now_ts - datetime.fromisoformat(since)).total_seconds() < ttl_seconds
+            except Exception:
+                fresh = False
+        if fresh and held_by != worker:
+            return False
+        brain_db.set_json(key, {"worker": worker, "at": now_ts.isoformat()}, bump=False)
+        return True
+    except Exception as exc:
+        logger.warning("calling: ARI lease check failed (%s) — standing down", exc)
+        return False
 
 
 def call_by_audio_token(token: str) -> Optional[dict]:

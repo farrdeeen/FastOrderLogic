@@ -41,6 +41,9 @@ logger = logging.getLogger(__name__)
 
 APP_NAME = "fol-calling"
 
+#: Identifies this gunicorn worker when claiming the ARI lease.
+_WORKER_ID = f"{os.getpid()}"
+
 
 def _config() -> Optional[dict]:
     """The enabled Asterisk integration, with its decrypted secrets, or None."""
@@ -247,9 +250,6 @@ class AsteriskCallProvider(CallProvider):
 
 # ── Event loop ────────────────────────────────────────────────────────────────
 
-_bridges: dict[str, str] = {}     # call_id -> bridge id
-
-
 async def _on_stasis_start(ari: AsteriskARI, provider: AsteriskCallProvider, event: dict) -> None:
     channel = event.get("channel") or {}
     args = event.get("args") or []
@@ -286,7 +286,7 @@ async def _on_stasis_start(ari: AsteriskARI, provider: AsteriskCallProvider, eve
     # it as a new inbound call.
     if args and args[0] == "staff":
         call_id = args[1] if len(args) > 1 else ""
-        bridge_id = _bridges.get(call_id)
+        bridge_id = ((store.get_call(call_id) or {}).get("bridge_id"))
         if bridge_id:
             await ari.answer(channel["id"])
             await ari.add_to_bridge(bridge_id, channel["id"])
@@ -314,7 +314,7 @@ async def _on_stasis_start(ari: AsteriskARI, provider: AsteriskCallProvider, eve
     await ari.answer(channel["id"])
     bridge_id = await ari.create_bridge()
     if bridge_id:
-        _bridges[call_id] = bridge_id
+        store.update_call(call_id, bridge_id=bridge_id)
         await ari.add_to_bridge(bridge_id, channel["id"])
         if not await ari.record(bridge_id, f"fol-{call_id}"):
             store.add_event(call_id, "call.error",
@@ -389,7 +389,6 @@ async def _on_stasis_end(event: dict) -> None:
         final = store.MISSED if call["status"] in (store.INCOMING, store.HUMAN_RINGING) else store.ENDED
         store.transition(call["id"], final)
         store.add_event(call["id"], "call.call_ended", body="caller hung up")
-        _bridges.pop(call["id"], None)
         from .agent import summarise
 
         try:
@@ -420,6 +419,10 @@ async def run_event_loop() -> None:
                 store.integration_status(cfg["id"], "CONNECTED")
                 logger.info("calling: ARI connected to %s", cfg["host"])
                 async for raw in socket:
+                    # Both workers receive every event; only the lease holder acts
+                    # on one. Without this each call was built twice.
+                    if not await asyncio.to_thread(store.ari_lease, _WORKER_ID):
+                        continue
                     try:
                         event = json.loads(raw)
                         kind = event.get("type")
