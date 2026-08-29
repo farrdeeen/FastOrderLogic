@@ -73,6 +73,7 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
   // browser's SIP leg; on a test call the AI's voice only ever existed in the tab
   // that started it, so a monitoring tab speaks the transcript itself.
   const [listening, setListening] = useState(false);
+  const [audio, setAudio] = useState(null);
   const spokenRef = useRef(new Set());
   // The language the caller turned out to be speaking. The server decides it (via
   // services/language.py, the same detector chat uses) and returns a locale with
@@ -261,6 +262,14 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
 
   useEffect(() => () => listenerRef.current?.stop(), []);
 
+  // Poll the live WebRTC counters while a real call is up. "No audio" is not a
+  // diagnosis; bytesReceived is.
+  useEffect(() => {
+    if (!isLive || isTerminal) return undefined;
+    const t = setInterval(async () => setAudio(await softphone.audioStats()), 2000);
+    return () => clearInterval(t);
+  }, [isLive, isTerminal]);
+
   // ── Controls ──────────────────────────────────────────────────────────────
   const run = useCallback(
     async (fn, successNote = "") => {
@@ -370,6 +379,17 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
         </Typography>
         <Box sx={{ flexGrow: 1 }} />
         <Chip size="small" variant="outlined" label={locale} sx={{ fontFamily: "monospace" }} />
+        {isLive && audio && (
+          <Tooltip title="Live WebRTC counters. Bytes climbing means audio is arriving in this tab.">
+            <Chip
+              size="small"
+              variant="outlined"
+              color={audio.bytesReceived > 0 ? "success" : "warning"}
+              sx={{ fontFamily: "monospace" }}
+              label={`${audio.ice || audio.state} · ${audio.remoteTracks || 0} trk · ${audio.bytesReceived || 0}B · ${audio.element}`}
+            />
+          </Tooltip>
+        )}
         {aiSpeaking && <Chip size="small" color="primary" icon={<AiIcon />} label="AI SPEAKING" />}
         {!aiSpeaking && aiHolds && <Chip size="small" variant="outlined" label="AI LISTENING" />}
       </Box>
@@ -541,13 +561,19 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
                   if (listening) {
                     setListening(false);
                     stopSpeaking();
+                    if (isLive) await softphone.stopMonitor();
                     return;
                   }
                   // Seed the "already spoken" set so pressing Listen does not
                   // replay everything said before now.
                   transcript.forEach((l) => spokenRef.current.add(l.id));
+                  // Arm auto-accept FIRST. Asterisk dials the listen leg the
+                  // moment the server call returns, and an INVITE that arrives
+                  // before the client is armed just rings unanswered.
+                  if (isLive) softphone.expectMonitor();
                   const r = await run(() => listenToCall(callId, deviceId, false));
                   if (r) setListening(true);
+                  else if (isLive) await softphone.stopMonitor();
                 }}
               >
                 {listening ? "Listening" : "Listen"}

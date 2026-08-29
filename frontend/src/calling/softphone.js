@@ -47,6 +47,8 @@ let audioEl = null;
 let primed = false;
 let incoming = null; // the live Invitation, if one is ringing
 let outgoing = null; // a call THIS browser placed
+let monitor = null;  // a listen-in leg Asterisk dialled to us
+let expectingMonitor = false;
 const listeners = new Set();
 
 function emit(event) {
@@ -160,6 +162,30 @@ export async function connect(creds) {
     },
     delegate: {
       onInvite: (invitation) => {
+        // A LISTEN leg, not a call. Asterisk dials the staff member back so they
+        // can hear a call in progress — pressing Listen WAS the consent, so
+        // waiting for a second Accept just leaves the invite ringing until it
+        // times out. That is why Listen did nothing: monitor_started fired, the
+        // INVITE arrived, and nobody was ever going to answer it.
+        if (expectingMonitor) {
+          expectingMonitor = false;
+          monitor = invitation;
+          primeAudio();
+          invitation
+            .accept({ sessionDescriptionHandlerOptions: { constraints: { audio: true, video: false } } })
+            .then(() => {
+              attachRemote(invitation);
+              emit({ type: "monitoring" });
+            })
+            .catch((err) => emit({ type: "error", detail: `Listen failed: ${err?.message || err}` }));
+          invitation.stateChange.addListener((state) => {
+            if (state === SIP?.SessionState?.Terminated && monitor === invitation) {
+              monitor = null;
+              emit({ type: "monitor_ended" });
+            }
+          });
+          return;
+        }
         incoming = invitation;
         attachRemote(invitation);
         invitation.stateChange.addListener((state) => {
@@ -259,6 +285,57 @@ export function isDialing() {
   return !!outgoing;
 }
 
+/**
+ * Arm auto-accept for the listen-in leg Asterisk is about to dial.
+ * Called immediately BEFORE asking the server to start monitoring, so the INVITE
+ * never arrives to an unarmed client.
+ */
+export function expectMonitor() {
+  expectingMonitor = true;
+  primeAudio();
+  // If the leg never arrives, stop treating the next real call as a monitor.
+  setTimeout(() => {
+    expectingMonitor = false;
+  }, 20000);
+}
+
+export async function stopMonitor() {
+  try {
+    await monitor?.bye();
+  } catch {
+    /* already gone */
+  }
+  monitor = null;
+  expectingMonitor = false;
+}
+
+/** Live audio diagnostics — turns "I hear nothing" into a number. */
+export async function audioStats() {
+  const session = monitor || incoming || outgoing;
+  const pc = session?.sessionDescriptionHandler?.peerConnection;
+  if (!pc) return { state: "no session" };
+  const out = {
+    state: pc.connectionState,
+    ice: pc.iceConnectionState,
+    remoteTracks: (pc.getReceivers?.() || []).filter((r) => r.track).length,
+    bytesReceived: 0,
+    packetsReceived: 0,
+    element: audioEl ? (audioEl.paused ? "paused" : "playing") : "none",
+  };
+  try {
+    const stats = await pc.getStats();
+    stats.forEach((r) => {
+      if (r.type === "inbound-rtp" && r.kind === "audio") {
+        out.bytesReceived = r.bytesReceived || 0;
+        out.packetsReceived = r.packetsReceived || 0;
+      }
+    });
+  } catch {
+    /* stats unavailable */
+  }
+  return out;
+}
+
 /** Accept the ringing INVITE. Only ever called after the SERVER said we won. */
 export async function accept() {
   if (!incoming) return false;
@@ -294,7 +371,7 @@ export async function hangup() {
 
 /** Mute this side only. The caller keeps hearing the room fall silent, not a drop. */
 export function setMuted(muted) {
-  const pc = (incoming || outgoing)?.sessionDescriptionHandler?.peerConnection;
+  const pc = (monitor || incoming || outgoing)?.sessionDescriptionHandler?.peerConnection;
   pc?.getSenders?.().forEach((sender) => {
     if (sender.track?.kind === "audio") sender.track.enabled = !muted;
   });
