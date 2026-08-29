@@ -193,12 +193,19 @@ class AsteriskARI:
             },
         )
 
-    async def record(self, bridge_id: str, name: str) -> None:
+    async def record(self, bridge_id: str, name: str) -> Optional[dict]:
         """Record BOTH legs server-side — which is also the fix for Phase 1's
-        microphone-only recording."""
-        await self.request(
+        microphone-only recording.
+
+        Asterisk writes into /var/spool/asterisk/recording, which does not exist
+        on a fresh install; the failure surfaced only as "Unrecognized recording
+        error: No such file or directory" buried in Asterisk's own log, with the
+        call otherwise looking fine. The result is returned so the caller can log
+        the failure against the call instead."""
+        return await self.request(
             "POST", f"/bridges/{quote(bridge_id)}/record",
-            params={"name": name, "format": "wav", "ifExists": "overwrite"},
+            params={"name": name, "format": "wav", "ifExists": "overwrite",
+                    "beep": "false", "terminateOn": "none"},
         )
 
 
@@ -309,7 +316,9 @@ async def _on_stasis_start(ari: AsteriskARI, provider: AsteriskCallProvider, eve
     if bridge_id:
         _bridges[call_id] = bridge_id
         await ari.add_to_bridge(bridge_id, channel["id"])
-        await ari.record(bridge_id, f"fol-{call_id}")
+        if not await ari.record(bridge_id, f"fol-{call_id}"):
+            store.add_event(call_id, "call.error",
+                            body="Asterisk could not start recording this call")
 
     from .agent import config as agent_config
 
@@ -361,9 +370,19 @@ async def _on_stasis_start(ari: AsteriskARI, provider: AsteriskCallProvider, eve
 
 
 async def _on_stasis_end(event: dict) -> None:
-    channel = (event.get("channel") or {}).get("id")
+    chan = event.get("channel") or {}
+    channel = chan.get("id")
     if not channel:
         return
+    # Name and cause, because "the call dropped" is not a diagnosis. Knowing WHICH
+    # leg left and why is the difference between reading one log line and guessing
+    # for an hour — the last drop turned out to be ICE dying during ringing, long
+    # before anyone pressed answer.
+    logger.info(
+        "calling: StasisEnd %s (%s) cause=%s/%s",
+        chan.get("name"), channel,
+        chan.get("cause"), chan.get("cause_txt") or (chan.get("state") or ""),
+    )
     for call in store.active_calls():
         if call.get("external_call_id") != channel:
             continue
