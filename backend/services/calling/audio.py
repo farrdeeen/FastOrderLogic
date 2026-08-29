@@ -68,8 +68,8 @@ class Session:
         self.closed = False
 
     # ── outbound ─────────────────────────────────────────────────────────────
-    async def say(self, text: str) -> None:
-        pcm = await asyncio.to_thread(speech.synthesize, text)
+    async def say(self, text: str, language: str = "en") -> None:
+        pcm = await asyncio.to_thread(speech.synthesize, text, language)
         if not pcm:
             return
         for i in range(0, len(pcm), speech.FRAME_BYTES):
@@ -134,7 +134,9 @@ class Session:
             if reply:
                 self.history.append({"role": "assistant", "content": reply})
                 store.add_event(self.call_id, "transcript", speaker="ai", body=reply)
-                await self.say(reply)
+                # Speak it in the language it was written in, or a US English voice
+                # reads Devanagari as gibberish.
+                await self.say(reply, result.get("language") or self.transcriber.language or "en")
             store.add_event(
                 self.call_id, "call.turn", latency_ms=int((time.perf_counter() - started) * 1000),
                 meta={"tools": [t["name"] for t in result.get("tools", [])]},

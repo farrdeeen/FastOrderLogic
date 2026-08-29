@@ -69,13 +69,32 @@ def _default_model_root() -> Path:
 
 MODEL_ROOT = Path(os.getenv("CALLING_SPEECH_MODELS") or "") if os.getenv("CALLING_SPEECH_MODELS") else _default_model_root()
 VOSK_MODEL = os.getenv("CALLING_VOSK_MODEL", "vosk-model-small-en-in-0.4")
-PIPER_VOICE = os.getenv("CALLING_PIPER_VOICE", "en_US-lessac-medium.onnx")
+
+#: Whisper does the actual transcription. Vosk's en-in model cannot produce a word
+#: of Hindi — it is an ENGLISH model, so "मंत्रा" came back as "mantra ellen" and
+#: every other Indian language was hopeless. Whisper is multilingual (Hindi,
+#: Tamil, Telugu, Bengali, Marathi, Gujarati, Kannada, Malayalam, Punjabi, Urdu)
+#: and, unlike Vosk, handles the code-mixing real customers actually speak.
+#: Vosk stays, but only as the endpointer: it streams, so it knows when the caller
+#: STOPPED, which is the one thing Whisper cannot tell us.
+WHISPER_MODEL = os.getenv("CALLING_WHISPER_MODEL", "small")
+WHISPER_DEVICE = os.getenv("CALLING_WHISPER_DEVICE", "cpu")
+
+#: Voice per language. A US English voice reading romanised Hindi is what turned
+#: "hoon" into "houn" — the letters are English, the word is not.
+PIPER_VOICES = {
+    "en": os.getenv("CALLING_PIPER_VOICE", "en_US-lessac-medium.onnx"),
+    "hi": os.getenv("CALLING_PIPER_VOICE_HI", "hi_IN-priyamvada-medium.onnx"),
+}
+PIPER_VOICE = PIPER_VOICES["en"]
 
 _lock = threading.Lock()
 _vosk_model = None
-_piper_voice = None
+_piper_voices: dict = {}
+_whisper = None
 _vosk_failed = False
-_piper_failed = False
+_whisper_failed = False
+_piper_failed: set = set()
 
 
 # ── Speech to text ────────────────────────────────────────────────────────────
@@ -102,6 +121,52 @@ def _load_vosk():
     return _vosk_model
 
 
+def _load_whisper():
+    global _whisper, _whisper_failed
+    if _whisper is not None or _whisper_failed:
+        return _whisper
+    with _lock:
+        if _whisper is not None or _whisper_failed:
+            return _whisper
+        try:
+            from faster_whisper import WhisperModel
+
+            _whisper = WhisperModel(
+                WHISPER_MODEL, device=WHISPER_DEVICE, compute_type="int8",
+                download_root=str(MODEL_ROOT / "whisper"),
+            )
+            logger.info("calling.speech: Whisper '%s' loaded", WHISPER_MODEL)
+        except Exception as exc:
+            _whisper_failed = True
+            logger.warning("calling.speech: Whisper unavailable (%s) — falling back to Vosk", exc)
+    return _whisper
+
+
+def transcribe(pcm: bytes) -> tuple[str, str]:
+    """One finished utterance → (text, language code).
+
+    Whisper detects the language itself, which is what makes a caller who switches
+    to Marathi mid-call work without anyone configuring anything."""
+    model = _load_whisper()
+    if not model or not pcm:
+        return "", ""
+    try:
+        import numpy as np
+
+        audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        segments, info = model.transcribe(
+            audio, beam_size=1, vad_filter=True,
+            # Nudged towards the languages this business actually receives; Whisper
+            # still auto-detects, this only breaks ties.
+            initial_prompt="mTm DaSh store order delivery Hindi English",
+        )
+        text = " ".join(seg.text.strip() for seg in segments).strip()
+        return text, (info.language or "")
+    except Exception as exc:
+        logger.warning("calling.speech: transcription failed: %s", exc)
+        return "", ""
+
+
 class Transcriber:
     """One streaming recogniser per call.
 
@@ -113,6 +178,8 @@ class Transcriber:
     def __init__(self, rate: int = SAMPLE_RATE):
         self.ok = False
         self.partial = ""
+        self.language = ""
+        self._buffer = bytearray()
         model = _load_vosk()
         if not model:
             return
@@ -128,12 +195,24 @@ class Transcriber:
     def accept(self, pcm: bytes) -> Optional[str]:
         if not self.ok:
             return None
+        self._buffer += pcm
         try:
             if self._rec.AcceptWaveform(pcm):
-                text = (json.loads(self._rec.Result()).get("text") or "").strip()
+                vosk_text = (json.loads(self._rec.Result()).get("text") or "").strip()
                 self.partial = ""
-                return text or None
+                # Vosk said the caller stopped. Whisper says what they actually
+                # said, in whatever language they said it in.
+                utterance = bytes(self._buffer)
+                self._buffer.clear()
+                text, lang = transcribe(utterance)
+                if text:
+                    self.language = lang
+                    return text
+                return vosk_text or None
             self.partial = (json.loads(self._rec.PartialResult()).get("partial") or "").strip()
+            # A caller who never pauses would buffer for ever.
+            if len(self._buffer) > SAMPLE_RATE * 2 * 30:
+                del self._buffer[:SAMPLE_RATE * 2 * 10]
         except Exception as exc:
             logger.debug("calling.speech: accept failed: %s", exc)
         return None
@@ -150,28 +229,32 @@ class Transcriber:
 
 # ── Text to speech ────────────────────────────────────────────────────────────
 
-def _load_piper():
-    global _piper_voice, _piper_failed
-    if _piper_voice is not None or _piper_failed:
-        return _piper_voice
+def _load_piper(language: str = "en"):
+    """The voice for this language, falling back to English."""
+    code = (language or "en").split("-")[0].lower()
+    name = PIPER_VOICES.get(code) or PIPER_VOICES["en"]
+    if name in _piper_voices:
+        return _piper_voices[name]
+    if name in _piper_failed:
+        return _piper_voices.get(PIPER_VOICES["en"])
     with _lock:
-        if _piper_voice is not None or _piper_failed:
-            return _piper_voice
         try:
             from piper.voice import PiperVoice
 
-            path = MODEL_ROOT / PIPER_VOICE
+            path = MODEL_ROOT / name
             if not path.exists():
                 raise FileNotFoundError(f"{path} — download a Piper voice there")
-            _piper_voice = PiperVoice.load(str(path))
-            logger.info("calling.speech: Piper loaded from %s", path)
+            _piper_voices[name] = PiperVoice.load(str(path))
+            logger.info("calling.speech: Piper voice %s loaded", name)
         except Exception as exc:
-            _piper_failed = True
-            logger.warning("calling.speech: no text-to-speech (%s)", exc)
-    return _piper_voice
+            _piper_failed.add(name)
+            logger.warning("calling.speech: voice %s unavailable (%s)", name, exc)
+            if name != PIPER_VOICES["en"]:
+                return _load_piper("en")
+    return _piper_voices.get(name)
 
 
-def synthesize(text: str) -> bytes:
+def synthesize(text: str, language: str = "en") -> bytes:
     """`text` → 8 kHz signed-linear PCM, ready to hand straight to Asterisk.
 
     Returns b"" rather than raising: a call with no AI voice is recoverable (the
@@ -179,7 +262,7 @@ def synthesize(text: str) -> bytes:
     body = (text or "").strip()
     if not body:
         return b""
-    voice = _load_piper()
+    voice = _load_piper(language)
     if not voice:
         return b""
     try:
@@ -210,8 +293,12 @@ def status() -> dict:
         },
         "tts": {
             "engine": "piper",
-            "voice": PIPER_VOICE,
-            "ready": bool(_load_piper()),
-            "path": str(MODEL_ROOT / PIPER_VOICE),
+            "voices": {k: bool(_load_piper(k)) for k in PIPER_VOICES},
+            "ready": bool(_load_piper("en")),
+        },
+        "whisper": {
+            "engine": "faster-whisper",
+            "model": WHISPER_MODEL,
+            "ready": bool(_load_whisper()),
         },
     }

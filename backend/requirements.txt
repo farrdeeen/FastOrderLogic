@@ -68,3 +68,7 @@ imageio-ffmpeg==0.5.1
 # Vosk streams partial results, which is what makes barge-in possible at all.
 vosk==0.3.45
 piper-tts==1.2.0
+
+# Multilingual speech-to-text. Vosk cannot transcribe Hindi at all — it stays as
+# the streaming endpointer, and Whisper does the actual words.
+faster-whisper==1.0.3

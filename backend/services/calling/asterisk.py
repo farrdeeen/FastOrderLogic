@@ -103,11 +103,23 @@ class AsteriskARI:
         bridge = await self.request("POST", "/bridges", params={"type": "mixing"})
         return (bridge or {}).get("id")
 
-    async def add_to_bridge(self, bridge_id: str, *channels: str) -> None:
-        await self.request(
-            "POST", f"/bridges/{quote(bridge_id)}/addChannel",
-            params=[("channel", c) for c in channels],
-        )
+    async def add_to_bridge(self, bridge_id: str, *channels: str) -> bool:
+        """Add channels one at a time, and say so when one does not land.
+
+        A single call with repeated `channel` parameters put only the LAST channel
+        in the bridge: the staff member's listen leg was dropped and the snoop sat
+        in a bridge on its own, which sounds exactly like silence. One request per
+        channel is unambiguous, and the result is checked instead of assumed."""
+        ok = True
+        for channel in channels:
+            result = await self.request(
+                "POST", f"/bridges/{quote(bridge_id)}/addChannel",
+                params={"channel": channel},
+            )
+            if result is None:
+                logger.warning("calling: could not add %s to bridge %s", channel, bridge_id)
+                ok = False
+        return ok
 
     async def dial_monitor(self, extension: str, call_id: str, whisper: bool) -> Optional[str]:
         """Ring a staff member's browser so they can LISTEN to a call in progress."""
@@ -303,10 +315,16 @@ async def _on_stasis_start(ari: AsteriskARI, provider: AsteriskCallProvider, eve
         await ari.answer(channel["id"])
         snoop_id = await ari.snoop(target, whisper=whisper, call_id=call_id)
         bridge_id = await ari.create_bridge()
-        if snoop_id and bridge_id:
-            await ari.add_to_bridge(bridge_id, channel["id"], snoop_id)
-            store.add_event(call_id, "call.monitor_connected",
-                            meta={"mode": "whisper" if whisper else "listen"})
+        if not (snoop_id and bridge_id):
+            store.add_event(call_id, "call.error", body="could not create the listen tap")
+            await ari.hangup(channel["id"])
+            return
+        joined = await ari.add_to_bridge(bridge_id, channel["id"], snoop_id)
+        store.add_event(
+            call_id, "call.monitor_connected" if joined else "call.error",
+            body="" if joined else "listen leg did not join the bridge",
+            meta={"mode": "whisper" if whisper else "listen", "bridge": bridge_id},
+        )
         return
 
     # A staff leg re-entering Stasis after being dialled — bridge it, don't treat
