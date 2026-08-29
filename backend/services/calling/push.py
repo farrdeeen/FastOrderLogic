@@ -42,15 +42,22 @@ def send_call_push(call_id: str) -> dict:
         return {"sent": 0, "error": "web_push_not_configured"}
 
     call = store.get_call(call_id) or {}
-    staff_ids = {d["staff_id"] for d in store.available_devices()}
+    # Every LOGGED-IN staff member, not only the AVAILABLE ones. A phone in a
+    # pocket is exactly the case this exists for: the person is not sitting at the
+    # dashboard marked available, which is why they need the notification. OFFLINE
+    # devices are excluded because nobody is holding them.
+    staff_ids = {
+        d["staff_id"] for d in store.list_devices() if d.get("status") != store.OFFLINE
+    }
     if not staff_ids:
-        return {"sent": 0, "error": "no_available_staff"}
+        return {"sent": 0, "error": "no_logged_in_staff"}
 
     caller = call.get("customer_name") or _mask(call.get("caller_number"))
     payload = {
         "type": "call_incoming",
         "title": f"Incoming call — {caller}",
         "body": "Tap to answer in the app",
+        "caller": caller,
         "call_id": call_id,
         "tag": f"call-{call_id}",
         "url": f"/?page=calling&call={call_id}",

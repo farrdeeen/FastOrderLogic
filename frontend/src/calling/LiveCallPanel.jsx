@@ -14,6 +14,7 @@ import {
 } from "@mui/material";
 import {
   CallEnd as CallEndIcon,
+  Headset as HeadsetIcon,
   Mic as MicIcon,
   MicOff as MicOffIcon,
   NotificationsOff as SilenceIcon,
@@ -25,7 +26,7 @@ import {
 } from "@mui/icons-material";
 
 import {
-  answerCall, answerWithAi, declineCall, endCall, getEvents, requestHuman,
+  answerCall, answerWithAi, declineCall, endCall, getEvents, listenToCall, requestHuman,
   returnToAi, say, silenceCall, takeoverCall, uploadRecording,
 } from "./callingApi";
 import {
@@ -68,6 +69,11 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
   const [monitorMuted, setMonitorMuted] = useState(false);
   const [aiSpeaking, setAiSpeaking] = useState(false);
   const [silenced, setSilenced] = useState(false);
+  // Listening in. On a real call this is an Asterisk snoop bridged to this
+  // browser's SIP leg; on a test call the AI's voice only ever existed in the tab
+  // that started it, so a monitoring tab speaks the transcript itself.
+  const [listening, setListening] = useState(false);
+  const spokenRef = useRef(new Set());
   // The language the caller turned out to be speaking. The server decides it (via
   // services/language.py, the same detector chat uses) and returns a locale with
   // every turn; recognition and speech both follow it.
@@ -116,6 +122,18 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
   useEffect(() => {
     pull();
   }, [pull, version]);
+
+  useEffect(() => {
+    if (!listening || isLive) return;
+    // Only lines that arrived AFTER Listen was pressed, and each exactly once —
+    // otherwise opening the panel replays the whole call at you.
+    const fresh = transcript.filter(
+      (line) => line.speaker === "ai" && !spokenRef.current.has(line.id),
+    );
+    fresh.forEach((line) => spokenRef.current.add(line.id));
+    const last = fresh[fresh.length - 1];
+    if (last) speak(last.text, { lang: localeRef.current });
+  }, [transcript, listening, isLive]);
 
   // ── Recording: starts with the call, uploaded when it ends ────────────────
   useEffect(() => {
@@ -303,6 +321,11 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
     onActionHandled?.();
     if (!RINGING_STATES.includes(status)) return;
     (async () => {
+      if (action === "silence") {
+        setSilenced(true);
+        await run(() => silenceCall(callId, deviceId), "Silenced on this device only.");
+        return;
+      }
       if (action === "decline") {
         if (isLive) await softphone.reject();
         await run(() => declineCall(callId, deviceId), "Declined.");
@@ -495,6 +518,28 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
                   Decline
                 </Button>
               </>
+            )}
+            {(aiHolds || humanHolds) && (
+              <Button
+                size="small"
+                variant={listening ? "contained" : "outlined"}
+                color={listening ? "info" : "inherit"}
+                startIcon={<HeadsetIcon />}
+                onClick={async () => {
+                  if (listening) {
+                    setListening(false);
+                    stopSpeaking();
+                    return;
+                  }
+                  // Seed the "already spoken" set so pressing Listen does not
+                  // replay everything said before now.
+                  transcript.forEach((l) => spokenRef.current.add(l.id));
+                  const r = await run(() => listenToCall(callId, deviceId, false));
+                  if (r) setListening(true);
+                }}
+              >
+                {listening ? "Listening" : "Listen"}
+              </Button>
             )}
             {aiHolds && (
               <>

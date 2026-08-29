@@ -291,6 +291,21 @@ class AsteriskPayload(BaseModel):
     enabled: bool = True
 
 
+class ExotelPayload(BaseModel):
+    """An Exotel SIP trunk. INBOUND ONLY — there is deliberately no outbound
+    field here, so nothing in this module can originate a billable call."""
+    id: Optional[str] = None
+    name: str
+    exophone: str                    # the virtual number customers dial
+    sip_domain: str                  # e.g. yourcompany.pstn.exotel.com
+    subdomain: str = ""              # Exotel API subdomain (@api.exotel.com)
+    account_sid: str = ""
+    api_key: str = ""
+    api_token: str = ""
+    allowed_ips: str = ""            # comma-separated Exotel media IPs for the ACL
+    enabled: bool = True
+
+
 class GatewayRegisterPayload(BaseModel):
     gateway_id: str
     device_name: str = ""
@@ -371,6 +386,7 @@ def live(_=Depends(require_calling)):
     active = provider.current()
     gateways = store.list_integrations("gateway")
     asterisk = store.list_integrations("asterisk")
+    exotel = store.list_integrations("exotel")
     return {
         "calls": store.active_calls(),
         "devices": store.list_devices(),
@@ -385,9 +401,10 @@ def live(_=Depends(require_calling)):
             # No gateway and no Asterisk means TEST MODE, stated as such. Signal
             # strength is NOT rendered from nothing — the spec is explicit that
             # fake signal information must never appear.
-            "mode": "TEST MODE" if not gateways and not asterisk else "LIVE",
+            "mode": "TEST MODE" if not gateways and not asterisk and not exotel else "LIVE",
             "gateways": gateways,
             "asterisk": asterisk,
+            "exotel": exotel,
         },
     }
 
@@ -633,6 +650,64 @@ def decline(call_id: str, payload: DeviceActionPayload, user=Depends(require_cal
         store.update_call(call_id, outcome="declined")
     _ring()
     return {"ok": True, "call_status": (store.get_call(call_id) or {}).get("status")}
+
+
+class ListenPayload(BaseModel):
+    device_id: str = ""
+    whisper: bool = False
+
+
+@router.post("/calls/{call_id}/listen")
+async def listen(call_id: str, payload: ListenPayload, user=Depends(require_calling)):
+    """Listen in on a live call without taking it.
+
+    `whisper=false` is listen-only — the caller and the AI hear nothing. `true`
+    lets the staff member be heard too, which is how you cut into a call mid-
+    sentence without seizing it. Neither touches the call state, so the AI keeps
+    running and first-answer-wins is unaffected.
+
+    On a TEST call there is no SIP channel to tap: the AI's voice is synthesised in
+    the browser, so monitoring tabs speak the transcript themselves. This endpoint
+    tells the caller which of the two applies."""
+    staff = _staff(user)
+    call = store.get_call(call_id)
+    if not call:
+        raise HTTPException(status_code=404, detail="Call not found")
+    if call["status"] in store.TERMINAL:
+        raise HTTPException(status_code=409, detail=f"Call already {call['status']}")
+
+    store.add_event(
+        call_id, "call.monitor_started", staff_id=staff["id"], device_id=payload.device_id or None,
+        meta={"mode": "whisper" if payload.whisper else "listen", "by": staff["name"]},
+    )
+    store.add_event(call_id, "audit.monitor", staff_id=staff["id"],
+                    meta={"whisper": payload.whisper})
+
+    if call.get("mode") == "test" or call.get("provider") != "asterisk":
+        _ring()
+        return {"mode": "browser", "detail": "Monitoring speaks the transcript in your browser."}
+
+    extension = next(
+        (
+            (d.get("sip_extension") or "").strip()
+            for d in store.list_devices()
+            if d.get("staff_id") == staff["id"] and (d.get("sip_extension") or "").strip()
+        ),
+        "",
+    )
+    if not extension:
+        raise HTTPException(status_code=400, detail="Set your softphone extension on the Live tab.")
+
+    from services.calling import asterisk as ast
+
+    cfg = ast._config()
+    if not cfg:
+        raise HTTPException(status_code=503, detail="No Asterisk integration is enabled.")
+    channel = await ast.AsteriskARI(cfg).dial_monitor(extension, call_id, payload.whisper)
+    if not channel:
+        raise HTTPException(status_code=502, detail="Asterisk refused the monitor leg.")
+    _ring()
+    return {"mode": "sip", "channel": channel, "whisper": payload.whisper}
 
 
 @router.post("/calls/{call_id}/takeover")
@@ -1044,6 +1119,7 @@ def integrations(_=Depends(require_calling)):
     return {
         "gateways": store.list_integrations("gateway"),
         "asterisk": store.list_integrations("asterisk"),
+        "exotel": store.list_integrations("exotel"),
         "whatsapp": {
             "status": "CONNECTED" if whatsapp_service._check_credentials() else "DISCONNECTED",
             "detail": "Existing WhatsApp Business integration (shop_now template).",
@@ -1241,6 +1317,101 @@ def save_webrtc(payload: WebrtcPayload, user=Depends(require_calling)):
     logger.info("calling: webrtc credentials updated by %s (%d extensions)",
                 _staff(user)["id"], len(payload.credentials))
     return {"ok": True, "extensions": sorted(payload.credentials)}
+
+
+@router.post("/integrations/exotel")
+def save_exotel(payload: ExotelPayload, user=Depends(require_calling)):
+    """Register an Exotel SIP trunk.
+
+    Exotel is just another SIP trunk into the same Asterisk — the calling module
+    itself does not change, which is the point of the CallProvider seam. What this
+    row adds is the identity of the trunk (which Exophone, which IPs are allowed to
+    send us INVITEs) plus optional API credentials for pulling call detail later.
+    """
+    for field in ("name", "exophone", "sip_domain"):
+        if not str(getattr(payload, field) or "").strip():
+            raise HTTPException(status_code=400, detail=f"{field} is required")
+    if payload.api_token or payload.api_key:
+        _require_secret_store()
+
+    secret = {}
+    if payload.api_key:
+        secret["api_key"] = payload.api_key
+    if payload.api_token:
+        secret["api_token"] = payload.api_token
+
+    iid = store.save_integration(
+        kind="exotel",
+        name=payload.name,
+        ext_id=payload.exophone,
+        integration_id=payload.id,
+        enabled=payload.enabled,
+        config={
+            "exophone": payload.exophone,
+            "sip_domain": payload.sip_domain,
+            "subdomain": payload.subdomain,
+            "account_sid": payload.account_sid,
+            # Whitespace is the usual paste artefact from Exotel's docs.
+            "allowed_ips": [ip.strip() for ip in payload.allowed_ips.split(",") if ip.strip()],
+            "direction": "inbound",
+        },
+        secret=secret or None,
+    )
+    logger.info("calling: exotel trunk %s saved by %s", payload.exophone, _staff(user)["id"])
+    return {"id": iid, "exotel": store.list_integrations("exotel")}
+
+
+@router.post("/exotel/incoming")
+def exotel_incoming(
+    request: Request,
+    CallSid: str = "",
+    From: str = "",
+    To: str = "",
+    CallType: str = "",
+    x_gateway_token: Optional[str] = Header(default=None, alias="X-Gateway-Token"),
+):
+    """Exotel's inbound call webhook — the passthru applet on the Exophone flow.
+
+    It fires BEFORE the SIP leg arrives and carries the real caller number, which
+    is worth having: an analog or badly-configured trunk can mangle SIP caller ID,
+    and the customer lookup is only as good as that number. The row is created
+    here so the screen already shows who is calling by the time it rings.
+
+    Authenticated by the same shared secret the gateway endpoints use — Exotel
+    cannot present a Clerk token.
+    """
+    _gateway_auth(x_gateway_token)
+
+    caller = "".join(c for c in (From or "") if c.isdigit())
+    if not caller:
+        raise HTTPException(status_code=400, detail="No caller number in the webhook")
+
+    existing = next(
+        (c for c in store.active_calls() if c.get("external_call_id") == CallSid), None
+    )
+    if existing:
+        return {"ok": True, "call_id": existing["id"], "duplicate": True}
+
+    call = store.create_call(
+        caller_number=caller, provider="exotel", mode="live",
+        external_call_id=CallSid or None,
+    )
+    from database import SessionLocal
+    from services.calling.adapters import CustomerAdapter
+
+    db = SessionLocal()
+    try:
+        found = CustomerAdapter.find_by_phone(db, caller)
+    finally:
+        db.close()
+    if found.get("found"):
+        store.update_call(call["id"], customer_id=found.get("customer_id"),
+                          customer_name=found.get("name"))
+    store.add_event(call["id"], "call.exotel_webhook",
+                    meta={"call_sid": CallSid, "to": To, "type": CallType})
+    _ring()
+    logger.info("calling: exotel inbound %s from %s (sid %s)", call["id"], caller, CallSid)
+    return {"ok": True, "call_id": call["id"]}
 
 
 @router.delete("/integrations/{integration_id}")

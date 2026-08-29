@@ -105,6 +105,20 @@ class AsteriskARI:
             params=[("channel", c) for c in channels],
         )
 
+    async def dial_monitor(self, extension: str, call_id: str, whisper: bool) -> Optional[str]:
+        """Ring a staff member's browser so they can LISTEN to a call in progress."""
+        chan = await self.request(
+            "POST", "/channels",
+            params={
+                "endpoint": f"PJSIP/{extension}",
+                "app": APP_NAME,
+                "appArgs": f"monitor,{call_id},{'whisper' if whisper else 'listen'}",
+                "callerId": "Monitor",
+                "timeout": 30,
+            },
+        )
+        return (chan or {}).get("id")
+
     async def dial_staff(self, extension: str, call_id: str) -> Optional[str]:
         """Ring one staff softphone. Returns the new channel id."""
         chan = await self.request(
@@ -115,6 +129,24 @@ class AsteriskARI:
                 "appArgs": f"staff,{call_id}",
                 "callerId": "FOL Calling",
                 "timeout": 30,
+            },
+        )
+        return (chan or {}).get("id")
+
+    async def snoop(self, channel_id: str, *, whisper: bool, call_id: str) -> Optional[str]:
+        """A listen-only (or whisper) tap on a live channel.
+
+        `spy=both` hears BOTH legs — the caller and whatever is talking to them,
+        AI or human. `whisper=both` additionally lets the listener be heard, which
+        is how a supervisor cuts into a call without taking it over. Asterisk does
+        this natively; there is no audio forking to write."""
+        chan = await self.request(
+            "POST", f"/channels/{quote(channel_id)}/snoop",
+            params={
+                "spy": "both",
+                "whisper": "both" if whisper else "none",
+                "app": APP_NAME,
+                "appArgs": f"snoop,{call_id}",
             },
         )
         return (chan or {}).get("id")
@@ -172,6 +204,25 @@ _bridges: dict[str, str] = {}     # call_id -> bridge id
 async def _on_stasis_start(ari: AsteriskARI, provider: AsteriskCallProvider, event: dict) -> None:
     channel = event.get("channel") or {}
     args = event.get("args") or []
+
+    # A monitor leg: the staff member's own channel, to be bridged with a snoop
+    # of the live call rather than with the call itself.
+    if args and args[0] == "monitor":
+        call_id = args[1] if len(args) > 1 else ""
+        whisper = len(args) > 2 and args[2] == "whisper"
+        call = store.get_call(call_id) or {}
+        target = call.get("external_call_id")
+        if not target:
+            await ari.hangup(channel["id"])
+            return
+        await ari.answer(channel["id"])
+        snoop_id = await ari.snoop(target, whisper=whisper, call_id=call_id)
+        bridge_id = await ari.create_bridge()
+        if snoop_id and bridge_id:
+            await ari.add_to_bridge(bridge_id, channel["id"], snoop_id)
+            store.add_event(call_id, "call.monitor_connected",
+                            meta={"mode": "whisper" if whisper else "listen"})
+        return
 
     # A staff leg re-entering Stasis after being dialled — bridge it, don't treat
     # it as a new inbound call.

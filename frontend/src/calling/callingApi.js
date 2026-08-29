@@ -28,6 +28,14 @@ export async function say(callId, text, speaker = "customer") {
   return data;
 }
 
+export async function listenToCall(callId, deviceId, whisper = false) {
+  const { data } = await api.post(`/calling/calls/${callId}/listen`, {
+    device_id: deviceId,
+    whisper,
+  });
+  return data;
+}
+
 export async function requestHuman(callId, reason = "") {
   const { data } = await api.post(`/calling/calls/${callId}/request-human`, { reason });
   return data;
@@ -158,6 +166,11 @@ export async function saveGateway(payload) {
 
 export async function saveAsterisk(payload) {
   const { data } = await api.post("/calling/integrations/asterisk", payload);
+  return data;
+}
+
+export async function saveExotel(payload) {
+  const { data } = await api.post("/calling/integrations/exotel", payload);
   return data;
 }
 

@@ -34,9 +34,13 @@ self.addEventListener("push", (event) => {
           requireInteraction: true,
           silent: false,
           vibrate: [400, 200, 400, 200, 400],
+          // Three actions, matching the in-app controls. SILENCE is not DECLINE:
+          // it quietens this one device and leaves the call ringing everywhere
+          // else, which is the distinction the whole ring model is built on.
           actions: [
             { action: "accept", title: "Accept" },
             { action: "decline", title: "Decline" },
+            { action: "silence", title: "Silence" },
           ],
           data: {
             url: data.url || `${self.location.origin}/?page=calling`,
@@ -89,6 +93,22 @@ self.addEventListener("notificationclick", (event) => {
   if (event.notification?.data?.kind === "call") {
     const callId = event.notification.data.call_id;
     const action = event.action || "open";
+
+    // Silencing must NOT pull the app to the foreground — the point is to stop
+    // the noise and carry on with whatever you were doing.
+    if (action === "silence") {
+      event.waitUntil(
+        self.clients
+          .matchAll({ type: "window", includeUncontrolled: true })
+          .then((clients) =>
+            clients.forEach((c) =>
+              c.postMessage({ type: "call_action", action, call_id: callId }),
+            ),
+          ),
+      );
+      return;
+    }
+
     const url = new URL(
       `/?page=calling&call_action=${action}&call=${callId}`,
       self.location.origin,

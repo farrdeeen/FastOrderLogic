@@ -26,7 +26,7 @@ import useCallingLive from "./useCallingLive";
 import {
   deleteIntegration, getAgent, getCall, getIntegrations, getLatency, getLive,
   getRecordingBlobUrl, getWebrtcCredentials, heartbeat, listCalls, registerDevice, saveAgent,
-  saveAsterisk, saveGateway, startTestCall, testIntegration, unregisterDevice,
+  saveAsterisk, saveExotel, saveGateway, startTestCall, testIntegration, unregisterDevice,
 } from "./callingApi";
 
 const HEARTBEAT_MS = 15000;
@@ -466,6 +466,11 @@ const GATEWAY_BLANK = {
   protocol: "udp", notes: "", enabled: true,
 };
 
+const EXOTEL_BLANK = {
+  name: "", exophone: "", sip_domain: "", subdomain: "", account_sid: "",
+  api_key: "", api_token: "", allowed_ips: "", enabled: true,
+};
+
 const ASTERISK_BLANK = {
   name: "", host: "", ari_port: 8088, ari_username: "", ari_password: "",
   ami_host: "", ami_port: 5038, ami_username: "", ami_password: "",
@@ -566,7 +571,7 @@ function IntegrationsTab({ version }) {
         </Stack>
       </Paper>
 
-      {(data?.gateways?.length > 0 || data?.asterisk?.length > 0) && (
+      {(data?.gateways?.length > 0 || data?.asterisk?.length > 0 || data?.exotel?.length > 0) && (
         <Paper elevation={0} sx={{ border: "1px solid", borderColor: "divider", borderRadius: 2, overflowX: "auto" }}>
           <Table size="small">
             <TableHead>
@@ -577,12 +582,14 @@ function IntegrationsTab({ version }) {
               </TableRow>
             </TableHead>
             <TableBody>
-              {[...(data?.gateways || []), ...(data?.asterisk || [])].map((row) => {
+              {[...(data?.gateways || []), ...(data?.asterisk || []), ...(data?.exotel || [])].map((row) => {
                 const t = row.telemetry || {};
                 return (
                   <TableRow key={row.id}>
                     <TableCell sx={{ fontSize: 12 }}>{row.name}</TableCell>
-                    <TableCell sx={{ fontSize: 12 }}>{row.kind === "gateway" ? "Android SIM Gateway" : "Asterisk"}</TableCell>
+                    <TableCell sx={{ fontSize: 12 }}>
+                      {row.kind === "gateway" ? "SIM Gateway" : row.kind === "exotel" ? "Exotel SIP (inbound)" : "Asterisk"}
+                    </TableCell>
                     <TableCell sx={{ fontSize: 12 }}>{t.sim_present == null ? "—" : t.sim_present ? "Present" : "Absent"}</TableCell>
                     <TableCell sx={{ fontSize: 12 }}>{t.signal_dbm != null ? `${t.signal_dbm} dBm` : "—"}</TableCell>
                     <TableCell sx={{ fontSize: 12 }}>{t.network_type || "—"}</TableCell>
@@ -626,6 +633,23 @@ function IntegrationsTab({ version }) {
           { key: "sip_port", label: "SIP Port *", required: true, number: true },
           { key: "protocol", label: "Protocol *", options: ["udp", "tcp", "tls"] },
           { key: "notes", label: "Network / Transport Notes" },
+        ]}
+      />
+
+      <IntegrationForm
+        title="EXOTEL SIP TRUNK — INBOUND ONLY"
+        note="Exotel is another SIP trunk into the same Asterisk, so nothing in the calling module changes. There is deliberately no outbound setting: this cannot originate a billable call."
+        blank={EXOTEL_BLANK}
+        onSave={async (form) => { await saveExotel(form); load(); }}
+        fields={[
+          { key: "name", label: "Name *", required: true },
+          { key: "exophone", label: "Exophone (the number customers dial) *", required: true },
+          { key: "sip_domain", label: "Exotel SIP domain *", required: true },
+          { key: "subdomain", label: "API subdomain" },
+          { key: "account_sid", label: "Account SID" },
+          { key: "api_key", label: "API Key", secret: true },
+          { key: "api_token", label: "API Token", secret: true },
+          { key: "allowed_ips", label: "Allowed Exotel IPs (comma separated)" },
         ]}
       />
 
