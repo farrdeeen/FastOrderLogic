@@ -19,10 +19,11 @@ import { useMediaQuery, useTheme } from "@mui/material";
 import { useUser } from "@clerk/clerk-react";
 
 import LiveCallPanel from "./LiveCallPanel";
+import * as softphone from "./softphone";
 import useCallingLive from "./useCallingLive";
 import {
   deleteIntegration, getAgent, getCall, getIntegrations, getLatency, getLive,
-  getRecordingBlobUrl, heartbeat, listCalls, registerDevice, saveAgent,
+  getRecordingBlobUrl, getWebrtcCredentials, heartbeat, listCalls, registerDevice, saveAgent,
   saveAsterisk, saveGateway, startTestCall, testIntegration, unregisterDevice,
 } from "./callingApi";
 
@@ -884,6 +885,42 @@ export default function CallingPage() {
 
   const version = useCallingLive(reload);
 
+  // ── Browser softphone ──────────────────────────────────────────────────────
+  // Registers to Asterisk over SIP/WSS so real call audio arrives in this tab.
+  // Silently inert until an admin has configured WebRTC and this staff member has
+  // set an extension, so nothing here affects test mode.
+  const [phone, setPhone] = useState({ state: "idle", detail: "" });
+  useEffect(() => {
+    let live = true;
+    const off = softphone.onSoftphone((e) => {
+      if (!live) return;
+      if (e.type === "connected") setPhone({ state: "registered", detail: "" });
+      else if (e.type === "error") setPhone({ state: "error", detail: e.detail });
+      else if (e.type === "audio_blocked")
+        setPhone({ state: "registered", detail: "Tap anywhere to allow audio" });
+    });
+    getWebrtcCredentials()
+      .then((creds) => {
+        if (!live) return;
+        if (!creds.configured) {
+          setPhone({ state: "off", detail: creds.reason || "" });
+          return;
+        }
+        setPhone({ state: "connecting", detail: "" });
+        return softphone.connect(creds);
+      })
+      .catch(() => live && setPhone({ state: "off", detail: "" }));
+    // Safari blocks playback until a gesture; arm it on the first click anywhere.
+    const prime = () => softphone.primeAudio();
+    window.addEventListener("pointerdown", prime, { once: true });
+    return () => {
+      live = false;
+      off();
+      window.removeEventListener("pointerdown", prime);
+      softphone.disconnect();
+    };
+  }, [sipExt]);
+
   useEffect(() => {
     reload();
   }, [reload]);
@@ -941,6 +978,20 @@ export default function CallingPage() {
           <Chip color="warning" label="TEST MODE — simulated calls, no SIM" sx={{ fontWeight: 700 }} />
         )}
         <Box sx={{ flexGrow: 1 }} />
+        {phone.state !== "off" && (
+          <Tooltip title={phone.detail || "Real call audio arrives in this tab"}>
+            <Chip
+              size="small"
+              variant={phone.state === "registered" ? "filled" : "outlined"}
+              color={phone.state === "registered" ? "success" : phone.state === "error" ? "error" : "default"}
+              label={
+                phone.state === "registered" ? "SOFTPHONE READY"
+                : phone.state === "connecting" ? "SOFTPHONE…"
+                : "SOFTPHONE OFFLINE"
+              }
+            />
+          </Tooltip>
+        )}
         <Typography
           sx={{ fontSize: 11, color: "text.secondary", fontFamily: "monospace", display: { xs: "none", sm: "block" } }}
         >

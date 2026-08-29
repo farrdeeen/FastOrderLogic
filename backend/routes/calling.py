@@ -261,6 +261,17 @@ class GatewayPayload(BaseModel):
     enabled: bool = True
 
 
+class WebrtcPayload(BaseModel):
+    """SIP credentials for the browser softphone, keyed by extension.
+
+    Entered once by an admin, alongside the pjsip.conf endpoints they created.
+    Stored inside the Asterisk integration's Fernet blob, so a browser only ever
+    receives the one line belonging to the signed-in staff member."""
+    wss_url: str
+    realm: str = ""
+    credentials: Dict[str, str] = {}
+
+
 class AsteriskPayload(BaseModel):
     id: Optional[str] = None
     name: str
@@ -1136,6 +1147,94 @@ def save_asterisk(payload: AsteriskPayload, user=Depends(require_calling)):
     )
     logger.info("calling: asterisk %s saved by %s", payload.host, _staff(user)["id"])
     return {"id": iid, "asterisk": store.list_integrations("asterisk")}
+
+
+@router.get("/webrtc")
+def webrtc_credentials(user=Depends(require_calling)):
+    """This staff member's own softphone credentials — and nobody else's.
+
+    The password is looked up by the extension recorded on one of THIS user's
+    devices, so a signed-in user cannot pull a colleague's line by guessing an
+    extension. Returns `configured: false` rather than an error when WebRTC has
+    not been set up, so the UI can say so instead of looking broken."""
+    staff = _staff(user)
+    integration = next(
+        (i for i in store.list_integrations("asterisk") if i.get("enabled")), None
+    )
+    if not integration:
+        return {"configured": False, "reason": "No Asterisk integration is enabled."}
+
+    secret = store.integration_secret(integration["id"])
+    webrtc = secret.get("webrtc") or {}
+    if not webrtc.get("wss_url"):
+        return {"configured": False, "reason": "WebRTC credentials have not been set."}
+
+    extension = next(
+        (
+            (d.get("sip_extension") or "").strip()
+            for d in store.list_devices()
+            if d.get("staff_id") == staff["id"] and (d.get("sip_extension") or "").strip()
+        ),
+        "",
+    )
+    if not extension:
+        return {"configured": False, "reason": "Set your softphone extension on the Live tab."}
+
+    password = (webrtc.get("credentials") or {}).get(extension)
+    if not password:
+        return {
+            "configured": False,
+            "reason": f"No SIP password is stored for extension {extension}.",
+        }
+
+    # Logged, NOT written to call_events: MAX(call_events.id) is the version stamp
+    # the websocket broadcasts, so an audit row here would ring every connected
+    # client on every credential fetch.
+    logger.info("calling: webrtc credentials issued to %s for extension %s",
+                staff["id"], extension)
+    return {
+        "configured": True,
+        "wss_url": webrtc["wss_url"],
+        "realm": webrtc.get("realm") or (integration["config"] or {}).get("sip_domain") or "",
+        "extension": extension,
+        "password": password,
+        "ice_servers": webrtc.get("ice_servers") or [],
+    }
+
+
+@router.post("/integrations/asterisk/webrtc")
+def save_webrtc(payload: WebrtcPayload, user=Depends(require_calling)):
+    """Store the browser-softphone credentials on the Asterisk integration."""
+    _require_secret_store()
+    integration = next(
+        (i for i in store.list_integrations("asterisk") if i.get("enabled")), None
+    )
+    if not integration:
+        raise HTTPException(status_code=404, detail="Save the Asterisk connection first.")
+    if not payload.wss_url.startswith("wss://"):
+        raise HTTPException(
+            status_code=400,
+            detail="The WSS URL must start with wss:// — Safari will not open an insecure "
+                   "SIP websocket, and Chrome refuses it from an https page.",
+        )
+    secret = store.integration_secret(integration["id"])
+    secret["webrtc"] = {
+        "wss_url": payload.wss_url,
+        "realm": payload.realm,
+        "credentials": payload.credentials,
+    }
+    store.save_integration(
+        kind="asterisk",
+        name=integration["name"],
+        config=integration["config"],
+        secret=secret,
+        ext_id=integration.get("ext_id"),
+        enabled=True,
+        integration_id=integration["id"],
+    )
+    logger.info("calling: webrtc credentials updated by %s (%d extensions)",
+                _staff(user)["id"], len(payload.credentials))
+    return {"ok": True, "extensions": sorted(payload.credentials)}
 
 
 @router.delete("/integrations/{integration_id}")

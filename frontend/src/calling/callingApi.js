@@ -122,6 +122,18 @@ export async function unregisterDevice(deviceId) {
   await api.post("/calling/devices/unregister", { device_id: deviceId });
 }
 
+// ── Browser softphone ─────────────────────────────────────────────────────────
+
+export async function getWebrtcCredentials() {
+  const { data } = await api.get("/calling/webrtc");
+  return data;
+}
+
+export async function saveWebrtc(payload) {
+  const { data } = await api.post("/calling/integrations/asterisk/webrtc", payload);
+  return data;
+}
+
 // ── Agent, integrations, latency ──────────────────────────────────────────────
 
 export async function getAgent() {

@@ -32,6 +32,7 @@ import {
   createListener, createRingtone, handoverChime, speak, speechSupported,
   startRecorder, stopSpeaking, synthSupported,
 } from "./voice";
+import * as softphone from "./softphone";
 
 const AI_STATES = ["AI_ANSWERING", "AI_ACTIVE"];
 const RINGING_STATES = ["HUMAN_REQUESTED", "HUMAN_RINGING"];
@@ -94,6 +95,10 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged }) {
     [events],
   );
   const isTerminal = TERMINAL.includes(status);
+  // A live call carries real SRTP audio over the softphone; a test call is driven
+  // by the browser's speech engines. Exactly one of those is true at a time, and
+  // this is what decides which controls appear.
+  const isLive = call.mode !== "test";
 
   // ── Event feed ─────────────────────────────────────────────────────────────
   const pull = useCallback(async () => {
@@ -273,6 +278,7 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged }) {
   }, [status, callId, run]);
 
   const hangUp = useCallback(async () => {
+    if (isLive) await softphone.hangup();
     listenerRef.current?.stop();
     stopSpeaking();
     const recorded = await recorderRef.current?.stop();
@@ -286,7 +292,7 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged }) {
         setError("The call ended, but its recording could not be uploaded.");
       }
     }
-  }, [callId, run, onChanged]);
+  }, [callId, run, onChanged, isLive]);
 
   const aiHolds = AI_STATES.includes(status);
   const humanHolds = status === "HUMAN_ACTIVE";
@@ -328,10 +334,16 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged }) {
         {/* ── Left: the handset ─────────────────────────────────────────── */}
         <Box sx={{ p: 2, borderRight: { md: "1px solid" }, borderColor: { md: "divider" } }}>
           <Typography sx={{ fontSize: 11, fontWeight: 700, letterSpacing: 0.8, color: "text.secondary", mb: 1 }}>
-            SIMULATED CALLER — speak or type as the customer
+            {isLive ? "LIVE CALL — audio is on your softphone leg" : "SIMULATED CALLER — speak or type as the customer"}
           </Typography>
+          {isLive && (
+            <Alert severity="info" sx={{ mb: 1.5, fontSize: 12 }}>
+              This is a real caller. Press <strong>Accept</strong> to take the audio in this tab.
+              The transcript below is still written by the AI leg.
+            </Alert>
+          )}
 
-          <Stack direction="row" spacing={1} sx={{ mb: 1.5 }}>
+          <Stack direction="row" spacing={1} sx={{ mb: 1.5, display: isLive ? "none" : "flex" }}>
             <Button
               size="small"
               variant={micOn ? "contained" : "outlined"}
@@ -342,9 +354,17 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged }) {
             >
               {micOn ? "Mic live" : "Start mic"}
             </Button>
-            <Tooltip title="Mute the AI's voice on this device. Listening and the transcript continue.">
+            <Tooltip title={isLive ? "Mute my microphone" : "Mute the AI's voice on this device"}>
               <span>
-                <IconButton size="small" onClick={() => { setMonitorMuted((m) => !m); stopSpeaking(); }}>
+                <IconButton
+                  size="small"
+                  onClick={() => {
+                    const next = !monitorMuted;
+                    setMonitorMuted(next);
+                    if (isLive) softphone.setMuted(next);
+                    else stopSpeaking();
+                  }}
+                >
                   {monitorMuted ? <VolumeOffIcon /> : <VolumeUpIcon />}
                 </IconButton>
               </span>
@@ -407,7 +427,18 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged }) {
               <>
                 <Button
                   size="small" variant="contained" color="success" startIcon={<AnswerIcon />}
-                  onClick={() => run(() => answerCall(callId, deviceId), "You answered.")}
+                  onClick={async () => {
+                    // Safari will not play the stream unless a gesture preceded it,
+                    // and this click is that gesture.
+                    softphone.primeAudio();
+                    // The SERVER decides who won. Only then is the INVITE accepted;
+                    // a device that lost rejects its own, so the race never moves
+                    // into the client.
+                    const won = await run(() => answerCall(callId, deviceId), "You answered.");
+                    if (!isLive) return;
+                    if (won) await softphone.accept();
+                    else await softphone.reject();
+                  }}
                 >
                   Accept
                 </Button>
@@ -424,7 +455,10 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged }) {
                 </Button>
                 <Button
                   size="small" variant="outlined" color="error"
-                  onClick={() => run(() => declineCall(callId, deviceId), "Declined on this device.")}
+                  onClick={async () => {
+                    if (isLive) await softphone.reject();
+                    await run(() => declineCall(callId, deviceId), "Declined on this device.");
+                  }}
                 >
                   Decline
                 </Button>
