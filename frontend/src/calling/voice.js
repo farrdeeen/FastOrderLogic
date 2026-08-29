@@ -23,9 +23,40 @@
 
 import { getMic } from "./permissions";
 
-export const speechSupported = () =>
-  typeof window !== "undefined" &&
-  !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+/**
+ * Whether speech recognition is present AND actually usable.
+ *
+ * Safari is the reason this is two questions rather than one. macOS Safari 14.1+
+ * DEFINES webkitSpeechRecognition, so a feature check says yes — but it needs a
+ * separate "Speech Recognition" permission, it does not work at all in an iOS
+ * home-screen PWA, and when it fails it fails SILENTLY: no error, no result, the
+ * mic button just sits there looking armed. Reporting it as supported is worse
+ * than reporting it as missing, because the user has no way to tell the
+ * difference between a broken mic and a broken app.
+ */
+export const speechSupported = () => {
+  if (typeof window === "undefined") return false;
+  if (!(window.SpeechRecognition || window.webkitSpeechRecognition)) return false;
+  const ua = navigator.userAgent;
+  const isWebKit = /Safari/.test(ua) && !/Chrome|Chromium|Edg|OPR/.test(ua);
+  const isIos =
+    /iPad|iPhone|iPod/.test(ua) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  return !isWebKit && !isIos;
+};
+
+/** Why speech is unavailable, in words a person can act on. */
+export const speechBlockedReason = () => {
+  if (typeof window === "undefined") return "";
+  if (speechSupported()) return "";
+  const ua = navigator.userAgent;
+  const isIos =
+    /iPad|iPhone|iPod/.test(ua) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  if (isIos) return "iPhone and iPad cannot do speech recognition in a web app — Apple does not expose it.";
+  if (/Safari/.test(ua)) return "Safari cannot do speech recognition reliably. Use Chrome or Edge to speak.";
+  return "This browser has no speech recognition.";
+};
 
 export const synthSupported = () =>
   typeof window !== "undefined" && "speechSynthesis" in window;

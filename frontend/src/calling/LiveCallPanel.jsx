@@ -30,7 +30,7 @@ import {
   returnToAi, say, silenceCall, takeoverCall, uploadRecording,
 } from "./callingApi";
 import {
-  createListener, createRingtone, handoverChime, speak, speechSupported,
+  createListener, createRingtone, handoverChime, speak, speechBlockedReason, speechSupported,
   startRecorder, stopSpeaking, synthSupported,
 } from "./voice";
 import * as softphone from "./softphone";
@@ -398,7 +398,11 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
             </Alert>
           )}
 
-          <Stack direction="row" spacing={1} sx={{ mb: 1.5, display: isLive ? "none" : "flex" }}>
+          <Stack
+            direction="row"
+            spacing={1}
+            sx={{ mb: 1.5, display: isLive || !speechSupported() ? "none" : "flex" }}
+          >
             <Button
               size="small"
               variant={micOn ? "contained" : "outlined"}
@@ -427,9 +431,10 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
           </Stack>
 
           {!speechSupported() && (
-            <Alert severity="info" sx={{ mb: 1.5, fontSize: 12 }}>
-              This browser has no speech recognition (Chrome and Edge do). Everything
-              else works — type the caller's lines below.
+            <Alert severity="warning" sx={{ mb: 1.5, fontSize: 12.5 }}>
+              <strong>{speechBlockedReason()}</strong> Type the caller's lines in the box
+              below instead — the AI, the tools, the transcript and everything else work
+              exactly the same. Speaking out loud needs Chrome or Edge.
             </Alert>
           )}
           {!synthSupported() && (
@@ -438,6 +443,11 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
             </Alert>
           )}
 
+          {micOn && (
+            <Typography sx={{ fontSize: 12, color: "success.main", mb: 0.5, fontWeight: 600 }}>
+              ● Listening{interim ? "" : " — say something"}
+            </Typography>
+          )}
           {interim && (
             <Typography sx={{ fontSize: 13, fontStyle: "italic", color: "text.secondary", mb: 1 }}>
               “{interim}”
