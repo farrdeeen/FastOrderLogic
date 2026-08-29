@@ -270,6 +270,13 @@ class WebrtcPayload(BaseModel):
     wss_url: str
     realm: str = ""
     credentials: Dict[str, str] = {}
+    # ICE/TURN servers, e.g.
+    #   [{"urls": "turn:turn.example.com:3478", "username": "u", "credential": "p"}]
+    # Left empty this falls back to a public STUN, which is enough on the office
+    # LAN and NOT enough across the internet — see the runbook's media section.
+    # Configurable rather than compiled in, so a TURN provider can be added later
+    # without a deploy.
+    ice_servers: List[Dict[str, Any]] = []
 
 
 class AsteriskPayload(BaseModel):
@@ -1304,6 +1311,7 @@ def save_webrtc(payload: WebrtcPayload, user=Depends(require_calling)):
         "wss_url": payload.wss_url,
         "realm": payload.realm,
         "credentials": payload.credentials,
+        "ice_servers": payload.ice_servers,
     }
     store.save_integration(
         kind="asterisk",
