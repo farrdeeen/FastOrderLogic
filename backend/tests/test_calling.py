@@ -352,6 +352,49 @@ def test_language_is_sticky_across_short_replies():
     assert resolve_language("hello", None) == "en", "no history, no script → English"
 
 
+# ── 8. A caller must never hear JSON ──────────────────────────────────────────
+
+def test_the_order_json_block_is_never_spoken_aloud():
+    """Aria's Core Rules tell her to emit a finished order as a ```json block —
+    chat parses it, but on a call the model does the same thing and the caller
+    would be READ the JSON. It has to be stripped whether or not ordering is armed."""
+    from services.calling.agent import _strip_order_block
+
+    reply = (
+        "Great, here is your order.\n"
+        '```json\n{"name": "Ravi", "sku": "MFS110", "quantity": 2}\n```\n'
+        "Shall I confirm?"
+    )
+    spoken = _strip_order_block(reply)
+    assert "json" not in spoken.lower() and "{" not in spoken, spoken
+    assert "Great, here is your order." in spoken and "Shall I confirm?" in spoken
+    # A normal reply must survive untouched.
+    assert _strip_order_block("Your order is on the way.") == "Your order is on the way."
+
+
+def test_ordering_by_voice_is_refused_while_the_tool_is_disabled():
+    """One switch governs voice ordering however the model chooses to express it —
+    a JSON block must not be a way around the disabled tool."""
+    from services.calling import agent
+
+    assert "create_order" not in agent.DEFAULT_AGENT["enabled_tools"]
+    call = {"id": "t", "caller_number": "919999999999"}
+    reply = 'Done.\n```json\n{"name":"R","sku":"X","quantity":1}\n```'
+    spoken, note = agent._handle_order_block(call, reply, [])
+    assert "{" not in spoken, "the block must be stripped"
+    assert "not switched on" in note, note
+
+
+def test_a_failed_order_is_never_reported_as_placed():
+    from services.calling.agent import _spoken_order_confirmation
+
+    fail = _spoken_order_confirmation({"success": False, "message": "Missing pincode"})
+    assert "placed" not in fail.lower() and "Missing pincode" in fail
+
+    ok = _spoken_order_confirmation({"success": True, "order_id": "MTM9", "total": 4398})
+    assert "MTM9" in ok and "4,398" in ok, ok
+
+
 # ── Runner ────────────────────────────────────────────────────────────────────
 
 def _monkeypatch_events(events):

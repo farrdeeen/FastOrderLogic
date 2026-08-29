@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -468,6 +469,92 @@ def resolve_language(user_text: str, current: Optional[str]) -> str:
     return detected
 
 
+_ORDER_BLOCK_RE = re.compile(r"```json.*?```", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_order_block(text: str) -> str:
+    """Remove the ```json order block from anything the caller will HEAR.
+
+    Aria's Core Rules tell her to emit a finished order as a ```json block, which
+    chat_service parses and hands to place_ai_order. The voice agent inherits those
+    rules — deliberately, it is the same brain — so the model does the same thing on
+    a call. Without this the caller is read a JSON blob out loud.
+    """
+    return _ORDER_BLOCK_RE.sub("", text or "").strip()
+
+
+def _spoken_order_confirmation(result: dict) -> str:
+    """A confirmation built ONLY from what the database returned.
+
+    Not ai_order_service.build_order_confirmation_message(): that one is written for
+    WhatsApp — emoji, line-item block, a "Powered by" footer — and reading it aloud
+    would be nonsense. The FACTS are the same and come from the same result dict;
+    only the shaping differs, which is the one thing that legitimately differs
+    between a chat and a phone call."""
+    if not result.get("success"):
+        return (
+            "I could not place that order. "
+            f"{result.get('message') or 'Let me put you through to someone who can help.'}"
+        )
+    total = result.get("total")
+    amount = f" The total is {int(float(total)):,} rupees." if total else ""
+    return (
+        f"Your order is placed. The order number is {result.get('order_id')}."
+        f"{amount} I can send the details to your WhatsApp if you would like."
+    )
+
+
+def _handle_order_block(call: dict, reply: str, used: List[dict]) -> Tuple[str, str]:
+    """Catch an order the model wrote as a ```json block and act on it.
+
+    Returns (text the caller may hear, extra sentence to append).
+
+    The block is stripped WHETHER OR NOT ordering is armed — a caller must never be
+    read JSON out loud, and that is true today with `create_order` switched off.
+    Placing it is gated on the same toggle as the tool, so one switch governs
+    ordering by voice however the model chooses to express it."""
+    from services import ai_service
+
+    order_data = ai_service.extract_order_json(reply or "")
+    if not order_data:
+        return reply, ""
+
+    spoken = _strip_order_block(reply)
+
+    if "create_order" not in config()["enabled_tools"]:
+        store.add_event(
+            call["id"], "call.order_blocked", body="ordering by voice is disabled",
+            meta={"order": order_data},
+        )
+        return spoken, (
+            "I have all your details. Ordering over the phone is not switched on yet, "
+            "so let me pass you to a colleague to confirm it."
+        )
+
+    started = time.perf_counter()
+    db = SessionLocal()
+    try:
+        result = ExistingOrderServiceAdapter.create_order(
+            order_data, db, phone=call.get("caller_number")
+        )
+    except Exception as exc:
+        logger.warning("calling: voice order failed on %s: %s", call["id"], exc)
+        result = {"success": False, "message": str(exc)[:200]}
+    finally:
+        db.close()
+    took = int((time.perf_counter() - started) * 1000)
+
+    used.append({"name": "create_order", "args": order_data, "result": result, "ms": took})
+    store.add_event(
+        call["id"], "call.tool_call", body="create_order", latency_ms=took,
+        meta={"args": order_data, "result": result},
+    )
+    if result.get("success"):
+        store.update_call(call["id"], order_id=result.get("order_id"), outcome="order_placed")
+
+    return spoken, _spoken_order_confirmation(result)
+
+
 async def respond(call: dict, user_text: str, history: List[dict]) -> dict:
     """Run one agent turn: tools if needed, then the spoken reply.
 
@@ -500,6 +587,9 @@ async def respond(call: dict, user_text: str, history: List[dict]) -> dict:
         calls = message.get("tool_calls") or []
         if not calls:
             reply = (message.get("content") or "").strip()
+            reply, order_note = _handle_order_block(call, reply, used)
+            if order_note:
+                reply = f"{reply} {order_note}".strip() if reply else order_note
             store.add_event(
                 call_id, "call.ai_response", speaker="ai", body=reply,
                 latency_ms=total_ms, meta={"tools": [t["name"] for t in used]},
@@ -540,6 +630,9 @@ async def respond(call: dict, user_text: str, history: List[dict]) -> dict:
     message, latency = await _chat(messages, None)
     total_ms += latency
     reply = (message.get("content") or "").strip()
+    reply, order_note = _handle_order_block(call, reply, used)
+    if order_note:
+        reply = f"{reply} {order_note}".strip() if reply else order_note
     store.add_event(
         call_id, "call.ai_response", speaker="ai", body=reply, latency_ms=total_ms,
         meta={"tools": [t["name"] for t in used], "tool_budget_exhausted": True},
