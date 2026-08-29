@@ -57,3 +57,8 @@ fastembed==0.4.2
 # numpy arrives with fastembed; named explicitly because brain_store now uses it
 # directly. Left as a floor, not a pin, so it can't fight fastembed/onnxruntime.
 numpy>=1.26
+
+# Ships a static ffmpeg binary. Needed by the Calling module to convert WebM
+# recordings (all Chrome can produce) into AAC, which is the only container iOS
+# Safari will play — and the VM has no system ffmpeg, with no sudo to install one.
+imageio-ffmpeg==0.5.1

@@ -28,9 +28,11 @@ import asyncio
 import hashlib
 import logging
 import os
+import shutil
 import subprocess
 import time
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
@@ -750,6 +752,29 @@ def _recording_path(call_id: str, created: datetime, suffix: str) -> Path:
     return RECORDING_ROOT / f"{created:%Y}" / f"{created:%m}" / call_id / f"recording{suffix}"
 
 
+@lru_cache(maxsize=1)
+def _ffmpeg_bin() -> Optional[str]:
+    """Where ffmpeg is, or None.
+
+    The system package is preferred, but the FOL VM does not have it and the
+    service account's sudo is NOPASSWD for systemctl ONLY — so `apt install` is
+    not something a deploy can do. `imageio-ffmpeg` is a pip package that ships a
+    static binary, which installs into the venv the deploy already runs
+    `pip install -r requirements.txt` against. No root, no manual step, and the
+    same binary in every environment.
+    """
+    system = shutil.which("ffmpeg")
+    if system:
+        return system
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as exc:
+        logger.warning("calling: no ffmpeg available (%s)", exc)
+        return None
+
+
 def _to_portable_audio(source: Path, mime: str) -> tuple[Path, str]:
     """Convert a WebM/Opus recording to m4a/AAC so it plays on every device.
 
@@ -764,18 +789,20 @@ def _to_portable_audio(source: Path, mime: str) -> tuple[Path, str]:
     if "webm" not in (mime or "") and source.suffix.lower() not in (".webm", ".ogg"):
         return source, mime
 
+    binary = _ffmpeg_bin()
+    if not binary:
+        logger.warning("calling: no ffmpeg — keeping WebM, which iOS cannot play")
+        return source, mime
+
     target = source.with_suffix(".m4a")
     try:
         result = subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(source),
+            [binary, "-y", "-loglevel", "error", "-i", str(source),
              "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", str(target)],
             capture_output=True, timeout=120,
         )
         if result.returncode != 0 or not target.exists() or target.stat().st_size == 0:
             raise RuntimeError((result.stderr or b"").decode("utf-8", "replace")[:300])
-    except FileNotFoundError:
-        logger.warning("calling: ffmpeg not installed — keeping WebM, which iOS cannot play")
-        return source, mime
     except Exception as exc:
         logger.warning("calling: audio conversion failed (%s) — keeping the original", exc)
         target.unlink(missing_ok=True)

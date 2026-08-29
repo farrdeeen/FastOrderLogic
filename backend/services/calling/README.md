@@ -145,6 +145,7 @@ every 2 s, which is correct — just two seconds slower.
 | `CALLING_GATEWAY_TOKEN` | for the Android gateway only | Shared secret for `/calling/gateways/*` |
 | `CALL_RECORDING_ROOT` | no | Default `backend/storage/calls` |
 | `CALL_RECORDING_MAX_BYTES` | no | Default 40 MB |
+| *(none — `imageio-ffmpeg` in requirements.txt)* | — | Ships the static ffmpeg used to convert recordings. The VM has no system ffmpeg and no sudo to install one, so the binary rides in with `pip install -r requirements.txt` |
 | `CALLING_WATCH_SECONDS` | no | Cross-worker version poll, default 1.5 s |
 
 Nothing else needs an `.env` edit — gateways, Asterisk and the agent are all
@@ -398,9 +399,10 @@ samples shows `—`, never a plausible-looking value.
    gateway arrives.
 4. Access: super admins and managers get **Calling** automatically. For anyone
    else, add `calling` to their Clerk `fol_access`.
-5. Confirm `backend/storage/` is writable by the service user
-   (`sudo -u www-data mkdir -p /var/www/FastOrderLogic/backend/storage/calls`) and
-   is excluded from any public `Alias` — recordings must never be served directly.
+5. Nothing to do for storage — verified on the VM: the service runs as
+   **`mtmdash`**, which owns `/var/www/FastOrderLogic/backend`, so
+   `backend/storage/calls/` is created on the first recording. Keep it out of any
+   public `Alias`; recordings must never be served directly.
 6. *Optional, for instant updates instead of 2 s polling* — on the host vhost and
    the VM vhost:
    ```apache
@@ -412,3 +414,97 @@ samples shows `—`, never a plausible-looking value.
 
 **Rollback**: remove the two `include_router` lines and the startup block from
 `main.py` and redeploy. The tables can stay — nothing else reads them.
+
+
+---
+
+## 26. Indian languages
+
+Reused, not reimplemented. `services/language.py` — the same module the WhatsApp
+bot uses, covering all 22 scheduled languages — detects the caller's language from
+what they say, and `ai_service.build_prompt_layers(language)` supplies the reply
+directive **you edit in Brain Map → Core Rules → Reply language**. One rule, both
+channels.
+
+Three voice-specific pieces:
+
+| Piece | Behaviour |
+|---|---|
+| `agent.VOICE_LOCALES` | Maps each language `language.py` can *resolve to* onto a browser speech locale (`mr` → `mr-IN`). Keyed on the resolved set so it cannot drift; a test asserts every resolvable code has one |
+| `agent.resolve_language()` | Sticky per call. On a phone people answer “ok” — script-less, detects as English. Taking that at face value would throw a Marathi caller back into English mid-sentence, so English only wins when nothing else has been heard yet. A genuine switch to another language still wins |
+| `voice.js` `setLang()` | Retunes recognition *and* speech to the returned locale after every turn, and picks a synthesis voice that actually speaks the language — without that the engine reads Devanagari with English phonemes |
+
+`language.py`'s `REPLY_IN` redirects carry through to the voice: a Konkani caller
+is spoken to in Marathi, Kashmiri in Urdu, Santali in Hindi — exactly as on chat.
+
+**The one ceiling.** Speech recognition must be given a single language *before*
+anyone speaks, so the first utterance is heard in the opening locale
+(Calling → Agents, default `en-IN`) and the switch happens from the caller's first
+sentence onward. Set the opening locale to your commonest language. This is the
+voice form of the romanised-Latin ceiling `language.py` already documents: a
+Hindi sentence heard as `en-IN` comes back romanised, and romanised text is
+undetectable by script.
+
+**Verified live** with a real LLM call: `"मुझे फिंगरप्रिंट स्कैनर चाहिए, कीमत क्या है?"` →
+detected `hi`, locale `hi-IN`, answered in Devanagari; `"ok"` afterwards stayed
+Hindi; `"मला फिंगरप्रिंट स्कॅनर हवा आहे"` was correctly separated from Hindi as `mr`.
+
+## 27. The two ring tones
+
+They are deliberately different sounds, because they mean different things.
+
+| Situation | Sound |
+|---|---|
+| Ordinary incoming call | The standard Indian double-ring — two low sine tones, repeating every 3 s |
+| **AI → human handover** | A **rising three-note motif** (A4 → C♯5 → E5) on a triangle wave, repeating every 1.5 s — twice as often and unmistakably brighter |
+| Takeover completes | A short two-note rising chime, so the staff member who won the race hears it even if they were not watching the screen |
+
+The panel says it as well as sounds it: a banner reads **“AI → HUMAN HANDOVER —
+the AI has been on this call. Answering joins a conversation already in
+progress.”** The distinction is driven by whether the call was ever `AI_ACTIVE`,
+remembered client-side because by ring time the status has already moved on.
+
+## 28. On a phone
+
+The staff interface is usable on a phone, and the recordings play on one.
+
+- Scrollable tabs; the call panel's two columns stack; every control row wraps and
+  the buttons go full-width; the call-detail record opens full-screen; tables and
+  the tool log scroll inside their own containers.
+- `sessionStorage` access is wrapped — Safari private mode throws rather than
+  returning null, which would otherwise break device registration.
+- The ringtone resumes its `AudioContext` on start, because iOS suspends every
+  context until a user gesture.
+- **Recordings play on iOS.** Chrome's MediaRecorder only produces WebM/Opus,
+  which iOS Safari cannot play at all — a recording made at a desk would have been
+  silent on the phone a manager actually carries. The server converts every WebM
+  upload to AAC in an MP4 container (`audio/mp4`), which plays everywhere; Safari's
+  own MP4 recordings pass through untouched. `preload="metadata"` so a phone on
+  mobile data does not download the file until someone presses play.
+
+## 29. What a call costs
+
+Speech-to-text and text-to-speech are the **browser's**, so they cost nothing. The
+only billed component is the LLM, on the OpenRouter wallet the chat bot already
+uses.
+
+Measured, not estimated — one real turn on `openai/gpt-4o-mini`:
+
+| | |
+|---|---|
+| Prompt tokens per call | **6,839** (core rules + link allowlist + catalogue + caller context + 11 tool schemas) |
+| Completion tokens | ~19–120 |
+| Cost per LLM call | **$0.00104** at the configured $0.15/M in, $0.60/M out |
+| A turn with no tool | 1 call → **$0.0010** |
+| A turn that calls a tool | 2 calls + the tool result → **$0.0022** |
+
+At 4–6 turns a minute with half of them using a tool:
+
+> **≈ $0.007 – $0.010 per minute ≈ ₹0.60 – ₹0.90 per minute**, plus about
+> $0.0003 once per call for the closing summary.
+
+For comparison, a true speech-to-speech OpenAI Realtime session bills audio
+tokens and lands one to two orders of magnitude higher; check current pricing
+before assuming a figure. The cheapest saving here is not a model change — it is
+the 6,839-token prompt, which is nearly identical on every turn and is a direct
+candidate for prompt caching.
