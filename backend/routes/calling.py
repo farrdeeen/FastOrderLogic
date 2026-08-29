@@ -731,16 +731,13 @@ async def listen(call_id: str, payload: ListenPayload, user=Depends(require_call
         _ring()
         return {"mode": "browser", "detail": "Monitoring speaks the transcript in your browser."}
 
-    extension = next(
-        (
-            (d.get("sip_extension") or "").strip()
-            for d in store.list_devices()
-            if d.get("staff_id") == staff["id"] and (d.get("sip_extension") or "").strip()
-        ),
-        "",
-    )
+    from services.calling import asterisk as _ast
+
+    _cfg = _ast._config()
+    _creds = (store.integration_secret(_cfg["id"]).get("webrtc") or {}).get("credentials", {}) if _cfg else {}
+    extension = store.claim_extension(staff["id"], sorted(_creds))
     if not extension:
-        raise HTTPException(status_code=400, detail="Set your softphone extension on the Live tab.")
+        raise HTTPException(status_code=400, detail="No softphone extension is available for you.")
 
     from services.calling import asterisk as ast
 
@@ -1295,18 +1292,21 @@ def webrtc_credentials(user=Depends(require_calling)):
     if not webrtc.get("wss_url"):
         return {"configured": False, "reason": "WebRTC credentials have not been set."}
 
-    extension = next(
-        (
-            (d.get("sip_extension") or "").strip()
-            for d in store.list_devices()
-            if d.get("staff_id") == staff["id"] and (d.get("sip_extension") or "").strip()
-        ),
-        "",
-    )
+    # Assigned by the server, not typed by the user. Leaving it to a text field
+    # meant a blank one silently produced an unregistered softphone and a greyed
+    # out button with nothing explaining why.
+    credentials = webrtc.get("credentials") or {}
+    extension = store.claim_extension(staff["id"], sorted(credentials))
     if not extension:
-        return {"configured": False, "reason": "Set your softphone extension on the Live tab."}
+        return {
+            "configured": False,
+            "reason": (
+                f"All {len(credentials)} softphone extensions are already assigned. "
+                "Add more in Asterisk and to the WebRTC credentials."
+            ),
+        }
 
-    password = (webrtc.get("credentials") or {}).get(extension)
+    password = credentials.get(extension)
     if not password:
         return {
             "configured": False,

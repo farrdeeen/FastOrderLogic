@@ -122,7 +122,7 @@ function TelephonyPanel({ live }) {
 
 // ── Live tab ──────────────────────────────────────────────────────────────────
 
-function LiveTab({ live, deviceId, version, reload, available, setAvailable, sipExt, setSipExt, pendingAction, onActionHandled, phone }) {
+function LiveTab({ live, deviceId, version, reload, available, setAvailable, pendingAction, onActionHandled, phone }) {
   const [scenario, setScenario] = useState("test_customer");
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
@@ -155,14 +155,17 @@ function LiveTab({ live, deviceId, version, reload, available, setAvailable, sip
             control={<Switch checked={available} onChange={(e) => setAvailable(e.target.checked)} />}
             label={available ? "AVAILABLE — this device will ring" : "ONLINE — not accepting calls"}
           />
-          <TextField
+          <Chip
             size="small"
-            label="My softphone extension"
-            value={sipExt}
-            onChange={(e) => setSipExt(e.target.value.trim())}
-            placeholder="e.g. 1001"
-            sx={{ width: 190 }}
-            helperText="Asterisk dials this on a real call"
+            variant="outlined"
+            label={
+              phone?.extension
+                ? `Extension ${phone.extension}`
+                : phone?.state === "off"
+                  ? "No softphone"
+                  : "Assigning extension…"
+            }
+            sx={{ fontFamily: "monospace" }}
           />
           <Box sx={{ flexGrow: 1 }} />
           <FormControl size="small" sx={{ minWidth: 240 }}>
@@ -231,6 +234,12 @@ function LiveTab({ live, deviceId, version, reload, available, setAvailable, sip
               >
                 CALL IN AS CUSTOMER
               </Button>
+              {phone.state !== "registered" && (
+                <Alert severity="warning" sx={{ fontSize: 12, py: 0, width: "100%" }}>
+                  <strong>Softphone {phone.state}.</strong>{" "}
+                  {phone.detail || "Dialling out needs it registered — reload the page and allow the microphone."}
+                </Alert>
+              )}
               <Typography sx={{ fontSize: 12, color: "text.secondary", maxWidth: 460, pt: 0.5 }}>
                 <strong>PLACE REAL CALL</strong> makes Asterisk ring you with a recorded caller —
                 one device, no talking back. <strong>CALL IN AS CUSTOMER</strong> dials out from
@@ -953,23 +962,12 @@ export default function CallingPage() {
   const [tab, setTab] = useState(0);
   const [live, setLive] = useState(null);
   const [available, setAvailable] = useState(true);
-  // Real call audio goes to a softphone (Linphone/Zoiper), not the browser — see
-  // services/calling/asterisk.py. This is the extension Asterisk dials.
-  const [sipExt, setSipExt] = useState(() => {
-    try {
-      return localStorage.getItem("fol_calling_sip_ext") || "";
-    } catch {
-      return "";
-    }
-  });
   const [openCall, setOpenCall] = useState(
     () => new URLSearchParams(window.location.search).get("call") || null,
   );
   const [pendingAction, setPendingAction] = useState(null);
   const availableRef = useRef(true);
-  const sipExtRef = useRef("");
   availableRef.current = available;
-  sipExtRef.current = sipExt;
 
   const reload = useCallback(() => {
     getLive().then(setLive).catch(() => {});
@@ -989,10 +987,11 @@ export default function CallingPage() {
     let live = true;
     const off = softphone.onSoftphone((e) => {
       if (!live) return;
-      if (e.type === "connected") setPhone({ state: "registered", detail: "" });
-      else if (e.type === "error") setPhone({ state: "error", detail: e.detail });
+      if (e.type === "connected")
+        setPhone((p) => ({ ...p, state: "registered", detail: "" }));
+      else if (e.type === "error") setPhone((p) => ({ ...p, state: "error", detail: e.detail }));
       else if (e.type === "audio_blocked")
-        setPhone({ state: "registered", detail: "Tap anywhere to allow audio" });
+        setPhone((p) => ({ ...p, state: "registered", detail: "Tap anywhere to allow audio" }));
     });
     getWebrtcCredentials()
       .then((creds) => {
@@ -1001,7 +1000,7 @@ export default function CallingPage() {
           setPhone({ state: "off", detail: creds.reason || "" });
           return;
         }
-        setPhone({ state: "connecting", detail: "" });
+        setPhone({ state: "connecting", detail: "", extension: creds.extension });
         return softphone.connect(creds);
       })
       .catch(() => live && setPhone({ state: "off", detail: "" }));
@@ -1025,7 +1024,7 @@ export default function CallingPage() {
       window.removeEventListener("pointerdown", prime);
       softphone.disconnect();
     };
-  }, [sipExt]);
+  }, []);
 
   useEffect(() => {
     reload();
@@ -1042,7 +1041,6 @@ export default function CallingPage() {
       platform: navigator.userAgent.slice(0, 110),
       staff_name: staffName,
       status: availableRef.current ? "AVAILABLE" : "ONLINE",
-      sip_extension: sipExtRef.current,
     });
     registerDevice(payload()).catch(() => {});
     const timer = setInterval(() => heartbeat(payload()).catch(() => {}), HEARTBEAT_MS);
@@ -1061,14 +1059,8 @@ export default function CallingPage() {
       device_type: "web",
       staff_name: staffName,
       status: available ? "AVAILABLE" : "ONLINE",
-      sip_extension: sipExt,
     }).catch(() => {});
-    try {
-      localStorage.setItem("fol_calling_sip_ext", sipExt);
-    } catch {
-      /* private mode — the extension just won't persist */
-    }
-  }, [available, deviceId, staffName, sipExt]);
+  }, [available, deviceId, staffName]);
 
   // The service worker forwards Accept/Decline pressed on the notification itself.
   useEffect(() => {
@@ -1173,8 +1165,6 @@ export default function CallingPage() {
           reload={reload}
           available={available}
           setAvailable={setAvailable}
-          sipExt={sipExt}
-          setSipExt={setSipExt}
           pendingAction={pendingAction}
           onActionHandled={() => setPendingAction(null)}
           phone={phone}

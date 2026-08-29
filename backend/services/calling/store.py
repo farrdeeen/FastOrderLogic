@@ -659,6 +659,46 @@ def list_devices() -> List[dict]:
     return out
 
 
+def claim_extension(staff_id: str, candidates: List[str]) -> Optional[str]:
+    """Give this staff member a softphone extension, reusing theirs if they have one.
+
+    Making people type an extension was friction with a silent failure at the end
+    of it: leave it blank and the softphone simply never registers, with a button
+    greyed out and no explanation. The server knows every extension and every
+    staff member, so it hands one out.
+
+    ponytail: last-write-wins on a tie. Two staff claiming their FIRST extension in
+    the same instant could land on the same number; with max_contacts=3 both still
+    register and both ring, which is degraded rather than broken. Worth a real lock
+    only if there are ever more staff than extensions to go round.
+    """
+    ensure_schema()
+    db = SessionLocal()
+    try:
+        rows = db.execute(
+            text("SELECT staff_id, sip_extension FROM calling_devices "
+                 "WHERE sip_extension IS NOT NULL AND sip_extension <> ''")
+        ).fetchall()
+        mine = {r[1] for r in rows if r[0] == staff_id}
+        if mine:
+            return sorted(mine)[0]
+        taken = {r[1] for r in rows}
+        free = next((c for c in candidates if c not in taken), None)
+        if not free:
+            return None
+        db.execute(
+            text("UPDATE calling_devices SET sip_extension = :ext WHERE staff_id = :sid"),
+            {"ext": free, "sid": staff_id},
+        )
+        db.commit()
+        return free
+    except Exception as exc:
+        logger.warning("calling: claim_extension(%s) failed: %s", staff_id, exc)
+        return None
+    finally:
+        db.close()
+
+
 def drop_device(device_id: str) -> None:
     ensure_schema()
     db = SessionLocal()
