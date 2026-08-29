@@ -50,7 +50,24 @@ FRAME_BYTES = 320           # 20 ms of 8 kHz 16-bit mono
 # every untracked file under /var/www/FastOrderLogic — so models kept in the
 # checkout are wiped by the next push, and the AI goes deaf with no code change to
 # blame. 118 MB of binaries do not belong in git either.
-MODEL_ROOT = Path(os.getenv("CALLING_SPEECH_MODELS", "/var/lib/fol-speech"))
+def _default_model_root() -> Path:
+    """Where the models live — OUTSIDE the repo, deliberately.
+
+    The deploy runs `git clean -fd`, which deletes every untracked file under
+    /var/www/FastOrderLogic. Models kept in the checkout are wiped by the next
+    push and the AI goes deaf with no code change to blame — which is exactly how
+    this failed the first time. 118 MB of binaries do not belong in git either.
+
+    /var/lib needs root to create and the service account's sudo is
+    systemctl-only, so the home directory is the fallback that always works.
+    Whichever exists wins; CALLING_SPEECH_MODELS overrides both."""
+    for candidate in (Path("/var/lib/fol-speech"), Path.home() / "fol-speech"):
+        if candidate.is_dir():
+            return candidate
+    return Path.home() / "fol-speech"
+
+
+MODEL_ROOT = Path(os.getenv("CALLING_SPEECH_MODELS") or "") if os.getenv("CALLING_SPEECH_MODELS") else _default_model_root()
 VOSK_MODEL = os.getenv("CALLING_VOSK_MODEL", "vosk-model-small-en-in-0.4")
 PIPER_VOICE = os.getenv("CALLING_PIPER_VOICE", "en_US-lessac-medium.onnx")
 
