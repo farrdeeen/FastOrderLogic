@@ -153,7 +153,12 @@ def transcribe(pcm: bytes) -> tuple[str, str]:
     try:
         import numpy as np
 
-        audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        # WHISPER EXPECTS 16 kHz. Asterisk speaks 8 kHz, and handing those samples
+        # over unchanged makes every word play at half rate to the model — Hindi
+        # came back as French, and "Mantra" as "Munch of". Resampling first is the
+        # whole difference between multilingual transcription and noise.
+        pcm16k, _ = audioop.ratecv(pcm, 2, 1, SAMPLE_RATE, 16000, None)
+        audio = np.frombuffer(pcm16k, dtype=np.int16).astype(np.float32) / 32768.0
         segments, info = model.transcribe(
             audio, beam_size=1, vad_filter=True,
             # Nudged towards the languages this business actually receives; Whisper
