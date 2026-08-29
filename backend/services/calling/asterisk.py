@@ -367,6 +367,14 @@ async def _on_stasis_start(ari: AsteriskARI, provider: AsteriskCallProvider, eve
         extension = (device.get("sip_extension") or "").strip()
         if extension:
             await ari.dial_staff(extension, call_id)
+        else:
+            # Without this the failure is silent and looks like an audio problem:
+            # the device rings on screen, no SIP leg is ever dialled, and the call
+            # sits in a bridge by itself.
+            logger.warning("calling: device %s has no SIP extension — it will ring "
+                           "on screen but cannot carry audio", device["device_id"])
+            store.add_event(call_id, "call.error", device_id=device["device_id"],
+                            body="device has no softphone extension; no audio leg was created")
 
 
 async def _on_stasis_end(event: dict) -> None:

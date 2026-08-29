@@ -738,19 +738,28 @@ def claim_extension(staff_id: str, candidates: List[str]) -> Optional[str]:
             text("SELECT staff_id, sip_extension FROM calling_devices "
                  "WHERE sip_extension IS NOT NULL AND sip_extension <> ''")
         ).fetchall()
-        mine = {r[1] for r in rows if r[0] == staff_id}
-        if mine:
-            return sorted(mine)[0]
-        taken = {r[1] for r in rows}
-        free = next((c for c in candidates if c not in taken), None)
-        if not free:
+        mine = sorted({r[1] for r in rows if r[0] == staff_id})
+        chosen = mine[0] if mine else None
+        if not chosen:
+            taken = {r[1] for r in rows}
+            chosen = next((c for c in candidates if c not in taken), None)
+        if not chosen:
             return None
+
+        # ALWAYS write it back, even when this staff member already had one.
+        # Returning early here is what broke every call: a browser reload mints a
+        # NEW device row with a blank extension, that row is the one the ring
+        # logic reads, and a blank extension means dial_staff is never called at
+        # all. The UI rang — that is only a database event — while no SIP leg was
+        # ever created, so there was nothing to put in the bridge and nothing to
+        # hear. Cheap statement, and it keeps every device this person owns in
+        # step.
         db.execute(
             text("UPDATE calling_devices SET sip_extension = :ext WHERE staff_id = :sid"),
-            {"ext": free, "sid": staff_id},
+            {"ext": chosen, "sid": staff_id},
         )
         db.commit()
-        return free
+        return chosen
     except Exception as exc:
         logger.warning("calling: claim_extension(%s) failed: %s", staff_id, exc)
         return None
