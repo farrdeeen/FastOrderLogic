@@ -25,6 +25,9 @@ import SerialSearchPage from "./components/SerialSearchPage";
 // mountOnEnter>, so the chunk fetch happens exactly when the tab is first shown.
 const KnowledgeBasePage = lazy(() => import("./knowledge/KnowledgeBasePage"));
 const MarketingPage = lazy(() => import("./marketing/MarketingPage"));
+// Lazy for the same reason: a separate top-level module that most users never
+// open, and it pulls in its own voice/audio layer.
+const CallingPage = lazy(() => import("./calling/CallingPage"));
 import { useThemeController } from "./dashboard/theme";
 import {
   accessFromServer,
@@ -390,6 +393,9 @@ function AppInner() {
     // ?chat_session=… (a deep link to one conversation) or ?page=chat (open the
     // chat workspace in a standalone tab, so operators can keep Orders open beside it).
     if (params.get("chat_session") || params.get("page") === "chat") setActivePage("chat");
+    // ?page=calling (optionally with &call=<id>) — this app has no router, so a
+    // query parameter is how a page is deep-linked.
+    if (params.get("page") === "calling" && canAccess("calling")) setActivePage("calling");
   }, [canAccess, isLoaded, isSignedIn]);
 
   const pageTitle = {
@@ -402,6 +408,7 @@ function AppInner() {
     "serial-search": "🔎 Serial & Order Search",
     knowledge: "🧠 AI Knowledge Base",
     marketing: "📣 Marketing Agents",
+    calling: "📞 Calling",
   }[activePage];
 
   // ── Core fetch: parallel count + page-0, then concurrent batches ──────────
@@ -1115,6 +1122,19 @@ function AppInner() {
               <div style={{ width: "100%", minWidth: 0 }}>
                 <Suspense fallback={<PageBoot />}>
                   <MarketingPage />
+                </Suspense>
+              </div>
+            </Fade>
+
+            {/* ═══════════ CALLING (manager and above) ═══════════ */}
+            <Fade
+              in={activePage === "calling" && canAccess("calling")}
+              mountOnEnter
+              unmountOnExit
+            >
+              <div style={{ width: "100%", minWidth: 0 }}>
+                <Suspense fallback={<PageBoot />}>
+                  <CallingPage />
                 </Suspense>
               </div>
             </Fade>

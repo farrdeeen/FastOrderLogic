@@ -24,6 +24,7 @@ import {
   Forum as ForumIcon,
   Psychology as PsychologyIcon,
   Campaign as CampaignIcon,
+  PhoneInTalk as PhoneInTalkIcon,
   Logout as LogoutIcon,
 } from "@mui/icons-material";
 import { useThemeController } from "../dashboard/theme";
@@ -91,6 +92,8 @@ export default function NavDrawer({
     // every page id, so they still see it without an explicit grant.
     // Brain Map lives as a tab inside Knowledge.
     { text: "Marketing", icon: <CampaignIcon />, id: "marketing" },
+    // Calling is its own top-level module, deliberately not a tab inside Chat.
+    { text: "Calling", icon: <PhoneInTalkIcon />, id: "calling" },
   ].filter((item) =>
     item.superAdminOnly
       ? isSuperAdmin

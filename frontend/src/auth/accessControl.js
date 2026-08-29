@@ -7,6 +7,7 @@ export const ALL_PAGE_IDS = [
   "chat",
   "knowledge",
   "marketing",
+  "calling",
 ];
 
 // Feature-level permissions. Pages answer "which screens?"; features answer
@@ -99,7 +100,9 @@ export const SUPER_ADMIN_ONLY_PAGE_IDS = ["knowledge"];
 
 // Bulk Device In/Out writes serial-number stock movements nothing else in the
 // app can undo, so it is manager-and-above.
-export const MANAGER_ONLY_PAGE_IDS = ["device-entry", "marketing"];
+// Calling sits with Marketing: its agent can send WhatsApp templates in the
+// store's name and its recordings carry customer conversations.
+export const MANAGER_ONLY_PAGE_IDS = ["device-entry", "marketing", "calling"];
 
 export const MANAGER_PAGE_IDS = ALL_PAGE_IDS.filter(
   (page) => !SUPER_ADMIN_ONLY_PAGE_IDS.includes(page),
@@ -148,6 +151,7 @@ const PAGE_ALIASES = {
     "product_reels",
     "reels",
   ],
+  calling: ["calling", "calls", "voice", "telephony", "phone"],
 };
 
 const ALIAS_TO_PAGE = Object.entries(PAGE_ALIASES).reduce((acc, [page, aliases]) => {

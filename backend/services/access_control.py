@@ -13,6 +13,7 @@ ALL_PAGE_IDS = [
     "chat",
     "knowledge",
     "marketing",
+    "calling",
 ]
 
 PAGE_ALIASES = {
@@ -30,6 +31,10 @@ PAGE_ALIASES = {
         "marketing", "ai-agents", "ai_agents", "agents",
         "product-reels", "product_reels", "reels",
     },
+    # The Calling module. An id missing from this map is not merely ungated — it
+    # is unreachable, because canAccessPage() rejects anything normalizePage()
+    # does not recognise.
+    "calling": {"calling", "calls", "voice", "telephony", "phone"},
 }
 
 ALIAS_TO_PAGE = {
@@ -109,7 +114,10 @@ SUPER_ADMIN_ONLY_PAGE_IDS = {"knowledge"}
 
 # Bulk Device In/Out writes serial-number stock movements that nothing else in
 # the app can undo, so it is a manager-and-above action.
-MANAGER_ONLY_PAGE_IDS = {"device-entry", "marketing"}
+# Calling sits with Marketing: a voice agent can send WhatsApp templates in the
+# store's name and its recordings carry customer conversations, so it is a real
+# delegation of authority rather than a view-only screen.
+MANAGER_ONLY_PAGE_IDS = {"device-entry", "marketing", "calling"}
 
 MANAGER_PAGE_IDS = [page for page in ALL_PAGE_IDS if page not in SUPER_ADMIN_ONLY_PAGE_IDS]
 ADMIN_PAGE_IDS = [page for page in MANAGER_PAGE_IDS if page not in MANAGER_ONLY_PAGE_IDS]

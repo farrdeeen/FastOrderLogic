@@ -50,6 +50,8 @@ from routes.leads import router as leads_router
 from routes.indiamart import router as indiamart_router
 from routes.indiamart import push_router as indiamart_push_router
 from routes.bulk_orders import router as bulk_orders_router
+from routes.calling import router as calling_router
+from routes.calling import ws_router as calling_ws_router
 from services.indiamart_leads import start_indiamart_poller
 
 
@@ -108,6 +110,12 @@ app.include_router(leads_router)
 app.include_router(indiamart_push_router)
 app.include_router(indiamart_router)
 app.include_router(bulk_orders_router)
+# Calling module. Entirely additive: remove these two lines and drop its four
+# tables and the chat/WhatsApp product is untouched.
+app.include_router(calling_router)
+# Separate router for the same reason marketing has one: a browser websocket
+# cannot satisfy require_page, and this socket carries only a version number.
+app.include_router(calling_ws_router)
 
 @app.get("/")
 def home():
@@ -224,6 +232,19 @@ async def on_startup():
     # mkt_work rows atomically (services/marketing/store.claim_work), so running
     # it everywhere is safe — and a row orphaned by a restart gets reclaimed once
     # its claim goes stale, which the reels ThreadPoolExecutor never does.
+    # Calling module: four self-provisioning tables plus the cross-worker version
+    # watcher. Wrapped like every other startup step — a calling failure must not
+    # stop the chat product from booting.
+    try:
+        from routes.calling import start_call_watcher
+        from services.calling import store as calling_store
+
+        calling_store.ensure_schema()
+        start_call_watcher()
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Calling module failed to start: %s", exc)
+
     try:
         from services.marketing import store as marketing_store
         from services.marketing.insights import start_insights_scheduler
