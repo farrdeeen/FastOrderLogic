@@ -142,6 +142,15 @@ def _load_whisper():
     return _whisper
 
 
+#: Phrases Whisper emits from silence rather than speech — subtitle boilerplate
+#: baked in by its training data.
+_HALLUCINATIONS = {
+    "Thank you.", "Thanks for watching!", "Thank you for watching!", "you",
+    "Bye.", "Okay.", "Subtitles by the Amara.org community", ".", "!", "?",
+    "Thank you for watching.", "Please subscribe.", "MBC 뉴스 이덕영입니다.",
+}
+
+
 def transcribe(pcm: bytes) -> tuple[str, str]:
     """One finished utterance → (text, language code).
 
@@ -149,6 +158,9 @@ def transcribe(pcm: bytes) -> tuple[str, str]:
     to Marathi mid-call work without anyone configuring anything."""
     model = _load_whisper()
     if not model or not pcm:
+        return "", ""
+    # Under half a second is a door closing, not a customer.
+    if len(pcm) < SAMPLE_RATE * 2 * 0.5:
         return "", ""
     try:
         import numpy as np
@@ -160,12 +172,36 @@ def transcribe(pcm: bytes) -> tuple[str, str]:
         pcm16k, _ = audioop.ratecv(pcm, 2, 1, SAMPLE_RATE, 16000, None)
         audio = np.frombuffer(pcm16k, dtype=np.int16).astype(np.float32) / 32768.0
         segments, info = model.transcribe(
-            audio, beam_size=1, vad_filter=True,
-            # Nudged towards the languages this business actually receives; Whisper
-            # still auto-detects, this only breaks ties.
-            initial_prompt="mTm DaSh store order delivery Hindi English",
+            audio,
+            beam_size=1,
+            temperature=0,
+            # WHISPER HALLUCINATES ON SILENCE, confidently and in any language. A
+            # caller pausing produced "아까봐 내가 내가 내가", and once it invented
+            # the word "English" the agent obligingly switched language. Every
+            # setting below exists to make it say nothing instead of something.
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 400, "speech_pad_ms": 200},
+            no_speech_threshold=0.6,
+            log_prob_threshold=-0.8,
+            compression_ratio_threshold=2.2,
+            # Without this it conditions on its own previous output and can loop,
+            # repeating a phrase it never heard.
+            condition_on_previous_text=False,
         )
-        text = " ".join(seg.text.strip() for seg in segments).strip()
+        kept = []
+        for seg in segments:
+            if getattr(seg, "no_speech_prob", 0) > 0.6:
+                continue
+            if getattr(seg, "avg_logprob", 0) < -0.8:
+                continue
+            body = seg.text.strip()
+            if body and body not in _HALLUCINATIONS:
+                kept.append(body)
+        text = " ".join(kept).strip()
+        # A single stray word out of near-silence is noise far more often than it
+        # is a customer, and each one costs an LLM turn and a spoken reply.
+        if len(text) < 2:
+            return "", ""
         return text, (info.language or "")
     except Exception as exc:
         logger.warning("calling.speech: transcription failed: %s", exc)
