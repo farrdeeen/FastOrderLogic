@@ -46,7 +46,11 @@ logger = logging.getLogger(__name__)
 SAMPLE_RATE = 8000          # what Asterisk speaks
 FRAME_BYTES = 320           # 20 ms of 8 kHz 16-bit mono
 
-MODEL_ROOT = Path(os.getenv("CALLING_SPEECH_MODELS", "/var/www/FastOrderLogic/backend/models"))
+# OUTSIDE the repo, deliberately. The deploy runs `git clean -fd`, which deletes
+# every untracked file under /var/www/FastOrderLogic — so models kept in the
+# checkout are wiped by the next push, and the AI goes deaf with no code change to
+# blame. 118 MB of binaries do not belong in git either.
+MODEL_ROOT = Path(os.getenv("CALLING_SPEECH_MODELS", "/var/lib/fol-speech"))
 VOSK_MODEL = os.getenv("CALLING_VOSK_MODEL", "vosk-model-small-en-in-0.4")
 PIPER_VOICE = os.getenv("CALLING_PIPER_VOICE", "en_US-lessac-medium.onnx")
 

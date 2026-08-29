@@ -131,6 +131,7 @@ _DDL = (
         recording_mime    VARCHAR(60)  NULL,
         recording_sha256  CHAR(64)     NULL,
         recording_seconds INT          NULL,
+        audio_token       VARCHAR(64)  NULL,
         updated_at        DATETIME     NOT NULL,
         PRIMARY KEY (id),
         KEY idx_calls_status (status),
@@ -204,6 +205,11 @@ _ADDED_COLUMNS = (
     # The staff member's softphone extension. Real call audio goes to a
     # softphone, not the browser — see services/calling/asterisk.py.
     ("calling_devices", "sip_extension", "VARCHAR(32) NULL"),
+    # The AudioSocket handshake token. In a dict it was invisible to the OTHER
+    # gunicorn worker, and Asterisk's connection lands on whichever the kernel
+    # picks — so roughly half of all calls would have been dropped as "unknown
+    # token". Same reason everything else here is in MySQL.
+    ("calls", "audio_token", "VARCHAR(64) NULL"),
 )
 
 _schema_lock = threading.Lock()
@@ -493,6 +499,18 @@ def update_call(call_id: str, **fields) -> None:
         db.commit()
     except Exception as exc:
         logger.warning("calling: update_call(%s) failed: %s", call_id, exc)
+    finally:
+        db.close()
+
+
+def call_by_audio_token(token: str) -> Optional[dict]:
+    """Which call an incoming AudioSocket connection belongs to."""
+    ensure_schema()
+    db = SessionLocal()
+    try:
+        return _row(db.execute(
+            text("SELECT * FROM calls WHERE audio_token = :t LIMIT 1"), {"t": token}
+        ).first())
     finally:
         db.close()
 

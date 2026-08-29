@@ -34,7 +34,7 @@ import logging
 import struct
 import time
 import uuid as uuidlib
-from typing import Dict, Optional
+from typing import Optional
 
 from . import speech, store
 
@@ -43,15 +43,15 @@ logger = logging.getLogger(__name__)
 KIND_HANGUP, KIND_UUID, KIND_AUDIO, KIND_ERROR = 0x00, 0x01, 0x10, 0xFF
 FRAME_MS = 20
 
-#: uuid handed to Asterisk → the call it belongs to. Written when the call is set
-#: up, read when Asterisk connects back.
-_pending: Dict[str, str] = {}
-
-
 def register(call_id: str) -> str:
-    token = uuidlib.uuid4()
-    _pending[str(token)] = call_id
-    return str(token)
+    """Mint the token Asterisk will present when it connects back.
+
+    Stored on the call row rather than in memory: with `--workers 2` the
+    connection lands on whichever worker the kernel chooses, and a token only the
+    other worker knew about would drop the call."""
+    token = str(uuidlib.uuid4())
+    store.update_call(call_id, audio_token=token)
+    return token
 
 
 class Session:
@@ -157,10 +157,11 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) ->
 
             if kind == KIND_UUID:
                 token = str(uuidlib.UUID(bytes=payload))
-                call_id = _pending.pop(token, None)
-                if not call_id:
+                call = store.call_by_audio_token(token)
+                if not call:
                     logger.warning("calling.audio: unknown token from %s", peer)
                     return
+                call_id = call["id"]
                 session = Session(call_id, writer)
                 pump = asyncio.create_task(session.pump())
                 store.add_event(call_id, "call.media_connected", meta={"transport": "audiosocket"})
@@ -199,7 +200,9 @@ _server: Optional[asyncio.AbstractServer] = None
 
 async def _serve(port: int) -> None:
     global _server
-    _server = await asyncio.start_server(_handle, "0.0.0.0", port)
+    # reuse_port so BOTH gunicorn workers can listen — without it the second to
+    # start dies with EADDRINUSE and half the workers have no audio bridge at all.
+    _server = await asyncio.start_server(_handle, "0.0.0.0", port, reuse_port=True)
     logger.info("calling.audio: AudioSocket listening on 0.0.0.0:%d", port)
     async with _server:
         await _server.serve_forever()

@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS calls (
   recording_mime     VARCHAR(60)  NULL,
   recording_sha256   CHAR(64)     NULL,
   recording_seconds  INT          NULL,
+  audio_token        VARCHAR(64)  NULL COMMENT 'AudioSocket handshake token — in MySQL so either gunicorn worker can answer',
   updated_at         DATETIME     NOT NULL,
   PRIMARY KEY (id),
   KEY idx_calls_status (status),
