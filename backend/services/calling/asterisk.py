@@ -250,9 +250,31 @@ class AsteriskCallProvider(CallProvider):
 
 # ── Event loop ────────────────────────────────────────────────────────────────
 
+#: Channel technologies that are MEDIA LEGS of a call, never a call themselves.
+#: Asterisk puts these into Stasis too, and they must be ignored — see
+#: is_media_leg() for what happens when they are not.
+_MEDIA_TECHS = ("AudioSocket/", "UnicastRTP/", "Snoop/", "Recorder/", "Announcer/")
+
+
+def is_media_leg(name: str) -> bool:
+    """True for a channel that exists to carry audio for an existing call.
+
+    This guard is load-bearing. An externalMedia channel enters Stasis exactly
+    like an inbound call does, and without this it was treated as one: a new call
+    row, answered, given a bridge, and handed its OWN externalMedia leg — which
+    entered Stasis and did it again. 223 channels in a few minutes on production.
+
+    Only real telephony channels can start a call, so the test is what a channel
+    IS rather than what its arguments happen to say."""
+    return str(name or "").startswith(_MEDIA_TECHS)
+
+
 async def _on_stasis_start(ari: AsteriskARI, provider: AsteriskCallProvider, event: dict) -> None:
     channel = event.get("channel") or {}
     args = event.get("args") or []
+
+    if is_media_leg(channel.get("name")):
+        return
 
     # The caller side of a simulated inbound call. Give it something to say, or
     # whoever answers hears silence and cannot tell a broken audio path from a
@@ -261,6 +283,11 @@ async def _on_stasis_start(ari: AsteriskARI, provider: AsteriskCallProvider, eve
         await ari.answer(channel["id"])
         await ari.request("POST", f"/channels/{quote(channel['id'])}/play",
                           params={"media": "sound:demo-congrats"})
+        return
+
+    # The snoop tap itself. It is bridged by the monitor branch below; arriving
+    # here it must simply be left alone.
+    if args and args[0] == "snoop":
         return
 
     # A monitor leg: the staff member's own channel, to be bridged with a snoop

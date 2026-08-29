@@ -395,6 +395,29 @@ def test_a_failed_order_is_never_reported_as_placed():
     assert "MTM9" in ok and "4,398" in ok, ok
 
 
+# ── 9. A media leg is not a call ──────────────────────────────────────────────
+
+def test_media_legs_never_start_a_call():
+    """The runaway-loop guard.
+
+    An externalMedia channel enters Stasis exactly like an inbound call. Treated
+    as one it got a call row, a bridge, and its own externalMedia leg — which did
+    the same again. 223 channels in minutes on production. This is the assertion
+    that would have caught it."""
+    from services.calling.asterisk import is_media_leg
+
+    for name in ("AudioSocket/192.168.1.60:9092-46bb620e", "UnicastRTP/192.168.1.60:4000",
+                 "Snoop/PJSIP-1001-00000001", "Recorder/ARI-00000003;2",
+                 "Announcer/ARI-00000001;1"):
+        assert is_media_leg(name), name
+
+    # Real telephony channels must still be able to start one.
+    for name in ("PJSIP/1001-00000002", "PJSIP/simgw01-0000000a", "Local/9919876543210@from-internal-1;2"):
+        assert not is_media_leg(name), name
+
+    assert not is_media_leg("") and not is_media_leg(None)
+
+
 # ── Runner ────────────────────────────────────────────────────────────────────
 
 def _monkeypatch_events(events):
