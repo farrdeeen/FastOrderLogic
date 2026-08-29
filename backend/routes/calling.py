@@ -417,10 +417,34 @@ def live(_=Depends(require_calling)):
 
 
 @router.post("/test-call")
-def start_test_call(payload: TestCallPayload, request: Request, user=Depends(require_calling)):
+async def start_test_call(payload: TestCallPayload, request: Request, user=Depends(require_calling)):
     """Create a simulated inbound call. No SIM, no Asterisk, no SIP."""
     staff = _staff(user)
     _rate_limit(f"testcall:{staff['id']}", limit=30)
+
+    # When Asterisk is configured, a test call goes through IT — same trunk path,
+    # same AudioSocket, same server-side speech as a real customer. Keeping a
+    # separate browser-only pipeline would mean testing something production never
+    # runs, which is exactly what this module was built to avoid.
+    from services.calling import asterisk as ast
+
+    if ast._config():
+        spec = provider.SCENARIOS.get(payload.scenario) or provider.SCENARIOS["test_customer"]
+        number = "".join(c for c in (payload.caller_number or "") if c.isdigit())
+        if not number:
+            number = provider._pick_real_number(payload.scenario) or provider._random_indian_mobile()
+        placed = await ast.AsteriskARI(ast._config()).originate_inbound(number, mode="test")
+        if not placed:
+            raise HTTPException(status_code=502, detail="Asterisk refused the test call.")
+        logger.info("calling: test call through Asterisk by %s", staff["id"])
+        _ring()
+        return {
+            "call": None,
+            "via": "asterisk",
+            "caller_number": number,
+            "opening": spec.get("opening", ""),
+            "detail": "Ringing through Asterisk — it will appear below in a moment.",
+        }
 
     active = provider.current()
     if active.mode != "test":
@@ -1172,6 +1196,9 @@ def integrations(_=Depends(require_calling)):
             "detail": "The project's existing LLM wallet — shared with the chat bot.",
         },
         "provider": provider.current().capabilities(),
+        # A missing speech model should be visible here rather than discovered by
+        # a customer talking to silence.
+        "speech": __import__("services.calling.speech", fromlist=["status"]).status(),
     }
 
 

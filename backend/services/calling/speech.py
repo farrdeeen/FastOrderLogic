@@ -1,0 +1,196 @@
+"""
+services/calling/speech.py
+──────────────────────────
+Speech in and speech out, ON THE SERVER.
+
+WHY THIS HAD TO EXIST
+    Until now the AI could only hear a caller through the browser's Web Speech
+    API, which meant it could never hear a REAL caller at all — a call arriving
+    over Asterisk is audio on the server with no browser anywhere in the path.
+    It also meant test mode and live mode were two different pipelines, so
+    testing proved less than it looked like it did.
+
+WHY VOSK AND PIPER RATHER THAN AN API
+    A hosted STT+TTS pair is ₹1.5–4 per minute, which is more than the entire
+    per-minute budget. These two run on the CPU this VM already has and cost
+    nothing per call, which keeps a call at roughly ₹0.37/min — all of it LLM.
+      • Vosk streams. It emits partial results while the caller is still talking,
+        which is what makes barge-in possible at all.
+      • Piper is a neural voice, not a formant synthesiser. It is the difference
+        between "a person" and the screen-reader voice.
+
+DEGRADES, NEVER CRASHES
+    Missing model, missing package, corrupt download — every entry point returns
+    None and logs once. A call then still connects, still rings staff, still
+    records; it just cannot be answered by the AI. Losing the robot is survivable;
+    dropping the customer is not.
+
+AUDIO FORMAT
+    Asterisk hands us 8 kHz 16-bit signed linear mono, and wants the same back.
+    Piper speaks at its model's rate (usually 22.05 kHz), so output is resampled
+    with audioop from the standard library — no scipy, no numpy.
+"""
+
+from __future__ import annotations
+
+import audioop
+import json
+import logging
+import os
+import threading
+from pathlib import Path
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+SAMPLE_RATE = 8000          # what Asterisk speaks
+FRAME_BYTES = 320           # 20 ms of 8 kHz 16-bit mono
+
+MODEL_ROOT = Path(os.getenv("CALLING_SPEECH_MODELS", "/var/www/FastOrderLogic/backend/models"))
+VOSK_MODEL = os.getenv("CALLING_VOSK_MODEL", "vosk-model-small-en-in-0.4")
+PIPER_VOICE = os.getenv("CALLING_PIPER_VOICE", "en_US-lessac-medium.onnx")
+
+_lock = threading.Lock()
+_vosk_model = None
+_piper_voice = None
+_vosk_failed = False
+_piper_failed = False
+
+
+# ── Speech to text ────────────────────────────────────────────────────────────
+
+def _load_vosk():
+    global _vosk_model, _vosk_failed
+    if _vosk_model is not None or _vosk_failed:
+        return _vosk_model
+    with _lock:
+        if _vosk_model is not None or _vosk_failed:
+            return _vosk_model
+        try:
+            from vosk import Model, SetLogLevel
+
+            SetLogLevel(-1)                     # its default chatter is per-frame
+            path = MODEL_ROOT / VOSK_MODEL
+            if not path.exists():
+                raise FileNotFoundError(f"{path} — download a Vosk model there")
+            _vosk_model = Model(str(path))
+            logger.info("calling.speech: Vosk loaded from %s", path)
+        except Exception as exc:
+            _vosk_failed = True
+            logger.warning("calling.speech: no speech-to-text (%s)", exc)
+    return _vosk_model
+
+
+class Transcriber:
+    """One streaming recogniser per call.
+
+    `accept()` returns a FINAL utterance the moment the caller stops talking, and
+    None the rest of the time. `partial` is whatever they are mid-way through
+    saying — that is the barge-in signal, and it is why this has to stream rather
+    than transcribe a finished recording."""
+
+    def __init__(self, rate: int = SAMPLE_RATE):
+        self.ok = False
+        self.partial = ""
+        model = _load_vosk()
+        if not model:
+            return
+        try:
+            from vosk import KaldiRecognizer
+
+            self._rec = KaldiRecognizer(model, rate)
+            self._rec.SetWords(False)
+            self.ok = True
+        except Exception as exc:
+            logger.warning("calling.speech: recogniser failed to start: %s", exc)
+
+    def accept(self, pcm: bytes) -> Optional[str]:
+        if not self.ok:
+            return None
+        try:
+            if self._rec.AcceptWaveform(pcm):
+                text = (json.loads(self._rec.Result()).get("text") or "").strip()
+                self.partial = ""
+                return text or None
+            self.partial = (json.loads(self._rec.PartialResult()).get("partial") or "").strip()
+        except Exception as exc:
+            logger.debug("calling.speech: accept failed: %s", exc)
+        return None
+
+    def flush(self) -> Optional[str]:
+        """Whatever is still buffered when the caller hangs up mid-sentence."""
+        if not self.ok:
+            return None
+        try:
+            return (json.loads(self._rec.FinalResult()).get("text") or "").strip() or None
+        except Exception:
+            return None
+
+
+# ── Text to speech ────────────────────────────────────────────────────────────
+
+def _load_piper():
+    global _piper_voice, _piper_failed
+    if _piper_voice is not None or _piper_failed:
+        return _piper_voice
+    with _lock:
+        if _piper_voice is not None or _piper_failed:
+            return _piper_voice
+        try:
+            from piper.voice import PiperVoice
+
+            path = MODEL_ROOT / PIPER_VOICE
+            if not path.exists():
+                raise FileNotFoundError(f"{path} — download a Piper voice there")
+            _piper_voice = PiperVoice.load(str(path))
+            logger.info("calling.speech: Piper loaded from %s", path)
+        except Exception as exc:
+            _piper_failed = True
+            logger.warning("calling.speech: no text-to-speech (%s)", exc)
+    return _piper_voice
+
+
+def synthesize(text: str) -> bytes:
+    """`text` → 8 kHz signed-linear PCM, ready to hand straight to Asterisk.
+
+    Returns b"" rather than raising: a call with no AI voice is recoverable (the
+    staff ring still works), a crashed audio thread is not."""
+    body = (text or "").strip()
+    if not body:
+        return b""
+    voice = _load_piper()
+    if not voice:
+        return b""
+    try:
+        chunks = []
+        for chunk in voice.synthesize_stream_raw(body):
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        if not raw:
+            return b""
+        source_rate = getattr(voice.config, "sample_rate", 22050)
+        if source_rate != SAMPLE_RATE:
+            raw, _ = audioop.ratecv(raw, 2, 1, source_rate, SAMPLE_RATE, None)
+        return raw
+    except Exception as exc:
+        logger.warning("calling.speech: synthesis failed: %s", exc)
+        return b""
+
+
+def status() -> dict:
+    """What the Integrations screen shows, so a missing model is visible before a
+    customer is the one who discovers it."""
+    return {
+        "stt": {
+            "engine": "vosk",
+            "model": VOSK_MODEL,
+            "ready": bool(_load_vosk()),
+            "path": str(MODEL_ROOT / VOSK_MODEL),
+        },
+        "tts": {
+            "engine": "piper",
+            "voice": PIPER_VOICE,
+            "ready": bool(_load_piper()),
+            "path": str(MODEL_ROOT / PIPER_VOICE),
+        },
+    }

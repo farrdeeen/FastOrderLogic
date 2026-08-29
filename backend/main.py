@@ -2,6 +2,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import logging
+import os
 # Every poller (wix_sync excepted — it sets its own logger to DEBUG) logs via
 # getLogger(__name__) and inherits root's default level, which is WARNING when
 # never configured. That silently drops every .info() call repo-wide — "poller
@@ -247,6 +248,12 @@ async def on_startup():
         from services.calling import asterisk as calling_asterisk
 
         calling_asterisk.start()
+
+        # AudioSocket bridge: where a real caller's voice reaches the AI. Idle
+        # until Asterisk connects to it, so it costs nothing when unused.
+        from services.calling import audio as calling_audio
+
+        calling_audio.start(int(os.getenv("CALLING_AUDIOSOCKET_PORT", "9092")))
     except Exception as exc:
         import logging
         logging.getLogger(__name__).warning("Calling module failed to start: %s", exc)

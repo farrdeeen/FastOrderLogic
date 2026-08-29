@@ -101,10 +101,12 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
     [events],
   );
   const isTerminal = TERMINAL.includes(status);
-  // A live call carries real SRTP audio over the softphone; a test call is driven
-  // by the browser's speech engines. Exactly one of those is true at a time, and
-  // this is what decides which controls appear.
-  const isLive = call.mode !== "test";
+  // WHERE THE AUDIO IS, which is not the same question as what the call is called.
+  // A test call placed through Asterisk is mode="test" but its audio lives on the
+  // server exactly like a customer's — so it must not be driven by the browser's
+  // speech engines. Keying this on `mode` put an Asterisk test call down the
+  // browser path and left it mute.
+  const isLive = call.provider === "asterisk";
 
   // ── Event feed ─────────────────────────────────────────────────────────────
   const pull = useCallback(async () => {

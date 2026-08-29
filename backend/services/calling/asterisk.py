@@ -25,6 +25,7 @@ for the thing it was built for.
 from __future__ import annotations
 
 import asyncio
+import os
 import base64
 import json
 import logging
@@ -133,6 +134,25 @@ class AsteriskARI:
         )
         return (chan or {}).get("id")
 
+    async def external_media(self, token: str, host: str) -> Optional[str]:
+        """An AudioSocket leg for this call, controlled from ARI.
+
+        `encapsulation=audiosocket` means Asterisk opens a plain TCP connection to
+        us and streams 8 kHz PCM both ways — no RTP to parse. The token is how the
+        connection identifies which call it belongs to."""
+        chan = await self.request(
+            "POST", "/channels/externalMedia",
+            params={
+                "app": APP_NAME,
+                "external_host": host,
+                "format": "slin",
+                "encapsulation": "audiosocket",
+                "transport": "tcp",
+                "data": token,
+            },
+        )
+        return (chan or {}).get("id")
+
     async def snoop(self, channel_id: str, *, whisper: bool, call_id: str) -> Optional[str]:
         """A listen-only (or whisper) tap on a live channel.
 
@@ -151,7 +171,7 @@ class AsteriskARI:
         )
         return (chan or {}).get("id")
 
-    async def originate_inbound(self, caller_number: str) -> Optional[dict]:
+    async def originate_inbound(self, caller_number: str, *, mode: str = "live") -> Optional[dict]:
         """Make Asterisk place a call to itself that looks like a real inbound one.
 
         The Local channel's two halves do different jobs: `;2` runs the dialplan at
@@ -167,6 +187,9 @@ class AsteriskARI:
                 "appArgs": "simulated",
                 "callerId": caller_number,
                 "timeout": 40,
+                # Double underscore so the variable survives onto the Local
+                # channel's other half, which is the leg that reaches Stasis.
+                "variables": json.dumps({"variables": {"__FOL_MODE": mode}}),
             },
         )
 
@@ -290,10 +313,27 @@ async def _on_stasis_start(ari: AsteriskARI, provider: AsteriskCallProvider, eve
 
     from .agent import config as agent_config
 
-    if agent_config().get("answer_mode") == "ai_first":
+    # A test call always gets the AI — exercising it is the entire point. A live
+    # call only does when an operator has switched answer_mode over.
+    is_test = (channel.get("channelvars") or {}).get("FOL_MODE") == "test"
+    if is_test:
+        store.update_call(call_id, mode="test")
+    if is_test or agent_config().get("answer_mode") == "ai_first":
         store.transition(call_id, store.AI_ANSWERING, frm=[store.INCOMING])
         store.transition(call_id, store.AI_ACTIVE, frm=[store.AI_ANSWERING])
         store.add_event(call_id, "call.ai_answered")
+
+        # Hand the audio to the bridge. Without a speech engine this is where a
+        # call would go silent, so the failure is recorded rather than inferred.
+        from . import audio
+
+        token = audio.register(call_id)
+        host = os.getenv("CALLING_AUDIOSOCKET_HOST", "192.168.1.60:9092")
+        media = await ari.external_media(token, host)
+        if media and bridge_id:
+            await ari.add_to_bridge(bridge_id, media)
+        else:
+            store.add_event(call_id, "call.error", body="could not attach the AI audio leg")
         return
 
     # HUMAN FIRST — ring every available staff device and dial its softphone.

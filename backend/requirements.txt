@@ -62,3 +62,9 @@ numpy>=1.26
 # recordings (all Chrome can produce) into AAC, which is the only container iOS
 # Safari will play — and the VM has no system ffmpeg, with no sudo to install one.
 imageio-ffmpeg==0.5.1
+
+# Server-side speech for the Calling module. Both run on CPU and cost nothing
+# per call, which is what keeps a call at ~Rs0.37/min (all of it LLM).
+# Vosk streams partial results, which is what makes barge-in possible at all.
+vosk==0.3.45
+piper-tts==1.2.0
