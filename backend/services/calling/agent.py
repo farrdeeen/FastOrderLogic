@@ -438,7 +438,19 @@ async def _system_prompt(call: dict, language_code: str = "") -> str:
     finally:
         db.close()
     if context:
-        parts += ["", "CALLER CONTEXT (from the customer database):", context]
+        parts += [
+            "", "CALLER CONTEXT (background only, from the customer database):", context,
+            "",
+            # Without this the model answers "where is my order" straight out of the
+            # context block, which carries a stored payment/delivery status and NO
+            # live courier scan — so the caller is told where their parcel was, not
+            # where it is. The order tools exist precisely to avoid that.
+            "The caller context above is BACKGROUND and may be out of date. It is never an "
+            "answer to a question about an order. For anything about an order's status, "
+            "payment, delivery or location you MUST call find_orders_by_customer (or "
+            "find_order_by_id), which return live courier tracking. Never quote an order ID, "
+            "payment status or delivery status taken from the caller context.",
+        ]
 
     parts += [
         "",

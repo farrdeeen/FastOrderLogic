@@ -32,6 +32,8 @@
 // sip.js is ~200 kB and only matters once a real WebRTC leg is in use, so it is
 // pulled in on first connect() rather than at import. A dashboard running purely
 // in test mode never downloads it.
+import { getMic } from "./permissions";
+
 let SIP = null;
 
 async function lib() {
@@ -123,7 +125,16 @@ export async function connect(creds) {
     return false;
   }
 
-  const { Registerer, UserAgent } = await lib();
+  const { Registerer, UserAgent, Web } = await lib();
+
+  // Hand sip.js the SHARED microphone. Left to itself it calls getUserMedia on
+  // every session, and on iOS that is a fresh prompt each time — or a silent
+  // failure when it does not follow a gesture.
+  const sdhFactory = Web.defaultSessionDescriptionHandlerFactory(async () => {
+    const stream = await getMic();
+    if (!stream) throw new Error("Microphone unavailable");
+    return stream;
+  });
 
   const uri = UserAgent.makeURI(`sip:${creds.extension}@${creds.realm}`);
   if (!uri) {
@@ -137,6 +148,7 @@ export async function connect(creds) {
     authorizationUsername: creds.extension,
     authorizationPassword: creds.password,
     // Opus everywhere; Safari and Chrome both negotiate it against Asterisk.
+    sessionDescriptionHandlerFactory: sdhFactory,
     sessionDescriptionHandlerFactoryOptions: {
       constraints: { audio: true, video: false },
       peerConnectionConfiguration: {

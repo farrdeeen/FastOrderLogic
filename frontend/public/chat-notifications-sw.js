@@ -16,6 +16,37 @@ self.addEventListener("push", (event) => {
         data = { body: event.data?.text?.() || "New WhatsApp message" };
       }
 
+      // ── Incoming CALL ───────────────────────────────────────────────────
+      // A call is not a message: it expires, it needs answering now, and it wants
+      // Accept/Decline on the notification itself the way WhatsApp does. Chat
+      // behaviour below is untouched — this is a separate branch on data.type.
+      //
+      // requireInteraction keeps it on screen until acted on (Android/desktop).
+      // iOS supports neither actions nor requireInteraction, so there it lands as
+      // a normal notification that opens the app — which is still the thing that
+      // matters, because the ringing UI is inside.
+      if (data.type === "call_incoming") {
+        const callTitle = data.title || "Incoming call";
+        await self.registration.showNotification(callTitle, {
+          body: data.body || "",
+          tag: data.tag || `call-${data.call_id}`,
+          renotify: true,
+          requireInteraction: true,
+          silent: false,
+          vibrate: [400, 200, 400, 200, 400],
+          actions: [
+            { action: "accept", title: "Accept" },
+            { action: "decline", title: "Decline" },
+          ],
+          data: {
+            url: data.url || `${self.location.origin}/?page=calling`,
+            call_id: data.call_id,
+            kind: "call",
+          },
+        });
+        return;
+      }
+
       const title = data.title || "New WhatsApp message";
       const options = {
         body: data.body || "New WhatsApp message",
@@ -40,8 +71,44 @@ self.addEventListener("push", (event) => {
   );
 });
 
+// The page tells the worker a call ended so a stale "Incoming call" does not sit
+// on the lock screen after someone else answered.
+self.addEventListener("message", (event) => {
+  const data = event.data || {};
+  if (data.type !== "call_cleared" || !data.call_id) return;
+  event.waitUntil(
+    self.registration
+      .getNotifications({ tag: `call-${data.call_id}` })
+      .then((list) => list.forEach((n) => n.close())),
+  );
+});
+
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
+
+  if (event.notification?.data?.kind === "call") {
+    const callId = event.notification.data.call_id;
+    const action = event.action || "open";
+    const url = new URL(
+      `/?page=calling&call_action=${action}&call=${callId}`,
+      self.location.origin,
+    ).href;
+    event.waitUntil(
+      self.clients
+        .matchAll({ type: "window", includeUncontrolled: true })
+        .then((clients) => {
+          for (const client of clients) {
+            if ("focus" in client) {
+              client.postMessage({ type: "call_action", action, call_id: callId });
+              return client.focus();
+            }
+          }
+          return self.clients.openWindow(url);
+        }),
+    );
+    return;
+  }
+
   const targetUrl = new URL(
     event.notification?.data?.url || self.location.origin,
     self.location.origin,

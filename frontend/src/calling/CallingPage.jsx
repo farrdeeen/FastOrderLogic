@@ -20,6 +20,8 @@ import { useUser } from "@clerk/clerk-react";
 
 import LiveCallPanel from "./LiveCallPanel";
 import * as softphone from "./softphone";
+import { grantAll, releaseMic } from "./permissions";
+import { registerChatNotificationWorker, ensureChatPushSubscription } from "../chat/pushNotifications";
 import useCallingLive from "./useCallingLive";
 import {
   deleteIntegration, getAgent, getCall, getIntegrations, getLatency, getLive,
@@ -119,7 +121,7 @@ function TelephonyPanel({ live }) {
 
 // ── Live tab ──────────────────────────────────────────────────────────────────
 
-function LiveTab({ live, deviceId, version, reload, available, setAvailable, sipExt, setSipExt }) {
+function LiveTab({ live, deviceId, version, reload, available, setAvailable, sipExt, setSipExt, pendingAction, onActionHandled }) {
   const [scenario, setScenario] = useState("test_customer");
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
@@ -192,6 +194,8 @@ function LiveTab({ live, deviceId, version, reload, available, setAvailable, sip
           deviceId={deviceId}
           version={version}
           onChanged={reload}
+          pendingAction={pendingAction}
+          onActionHandled={onActionHandled}
         />
       ))}
 
@@ -874,6 +878,7 @@ export default function CallingPage() {
   const [openCall, setOpenCall] = useState(
     () => new URLSearchParams(window.location.search).get("call") || null,
   );
+  const [pendingAction, setPendingAction] = useState(null);
   const availableRef = useRef(true);
   const sipExtRef = useRef("");
   availableRef.current = available;
@@ -890,6 +895,9 @@ export default function CallingPage() {
   // Silently inert until an admin has configured WebRTC and this staff member has
   // set an extension, so nothing here affects test mode.
   const [phone, setPhone] = useState({ state: "idle", detail: "" });
+  // Asked for ONCE, from a real tap. Until this is done a call can ring with no
+  // sound and no notification, which is indistinguishable from a broken install.
+  const [perms, setPerms] = useState(null);
   useEffect(() => {
     let live = true;
     const off = softphone.onSoftphone((e) => {
@@ -911,7 +919,18 @@ export default function CallingPage() {
       })
       .catch(() => live && setPhone({ state: "off", detail: "" }));
     // Safari blocks playback until a gesture; arm it on the first click anywhere.
-    const prime = () => softphone.primeAudio();
+    const prime = async () => {
+      softphone.primeAudio();
+      // Both permissions ride on this same gesture — iOS rejects either one
+      // requested outside a user interaction, silently.
+      setPerms(await grantAll());
+      try {
+        await registerChatNotificationWorker();
+        await ensureChatPushSubscription({ prompt: false });
+      } catch {
+        /* push is a bonus; the in-tab ring still works without it */
+      }
+    };
     window.addEventListener("pointerdown", prime, { once: true });
     return () => {
       live = false;
@@ -964,6 +983,25 @@ export default function CallingPage() {
     }
   }, [available, deviceId, staffName, sipExt]);
 
+  // The service worker forwards Accept/Decline pressed on the notification itself.
+  useEffect(() => {
+    const onMessage = (event) => {
+      const data = event.data || {};
+      if (data.type !== "call_action") return;
+      setTab(0);
+      setPendingAction({ action: data.action, callId: data.call_id });
+    };
+    navigator.serviceWorker?.addEventListener("message", onMessage);
+    // Same thing when the app was launched cold by tapping the notification.
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("call_action")) {
+      setPendingAction({ action: params.get("call_action"), callId: params.get("call") });
+    }
+    return () => navigator.serviceWorker?.removeEventListener("message", onMessage);
+  }, []);
+
+  useEffect(() => () => releaseMic(), []);
+
   // ?call=<id> opens a call straight from a link — this app has no router, so a
   // query parameter is how every other page deep-links (see chat's ?chat_session=).
   useEffect(() => {
@@ -999,6 +1037,34 @@ export default function CallingPage() {
         </Typography>
       </Stack>
 
+      {perms && !perms.ready && (
+        <Alert
+          severity={perms.iosNeedsHomeScreen ? "warning" : "info"}
+          sx={{ mb: 2 }}
+          action={
+            !perms.iosNeedsHomeScreen && (
+              <Button size="small" onClick={async () => setPerms(await grantAll())}>
+                Allow
+              </Button>
+            )
+          }
+        >
+          {perms.iosNeedsHomeScreen ? (
+            <>
+              <strong>Add this app to your Home Screen first.</strong> Tap Share → Add to
+              Home Screen, then open it from the icon. iOS only allows a microphone and
+              call notifications for an installed app.
+            </>
+          ) : (
+            <>
+              <strong>One tap to finish setup.</strong> Calls need the microphone and
+              notifications. You will only be asked once
+              {perms.micError ? ` — ${perms.micError}` : "."}
+            </>
+          )}
+        </Alert>
+      )}
+
       <Tabs
         value={tab}
         onChange={(_, value) => setTab(value)}
@@ -1022,6 +1088,8 @@ export default function CallingPage() {
           setAvailable={setAvailable}
           sipExt={sipExt}
           setSipExt={setSipExt}
+          pendingAction={pendingAction}
+          onActionHandled={() => setPendingAction(null)}
         />
       )}
       {tab === 1 && <HistoryTab version={version} openCall={openCall} setOpenCall={setOpenCall} />}

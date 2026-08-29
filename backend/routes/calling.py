@@ -548,6 +548,12 @@ async def _begin_human_ring(call_id: str, reason: str) -> dict:
             device_id=device["device_id"], staff_id=device["staff_id"],
             meta={"staff_name": device.get("staff_name")},
         )
+    # Buzz the phone too. A staff member with the app on their home screen and the
+    # screen locked gets a WhatsApp-style call notification, not just a ring in a
+    # tab they may not be looking at.
+    from services.calling.push import queue_call_push
+
+    queue_call_push(call_id)
     _ring()
     return {"ringing": [d["device_id"] for d in devices], "status": store.HUMAN_RINGING}
 

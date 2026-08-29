@@ -21,6 +21,8 @@
 // No dependencies — SpeechRecognition, speechSynthesis, MediaRecorder and
 // AudioContext are all platform features.
 
+import { getMic } from "./permissions";
+
 export const speechSupported = () =>
   typeof window !== "undefined" &&
   !!(window.SpeechRecognition || window.webkitSpeechRecognition);
@@ -117,38 +119,118 @@ export function createListener({ lang = "en-IN", onInterim, onFinal, onError }) 
   };
 }
 
-/** Speak text. Resolves when finished or interrupted. */
+// ── Choosing a voice ──────────────────────────────────────────────────────────
+//
+// The default voice is the reason it sounds like a screen reader. Every platform
+// ships two tiers: a small compact voice (the default) and a much better neural
+// one that is present but never picked unless you ask for it by name.
+//
+//   Chrome/Android → "Google …" voices are neural; the rest are eSpeak-grade.
+//   iOS/macOS      → "Siri", "Enhanced" and "Premium" variants; "Compact" is the
+//                    robotic one, and it is what you get by default.
+//   Windows        → "Microsoft … Online (Natural)" are neural.
+//
+// Ranked rather than hardcoded, because the list differs per device and per
+// installed language pack.
+
+const GOOD = [
+  [/siri/i, 100],
+  [/premium|enhanced/i, 90],
+  [/\bnatural\b|online \(natural\)/i, 85],
+  [/^google/i, 80],
+  [/neural|wavenet|journey/i, 75],
+  [/microsoft/i, 40],
+];
+const BAD = [[/compact|espeak|pico|festival/i, -60]];
+
+function scoreVoice(voice, lang) {
+  const name = voice.name || "";
+  const vlang = (voice.lang || "").replace("_", "-");
+  let score = 0;
+  if (vlang === lang) score += 60;
+  else if (vlang.split("-")[0] === lang.split("-")[0]) score += 30;
+  else return -1000; // wrong language is never acceptable, however nice it sounds
+  for (const [re, points] of [...GOOD, ...BAD]) if (re.test(name)) score += points;
+  if (voice.localService === false) score += 10; // cloud voices are the better ones
+  return score;
+}
+
+let cachedVoices = [];
+function voiceList() {
+  if (!cachedVoices.length) cachedVoices = window.speechSynthesis.getVoices() || [];
+  return cachedVoices;
+}
+if (typeof window !== "undefined" && window.speechSynthesis) {
+  // The list is empty on first call in Chrome until this fires.
+  window.speechSynthesis.onvoiceschanged = () => {
+    cachedVoices = window.speechSynthesis.getVoices() || [];
+  };
+}
+
+export function pickVoice(lang = "en-IN") {
+  const ranked = voiceList()
+    .map((v) => [scoreVoice(v, lang), v])
+    .filter(([score]) => score > -1000)
+    .sort((a, b) => b[0] - a[0]);
+  return ranked.length ? ranked[0][1] : null;
+}
+
+/** Split into speakable chunks so long replies get natural breaths, not a monotone run. */
+function sentences(text) {
+  return String(text)
+    .replace(/\s+/g, " ")
+    .split(/(?<=[.!?।])\s+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Speak text. Resolves when finished or interrupted.
+ *
+ * Sentence-by-sentence with a short gap between them: one long utterance is what
+ * makes every engine sound flat, because it gets no phrase boundaries to work
+ * with. Rate sits just under 1 — the old 1.05 was clipping consonants, which
+ * reads as "robotic" more than the voice itself does.
+ */
 export function speak(text, { lang = "en-IN", onStart, onEnd } = {}) {
   if (!synthSupported() || !text) return Promise.resolve();
+  const parts = sentences(text);
+  if (!parts.length) return Promise.resolve();
+
+  const voice = pickVoice(lang);
+  window.speechSynthesis.cancel();
+  onStart?.();
+
   return new Promise((resolve) => {
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = lang;
-    utterance.rate = 1.05;
-    // Ask for a voice that actually speaks this language. Without this the engine
-    // falls back to the default voice, which reads Devanagari with an English
-    // phoneme set — intelligible to nobody. An exact locale match wins; failing
-    // that any voice for the base language; failing that we leave it to the engine
-    // and the `lang` hint above.
-    try {
-      const voices = window.speechSynthesis.getVoices() || [];
-      const base = lang.split("-")[0];
-      const match =
-        voices.find((v) => v.lang?.replace("_", "-") === lang) ||
-        voices.find((v) => v.lang?.replace("_", "-").startsWith(`${base}-`));
-      if (match) utterance.voice = match;
-    } catch {
-      /* voice list unavailable — the lang hint still applies */
-    }
+    let index = 0;
+    let stopped = false;
     const finish = () => {
+      if (stopped) return;
+      stopped = true;
       onEnd?.();
       resolve();
     };
-    utterance.onstart = () => onStart?.();
-    utterance.onend = finish;
-    utterance.onerror = finish;
-    window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(utterance);
+    const next = () => {
+      if (stopped) return;
+      if (index >= parts.length) return finish();
+      const utterance = new SpeechSynthesisUtterance(parts[index++]);
+      utterance.lang = lang;
+      if (voice) utterance.voice = voice;
+      utterance.rate = 0.98;
+      utterance.pitch = 1.0;
+      utterance.volume = 1.0;
+      utterance.onend = () => setTimeout(next, 90); // the breath between sentences
+      utterance.onerror = finish;
+      window.speechSynthesis.speak(utterance);
+    };
+    next();
   });
+}
+
+/** Which voice a caller will actually hear — shown in the UI so it is diagnosable. */
+export function voiceLabel(lang = "en-IN") {
+  const voice = pickVoice(lang);
+  return voice ? `${voice.name} (${voice.lang})` : "device default";
 }
 
 /** Cut the AI off mid-word. This is barge-in. */
@@ -166,13 +248,11 @@ export function stopSpeaking() {
  * Asterisk will record both legs server-side and land the file in the same place.
  */
 export async function startRecorder() {
-  if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) return null;
-  let stream;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  } catch {
-    return null;
-  }
+  // The SHARED stream from permissions.js — never a fresh getUserMedia. A second
+  // request is a second permission decision to the browser, which is what made
+  // staff re-approve the microphone on every single call.
+  const stream = await getMic();
+  if (!stream) return null;
 
   // Prefer MP4/AAC where the browser can produce it (Safari can, and it is the
   // one container every device plays). Chrome only offers WebM/Opus, which the
@@ -197,8 +277,7 @@ export async function startRecorder() {
     try {
       recorder = new MediaRecorder(stream);
     } catch {
-      stream.getTracks().forEach((track) => track.stop());
-      return null;
+      return null;   // the stream is shared — never stop it here
     }
   }
 

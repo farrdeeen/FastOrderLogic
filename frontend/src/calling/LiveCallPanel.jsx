@@ -53,7 +53,7 @@ function speakerStyle(speaker) {
   return { label: "CUSTOMER", color: "#475569" };
 }
 
-export default function LiveCallPanel({ call, deviceId, version, onChanged }) {
+export default function LiveCallPanel({ call, deviceId, version, onChanged, pendingAction, onActionHandled }) {
   const callId = call.id;
   const status = call.status;
 
@@ -293,6 +293,38 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged }) {
       }
     }
   }, [callId, run, onChanged, isLive]);
+
+  // Accept / Decline pressed on the notification itself, forwarded by the service
+  // worker. Runs the identical path as the on-screen buttons, so the server still
+  // arbitrates the race.
+  useEffect(() => {
+    if (!pendingAction || pendingAction.callId !== callId) return;
+    const { action } = pendingAction;
+    onActionHandled?.();
+    if (!RINGING_STATES.includes(status)) return;
+    (async () => {
+      if (action === "decline") {
+        if (isLive) await softphone.reject();
+        await run(() => declineCall(callId, deviceId), "Declined.");
+        return;
+      }
+      softphone.primeAudio();
+      const won = await run(() => answerCall(callId, deviceId), "You answered.");
+      if (!isLive) return;
+      if (won) await softphone.accept();
+      else await softphone.reject();
+    })();
+  }, [pendingAction, callId, status, deviceId, isLive, run, onActionHandled]);
+
+  // Clear the lock-screen notification once the call is gone, so a stale
+  // "Incoming call" does not sit there after someone else answered.
+  useEffect(() => {
+    if (RINGING_STATES.includes(status)) return;
+    navigator.serviceWorker?.controller?.postMessage({
+      type: "call_cleared",
+      call_id: callId,
+    });
+  }, [status, callId]);
 
   const aiHolds = AI_STATES.includes(status);
   const humanHolds = status === "HUMAN_ACTIVE";

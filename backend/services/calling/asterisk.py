@@ -228,6 +228,9 @@ async def _on_stasis_start(ari: AsteriskARI, provider: AsteriskCallProvider, eve
         return
 
     store.transition(call_id, store.HUMAN_RINGING, frm=[store.HUMAN_REQUESTED])
+    from .push import queue_call_push
+
+    queue_call_push(call_id)
     await ari.play_ringing(channel["id"])
     for device in devices:
         store.add_event(call_id, "call.device_ringing", device_id=device["device_id"],
