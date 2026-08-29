@@ -200,6 +200,7 @@ class DevicePayload(BaseModel):
     staff_name: str = ""
     status: str = store.ONLINE
     push_token: str = ""
+    sip_extension: str = ""
 
 
 class TestCallPayload(BaseModel):
@@ -236,6 +237,7 @@ class AgentPayload(BaseModel):
     greeting: Optional[str] = None
     instructions: Optional[str] = None
     languages: Optional[List[str]] = None
+    answer_mode: Optional[str] = None
     enabled_tools: Optional[List[str]] = None
     escalate_on_request: Optional[bool] = None
     business_hours: Optional[str] = None
@@ -316,6 +318,7 @@ def register_device(payload: DevicePayload, user=Depends(require_calling)):
         platform=payload.platform,
         push_token=payload.push_token,
         status=payload.status,
+        sip_extension=payload.sip_extension,
     )
     return {"ok": True, "device_id": payload.device_id, "staff_id": staff["id"]}
 
@@ -332,6 +335,7 @@ def device_heartbeat(payload: DevicePayload, user=Depends(require_calling)):
         device_type=payload.device_type,
         platform=payload.platform,
         status=payload.status,
+        sip_extension=payload.sip_extension,
     )
     return {"ok": True, "version": store.version()}
 

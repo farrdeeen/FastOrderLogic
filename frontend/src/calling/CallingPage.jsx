@@ -118,7 +118,7 @@ function TelephonyPanel({ live }) {
 
 // ── Live tab ──────────────────────────────────────────────────────────────────
 
-function LiveTab({ live, deviceId, version, reload, available, setAvailable }) {
+function LiveTab({ live, deviceId, version, reload, available, setAvailable, sipExt, setSipExt }) {
   const [scenario, setScenario] = useState("test_customer");
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
@@ -147,6 +147,15 @@ function LiveTab({ live, deviceId, version, reload, available, setAvailable }) {
           <FormControlLabel
             control={<Switch checked={available} onChange={(e) => setAvailable(e.target.checked)} />}
             label={available ? "AVAILABLE — this device will ring" : "ONLINE — not accepting calls"}
+          />
+          <TextField
+            size="small"
+            label="My softphone extension"
+            value={sipExt}
+            onChange={(e) => setSipExt(e.target.value.trim())}
+            placeholder="e.g. 1001"
+            sx={{ width: 190 }}
+            helperText="Asterisk dials this on a real call"
           />
           <Box sx={{ flexGrow: 1 }} />
           <FormControl size="small" sx={{ minWidth: 240 }}>
@@ -852,11 +861,22 @@ export default function CallingPage() {
   const [tab, setTab] = useState(0);
   const [live, setLive] = useState(null);
   const [available, setAvailable] = useState(true);
+  // Real call audio goes to a softphone (Linphone/Zoiper), not the browser — see
+  // services/calling/asterisk.py. This is the extension Asterisk dials.
+  const [sipExt, setSipExt] = useState(() => {
+    try {
+      return localStorage.getItem("fol_calling_sip_ext") || "";
+    } catch {
+      return "";
+    }
+  });
   const [openCall, setOpenCall] = useState(
     () => new URLSearchParams(window.location.search).get("call") || null,
   );
   const availableRef = useRef(true);
+  const sipExtRef = useRef("");
   availableRef.current = available;
+  sipExtRef.current = sipExt;
 
   const reload = useCallback(() => {
     getLive().then(setLive).catch(() => {});
@@ -879,6 +899,7 @@ export default function CallingPage() {
       platform: navigator.userAgent.slice(0, 110),
       staff_name: staffName,
       status: availableRef.current ? "AVAILABLE" : "ONLINE",
+      sip_extension: sipExtRef.current,
     });
     registerDevice(payload()).catch(() => {});
     const timer = setInterval(() => heartbeat(payload()).catch(() => {}), HEARTBEAT_MS);
@@ -897,8 +918,14 @@ export default function CallingPage() {
       device_type: "web",
       staff_name: staffName,
       status: available ? "AVAILABLE" : "ONLINE",
+      sip_extension: sipExt,
     }).catch(() => {});
-  }, [available, deviceId, staffName]);
+    try {
+      localStorage.setItem("fol_calling_sip_ext", sipExt);
+    } catch {
+      /* private mode — the extension just won't persist */
+    }
+  }, [available, deviceId, staffName, sipExt]);
 
   // ?call=<id> opens a call straight from a link — this app has no router, so a
   // query parameter is how every other page deep-links (see chat's ?chat_session=).
@@ -942,6 +969,8 @@ export default function CallingPage() {
           reload={reload}
           available={available}
           setAvailable={setAvailable}
+          sipExt={sipExt}
+          setSipExt={setSipExt}
         />
       )}
       {tab === 1 && <HistoryTab version={version} openCall={openCall} setOpenCall={setOpenCall} />}

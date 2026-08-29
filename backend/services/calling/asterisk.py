@@ -1,0 +1,309 @@
+"""
+services/calling/asterisk.py
+────────────────────────────
+The Asterisk provider: real GSM calls in, staff softphones out.
+
+HUMAN-FIRST BY DESIGN. A live call goes straight to the staff ring — the AI is
+not in the audio path at all unless `answer_mode` is switched to "ai_first" in
+Calling → Agents. That is deliberate: telephony and the voice agent are separate
+problems, and this half needs no speech engine, no per-minute AI cost and no new
+vendor. Get calls flowing, then decide about the AI.
+
+WHY STAFF USE A SOFTPHONE AND NOT THE BROWSER. Answering real call audio in a
+browser needs a full WebRTC leg — WSS, DTLS-SRTP, ICE, a SIP.js client and an
+Asterisk built for it. A softphone (Linphone, Zoiper — both free, both on every
+platform) registers to Asterisk in two minutes and works on day one. The web app
+stays what it already is: the screen showing who is calling, their orders, the
+transcript and the controls. Audio on the phone, context on the screen.
+
+WHAT THIS FILE DOES NOT TOUCH. The state machine, first-answer-wins, presence,
+recording metadata, history, latency and the order service are all unchanged —
+they never knew where a call came from. This is the CallProvider seam being used
+for the thing it was built for.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+from typing import Optional
+from urllib.parse import quote
+
+import httpx
+
+from . import store
+from .provider import CallProvider
+
+logger = logging.getLogger(__name__)
+
+APP_NAME = "fol-calling"
+
+
+def _config() -> Optional[dict]:
+    """The enabled Asterisk integration, with its decrypted secrets, or None."""
+    for row in store.list_integrations("asterisk"):
+        if not row.get("enabled"):
+            continue
+        secret = store.integration_secret(row["id"])
+        cfg = dict(row.get("config") or {})
+        cfg["id"] = row["id"]
+        cfg["ari_password"] = secret.get("ari_password", "")
+        return cfg
+    return None
+
+
+class AsteriskARI:
+    """Minimal ARI client — REST for control, one websocket for events.
+
+    No ari-py dependency: the four calls we make are plain HTTP, and the event
+    stream is a websocket httpx cannot do, so it uses the `websockets` package
+    that uvicorn already pulls in."""
+
+    def __init__(self, cfg: dict):
+        self.host = cfg["host"]
+        self.port = int(cfg.get("ari_port") or 8088)
+        self.user = cfg["ari_username"]
+        self.password = cfg["ari_password"]
+        self.base = f"http://{self.host}:{self.port}/ari"
+        self._auth = base64.b64encode(f"{self.user}:{self.password}".encode()).decode()
+
+    def _headers(self) -> dict:
+        return {"Authorization": f"Basic {self._auth}"}
+
+    async def request(self, method: str, path: str, **kw) -> Optional[dict]:
+        async with httpx.AsyncClient(timeout=12) as client:
+            resp = await client.request(method, f"{self.base}{path}", headers=self._headers(), **kw)
+        if resp.status_code >= 400:
+            logger.warning("ari %s %s -> %s %s", method, path, resp.status_code, resp.text[:200])
+            return None
+        try:
+            return resp.json()
+        except Exception:
+            return {}
+
+    async def info(self) -> Optional[dict]:
+        return await self.request("GET", "/asterisk/info")
+
+    async def answer(self, channel_id: str) -> None:
+        await self.request("POST", f"/channels/{quote(channel_id)}/answer")
+
+    async def hangup(self, channel_id: str) -> None:
+        await self.request("DELETE", f"/channels/{quote(channel_id)}")
+
+    async def play_ringing(self, channel_id: str) -> None:
+        await self.request("POST", f"/channels/{quote(channel_id)}/ring")
+
+    async def create_bridge(self) -> Optional[str]:
+        bridge = await self.request("POST", "/bridges", params={"type": "mixing"})
+        return (bridge or {}).get("id")
+
+    async def add_to_bridge(self, bridge_id: str, *channels: str) -> None:
+        await self.request(
+            "POST", f"/bridges/{quote(bridge_id)}/addChannel",
+            params=[("channel", c) for c in channels],
+        )
+
+    async def dial_staff(self, extension: str, call_id: str) -> Optional[str]:
+        """Ring one staff softphone. Returns the new channel id."""
+        chan = await self.request(
+            "POST", "/channels",
+            params={
+                "endpoint": f"PJSIP/{extension}",
+                "app": APP_NAME,
+                "appArgs": f"staff,{call_id}",
+                "callerId": "FOL Calling",
+                "timeout": 30,
+            },
+        )
+        return (chan or {}).get("id")
+
+    async def record(self, bridge_id: str, name: str) -> None:
+        """Record BOTH legs server-side — which is also the fix for Phase 1's
+        microphone-only recording."""
+        await self.request(
+            "POST", f"/bridges/{quote(bridge_id)}/record",
+            params={"name": name, "format": "wav", "ifExists": "overwrite"},
+        )
+
+
+class AsteriskCallProvider(CallProvider):
+    name = "asterisk"
+    mode = "live"
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.ari = AsteriskARI(cfg)
+
+    def start_inbound_call(self, *, caller_number: str = "", channel_id: str = "", **_) -> dict:
+        return store.create_call(
+            caller_number=caller_number or "unknown",
+            provider=self.name,
+            mode=self.mode,
+            external_call_id=channel_id,
+        )
+
+    def hangup(self, call_id: str, reason: str = "") -> None:
+        call = store.get_call(call_id) or {}
+        channel = call.get("external_call_id")
+        if not channel:
+            return
+        try:
+            asyncio.get_running_loop().create_task(self.ari.hangup(channel))
+        except RuntimeError:
+            asyncio.run(self.ari.hangup(channel))
+
+    def capabilities(self) -> dict:
+        return {
+            "provider": self.name,
+            "mode": self.mode,
+            "server_audio": True,
+            "recording": "server",
+            "real_signal": True,
+        }
+
+
+# ── Event loop ────────────────────────────────────────────────────────────────
+
+_bridges: dict[str, str] = {}     # call_id -> bridge id
+
+
+async def _on_stasis_start(ari: AsteriskARI, provider: AsteriskCallProvider, event: dict) -> None:
+    channel = event.get("channel") or {}
+    args = event.get("args") or []
+
+    # A staff leg re-entering Stasis after being dialled — bridge it, don't treat
+    # it as a new inbound call.
+    if args and args[0] == "staff":
+        call_id = args[1] if len(args) > 1 else ""
+        bridge_id = _bridges.get(call_id)
+        if bridge_id:
+            await ari.answer(channel["id"])
+            await ari.add_to_bridge(bridge_id, channel["id"])
+            store.add_event(call_id, "call.media_connected", meta={"leg": "staff"})
+        return
+
+    caller = (channel.get("caller") or {}).get("number") or ""
+    call = provider.start_inbound_call(caller_number=caller, channel_id=channel["id"])
+    call_id = call["id"]
+    logger.info("calling: inbound %s from %s (channel %s)", call_id, caller, channel["id"])
+
+    # Identify the caller before anyone picks up, so the screen is already right.
+    from database import SessionLocal
+    from .adapters import CustomerAdapter
+
+    db = SessionLocal()
+    try:
+        found = CustomerAdapter.find_by_phone(db, caller)
+    finally:
+        db.close()
+    if found.get("found"):
+        store.update_call(call_id, customer_id=found.get("customer_id"),
+                          customer_name=found.get("name"))
+
+    await ari.answer(channel["id"])
+    bridge_id = await ari.create_bridge()
+    if bridge_id:
+        _bridges[call_id] = bridge_id
+        await ari.add_to_bridge(bridge_id, channel["id"])
+        await ari.record(bridge_id, f"fol-{call_id}")
+
+    from .agent import config as agent_config
+
+    if agent_config().get("answer_mode") == "ai_first":
+        store.transition(call_id, store.AI_ANSWERING, frm=[store.INCOMING])
+        store.transition(call_id, store.AI_ACTIVE, frm=[store.AI_ANSWERING])
+        store.add_event(call_id, "call.ai_answered")
+        return
+
+    # HUMAN FIRST — ring every available staff device and dial its softphone.
+    store.transition(call_id, store.HUMAN_REQUESTED, frm=[store.INCOMING])
+    devices = store.available_devices()
+    if not devices:
+        store.transition(call_id, store.DECLINED, frm=[store.HUMAN_REQUESTED])
+        store.update_call(call_id, outcome="no_agent")
+        store.add_event(call_id, "call.no_agents_available")
+        await ari.hangup(channel["id"])
+        return
+
+    store.transition(call_id, store.HUMAN_RINGING, frm=[store.HUMAN_REQUESTED])
+    await ari.play_ringing(channel["id"])
+    for device in devices:
+        store.add_event(call_id, "call.device_ringing", device_id=device["device_id"],
+                        staff_id=device["staff_id"],
+                        meta={"staff_name": device.get("staff_name")})
+        extension = (device.get("sip_extension") or "").strip()
+        if extension:
+            await ari.dial_staff(extension, call_id)
+
+
+async def _on_stasis_end(event: dict) -> None:
+    channel = (event.get("channel") or {}).get("id")
+    if not channel:
+        return
+    for call in store.active_calls():
+        if call.get("external_call_id") != channel:
+            continue
+        final = store.MISSED if call["status"] in (store.INCOMING, store.HUMAN_RINGING) else store.ENDED
+        store.transition(call["id"], final)
+        store.add_event(call["id"], "call.call_ended", body="caller hung up")
+        _bridges.pop(call["id"], None)
+        from .agent import summarise
+
+        try:
+            await summarise(call["id"])
+        except Exception:
+            pass
+        break
+
+
+async def run_event_loop() -> None:
+    """Stay connected to ARI, reconnecting for as long as an integration is enabled."""
+    import websockets
+
+    while True:
+        cfg = _config()
+        if not cfg:
+            await asyncio.sleep(30)
+            continue
+        ari = AsteriskARI(cfg)
+        provider = AsteriskCallProvider(cfg)
+        url = (
+            f"ws://{cfg['host']}:{cfg.get('ari_port') or 8088}/ari/events"
+            f"?api_key={quote(cfg['ari_username'])}:{quote(cfg['ari_password'])}"
+            f"&app={APP_NAME}&subscribeAll=true"
+        )
+        try:
+            async with websockets.connect(url, ping_interval=20) as socket:
+                store.integration_status(cfg["id"], "CONNECTED")
+                logger.info("calling: ARI connected to %s", cfg["host"])
+                async for raw in socket:
+                    try:
+                        event = json.loads(raw)
+                        kind = event.get("type")
+                        if kind == "StasisStart":
+                            await _on_stasis_start(ari, provider, event)
+                        elif kind == "StasisEnd":
+                            await _on_stasis_end(event)
+                    except Exception as exc:
+                        logger.warning("calling: ARI event error: %s", exc)
+        except Exception as exc:
+            store.integration_status(cfg["id"], "ERROR", error=str(exc)[:400])
+            logger.warning("calling: ARI disconnected (%s) — retrying in 15s", exc)
+            await asyncio.sleep(15)
+
+
+_TASK: Optional[asyncio.Task] = None
+
+
+def start() -> None:
+    """Start the ARI listener. Safe to call with no Asterisk configured — the loop
+    just idles until an integration is added through the UI."""
+    global _TASK
+    if _TASK and not _TASK.done():
+        return
+    try:
+        _TASK = asyncio.get_running_loop().create_task(run_event_loop())
+    except RuntimeError:
+        logger.warning("calling: no running loop; ARI listener not started")

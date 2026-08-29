@@ -164,6 +164,7 @@ _DDL = (
         platform    VARCHAR(120) NULL,
         push_token  VARCHAR(400) NULL,
         status      VARCHAR(16)  NOT NULL DEFAULT 'ONLINE',
+        sip_extension VARCHAR(32) NULL,
         last_seen   DATETIME     NOT NULL,
         created_at  DATETIME     NOT NULL,
         PRIMARY KEY (device_id),
@@ -200,6 +201,9 @@ _DDL = (
 #: Adding a name here is the whole migration.
 _ADDED_COLUMNS = (
     ("calls", "language", "VARCHAR(8) NULL"),
+    # The staff member's softphone extension. Real call audio goes to a
+    # softphone, not the browser — see services/calling/asterisk.py.
+    ("calling_devices", "sip_extension", "VARCHAR(32) NULL"),
 )
 
 _schema_lock = threading.Lock()
@@ -581,6 +585,7 @@ def upsert_device(
     platform: str = "",
     push_token: str = "",
     status: str = ONLINE,
+    sip_extension: str = "",
 ) -> None:
     ensure_schema()
     stamp = now()
@@ -589,17 +594,20 @@ def upsert_device(
         db.execute(
             text(
                 "INSERT INTO calling_devices "
-                "(device_id, staff_id, staff_name, device_type, platform, push_token, status, last_seen, created_at) "
-                "VALUES (:did, :sid, :name, :dtype, :plat, :tok, :st, :now, :now) "
+                "(device_id, staff_id, staff_name, device_type, platform, push_token, status, "
+                "sip_extension, last_seen, created_at) "
+                "VALUES (:did, :sid, :name, :dtype, :plat, :tok, :st, :ext, :now, :now) "
                 "ON DUPLICATE KEY UPDATE staff_id = VALUES(staff_id), staff_name = VALUES(staff_name), "
                 "device_type = VALUES(device_type), platform = VALUES(platform), "
                 "push_token = COALESCE(NULLIF(VALUES(push_token), ''), push_token), "
-                "status = VALUES(status), last_seen = VALUES(last_seen)"
+                "status = VALUES(status), "
+                "sip_extension = COALESCE(NULLIF(VALUES(sip_extension), ''), sip_extension), "
+                "last_seen = VALUES(last_seen)"
             ),
             {
                 "did": device_id, "sid": staff_id, "name": staff_name or None,
                 "dtype": device_type, "plat": platform or None, "tok": push_token or "",
-                "st": status, "now": stamp,
+                "st": status, "ext": sip_extension or "", "now": stamp,
             },
         )
         db.commit()

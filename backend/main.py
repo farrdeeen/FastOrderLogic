@@ -241,6 +241,12 @@ async def on_startup():
 
         calling_store.ensure_schema()
         start_call_watcher()
+
+        # ARI listener. Idles harmlessly until an Asterisk integration is added
+        # through Calling → Integrations, so it is safe to start unconditionally.
+        from services.calling import asterisk as calling_asterisk
+
+        calling_asterisk.start()
     except Exception as exc:
         import logging
         logging.getLogger(__name__).warning("Calling module failed to start: %s", exc)

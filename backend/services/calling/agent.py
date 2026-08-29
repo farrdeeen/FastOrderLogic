@@ -112,6 +112,11 @@ DEFAULT_AGENT: Dict[str, Any] = {
         "send_whatsapp_shop_now",
         "request_human",
     ],
+    # Who picks up a REAL call. "human_first" keeps the AI out of the audio path
+    # entirely — no speech engine, no per-minute AI cost — which is how telephony
+    # gets switched on before the voice agent is decided. Test calls always start
+    # with the AI regardless, since that is what they exist to exercise.
+    "answer_mode": "human_first",
     "escalate_on_request": True,
     "business_hours": "",           # blank = always on
     "max_tool_rounds": 3,
