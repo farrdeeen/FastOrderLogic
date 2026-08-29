@@ -151,6 +151,25 @@ class AsteriskARI:
         )
         return (chan or {}).get("id")
 
+    async def originate_inbound(self, caller_number: str) -> Optional[dict]:
+        """Make Asterisk place a call to itself that looks like a real inbound one.
+
+        The Local channel's two halves do different jobs: `;2` runs the dialplan at
+        9<number>@from-internal, which sets the caller ID and drops into from-sim
+        exactly as a trunk call does; `;1` runs Playback, so the "caller" has a
+        voice and the staff member who answers actually hears something. Without
+        that second half it is a silent call and proves nothing about audio."""
+        return await self.request(
+            "POST", "/channels",
+            params={
+                "endpoint": f"Local/9{caller_number}@from-internal",
+                "app": APP_NAME,
+                "appArgs": "simulated",
+                "callerId": caller_number,
+                "timeout": 40,
+            },
+        )
+
     async def record(self, bridge_id: str, name: str) -> None:
         """Record BOTH legs server-side — which is also the fix for Phase 1's
         microphone-only recording."""
@@ -204,6 +223,15 @@ _bridges: dict[str, str] = {}     # call_id -> bridge id
 async def _on_stasis_start(ari: AsteriskARI, provider: AsteriskCallProvider, event: dict) -> None:
     channel = event.get("channel") or {}
     args = event.get("args") or []
+
+    # The caller side of a simulated inbound call. Give it something to say, or
+    # whoever answers hears silence and cannot tell a broken audio path from a
+    # quiet one.
+    if args and args[0] == "simulated":
+        await ari.answer(channel["id"])
+        await ari.request("POST", f"/channels/{quote(channel['id'])}/play",
+                          params={"media": "sound:demo-congrats"})
+        return
 
     # A monitor leg: the staff member's own channel, to be bridged with a snoop
     # of the live call rather than with the call itself.

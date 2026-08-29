@@ -16,6 +16,15 @@ export async function startTestCall(scenario) {
   return data;
 }
 
+// Places a REAL call through Asterisk that behaves exactly like a trunk call.
+// Only the last mile is simulated — the part the SIM gateway supplies.
+export async function simulateInbound(callerNumber) {
+  const { data } = await api.post("/calling/simulate-inbound", {
+    caller_number: callerNumber,
+  });
+  return data;
+}
+
 export async function answerWithAi(callId) {
   const { data } = await api.post(`/calling/calls/${callId}/answer-ai`);
   return data;

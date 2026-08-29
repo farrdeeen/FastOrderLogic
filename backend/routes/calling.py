@@ -450,6 +450,43 @@ def start_test_call(payload: TestCallPayload, request: Request, user=Depends(req
     return {"call": store.get_call(call["id"]), "opening": provider.SCENARIOS.get(payload.scenario, {}).get("opening", "")}
 
 
+class SimulatePayload(BaseModel):
+    caller_number: str = ""
+
+
+@router.post("/simulate-inbound")
+async def simulate_inbound(payload: SimulatePayload, user=Depends(require_calling)):
+    """Place a REAL call through Asterisk that behaves exactly like a trunk call.
+
+    Everything downstream is genuine — Stasis, ARI, the call row, the customer
+    lookup, staff ringing, WebRTC audio, recording, transcript. The only thing
+    faked is the last mile, which is the one part a SIM gateway supplies and
+    nothing else can stand in for.
+
+    Useful long after the hardware arrives: reproducing a bug costs a button
+    press instead of a real call."""
+    staff = _staff(user)
+    _rate_limit(f"sim:{staff['id']}", limit=20)
+
+    number = "".join(c for c in (payload.caller_number or "") if c.isdigit())
+    if len(number) < 10:
+        raise HTTPException(status_code=400, detail="Enter a full number with country code, e.g. 919876543210")
+
+    from services.calling import asterisk as ast
+
+    cfg = ast._config()
+    if not cfg:
+        raise HTTPException(
+            status_code=503,
+            detail="No Asterisk integration is enabled — this places a real call through Asterisk.",
+        )
+    result = await ast.AsteriskARI(cfg).originate_inbound(number)
+    if not result:
+        raise HTTPException(status_code=502, detail="Asterisk refused the call. Check its logs.")
+    logger.info("calling: simulated inbound from %s by %s", number, staff["id"])
+    return {"ok": True, "channel": result.get("id"), "caller_number": number}
+
+
 @router.post("/calls/{call_id}/answer-ai")
 async def answer_with_ai(call_id: str, _=Depends(require_calling)):
     """AI picks up. INCOMING → AI_ANSWERING → AI_ACTIVE."""

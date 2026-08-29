@@ -26,6 +26,7 @@ import useCallingLive from "./useCallingLive";
 import {
   deleteIntegration, getAgent, getCall, getIntegrations, getLatency, getLive,
   getRecordingBlobUrl, getWebrtcCredentials, heartbeat, listCalls, registerDevice, saveAgent,
+  simulateInbound,
   saveAsterisk, saveExotel, saveGateway, startTestCall, testIntegration, unregisterDevice,
 } from "./callingApi";
 
@@ -125,6 +126,9 @@ function LiveTab({ live, deviceId, version, reload, available, setAvailable, sip
   const [scenario, setScenario] = useState("test_customer");
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
+  // A real Asterisk call, appearing to come from this number.
+  const [simNumber, setSimNumber] = useState("919876543210");
+  const hasAsterisk = (live?.telephony?.asterisk || []).some((a) => a.enabled);
 
   const calls = live?.calls || [];
 
@@ -179,6 +183,45 @@ function LiveTab({ live, deviceId, version, reload, available, setAvailable, sip
           {(live?.scenarios || []).find((s) => s.id === scenario)?.hint}
         </Typography>
         {error && <Alert severity="error" sx={{ mt: 1.5 }}>{error}</Alert>}
+
+        {hasAsterisk && (
+          <>
+            <Divider sx={{ my: 2 }} />
+            <Typography sx={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, color: "text.secondary", mb: 1 }}>
+              REAL CALL THROUGH ASTERISK
+            </Typography>
+            <Stack direction="row" spacing={1.5} alignItems="flex-start" flexWrap="wrap" useFlexGap>
+              <TextField
+                size="small"
+                label="Appears to call from"
+                value={simNumber}
+                onChange={(e) => setSimNumber(e.target.value.replace(/\D/g, ""))}
+                sx={{ width: 200 }}
+                helperText="With country code"
+              />
+              <Button
+                variant="outlined"
+                onClick={async () => {
+                  setError("");
+                  try {
+                    await simulateInbound(simNumber);
+                    reload();
+                  } catch (err) {
+                    setError(err?.response?.data?.detail || "Asterisk refused the call.");
+                  }
+                }}
+              >
+                PLACE REAL CALL
+              </Button>
+              <Typography sx={{ fontSize: 12, color: "text.secondary", maxWidth: 460, pt: 0.5 }}>
+                Goes through Asterisk exactly as a trunk call does — Stasis, customer lookup,
+                staff ringing, WebRTC audio, recording. Only the last mile is simulated. You can
+                also dial <strong>9{simNumber || "…"}</strong> from any softphone registered to
+                Asterisk for full two-way audio.
+              </Typography>
+            </Stack>
+          </>
+        )}
       </Paper>
 
       {calls.length === 0 && (
