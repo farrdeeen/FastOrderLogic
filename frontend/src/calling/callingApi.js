@@ -6,9 +6,29 @@ import api from "../api/axiosInstance";
 
 // ── Live ──────────────────────────────────────────────────────────────────────
 
+// The sitewide ring bar and the Calling page both refetch on the same version
+// bump, from the same synchronous announce() — two identical requests, a beat
+// apart, for the heaviest read the module has. Sharing the in-flight promise
+// makes that one request with two readers. Deliberately NOT a TTL cache: nothing
+// is held after it resolves, so a later caller still gets fresh data.
+let liveInFlight = null;
+
 export async function getLive() {
-  const { data } = await api.get("/calling/live");
-  return data;
+  if (liveInFlight) return liveInFlight;
+  const done = () => {
+    liveInFlight = null;
+  };
+  liveInFlight = api.get("/calling/live").then(
+    (response) => {
+      done();
+      return response.data;
+    },
+    (error) => {
+      done();
+      throw error;
+    },
+  );
+  return liveInFlight;
 }
 
 export async function startTestCall(scenario) {
@@ -106,9 +126,12 @@ export async function getCall(callId) {
 // Recordings are NOT public URLs — the file lives outside the /media tree and this
 // endpoint is behind the same page gate as everything else, so the browser has to
 // fetch it with the bearer token and play it from a blob.
-export async function getRecordingBlobUrl(callId) {
+export async function getRecordingBlobUrl(callId, onProgress) {
   const { data } = await api.get(`/calling/calls/${callId}/recording`, {
     responseType: "blob",
+    // The whole file has to arrive before it can be played, so the player says
+    // how much of it has — a slow recording should look slow, not broken.
+    onDownloadProgress: onProgress ? (e) => onProgress(e.loaded || 0) : undefined,
   });
   return URL.createObjectURL(data);
 }
@@ -124,6 +147,29 @@ export async function uploadRecording(callId, blob, durationSeconds, extension =
 }
 
 // ── Presence ──────────────────────────────────────────────────────────────────
+
+// One id per browser tab, so two tabs of the same staff member are two devices —
+// which is exactly the multi-device case the ring logic has to get right. It is
+// here rather than in a component because presence, the ring bar and the Calling
+// page must all send the SAME id; two of them inventing their own would register
+// two devices for one tab and let a call be answered twice.
+let _deviceId = "";
+
+export function deviceId() {
+  if (_deviceId) return _deviceId;
+  const key = "fol_calling_device_id";
+  const fresh = () => `web-${Math.random().toString(36).slice(2, 10)}`;
+  // Wrapped because Safari in private mode throws on sessionStorage rather than
+  // returning null. A device that cannot persist its id still works — it just
+  // registers as a new device after a reload.
+  try {
+    _deviceId = sessionStorage.getItem(key) || fresh();
+    sessionStorage.setItem(key, _deviceId);
+  } catch {
+    _deviceId = fresh();
+  }
+  return _deviceId;
+}
 
 export async function registerDevice(payload) {
   const { data } = await api.post("/calling/devices/register", payload);

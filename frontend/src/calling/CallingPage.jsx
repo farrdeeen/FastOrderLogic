@@ -7,59 +7,81 @@
 // this codebase's own convention rather than a router bolted on for one page.
 //
 // A separate top-level module by construction: nothing here imports from ../chat.
+//
+// THEMING. Everything below renders inside one local ThemeProvider, the same
+// convention marketing and reels use, so the module follows the app's light/dark
+// toggle instead of sitting in permanent daylight on a dark shell.
+//
+// RINGING lives in IncomingCallBar, mounted sitewide by App.jsx — not here. This
+// page is where a call is worked, not where it is answered.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Alert, Box, Button, Chip, CircularProgress, Dialog, DialogContent, DialogTitle,
-  Divider, FormControl, FormControlLabel, InputLabel, MenuItem, Paper, Select,
-  Stack, Switch, Tab, Table, TableBody, TableCell, TableHead, TableRow, Tabs,
-  TextField, Tooltip, Typography,
+  Alert, Box, Button, ButtonBase, Chip, CircularProgress, Dialog, DialogContent,
+  DialogTitle, Divider, FormControl, FormControlLabel, IconButton, InputLabel,
+  MenuItem, Paper, Select, Stack, Switch, Table, TableBody, TableCell, TableHead,
+  TableRow, TextField, ThemeProvider, Tooltip, Typography, useMediaQuery, useTheme,
 } from "@mui/material";
-import { useMediaQuery, useTheme } from "@mui/material";
+import {
+  Close as CloseIcon,
+  GraphicEq as LiveIcon,
+  History as HistoryIcon,
+  Hub as HubIcon,
+  PhoneInTalk as PhoneIcon,
+  SmartToy as AgentIcon,
+  Speed as SpeedIcon,
+} from "@mui/icons-material";
 import { useUser } from "@clerk/clerk-react";
 
 import LiveCallPanel from "./LiveCallPanel";
 import * as softphone from "./softphone";
 import { grantAll, releaseMic } from "./permissions";
-import { registerChatNotificationWorker, ensureChatPushSubscription } from "../chat/pushNotifications";
 import useCallingLive from "./useCallingLive";
+import useCallingDevice from "./useCallingDevice";
+import { useThemeController } from "../dashboard/theme";
+import { callTokens, makeCallingTheme } from "./callingTheme";
 import {
   deleteIntegration, getAgent, getCall, getIntegrations, getLatency, getLive,
-  getRecordingBlobUrl, getWebrtcCredentials, heartbeat, listCalls, registerDevice, saveAgent,
-  simulateInbound,
-  saveAsterisk, saveExotel, saveGateway, startTestCall, testIntegration, unregisterDevice,
+  getRecordingBlobUrl, listCalls, saveAgent, simulateInbound,
+  saveAsterisk, saveExotel, saveGateway, startTestCall, testIntegration,
 } from "./callingApi";
 
-const HEARTBEAT_MS = 15000;
+// ── Shared bits of chrome ─────────────────────────────────────────────────────
 
-// One id per browser tab, so two tabs of the same staff member are two devices —
-// which is exactly the multi-device case the ring logic has to get right.
-function useDeviceId() {
-  return useMemo(() => {
-    const key = "fol_calling_device_id";
-    // Wrapped because Safari in private mode throws on sessionStorage rather than
-    // returning null. A device that cannot persist its id still works — it just
-    // registers as a new device after a reload.
-    try {
-      const existing = sessionStorage.getItem(key);
-      if (existing) return existing;
-      const id = `web-${Math.random().toString(36).slice(2, 10)}`;
-      sessionStorage.setItem(key, id);
-      return id;
-    } catch {
-      return `web-${Math.random().toString(36).slice(2, 10)}`;
-    }
-  }, []);
+function Card({ children, t, sx, pad = 2.25 }) {
+  return (
+    <Paper
+      elevation={0}
+      sx={{
+        p: { xs: 1.75, sm: pad },
+        bgcolor: t.card,
+        border: "1px solid",
+        borderColor: t.border,
+        borderRadius: 3,
+        ...sx,
+      }}
+    >
+      {children}
+    </Paper>
+  );
 }
 
-function Stat({ label, value, unit = "ms" }) {
+function Label({ children, t, sx }) {
+  return (
+    <Typography sx={{ fontSize: 10.5, fontWeight: 800, letterSpacing: 1.1, color: t.faint, ...sx }}>
+      {children}
+    </Typography>
+  );
+}
+
+function Stat({ label, value, unit = "ms", t }) {
   return (
     <Box sx={{ minWidth: 92 }}>
-      <Typography sx={{ fontSize: 10, letterSpacing: 0.8, color: "text.secondary", fontWeight: 700 }}>
+      <Typography sx={{ fontSize: 10, letterSpacing: 0.8, color: t.faint, fontWeight: 800 }}>
         {label}
       </Typography>
-      <Typography sx={{ fontSize: 18, fontWeight: 700 }}>
-        {value === null || value === undefined ? "—" : `${value} ${unit}`}
+      <Typography sx={{ fontSize: 17, fontWeight: 750, color: t.text, overflowWrap: "anywhere" }}>
+        {value === null || value === undefined ? "—" : `${value}${unit ? ` ${unit}` : ""}`}
       </Typography>
     </Box>
   );
@@ -67,16 +89,14 @@ function Stat({ label, value, unit = "ms" }) {
 
 // ── Telephony connection panel ────────────────────────────────────────────────
 
-function TelephonyPanel({ live }) {
+function TelephonyPanel({ live, t }) {
   const gateways = live?.telephony?.gateways || [];
   const asterisk = live?.telephony?.asterisk || [];
   const testMode = live?.test_mode;
 
   return (
-    <Paper elevation={0} sx={{ p: 2, border: "1px solid", borderColor: "divider", borderRadius: 2 }}>
-      <Typography sx={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, color: "text.secondary", mb: 1.5 }}>
-        TELEPHONY CONNECTION
-      </Typography>
+    <Card t={t}>
+      <Label t={t} sx={{ mb: 1.5 }}>TELEPHONY CONNECTION</Label>
 
       {testMode && gateways.length === 0 && (
         // Deliberately NOT a fabricated signal reading. The brief is explicit:
@@ -90,39 +110,39 @@ function TelephonyPanel({ live }) {
 
       <Stack spacing={1}>
         {gateways.map((gateway) => {
-          const t = gateway.telemetry || {};
+          const tele = gateway.telemetry || {};
           return (
-            <Box key={gateway.id} sx={{ display: "flex", gap: 2, flexWrap: "wrap", alignItems: "center" }}>
-              <Typography sx={{ fontWeight: 600, fontSize: 14 }}>{gateway.name}</Typography>
+            <Box key={gateway.id} sx={{ display: "flex", gap: 1, flexWrap: "wrap", alignItems: "center" }}>
+              <Typography sx={{ fontWeight: 700, fontSize: 14, color: t.text }}>{gateway.name}</Typography>
               <Chip size="small" label={gateway.status} color={gateway.status === "CONNECTED" ? "success" : "default"} />
-              <Chip size="small" variant="outlined" label={`SIM ${t.sim_present ? "PRESENT" : "—"}`} />
-              <Chip size="small" variant="outlined" label={t.operator || "operator —"} />
-              <Chip size="small" variant="outlined" label={t.network_type || "network —"} />
-              <Chip size="small" variant="outlined" label={t.signal_dbm != null ? `${t.signal_dbm} dBm` : "signal —"} />
-              <Chip size="small" variant="outlined" label={`SIP ${t.sip_state || "—"}`} />
-              <Typography sx={{ fontSize: 12, color: "text.secondary" }}>
+              <Chip size="small" variant="outlined" label={`SIM ${tele.sim_present ? "PRESENT" : "—"}`} />
+              <Chip size="small" variant="outlined" label={tele.operator || "operator —"} />
+              <Chip size="small" variant="outlined" label={tele.network_type || "network —"} />
+              <Chip size="small" variant="outlined" label={tele.signal_dbm != null ? `${tele.signal_dbm} dBm` : "signal —"} />
+              <Chip size="small" variant="outlined" label={`SIP ${tele.sip_state || "—"}`} />
+              <Typography sx={{ fontSize: 12, color: t.sub }}>
                 last heartbeat {gateway.last_seen ? new Date(gateway.last_seen).toLocaleTimeString() : "never"}
               </Typography>
             </Box>
           );
         })}
         {asterisk.map((box) => (
-          <Box key={box.id} sx={{ display: "flex", gap: 2, alignItems: "center" }}>
-            <Typography sx={{ fontWeight: 600, fontSize: 14 }}>{box.name}</Typography>
+          <Box key={box.id} sx={{ display: "flex", gap: 1.5, alignItems: "center", flexWrap: "wrap" }}>
+            <Typography sx={{ fontWeight: 700, fontSize: 14, color: t.text }}>{box.name}</Typography>
             <Chip size="small" label={`Asterisk ${box.status}`} />
-            <Typography sx={{ fontSize: 12, color: "text.secondary" }}>
+            <Typography sx={{ fontSize: 12, color: t.sub, fontFamily: "monospace" }}>
               {box.config?.host}:{box.config?.ari_port}
             </Typography>
           </Box>
         ))}
       </Stack>
-    </Paper>
+    </Card>
   );
 }
 
 // ── Live tab ──────────────────────────────────────────────────────────────────
 
-function LiveTab({ live, deviceId, version, reload, available, setAvailable, pendingAction, onActionHandled, phone }) {
+function LiveTab({ live, version, reload, available, setAvailable, phone, t }) {
   const [scenario, setScenario] = useState("test_customer");
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
@@ -147,14 +167,33 @@ function LiveTab({ live, deviceId, version, reload, available, setAvailable, pen
 
   return (
     <Stack spacing={2}>
-      <TelephonyPanel live={live} />
+      <TelephonyPanel live={live} t={t} />
 
-      <Paper elevation={0} sx={{ p: 2, border: "1px solid", borderColor: "divider", borderRadius: 2 }}>
-        <Stack direction="row" spacing={2} alignItems="center" flexWrap="wrap" useFlexGap>
-          <FormControlLabel
-            control={<Switch checked={available} onChange={(e) => setAvailable(e.target.checked)} />}
-            label={available ? "AVAILABLE — this device will ring" : "ONLINE — not accepting calls"}
-          />
+      <Card t={t}>
+        <Box
+          sx={{
+            display: "flex", gap: 1.5, alignItems: { xs: "stretch", md: "center" },
+            flexDirection: { xs: "column", md: "row" }, flexWrap: "wrap",
+          }}
+        >
+          <Box
+            sx={{
+              display: "flex", alignItems: "center", gap: 1.25, px: 1.5, py: 1,
+              borderRadius: 2, bgcolor: available ? t.okSoft : t.cardAlt,
+              border: "1px solid", borderColor: available ? `${t.ok}55` : t.border,
+            }}
+          >
+            <Switch checked={available} onChange={(e) => setAvailable(e.target.checked)} size="small" />
+            <Box>
+              <Typography sx={{ fontSize: 13, fontWeight: 750, color: available ? t.ok : t.sub }}>
+                {available ? "Available" : "Online, not accepting"}
+              </Typography>
+              <Typography sx={{ fontSize: 11, color: t.faint }}>
+                {available ? "This device will ring" : "Calls ring elsewhere"}
+              </Typography>
+            </Box>
+          </Box>
+
           <Chip
             size="small"
             variant="outlined"
@@ -165,10 +204,12 @@ function LiveTab({ live, deviceId, version, reload, available, setAvailable, pen
                   ? "No softphone"
                   : "Assigning extension…"
             }
-            sx={{ fontFamily: "monospace" }}
+            sx={{ fontFamily: "monospace", alignSelf: "center" }}
           />
+
           <Box sx={{ flexGrow: 1 }} />
-          <FormControl size="small" sx={{ minWidth: 240 }}>
+
+          <FormControl size="small" sx={{ minWidth: { xs: "100%", sm: 230 } }}>
             <InputLabel>Test caller</InputLabel>
             <Select value={scenario} label="Test caller" onChange={(e) => setScenario(e.target.value)}>
               {(live?.scenarios || []).map((option) => (
@@ -178,21 +219,26 @@ function LiveTab({ live, deviceId, version, reload, available, setAvailable, pen
               ))}
             </Select>
           </FormControl>
-          <Button variant="contained" onClick={start} disabled={starting || !live?.test_mode}>
-            {starting ? "Starting…" : "START TEST CALL"}
+          <Button
+            variant="contained"
+            size="large"
+            startIcon={<PhoneIcon />}
+            onClick={start}
+            disabled={starting || !live?.test_mode}
+            sx={{ whiteSpace: "nowrap" }}
+          >
+            {starting ? "Starting…" : "Start test call"}
           </Button>
-        </Stack>
-        <Typography sx={{ fontSize: 12, color: "text.secondary", mt: 1 }}>
+        </Box>
+        <Typography sx={{ fontSize: 12, color: t.sub, mt: 1.25 }}>
           {(live?.scenarios || []).find((s) => s.id === scenario)?.hint}
         </Typography>
         {error && <Alert severity="error" sx={{ mt: 1.5 }}>{error}</Alert>}
 
         {hasAsterisk && (
           <>
-            <Divider sx={{ my: 2 }} />
-            <Typography sx={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, color: "text.secondary", mb: 1 }}>
-              REAL CALL THROUGH ASTERISK
-            </Typography>
+            <Divider sx={{ my: 2, borderColor: t.border }} />
+            <Label t={t} sx={{ mb: 1 }}>REAL CALL THROUGH ASTERISK</Label>
             <Stack direction="row" spacing={1.5} alignItems="flex-start" flexWrap="wrap" useFlexGap>
               <TextField
                 size="small"
@@ -214,7 +260,7 @@ function LiveTab({ live, deviceId, version, reload, available, setAvailable, pen
                   }
                 }}
               >
-                PLACE REAL CALL
+                Place real call
               </Button>
               <Button
                 variant="contained"
@@ -232,7 +278,7 @@ function LiveTab({ live, deviceId, version, reload, available, setAvailable, pen
                 }}
                 disabled={phone.state !== "registered"}
               >
-                CALL IN AS CUSTOMER
+                Call in as customer
               </Button>
               {phone.state !== "registered" && (
                 <Alert severity="warning" sx={{ fontSize: 12, py: 0, width: "100%" }}>
@@ -240,10 +286,10 @@ function LiveTab({ live, deviceId, version, reload, available, setAvailable, pen
                   {phone.detail || "Dialling out needs it registered — reload the page and allow the microphone."}
                 </Alert>
               )}
-              <Typography sx={{ fontSize: 12, color: "text.secondary", maxWidth: 460, pt: 0.5 }}>
-                <strong>PLACE REAL CALL</strong> makes Asterisk ring you with a recorded caller —
-                one device, no talking back. <strong>CALL IN AS CUSTOMER</strong> dials out from
-                <em>this</em> browser, so open the app on a second device to answer as staff and you
+              <Typography sx={{ fontSize: 12, color: t.sub, maxWidth: 460, pt: 0.5 }}>
+                <strong>Place real call</strong> makes Asterisk ring you with a recorded caller —
+                one device, no talking back. <strong>Call in as customer</strong> dials out from
+                <em> this</em> browser, so open the app on a second device to answer as staff and you
                 have a real two-way conversation. Both go through Asterisk exactly as a trunk call
                 will — Stasis, customer lookup, ringing, recording, transcript. Only the last mile
                 is simulated.
@@ -251,63 +297,151 @@ function LiveTab({ live, deviceId, version, reload, available, setAvailable, pen
             </Stack>
           </>
         )}
-      </Paper>
+      </Card>
 
       {calls.length === 0 && (
-        <Paper elevation={0} sx={{ p: 4, textAlign: "center", border: "1px dashed", borderColor: "divider", borderRadius: 2 }}>
-          <Typography sx={{ color: "text.secondary" }}>No active calls.</Typography>
+        <Paper
+          elevation={0}
+          sx={{
+            py: 6, px: 3, textAlign: "center", bgcolor: t.card,
+            border: "1px dashed", borderColor: t.borderStrong, borderRadius: 3,
+          }}
+        >
+          <PhoneIcon sx={{ fontSize: 34, color: t.faint, mb: 1 }} />
+          <Typography sx={{ color: t.sub, fontWeight: 650 }}>No active calls.</Typography>
+          <Typography sx={{ color: t.faint, fontSize: 13, mt: 0.5 }}>
+            Start a test call above, or wait for the phone to ring.
+          </Typography>
         </Paper>
       )}
 
       {calls.map((call) => (
-        <LiveCallPanel
-          key={call.id}
-          call={call}
-          deviceId={deviceId}
-          version={version}
-          onChanged={reload}
-          pendingAction={pendingAction}
-          onActionHandled={onActionHandled}
-        />
+        <LiveCallPanel key={call.id} call={call} version={version} onChanged={reload} />
       ))}
 
-      <Paper elevation={0} sx={{ p: 2, border: "1px solid", borderColor: "divider", borderRadius: 2 }}>
-        <Typography sx={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, color: "text.secondary", mb: 1 }}>
-          STAFF DEVICES
-        </Typography>
-        <Stack spacing={0.5}>
+      <Card t={t}>
+        <Label t={t} sx={{ mb: 1.25 }}>STAFF DEVICES</Label>
+        <Stack spacing={0.75}>
           {(live?.devices || []).map((device) => (
-            <Box key={device.device_id} sx={{ display: "flex", gap: 1.5, alignItems: "center" }}>
+            <Box key={device.device_id} sx={{ display: "flex", gap: 1.25, alignItems: "center", flexWrap: "wrap" }}>
               <Chip
                 size="small"
                 label={device.status}
                 color={device.status === "AVAILABLE" ? "success" : device.status === "BUSY" ? "warning" : "default"}
               />
-              <Typography sx={{ fontSize: 13 }}>{device.staff_name || device.staff_id}</Typography>
-              <Typography sx={{ fontSize: 12, color: "text.secondary", fontFamily: "monospace" }}>
+              <Typography sx={{ fontSize: 13, color: t.text }}>{device.staff_name || device.staff_id}</Typography>
+              <Typography sx={{ fontSize: 11.5, color: t.faint, fontFamily: "monospace" }}>
                 {device.device_type} · {device.device_id}
               </Typography>
             </Box>
           ))}
           {(live?.devices || []).length === 0 && (
-            <Typography sx={{ fontSize: 13, color: "text.secondary" }}>No devices registered.</Typography>
+            <Typography sx={{ fontSize: 13, color: t.sub }}>No devices registered.</Typography>
           )}
         </Stack>
-      </Paper>
+      </Card>
     </Stack>
+  );
+}
+
+// ── Recording player ──────────────────────────────────────────────────────────
+
+const SPEEDS = [1, 1.25, 1.5, 1.75, 2];
+
+/**
+ * Playback for one call recording.
+ *
+ * TWO REASONS THIS IS NOT A BARE <audio>.
+ *   • Speed. Reviewing a six-minute call at 1× is the slowest possible way to do
+ *     it, and no browser exposes a rate control in its default player. The chips
+ *     set playbackRate, which is also re-applied on loadedmetadata because some
+ *     engines reset the rate when a new source finishes loading.
+ *   • Honesty about the wait. The file cannot stream: it is behind the bearer
+ *     token, so it arrives as one authenticated blob. Showing the transferred
+ *     bytes means a slow recording looks slow rather than broken.
+ */
+function RecordingPlayer({ callId, t }) {
+  const [url, setUrl] = useState("");
+  const [loaded, setLoaded] = useState(0);
+  const [failed, setFailed] = useState(false);
+  const [rate, setRate] = useState(1);
+  const audioRef = useRef(null);
+
+  useEffect(() => {
+    let dead = false;
+    let made = "";
+    setUrl("");
+    setFailed(false);
+    getRecordingBlobUrl(callId, (bytes) => !dead && setLoaded(bytes))
+      .then((value) => {
+        made = value;
+        if (dead) URL.revokeObjectURL(value);
+        else setUrl(value);
+      })
+      .catch(() => !dead && setFailed(true));
+    return () => {
+      dead = true;
+      if (made) URL.revokeObjectURL(made);
+    };
+  }, [callId]);
+
+  useEffect(() => {
+    if (audioRef.current) audioRef.current.playbackRate = rate;
+  }, [rate, url]);
+
+  if (failed) return <Alert severity="warning">The recording could not be fetched.</Alert>;
+  if (!url) {
+    return (
+      <Stack direction="row" spacing={1.25} alignItems="center">
+        <CircularProgress size={16} />
+        <Typography sx={{ fontSize: 12.5, color: t.sub }}>
+          Fetching the recording{loaded ? ` — ${Math.round(loaded / 1024)} kB` : ""}…
+        </Typography>
+      </Stack>
+    );
+  }
+
+  return (
+    <Box>
+      {/* The server converts WebM to AAC on upload, so this plays on iOS too. */}
+      <audio
+        ref={audioRef}
+        controls
+        src={url}
+        onLoadedMetadata={(e) => {
+          e.currentTarget.playbackRate = rate;
+        }}
+        // colorScheme is what makes Chrome paint its OWN transport dark; without
+        // it a white player sits in the middle of a dark dialog.
+        style={{ width: "100%", colorScheme: t.scheme }}
+      />
+      <Stack direction="row" spacing={0.75} alignItems="center" sx={{ mt: 1, flexWrap: "wrap" }} useFlexGap>
+        <SpeedIcon sx={{ fontSize: 16, color: t.faint }} />
+        {SPEEDS.map((value) => (
+          <Chip
+            key={value}
+            size="small"
+            label={`${value}×`}
+            onClick={() => setRate(value)}
+            variant={rate === value ? "filled" : "outlined"}
+            color={rate === value ? "primary" : "default"}
+          />
+        ))}
+      </Stack>
+    </Box>
   );
 }
 
 // ── Call detail ───────────────────────────────────────────────────────────────
 
-function CallDetailDialog({ callId, onClose }) {
+function CallDetailDialog({ callId, onClose, t }) {
   const [detail, setDetail] = useState(null);
-  const [audioUrl, setAudioUrl] = useState("");
   // A call record is mostly transcript, so on a phone it wants the whole screen.
   const phone = useMediaQuery(useTheme().breakpoints.down("sm"));
 
   useEffect(() => {
     let dead = false;
+    setDetail(null);
     if (!callId) return undefined;
     getCall(callId).then((data) => !dead && setDetail(data)).catch(() => {});
     return () => {
@@ -315,42 +449,48 @@ function CallDetailDialog({ callId, onClose }) {
     };
   }, [callId]);
 
-  useEffect(() => {
-    if (!detail?.has_recording) return undefined;
-    let url = "";
-    getRecordingBlobUrl(callId)
-      .then((value) => {
-        url = value;
-        setAudioUrl(value);
-      })
-      .catch(() => {});
-    return () => {
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [detail, callId]);
-
   const call = detail?.call;
 
   return (
-    <Dialog open={!!callId} onClose={onClose} maxWidth="md" fullWidth fullScreen={phone}>
-      <DialogTitle sx={{ fontSize: 16, fontWeight: 700 }}>
-        Call #{callId?.slice(0, 8)}
-        {call?.mode === "test" && <Chip size="small" color="warning" label="TEST" sx={{ ml: 1 }} />}
+    <Dialog
+      open={!!callId}
+      onClose={onClose}
+      maxWidth="md"
+      fullWidth
+      fullScreen={phone}
+      PaperProps={{ sx: { bgcolor: t.card, backgroundImage: "none", borderRadius: phone ? 0 : 3 } }}
+    >
+      <DialogTitle
+        sx={{
+          fontSize: 16, fontWeight: 800, display: "flex", alignItems: "center", gap: 1,
+          position: "sticky", top: 0, zIndex: 2, bgcolor: t.card,
+          borderBottom: "1px solid", borderColor: t.border,
+        }}
+      >
+        <Box sx={{ minWidth: 0, flexGrow: 1 }}>
+          Call #{callId?.slice(0, 8)}
+          {call?.mode === "test" && <Chip size="small" color="warning" label="TEST" sx={{ ml: 1 }} />}
+        </Box>
+        {/* A full-screen dialog on a phone has no backdrop to tap, so without this
+            button there is literally no way out of it. */}
+        <IconButton aria-label="Close" onClick={onClose} edge="end" sx={{ color: t.sub }}>
+          <CloseIcon />
+        </IconButton>
       </DialogTitle>
-      <DialogContent dividers sx={{ px: { xs: 1.5, sm: 3 } }}>
+      <DialogContent dividers sx={{ px: { xs: 1.75, sm: 3 }, borderColor: t.border }}>
         {!detail && <CircularProgress size={22} />}
         {detail && (
-          <Stack spacing={2}>
-            <Box sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 1.5 }}>
-              <Stat label="STATUS" value={call.status} unit="" />
-              <Stat label="CALLER" value={`+${call.caller_number}`} unit="" />
-              <Stat label="CUSTOMER" value={call.customer_name || "unknown"} unit="" />
-              <Stat label="DURATION" value={call.duration_sec} unit="s" />
-              <Stat label="INTENT" value={call.intent || "—"} unit="" />
-              <Stat label="OUTCOME" value={call.outcome || "—"} unit="" />
-              <Stat label="ORDER" value={call.order_id || "—"} unit="" />
-              <Stat label="LANGUAGE" value={call.language || "—"} unit="" />
-              <Stat label="TAKEOVER" value={call.answered_by_name || "no"} unit="" />
+          <Stack spacing={2.5}>
+            <Box sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(132px, 1fr))", gap: 1.5 }}>
+              <Stat t={t} label="STATUS" value={call.status} unit="" />
+              <Stat t={t} label="CALLER" value={`+${call.caller_number}`} unit="" />
+              <Stat t={t} label="CUSTOMER" value={call.customer_name || "unknown"} unit="" />
+              <Stat t={t} label="DURATION" value={call.duration_sec} unit="s" />
+              <Stat t={t} label="INTENT" value={call.intent || "—"} unit="" />
+              <Stat t={t} label="OUTCOME" value={call.outcome || "—"} unit="" />
+              <Stat t={t} label="ORDER" value={call.order_id || "—"} unit="" />
+              <Stat t={t} label="LANGUAGE" value={call.language || "—"} unit="" />
+              <Stat t={t} label="TAKEOVER" value={call.answered_by_name || "no"} unit="" />
             </Box>
 
             {call.summary && (
@@ -361,63 +501,62 @@ function CallDetailDialog({ callId, onClose }) {
 
             {detail.has_recording && (
               <Box>
-                <Typography sx={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, color: "text.secondary", mb: 0.5 }}>
-                  RECORDING
-                </Typography>
-                {audioUrl ? (
-                  // preload="metadata" so a phone on mobile data does not pull the
-                  // whole file before the manager decides to play it. The server
-                  // converts WebM to AAC on upload, so this plays on iOS too.
-                  <audio controls preload="metadata" src={audioUrl} style={{ width: "100%" }} />
-                ) : (
-                  <CircularProgress size={18} />
-                )}
+                <Label t={t} sx={{ mb: 0.75 }}>RECORDING</Label>
+                <RecordingPlayer callId={callId} t={t} />
               </Box>
             )}
 
             <Box>
-              <Typography sx={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, color: "text.secondary", mb: 0.5 }}>
-                TRANSCRIPT
-              </Typography>
-              <Stack spacing={0.5}>
+              <Label t={t} sx={{ mb: 1 }}>TRANSCRIPT</Label>
+              <Stack spacing={0.75}>
                 {detail.transcript.map((line, index) => (
-                  <Typography key={index} sx={{ fontSize: 13.5 }}>
-                    <strong style={{ textTransform: "uppercase", fontSize: 10, marginRight: 8 }}>
-                      {line.speaker}
-                    </strong>
-                    {line.text}
-                  </Typography>
+                  <Box
+                    key={index}
+                    sx={{
+                      p: 1.25, borderRadius: 2,
+                      bgcolor: line.speaker === "ai" ? t.bubbleAi : line.speaker === "staff" ? t.bubbleStaff : t.bubbleCustomer,
+                    }}
+                  >
+                    <Typography sx={{ fontSize: 9.5, fontWeight: 800, letterSpacing: 0.9, color: t.faint }}>
+                      {String(line.speaker || "").toUpperCase()}
+                    </Typography>
+                    <Typography sx={{ fontSize: 13.5, color: t.text }}>{line.text}</Typography>
+                  </Box>
                 ))}
+                {detail.transcript.length === 0 && (
+                  <Typography sx={{ fontSize: 13, color: t.sub }}>Nothing was said.</Typography>
+                )}
               </Stack>
             </Box>
 
             <Box>
-              <Typography sx={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, color: "text.secondary", mb: 0.5 }}>
-                TIMELINE, TOOLS AND AUDIT
-              </Typography>
-              <Stack spacing={0.25}>
+              <Label t={t} sx={{ mb: 0.75 }}>TIMELINE, TOOLS AND AUDIT</Label>
+              <Box
+                sx={{
+                  p: 1.25, borderRadius: 2, bgcolor: t.cardAlt,
+                  border: "1px solid", borderColor: t.border, overflowX: "auto",
+                }}
+              >
                 {detail.events
                   .filter((e) => e.event_type !== "transcript")
                   .map((event) => (
-                    <Typography key={event.id} sx={{ fontFamily: "monospace", fontSize: 11.5 }}>
+                    <Typography key={event.id} sx={{ fontFamily: "monospace", fontSize: 11.5, color: t.sub, whiteSpace: "nowrap" }}>
                       {new Date(event.created_at).toLocaleTimeString()} · {event.event_type}
                       {event.text ? ` · ${event.text}` : ""}
                       {event.latency_ms != null ? ` · ${event.latency_ms} ms` : ""}
                     </Typography>
                   ))}
-              </Stack>
+              </Box>
             </Box>
 
-            <Box>
-              <Typography sx={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, color: "text.secondary", mb: 0.5 }}>
-                MEASURED LATENCY
-              </Typography>
+            <Box sx={{ pb: 1 }}>
+              <Label t={t} sx={{ mb: 0.75 }}>MEASURED LATENCY</Label>
               <Stack direction="row" spacing={3} flexWrap="wrap" useFlexGap>
-                <Stat label="AI P50" value={detail.latency.ai_response_ms.p50} />
-                <Stat label="AI P95" value={detail.latency.ai_response_ms.p95} />
-                <Stat label="AI MAX" value={detail.latency.ai_response_ms.max} />
-                <Stat label="RING NOTIFY" value={detail.latency.stages.ring_notification_ms} />
-                <Stat label="ANSWER SETUP" value={detail.latency.stages.answer_setup_ms} />
+                <Stat t={t} label="AI P50" value={detail.latency.ai_response_ms.p50} />
+                <Stat t={t} label="AI P95" value={detail.latency.ai_response_ms.p95} />
+                <Stat t={t} label="AI MAX" value={detail.latency.ai_response_ms.max} />
+                <Stat t={t} label="RING NOTIFY" value={detail.latency.stages.ring_notification_ms} />
+                <Stat t={t} label="ANSWER SETUP" value={detail.latency.stages.answer_setup_ms} />
               </Stack>
             </Box>
           </Stack>
@@ -429,13 +568,17 @@ function CallDetailDialog({ callId, onClose }) {
 
 // ── History tab ───────────────────────────────────────────────────────────────
 
-function HistoryTab({ version, openCall, setOpenCall }) {
+const HISTORY_COLUMNS = ["Call", "Phone", "Customer", "Started", "Duration", "Lang", "Handled", "Order", "Rec", "Outcome"];
+
+function HistoryTab({ version, openCall, setOpenCall, t }) {
   const [filters, setFilters] = useState({
     date_from: "", date_to: "", phone: "", customer: "",
     handled_by: "", answered: "", outcome: "", mode: "",
   });
   const [calls, setCalls] = useState([]);
   const [loading, setLoading] = useState(false);
+  // A ten-column table is unusable on a phone; the same rows become cards there.
+  const compact = useMediaQuery(useTheme().breakpoints.down("md"));
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -454,13 +597,13 @@ function HistoryTab({ version, openCall, setOpenCall }) {
 
   return (
     <Stack spacing={2}>
-      <Paper elevation={0} sx={{ p: 2, border: "1px solid", borderColor: "divider", borderRadius: 2 }}>
-        <Stack direction="row" spacing={1.5} flexWrap="wrap" useFlexGap>
+      <Card t={t}>
+        <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr 1fr", md: "repeat(auto-fit, minmax(140px, 1fr))" }, gap: 1.25 }}>
           <TextField size="small" type="date" label="From" InputLabelProps={{ shrink: true }} value={filters.date_from} onChange={set("date_from")} />
           <TextField size="small" type="date" label="To" InputLabelProps={{ shrink: true }} value={filters.date_to} onChange={set("date_to")} />
           <TextField size="small" label="Phone" value={filters.phone} onChange={set("phone")} />
           <TextField size="small" label="Customer" value={filters.customer} onChange={set("customer")} />
-          <FormControl size="small" sx={{ minWidth: 130 }}>
+          <FormControl size="small">
             <InputLabel>Handled by</InputLabel>
             <Select label="Handled by" value={filters.handled_by} onChange={set("handled_by")}>
               <MenuItem value="">Any</MenuItem>
@@ -468,7 +611,7 @@ function HistoryTab({ version, openCall, setOpenCall }) {
               <MenuItem value="human">Human takeover</MenuItem>
             </Select>
           </FormControl>
-          <FormControl size="small" sx={{ minWidth: 130 }}>
+          <FormControl size="small">
             <InputLabel>Answered</InputLabel>
             <Select label="Answered" value={filters.answered} onChange={set("answered")}>
               <MenuItem value="">Any</MenuItem>
@@ -476,7 +619,7 @@ function HistoryTab({ version, openCall, setOpenCall }) {
               <MenuItem value="missed">Missed / declined</MenuItem>
             </Select>
           </FormControl>
-          <FormControl size="small" sx={{ minWidth: 120 }}>
+          <FormControl size="small">
             <InputLabel>Mode</InputLabel>
             <Select label="Mode" value={filters.mode} onChange={set("mode")}>
               <MenuItem value="">Any</MenuItem>
@@ -484,48 +627,89 @@ function HistoryTab({ version, openCall, setOpenCall }) {
               <MenuItem value="live">Live</MenuItem>
             </Select>
           </FormControl>
+        </Box>
+      </Card>
+
+      {compact ? (
+        <Stack spacing={1.25}>
+          {calls.map((call) => (
+            <ButtonBase
+              key={call.id}
+              onClick={() => setOpenCall(call.id)}
+              sx={{
+                display: "block", textAlign: "left", width: "100%", p: 1.75, borderRadius: 3,
+                bgcolor: t.card, border: "1px solid", borderColor: t.border,
+              }}
+            >
+              <Box sx={{ display: "flex", alignItems: "baseline", gap: 1 }}>
+                <Typography sx={{ fontWeight: 750, fontSize: 15, color: t.text, minWidth: 0, flexGrow: 1 }} noWrap>
+                  {call.customer_name || `+${call.caller_number}`}
+                </Typography>
+                <Typography sx={{ fontSize: 11.5, color: t.faint, whiteSpace: "nowrap" }}>
+                  {new Date(call.created_at).toLocaleString()}
+                </Typography>
+              </Box>
+              <Typography sx={{ fontSize: 12, color: t.sub, mb: 1 }}>
+                {call.customer_name ? `+${call.caller_number} · ` : ""}#{call.id.slice(0, 8)}
+              </Typography>
+              <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
+                <Chip size="small" label={call.outcome || call.status} />
+                <Chip size="small" variant="outlined" label={call.answered_by_name ? `Human · ${call.answered_by_name}` : "AI"} />
+                {call.duration_sec != null && <Chip size="small" variant="outlined" label={`${call.duration_sec}s`} />}
+                {call.language && <Chip size="small" variant="outlined" label={call.language.toUpperCase()} />}
+                {call.order_id && <Chip size="small" variant="outlined" label={call.order_id} />}
+                {call.recording_path && <Chip size="small" color="primary" variant="outlined" label="REC" />}
+                {call.mode === "test" && <Chip size="small" color="warning" variant="outlined" label="TEST" />}
+              </Stack>
+            </ButtonBase>
+          ))}
+          {calls.length === 0 && !loading && (
+            <Card t={t} sx={{ textAlign: "center", color: t.sub }}>No calls match these filters.</Card>
+          )}
         </Stack>
-      </Paper>
-
-      <Paper elevation={0} sx={{ border: "1px solid", borderColor: "divider", borderRadius: 2, overflowX: "auto" }}>
-        <Table size="small">
-          <TableHead>
-            <TableRow>
-              {["Call", "Phone", "Customer", "Started", "Duration", "Lang", "Handled", "Order", "Rec", "Outcome"].map((head) => (
-                <TableCell key={head} sx={{ fontWeight: 700, fontSize: 12 }}>{head}</TableCell>
-              ))}
-            </TableRow>
-          </TableHead>
-          <TableBody>
-            {calls.map((call) => (
-              <TableRow key={call.id} hover sx={{ cursor: "pointer" }} onClick={() => setOpenCall(call.id)}>
-                <TableCell sx={{ fontFamily: "monospace", fontSize: 12 }}>
-                  {call.id.slice(0, 8)}
-                  {call.mode === "test" && <Chip size="small" label="TEST" sx={{ ml: 0.5, height: 16, fontSize: 9 }} />}
-                </TableCell>
-                <TableCell sx={{ fontSize: 12 }}>+{call.caller_number}</TableCell>
-                <TableCell sx={{ fontSize: 12 }}>{call.customer_name || "—"}</TableCell>
-                <TableCell sx={{ fontSize: 12 }}>{new Date(call.created_at).toLocaleString()}</TableCell>
-                <TableCell sx={{ fontSize: 12 }}>{call.duration_sec != null ? `${call.duration_sec}s` : "—"}</TableCell>
-                <TableCell sx={{ fontSize: 12, textTransform: "uppercase" }}>{call.language || "—"}</TableCell>
-                <TableCell sx={{ fontSize: 12 }}>{call.answered_by_name ? `Human · ${call.answered_by_name}` : "AI"}</TableCell>
-                <TableCell sx={{ fontSize: 12 }}>{call.order_id || "—"}</TableCell>
-                <TableCell sx={{ fontSize: 12 }}>{call.recording_path ? "✓" : "—"}</TableCell>
-                <TableCell sx={{ fontSize: 12 }}>{call.outcome || call.status}</TableCell>
-              </TableRow>
-            ))}
-            {calls.length === 0 && !loading && (
+      ) : (
+        <Paper elevation={0} sx={{ bgcolor: t.card, border: "1px solid", borderColor: t.border, borderRadius: 3, overflowX: "auto" }}>
+          <Table size="small">
+            <TableHead>
               <TableRow>
-                <TableCell colSpan={10} sx={{ textAlign: "center", py: 3, color: "text.secondary" }}>
-                  No calls match these filters.
-                </TableCell>
+                {HISTORY_COLUMNS.map((head) => (
+                  <TableCell key={head} sx={{ fontWeight: 800, fontSize: 11, letterSpacing: 0.6, color: t.faint, borderColor: t.border }}>
+                    {head.toUpperCase()}
+                  </TableCell>
+                ))}
               </TableRow>
-            )}
-          </TableBody>
-        </Table>
-      </Paper>
+            </TableHead>
+            <TableBody>
+              {calls.map((call) => (
+                <TableRow key={call.id} hover sx={{ cursor: "pointer" }} onClick={() => setOpenCall(call.id)}>
+                  <TableCell sx={{ fontFamily: "monospace", fontSize: 12, borderColor: t.border }}>
+                    {call.id.slice(0, 8)}
+                    {call.mode === "test" && <Chip size="small" label="TEST" sx={{ ml: 0.5, height: 16, fontSize: 9 }} />}
+                  </TableCell>
+                  <TableCell sx={{ fontSize: 12, borderColor: t.border }}>+{call.caller_number}</TableCell>
+                  <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{call.customer_name || "—"}</TableCell>
+                  <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{new Date(call.created_at).toLocaleString()}</TableCell>
+                  <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{call.duration_sec != null ? `${call.duration_sec}s` : "—"}</TableCell>
+                  <TableCell sx={{ fontSize: 12, textTransform: "uppercase", borderColor: t.border }}>{call.language || "—"}</TableCell>
+                  <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{call.answered_by_name ? `Human · ${call.answered_by_name}` : "AI"}</TableCell>
+                  <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{call.order_id || "—"}</TableCell>
+                  <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{call.recording_path ? "✓" : "—"}</TableCell>
+                  <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{call.outcome || call.status}</TableCell>
+                </TableRow>
+              ))}
+              {calls.length === 0 && !loading && (
+                <TableRow>
+                  <TableCell colSpan={10} sx={{ textAlign: "center", py: 3, color: t.sub, borderColor: t.border }}>
+                    No calls match these filters.
+                  </TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+        </Paper>
+      )}
 
-      <CallDetailDialog callId={openCall} onClose={() => setOpenCall(null)} />
+      <CallDetailDialog callId={openCall} onClose={() => setOpenCall(null)} t={t} />
     </Stack>
   );
 }
@@ -550,7 +734,7 @@ const ASTERISK_BLANK = {
   external_host: "", internal_network: "", enabled: true,
 };
 
-function IntegrationForm({ title, blank, fields, onSave, note }) {
+function IntegrationForm({ title, blank, fields, onSave, note, t }) {
   const [form, setForm] = useState(blank);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState("");
@@ -558,10 +742,10 @@ function IntegrationForm({ title, blank, fields, onSave, note }) {
     setForm((f) => ({ ...f, [key]: event.target.type === "number" ? Number(event.target.value) : event.target.value }));
 
   return (
-    <Paper elevation={0} sx={{ p: 2, border: "1px solid", borderColor: "divider", borderRadius: 2 }}>
-      <Typography sx={{ fontWeight: 700, fontSize: 14, mb: 0.5 }}>{title}</Typography>
-      {note && <Typography sx={{ fontSize: 12, color: "text.secondary", mb: 1.5 }}>{note}</Typography>}
-      <Box sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 1.5 }}>
+    <Card t={t}>
+      <Typography sx={{ fontWeight: 750, fontSize: 14.5, mb: 0.5, color: t.text }}>{title}</Typography>
+      {note && <Typography sx={{ fontSize: 12, color: t.sub, mb: 1.5 }}>{note}</Typography>}
+      <Box sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 1.5 }}>
         {fields.map((field) => (
           <TextField
             key={field.key}
@@ -584,7 +768,6 @@ function IntegrationForm({ title, blank, fields, onSave, note }) {
       <Stack direction="row" spacing={1} sx={{ mt: 2 }}>
         <Button
           variant="contained"
-          size="small"
           onClick={async () => {
             setError("");
             setSaved("");
@@ -600,11 +783,11 @@ function IntegrationForm({ title, blank, fields, onSave, note }) {
           Save
         </Button>
       </Stack>
-    </Paper>
+    </Card>
   );
 }
 
-function IntegrationsTab({ version }) {
+function IntegrationsTab({ version, t }) {
   const [data, setData] = useState(null);
   const [message, setMessage] = useState("");
 
@@ -619,57 +802,57 @@ function IntegrationsTab({ version }) {
     <Stack spacing={2}>
       {message && <Alert severity="info" onClose={() => setMessage("")}>{message}</Alert>}
 
-      <Paper elevation={0} sx={{ p: 2, border: "1px solid", borderColor: "divider", borderRadius: 2 }}>
-        <Typography sx={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, color: "text.secondary", mb: 1.5 }}>
-          MESSAGING &amp; AI — reused, not reconfigured
-        </Typography>
+      <Card t={t}>
+        <Label t={t} sx={{ mb: 1.5 }}>MESSAGING &amp; AI — REUSED, NOT RECONFIGURED</Label>
         <Stack direction="row" spacing={3} flexWrap="wrap" useFlexGap>
           <Box>
             <Chip size="small" label={`WhatsApp ${data?.whatsapp?.status || "…"}`} color={data?.whatsapp?.status === "CONNECTED" ? "success" : "default"} />
-            <Typography sx={{ fontSize: 12, color: "text.secondary", mt: 0.5 }}>{data?.whatsapp?.detail}</Typography>
+            <Typography sx={{ fontSize: 12, color: t.sub, mt: 0.5 }}>{data?.whatsapp?.detail}</Typography>
           </Box>
           <Box>
             <Chip size="small" label={`${data?.ai?.provider || "AI"} ${data?.ai?.status || "…"}`} color={data?.ai?.status === "CONNECTED" ? "success" : "default"} />
-            <Typography sx={{ fontSize: 12, color: "text.secondary", mt: 0.5 }}>
+            <Typography sx={{ fontSize: 12, color: t.sub, mt: 0.5 }}>
               {data?.ai?.model} — {data?.ai?.detail}
             </Typography>
           </Box>
           <Box>
             <Chip size="small" color="warning" label={`PROVIDER ${data?.provider?.provider?.toUpperCase() || "TEST"}`} />
-            <Typography sx={{ fontSize: 12, color: "text.secondary", mt: 0.5 }}>
+            <Typography sx={{ fontSize: 12, color: t.sub, mt: 0.5 }}>
               Audio path: {data?.provider?.server_audio ? "server" : "browser (test mode)"}
             </Typography>
           </Box>
         </Stack>
-      </Paper>
+      </Card>
 
       {(data?.gateways?.length > 0 || data?.asterisk?.length > 0 || data?.exotel?.length > 0) && (
-        <Paper elevation={0} sx={{ border: "1px solid", borderColor: "divider", borderRadius: 2, overflowX: "auto" }}>
+        <Paper elevation={0} sx={{ bgcolor: t.card, border: "1px solid", borderColor: t.border, borderRadius: 3, overflowX: "auto" }}>
           <Table size="small">
             <TableHead>
               <TableRow>
                 {["Name", "Type", "SIM", "Signal", "Network", "SIP", "Status", ""].map((head) => (
-                  <TableCell key={head} sx={{ fontWeight: 700, fontSize: 12 }}>{head}</TableCell>
+                  <TableCell key={head} sx={{ fontWeight: 800, fontSize: 11, letterSpacing: 0.6, color: t.faint, borderColor: t.border }}>
+                    {head.toUpperCase()}
+                  </TableCell>
                 ))}
               </TableRow>
             </TableHead>
             <TableBody>
               {[...(data?.gateways || []), ...(data?.asterisk || []), ...(data?.exotel || [])].map((row) => {
-                const t = row.telemetry || {};
+                const tele = row.telemetry || {};
                 return (
                   <TableRow key={row.id}>
-                    <TableCell sx={{ fontSize: 12 }}>{row.name}</TableCell>
-                    <TableCell sx={{ fontSize: 12 }}>
+                    <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{row.name}</TableCell>
+                    <TableCell sx={{ fontSize: 12, borderColor: t.border }}>
                       {row.kind === "gateway" ? "SIM Gateway" : row.kind === "exotel" ? "Exotel SIP (inbound)" : "Asterisk"}
                     </TableCell>
-                    <TableCell sx={{ fontSize: 12 }}>{t.sim_present == null ? "—" : t.sim_present ? "Present" : "Absent"}</TableCell>
-                    <TableCell sx={{ fontSize: 12 }}>{t.signal_dbm != null ? `${t.signal_dbm} dBm` : "—"}</TableCell>
-                    <TableCell sx={{ fontSize: 12 }}>{t.network_type || "—"}</TableCell>
-                    <TableCell sx={{ fontSize: 12 }}>{t.sip_state || "—"}</TableCell>
-                    <TableCell sx={{ fontSize: 12 }}>
+                    <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{tele.sim_present == null ? "—" : tele.sim_present ? "Present" : "Absent"}</TableCell>
+                    <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{tele.signal_dbm != null ? `${tele.signal_dbm} dBm` : "—"}</TableCell>
+                    <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{tele.network_type || "—"}</TableCell>
+                    <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{tele.sip_state || "—"}</TableCell>
+                    <TableCell sx={{ borderColor: t.border }}>
                       <Chip size="small" label={row.status} color={row.status === "CONNECTED" ? "success" : row.status === "ERROR" ? "error" : "default"} />
                     </TableCell>
-                    <TableCell>
+                    <TableCell sx={{ borderColor: t.border }}>
                       <Stack direction="row" spacing={0.5}>
                         <Button size="small" onClick={async () => setMessage((await testIntegration(row.id)).detail)}>
                           Test
@@ -688,6 +871,7 @@ function IntegrationsTab({ version }) {
       )}
 
       <IntegrationForm
+        t={t}
         title="ADD SIM GATEWAY"
         note="The Android SIM Gateway is a separate device in the office — not the staff phone. Staff never need the SIM."
         blank={GATEWAY_BLANK}
@@ -709,6 +893,7 @@ function IntegrationsTab({ version }) {
       />
 
       <IntegrationForm
+        t={t}
         title="EXOTEL SIP TRUNK — INBOUND ONLY"
         note="Exotel is another SIP trunk into the same Asterisk, so nothing in the calling module changes. There is deliberately no outbound setting: this cannot originate a billable call."
         blank={EXOTEL_BLANK}
@@ -726,6 +911,7 @@ function IntegrationsTab({ version }) {
       />
 
       <IntegrationForm
+        t={t}
         title="ASTERISK CONNECTION"
         note="Configured here, never hard-coded. The calling logic talks to a CallProvider, so only the transport changes when this is enabled."
         blank={ASTERISK_BLANK}
@@ -753,7 +939,7 @@ function IntegrationsTab({ version }) {
 
 // ── Agents tab ────────────────────────────────────────────────────────────────
 
-function AgentsTab() {
+function AgentsTab({ t }) {
   const [data, setData] = useState(null);
   const [form, setForm] = useState(null);
   const [saved, setSaved] = useState("");
@@ -773,15 +959,15 @@ function AgentsTab() {
     setForm((f) => ({
       ...f,
       enabled_tools: f.enabled_tools.includes(tool)
-        ? f.enabled_tools.filter((t) => t !== tool)
+        ? f.enabled_tools.filter((x) => x !== tool)
         : [...f.enabled_tools, tool],
     }));
 
   return (
     <Stack spacing={2}>
-      <Paper elevation={0} sx={{ p: 2, border: "1px solid", borderColor: "divider", borderRadius: 2 }}>
-        <Typography sx={{ fontWeight: 700, fontSize: 14, mb: 1.5 }}>Voice agent</Typography>
-        <Box sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 1.5 }}>
+      <Card t={t}>
+        <Typography sx={{ fontWeight: 750, fontSize: 14.5, mb: 1.5, color: t.text }}>Voice agent</Typography>
+        <Box sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 1.5 }}>
           <TextField size="small" label="Agent name" value={form.name} onChange={set("name")} />
           <TextField
             size="small"
@@ -820,16 +1006,16 @@ function AgentsTab() {
           <em> first</em> sentence is listened for, because speech recognition has
           to be given one language before anyone has spoken.
         </Alert>
-      </Paper>
+      </Card>
 
-      <Paper elevation={0} sx={{ p: 2, border: "1px solid", borderColor: "divider", borderRadius: 2 }}>
-        <Typography sx={{ fontWeight: 700, fontSize: 14 }}>Enabled tools</Typography>
-        <Typography sx={{ fontSize: 12, color: "text.secondary", mb: 1.5 }}>
+      <Card t={t}>
+        <Typography sx={{ fontWeight: 750, fontSize: 14.5, color: t.text }}>Enabled tools</Typography>
+        <Typography sx={{ fontSize: 12, color: t.sub, mb: 1.5 }}>
           Every tool calls an existing service. <code>create_order</code> is off by
           default — it places a real, billable order through the same order service
           the chat bot uses.
         </Typography>
-        <Stack spacing={0.5}>
+        <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" }, gap: 0.25 }}>
           {(data.all_tools || []).map((tool) => (
             <FormControlLabel
               key={tool}
@@ -844,8 +1030,8 @@ function AgentsTab() {
               }
             />
           ))}
-        </Stack>
-      </Paper>
+        </Box>
+      </Card>
 
       {error && <Alert severity="error">{error}</Alert>}
       {saved && <Alert severity="success">{saved}</Alert>}
@@ -872,7 +1058,7 @@ function AgentsTab() {
 
 // ── Settings tab: measured latency ────────────────────────────────────────────
 
-function SettingsTab({ version }) {
+function SettingsTab({ version, t }) {
   const [days, setDays] = useState(7);
   const [data, setData] = useState(null);
 
@@ -882,9 +1068,9 @@ function SettingsTab({ version }) {
 
   return (
     <Stack spacing={2}>
-      <Paper elevation={0} sx={{ p: 2, border: "1px solid", borderColor: "divider", borderRadius: 2 }}>
-        <Stack direction="row" spacing={2} alignItems="center" sx={{ mb: 2 }}>
-          <Typography sx={{ fontWeight: 700, fontSize: 14 }}>Latency</Typography>
+      <Card t={t}>
+        <Stack direction="row" spacing={2} alignItems="center" sx={{ mb: 2 }} flexWrap="wrap" useFlexGap>
+          <Typography sx={{ fontWeight: 750, fontSize: 14.5, color: t.text }}>Latency</Typography>
           <FormControl size="small" sx={{ minWidth: 120 }}>
             <InputLabel>Window</InputLabel>
             <Select label="Window" value={days} onChange={(e) => setDays(e.target.value)}>
@@ -893,7 +1079,7 @@ function SettingsTab({ version }) {
               ))}
             </Select>
           </FormControl>
-          <Typography sx={{ fontSize: 12, color: "text.secondary" }}>
+          <Typography sx={{ fontSize: 12, color: t.sub }}>
             Measured only. A stage with no samples shows “—”, never a plausible number.
           </Typography>
         </Stack>
@@ -903,182 +1089,109 @@ function SettingsTab({ version }) {
           ["Courier tracking (Delhivery + Ekart)", data?.courier],
           ["WhatsApp shop_now send", data?.whatsapp],
         ].map(([label, stats]) => (
-          <Box key={label} sx={{ mb: 2 }}>
-            <Typography sx={{ fontSize: 12, fontWeight: 700, mb: 0.5 }}>
+          <Box
+            key={label}
+            sx={{ mb: 1.5, p: 1.5, borderRadius: 2, bgcolor: t.cardAlt, border: "1px solid", borderColor: t.border }}
+          >
+            <Typography sx={{ fontSize: 12, fontWeight: 750, mb: 0.75, color: t.text }}>
               {label} <span style={{ opacity: 0.6, fontWeight: 400 }}>({stats?.samples ?? 0} samples)</span>
             </Typography>
             <Stack direction="row" spacing={3} flexWrap="wrap" useFlexGap>
-              <Stat label="P50" value={stats?.p50} />
-              <Stat label="P95" value={stats?.p95} />
-              <Stat label="P99" value={stats?.p99} />
-              <Stat label="AVG" value={stats?.avg} />
-              <Stat label="MAX" value={stats?.max} />
+              <Stat t={t} label="P50" value={stats?.p50} />
+              <Stat t={t} label="P95" value={stats?.p95} />
+              <Stat t={t} label="P99" value={stats?.p99} />
+              <Stat t={t} label="AVG" value={stats?.avg} />
+              <Stat t={t} label="MAX" value={stats?.max} />
             </Stack>
           </Box>
         ))}
 
-        <Divider sx={{ my: 2 }} />
-        <Typography sx={{ fontSize: 12, fontWeight: 700, mb: 1 }}>Per tool</Typography>
-        <Table size="small">
-          <TableHead>
-            <TableRow>
-              {["Tool", "Samples", "P50", "P95", "P99", "Max"].map((head) => (
-                <TableCell key={head} sx={{ fontWeight: 700, fontSize: 12 }}>{head}</TableCell>
-              ))}
-            </TableRow>
-          </TableHead>
-          <TableBody>
-            {Object.entries(data?.tools || {}).map(([tool, stats]) => (
-              <TableRow key={tool}>
-                <TableCell sx={{ fontFamily: "monospace", fontSize: 12 }}>{tool}</TableCell>
-                <TableCell sx={{ fontSize: 12 }}>{stats.samples}</TableCell>
-                <TableCell sx={{ fontSize: 12 }}>{stats.p50} ms</TableCell>
-                <TableCell sx={{ fontSize: 12 }}>{stats.p95} ms</TableCell>
-                <TableCell sx={{ fontSize: 12 }}>{stats.p99} ms</TableCell>
-                <TableCell sx={{ fontSize: 12 }}>{stats.max} ms</TableCell>
-              </TableRow>
-            ))}
-            {Object.keys(data?.tools || {}).length === 0 && (
+        <Divider sx={{ my: 2, borderColor: t.border }} />
+        <Label t={t} sx={{ mb: 1 }}>PER TOOL</Label>
+        <Box sx={{ overflowX: "auto" }}>
+          <Table size="small">
+            <TableHead>
               <TableRow>
-                <TableCell colSpan={6} sx={{ textAlign: "center", py: 2, color: "text.secondary" }}>
-                  No measurements yet — make a test call.
-                </TableCell>
+                {["Tool", "Samples", "P50", "P95", "P99", "Max"].map((head) => (
+                  <TableCell key={head} sx={{ fontWeight: 800, fontSize: 11, color: t.faint, borderColor: t.border }}>
+                    {head.toUpperCase()}
+                  </TableCell>
+                ))}
               </TableRow>
-            )}
-          </TableBody>
-        </Table>
-      </Paper>
+            </TableHead>
+            <TableBody>
+              {Object.entries(data?.tools || {}).map(([tool, stats]) => (
+                <TableRow key={tool}>
+                  <TableCell sx={{ fontFamily: "monospace", fontSize: 12, borderColor: t.border }}>{tool}</TableCell>
+                  <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{stats.samples}</TableCell>
+                  <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{stats.p50} ms</TableCell>
+                  <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{stats.p95} ms</TableCell>
+                  <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{stats.p99} ms</TableCell>
+                  <TableCell sx={{ fontSize: 12, borderColor: t.border }}>{stats.max} ms</TableCell>
+                </TableRow>
+              ))}
+              {Object.keys(data?.tools || {}).length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={6} sx={{ textAlign: "center", py: 2, color: t.sub, borderColor: t.border }}>
+                    No measurements yet — make a test call.
+                  </TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+        </Box>
+      </Card>
     </Stack>
   );
 }
 
 // ── Page ──────────────────────────────────────────────────────────────────────
 
-const TABS = ["Live", "History", "Integrations", "Agents", "Settings"];
+const TABS = [
+  { label: "Live", icon: <LiveIcon sx={{ fontSize: 17 }} /> },
+  { label: "History", icon: <HistoryIcon sx={{ fontSize: 17 }} /> },
+  { label: "Integrations", icon: <HubIcon sx={{ fontSize: 17 }} /> },
+  { label: "Agents", icon: <AgentIcon sx={{ fontSize: 17 }} /> },
+  { label: "Settings", icon: <SpeedIcon sx={{ fontSize: 17 }} /> },
+];
 
 export default function CallingPage() {
-  const deviceId = useDeviceId();
+  const { dark } = useThemeController();
+  const t = useMemo(() => callTokens(dark), [dark]);
+  const theme = useMemo(() => makeCallingTheme(dark), [dark]);
   const { user } = useUser();
+
   const [tab, setTab] = useState(0);
   const [live, setLive] = useState(null);
-  const [available, setAvailable] = useState(true);
   const [openCall, setOpenCall] = useState(
     () => new URLSearchParams(window.location.search).get("call") || null,
   );
-  const [pendingAction, setPendingAction] = useState(null);
-  const availableRef = useRef(true);
-  availableRef.current = available;
+
+  // Presence and the SIP registration are sitewide (see useCallingDevice) — this
+  // page only reads them and flips the availability switch.
+  const { phone, available, setAvailable, deviceId } = useCallingDevice(
+    user?.fullName || user?.primaryEmailAddress?.emailAddress || "",
+  );
 
   const reload = useCallback(() => {
     getLive().then(setLive).catch(() => {});
   }, []);
-
   const version = useCallingLive(reload);
-
-  // ── Browser softphone ──────────────────────────────────────────────────────
-  // Registers to Asterisk over SIP/WSS so real call audio arrives in this tab.
-  // Silently inert until an admin has configured WebRTC and this staff member has
-  // set an extension, so nothing here affects test mode.
-  const [phone, setPhone] = useState({ state: "idle", detail: "" });
-  // Asked for ONCE, from a real tap. Until this is done a call can ring with no
-  // sound and no notification, which is indistinguishable from a broken install.
-  const [perms, setPerms] = useState(null);
-  useEffect(() => {
-    let live = true;
-    const off = softphone.onSoftphone((e) => {
-      if (!live) return;
-      if (e.type === "connected")
-        setPhone((p) => ({ ...p, state: "registered", detail: "" }));
-      else if (e.type === "error") setPhone((p) => ({ ...p, state: "error", detail: e.detail }));
-      else if (e.type === "audio_blocked")
-        setPhone((p) => ({ ...p, state: "registered", detail: "Tap anywhere to allow audio" }));
-    });
-    getWebrtcCredentials()
-      .then((creds) => {
-        if (!live) return;
-        if (!creds.configured) {
-          setPhone({ state: "off", detail: creds.reason || "" });
-          return;
-        }
-        setPhone({ state: "connecting", detail: "", extension: creds.extension });
-        return softphone.connect(creds);
-      })
-      .catch(() => live && setPhone({ state: "off", detail: "" }));
-    // Safari blocks playback until a gesture; arm it on the first click anywhere.
-    const prime = async () => {
-      softphone.primeAudio();
-      // Both permissions ride on this same gesture — iOS rejects either one
-      // requested outside a user interaction, silently.
-      setPerms(await grantAll());
-      try {
-        await registerChatNotificationWorker();
-        await ensureChatPushSubscription({ prompt: false });
-      } catch {
-        /* push is a bonus; the in-tab ring still works without it */
-      }
-    };
-    window.addEventListener("pointerdown", prime, { once: true });
-    return () => {
-      live = false;
-      off();
-      window.removeEventListener("pointerdown", prime);
-      softphone.disconnect();
-    };
-  }, []);
 
   useEffect(() => {
     reload();
   }, [reload]);
 
-  // Presence. Register once, then heartbeat — a browser that closes stops
-  // heartbeating and drops out of the ring list on the server's own timer, so a
-  // crashed tab can never swallow a call.
-  const staffName = user?.fullName || user?.primaryEmailAddress?.emailAddress || "";
+  // The microphone is asked for HERE and not sitewide, from a real tap: holding a
+  // live input stream on every page would light the browser's recording indicator
+  // all day. Until it is granted a call can ring with no sound, which is
+  // indistinguishable from a broken install — hence the banner below.
+  const [perms, setPerms] = useState(null);
   useEffect(() => {
-    const payload = () => ({
-      device_id: deviceId,
-      device_type: "web",
-      platform: navigator.userAgent.slice(0, 110),
-      staff_name: staffName,
-      status: availableRef.current ? "AVAILABLE" : "ONLINE",
-    });
-    registerDevice(payload()).catch(() => {});
-    const timer = setInterval(() => heartbeat(payload()).catch(() => {}), HEARTBEAT_MS);
-    const leave = () => unregisterDevice(deviceId).catch(() => {});
-    window.addEventListener("pagehide", leave);
-    return () => {
-      clearInterval(timer);
-      window.removeEventListener("pagehide", leave);
-      leave();
-    };
-  }, [deviceId, staffName]);
-
-  useEffect(() => {
-    heartbeat({
-      device_id: deviceId,
-      device_type: "web",
-      staff_name: staffName,
-      status: available ? "AVAILABLE" : "ONLINE",
-    }).catch(() => {});
-  }, [available, deviceId, staffName]);
-
-  // The service worker forwards Accept/Decline pressed on the notification itself.
-  useEffect(() => {
-    const onMessage = (event) => {
-      const data = event.data || {};
-      if (data.type !== "call_action") return;
-      setTab(0);
-      setPendingAction({ action: data.action, callId: data.call_id });
-    };
-    navigator.serviceWorker?.addEventListener("message", onMessage);
-    // Same thing when the app was launched cold by tapping the notification.
-    const params = new URLSearchParams(window.location.search);
-    if (params.get("call_action")) {
-      setPendingAction({ action: params.get("call_action"), callId: params.get("call") });
-    }
-    return () => navigator.serviceWorker?.removeEventListener("message", onMessage);
+    const ask = async () => setPerms(await grantAll());
+    window.addEventListener("pointerdown", ask, { once: true });
+    return () => window.removeEventListener("pointerdown", ask);
   }, []);
-
   useEffect(() => () => releaseMic(), []);
 
   // ?call=<id> opens a call straight from a link — this app has no router, so a
@@ -1088,92 +1201,133 @@ export default function CallingPage() {
   }, [openCall]);
 
   return (
-    <Box sx={{ width: "100%", minWidth: 0 }}>
-      <Stack direction="row" spacing={1.5} alignItems="center" sx={{ mb: 1.5, flexWrap: "wrap" }}>
-        <Typography sx={{ fontWeight: 800, fontSize: 20 }}>📞 Calling</Typography>
-        {live?.test_mode && (
-          <Chip color="warning" label="TEST MODE — simulated calls, no SIM" sx={{ fontWeight: 700 }} />
-        )}
-        <Box sx={{ flexGrow: 1 }} />
-        {phone.state !== "off" && (
-          <Tooltip title={phone.detail || "Real call audio arrives in this tab"}>
+    <ThemeProvider theme={theme}>
+      <Box sx={{ width: "100%", minWidth: 0, color: t.text }}>
+        {/* ── Masthead ──────────────────────────────────────────────────── */}
+        <Box
+          sx={{
+            display: "flex", alignItems: "center", gap: 1.25, flexWrap: "wrap",
+            mb: 2, p: { xs: 1.5, sm: 2 }, borderRadius: 3,
+            bgcolor: t.card, border: "1px solid", borderColor: t.border,
+          }}
+        >
+          <Box
+            sx={{
+              width: 40, height: 40, borderRadius: 2.5, display: "grid", placeItems: "center",
+              bgcolor: t.accentSoft, color: t.accent, flexShrink: 0,
+            }}
+          >
+            <PhoneIcon />
+          </Box>
+          <Box sx={{ minWidth: 0 }}>
+            <Typography sx={{ fontWeight: 800, fontSize: 19, lineHeight: 1.1, color: t.text }}>Calling</Typography>
+            <Typography sx={{ fontSize: 11.5, color: t.faint, fontFamily: "monospace" }}>
+              {deviceId}
+            </Typography>
+          </Box>
+          <Box sx={{ flexGrow: 1 }} />
+          <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+            {live?.test_mode && (
+              <Chip size="small" color="warning" label="TEST MODE" sx={{ fontWeight: 800 }} />
+            )}
             <Chip
               size="small"
-              variant={phone.state === "registered" ? "filled" : "outlined"}
-              color={phone.state === "registered" ? "success" : phone.state === "error" ? "error" : "default"}
-              label={
-                phone.state === "registered" ? "SOFTPHONE READY"
-                : phone.state === "connecting" ? "SOFTPHONE…"
-                : "SOFTPHONE OFFLINE"
-              }
+              label={available ? "AVAILABLE" : "NOT ACCEPTING"}
+              sx={{
+                bgcolor: available ? t.okSoft : t.cardAlt,
+                color: available ? t.ok : t.sub,
+                border: "1px solid",
+                borderColor: available ? `${t.ok}55` : t.border,
+              }}
             />
-          </Tooltip>
+            {phone.state !== "off" && (
+              <Tooltip title={phone.detail || "Real call audio arrives in this tab"}>
+                <Chip
+                  size="small"
+                  variant={phone.state === "registered" ? "filled" : "outlined"}
+                  color={phone.state === "registered" ? "success" : phone.state === "error" ? "error" : "default"}
+                  label={
+                    phone.state === "registered" ? "SOFTPHONE READY"
+                    : phone.state === "connecting" ? "SOFTPHONE…"
+                    : "SOFTPHONE OFFLINE"
+                  }
+                />
+              </Tooltip>
+            )}
+          </Stack>
+        </Box>
+
+        {perms && !perms.ready && (
+          <Alert
+            severity={perms.iosNeedsHomeScreen ? "warning" : "info"}
+            sx={{ mb: 2 }}
+            action={
+              !perms.iosNeedsHomeScreen && (
+                <Button size="small" onClick={async () => setPerms(await grantAll())}>
+                  Allow
+                </Button>
+              )
+            }
+          >
+            {perms.iosNeedsHomeScreen ? (
+              <>
+                <strong>Add this app to your Home Screen first.</strong> Tap Share → Add to
+                Home Screen, then open it from the icon. iOS only allows a microphone and
+                call notifications for an installed app.
+              </>
+            ) : (
+              <>
+                <strong>One tap to finish setup.</strong> Calls need the microphone and
+                notifications. You will only be asked once
+                {perms.micError ? ` — ${perms.micError}` : "."}
+              </>
+            )}
+          </Alert>
         )}
-        <Typography
-          sx={{ fontSize: 11, color: "text.secondary", fontFamily: "monospace", display: { xs: "none", sm: "block" } }}
+
+        {/* ── Segmented tabs ────────────────────────────────────────────── */}
+        <Box
+          sx={{
+            display: "flex", gap: 0.5, p: 0.5, mb: 2, borderRadius: 99,
+            bgcolor: t.cardAlt, border: "1px solid", borderColor: t.border,
+            overflowX: "auto", scrollbarWidth: "none", "&::-webkit-scrollbar": { display: "none" },
+          }}
         >
-          device {deviceId}
-        </Typography>
-      </Stack>
+          {TABS.map((item, index) => (
+            <ButtonBase
+              key={item.label}
+              onClick={() => setTab(index)}
+              sx={{
+                flexShrink: 0, display: "flex", alignItems: "center", gap: 0.75,
+                px: { xs: 1.5, sm: 2 }, py: 0.85, borderRadius: 99, fontSize: 13, fontWeight: 700,
+                color: tab === index ? (dark ? "#0b1220" : "#ffffff") : t.sub,
+                bgcolor: tab === index ? t.accent : "transparent",
+                transition: "background-color .15s ease, color .15s ease",
+                "&:hover": { bgcolor: tab === index ? t.accent : t.accentSoft },
+              }}
+            >
+              {item.icon}
+              {item.label}
+            </ButtonBase>
+          ))}
+        </Box>
 
-      {perms && !perms.ready && (
-        <Alert
-          severity={perms.iosNeedsHomeScreen ? "warning" : "info"}
-          sx={{ mb: 2 }}
-          action={
-            !perms.iosNeedsHomeScreen && (
-              <Button size="small" onClick={async () => setPerms(await grantAll())}>
-                Allow
-              </Button>
-            )
-          }
-        >
-          {perms.iosNeedsHomeScreen ? (
-            <>
-              <strong>Add this app to your Home Screen first.</strong> Tap Share → Add to
-              Home Screen, then open it from the icon. iOS only allows a microphone and
-              call notifications for an installed app.
-            </>
-          ) : (
-            <>
-              <strong>One tap to finish setup.</strong> Calls need the microphone and
-              notifications. You will only be asked once
-              {perms.micError ? ` — ${perms.micError}` : "."}
-            </>
-          )}
-        </Alert>
-      )}
-
-      <Tabs
-        value={tab}
-        onChange={(_, value) => setTab(value)}
-        variant="scrollable"
-        scrollButtons="auto"
-        allowScrollButtonsMobile
-        sx={{ mb: 2, minHeight: 38 }}
-      >
-        {TABS.map((label) => (
-          <Tab key={label} label={label} sx={{ minHeight: 38, fontSize: 13, textTransform: "none" }} />
-        ))}
-      </Tabs>
-
-      {tab === 0 && (
-        <LiveTab
-          live={live}
-          deviceId={deviceId}
-          version={version}
-          reload={reload}
-          available={available}
-          setAvailable={setAvailable}
-          pendingAction={pendingAction}
-          onActionHandled={() => setPendingAction(null)}
-          phone={phone}
-        />
-      )}
-      {tab === 1 && <HistoryTab version={version} openCall={openCall} setOpenCall={setOpenCall} />}
-      {tab === 2 && <IntegrationsTab version={version} />}
-      {tab === 3 && <AgentsTab />}
-      {tab === 4 && <SettingsTab version={version} />}
-    </Box>
+        {tab === 0 && (
+          <LiveTab
+            live={live}
+            version={version}
+            reload={reload}
+            available={available}
+            setAvailable={setAvailable}
+            phone={phone}
+            t={t}
+          />
+        )}
+        {tab === 1 && <HistoryTab version={version} openCall={openCall} setOpenCall={setOpenCall} t={t} />}
+        {tab === 2 && <IntegrationsTab version={version} t={t} />}
+        {tab === 3 && <AgentsTab t={t} />}
+        {tab === 4 && <SettingsTab version={version} t={t} />}
+      </Box>
+    </ThemeProvider>
   );
 }

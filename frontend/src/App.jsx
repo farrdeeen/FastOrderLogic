@@ -28,6 +28,12 @@ const MarketingPage = lazy(() => import("./marketing/MarketingPage"));
 // Lazy for the same reason: a separate top-level module that most users never
 // open, and it pulls in its own voice/audio layer.
 const CallingPage = lazy(() => import("./calling/CallingPage"));
+// Sitewide: the WhatsApp-style ringing card. Lazy, because it drags in the
+// softphone, the ringtone and the presence heartbeat, and every byte of that in
+// the entry chunk slows the FIRST paint of every page for everyone. It is
+// rendered immediately below, so the chunk starts downloading on boot and is
+// cached long before a call can ring.
+const IncomingCallBar = lazy(() => import("./calling/IncomingCallBar"));
 import { useThemeController } from "./dashboard/theme";
 import {
   accessFromServer,
@@ -265,7 +271,7 @@ function AppInner() {
   const { dark } = useThemeController();
   // Dashboard, Orders, Chat and Knowledge are dark-aware; the shell goes dark on
   // those pages.
-  const shellDark = dark && ["dashboard", "orders", "chat", "knowledge", "marketing"].includes(activePage);
+  const shellDark = dark && ["dashboard", "orders", "chat", "knowledge", "marketing", "calling"].includes(activePage);
   const shellBg = shellDark ? "#070b16" : "#f7f6f3";
 
   // Drive the global theme attribute that the Orders + Chat stylesheets key off
@@ -732,6 +738,12 @@ function AppInner() {
         </Dialog>
         {canAccess("chat") && <ChatNotificationListener />}
         {canAccess("chat") && <ChatPeekHost />}
+        {/* A ringing call is answerable from any page, not only from Calling. */}
+        {canAccess("calling") && (
+          <Suspense fallback={null}>
+            <IncomingCallBar onOpenCall={() => setActivePage("calling")} />
+          </Suspense>
+        )}
         {stockReconBanner?.active && canUseFeature(access, "stock-recon") && (
           <Box
             role="button"

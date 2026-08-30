@@ -1,7 +1,12 @@
 // src/calling/LiveCallPanel.jsx
-// One active call: the simulated handset on the left, the staff monitor on the
-// right. Both halves are the real code path — the only thing simulated is the
+// One call that is already up: the console on the left, the live transcript on
+// the right. Both halves are the real code path — the only thing simulated is the
 // cellular leg, which is why they sit in one panel rather than two screens.
+//
+// RINGING IS NOT THIS COMPONENT'S JOB ANY MORE. Accept, Decline, Silence and the
+// ringtone belong to IncomingCallBar, which is mounted sitewide and is therefore
+// the only thing that can ring wherever the staff member happens to be. See the
+// note at the top of that file for why one owner matters.
 //
 // The server owns the call state. This component never decides that it won a
 // race, never decides the AI should stop talking, and never decides a call ended;
@@ -9,57 +14,100 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Alert, Box, Button, Chip, Divider, IconButton, LinearProgress, Paper, Stack,
-  TextField, Tooltip, Typography,
+  Alert, Avatar, Box, Button, Chip, Divider, IconButton, LinearProgress, Paper,
+  Stack, TextField, Tooltip, Typography,
 } from "@mui/material";
 import {
   CallEnd as CallEndIcon,
   Headset as HeadsetIcon,
   Mic as MicIcon,
   MicOff as MicOffIcon,
-  NotificationsOff as SilenceIcon,
-  PhoneCallback as AnswerIcon,
+  NotificationsActive as RingIcon,
+  Person as PersonIcon,
   RecordVoiceOver as TakeOverIcon,
+  Send as SendIcon,
   SmartToy as AiIcon,
   VolumeOff as VolumeOffIcon,
   VolumeUp as VolumeUpIcon,
 } from "@mui/icons-material";
 
 import {
-  answerCall, answerWithAi, declineCall, endCall, getEvents, listenToCall, requestHuman,
-  returnToAi, say, silenceCall, takeoverCall, uploadRecording,
+  answerWithAi, deviceId, endCall, getEvents, listenToCall, requestHuman,
+  returnToAi, say, takeoverCall, uploadRecording,
 } from "./callingApi";
 import {
-  createListener, createRingtone, handoverChime, speak, speechBlockedReason, speechSupported,
+  createListener, handoverChime, speak, speechBlockedReason, speechSupported,
   startRecorder, stopSpeaking, synthSupported,
 } from "./voice";
 import * as softphone from "./softphone";
+import { useThemeController } from "../dashboard/theme";
+import { callTokens } from "./callingTheme";
 
 const AI_STATES = ["AI_ANSWERING", "AI_ACTIVE"];
 const RINGING_STATES = ["HUMAN_REQUESTED", "HUMAN_RINGING"];
 const TERMINAL = ["ENDED", "MISSED", "DECLINED", "FAILED", "DISCONNECTED"];
 
-const STATUS_COLOUR = {
-  INCOMING: "info",
-  AI_ANSWERING: "info",
-  AI_ACTIVE: "primary",
-  HUMAN_REQUESTED: "warning",
-  HUMAN_RINGING: "warning",
-  HUMAN_ACTIVE: "success",
+const STATUS_META = {
+  INCOMING: { label: "Connecting", key: "accent" },
+  AI_ANSWERING: { label: "AI answering", key: "accent" },
+  AI_ACTIVE: { label: "AI on the call", key: "accent" },
+  HUMAN_REQUESTED: { label: "Requesting a human", key: "warn" },
+  HUMAN_RINGING: { label: "Ringing staff", key: "warn" },
+  HUMAN_ACTIVE: { label: "You have the call", key: "ok" },
+  TRANSFERRED: { label: "Transferred", key: "accent" },
 };
 
-function speakerStyle(speaker) {
-  if (speaker === "ai") return { label: "AI", color: "#4f46e5" };
-  if (speaker === "staff") return { label: "STAFF", color: "#059669" };
-  return { label: "CUSTOMER", color: "#475569" };
+function clock(seconds) {
+  return `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-export default function LiveCallPanel({ call, deviceId, version, onChanged, pendingAction, onActionHandled }) {
+/** A section heading, used often enough that repeating the sx is silly. */
+function Label({ children, t, sx }) {
+  return (
+    <Typography sx={{ fontSize: 10.5, fontWeight: 800, letterSpacing: 1.1, color: t.faint, ...sx }}>
+      {children}
+    </Typography>
+  );
+}
+
+function Bubble({ line, t }) {
+  const mine = line.speaker === "ai" || line.speaker === "staff";
+  const tone =
+    line.speaker === "ai" ? t.accent : line.speaker === "staff" ? t.ok : t.sub;
+  const bg =
+    line.speaker === "ai" ? t.bubbleAi : line.speaker === "staff" ? t.bubbleStaff : t.bubbleCustomer;
+  return (
+    <Box sx={{ display: "flex", justifyContent: mine ? "flex-end" : "flex-start" }}>
+      <Box
+        sx={{
+          maxWidth: "88%",
+          px: 1.5,
+          py: 1,
+          bgcolor: bg,
+          borderRadius: 2.5,
+          borderTopRightRadius: mine ? 6 : 20,
+          borderTopLeftRadius: mine ? 20 : 6,
+        }}
+      >
+        <Typography sx={{ fontSize: 9.5, fontWeight: 800, letterSpacing: 0.9, color: tone, mb: 0.25 }}>
+          {(line.speaker || "customer").toUpperCase()}
+        </Typography>
+        <Typography sx={{ fontSize: 13.5, color: t.text, overflowWrap: "anywhere" }}>
+          {line.text}
+        </Typography>
+      </Box>
+    </Box>
+  );
+}
+
+export default function LiveCallPanel({ call, version, onChanged }) {
+  const { dark } = useThemeController();
+  const t = useMemo(() => callTokens(dark), [dark]);
+
   const callId = call.id;
   const status = call.status;
 
   const [events, setEvents] = useState([]);
-  const [lastId, setLastId] = useState(0);
   const [interim, setInterim] = useState("");
   const [typed, setTyped] = useState("");
   const [busy, setBusy] = useState(false);
@@ -68,7 +116,7 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
   const [micOn, setMicOn] = useState(false);
   const [monitorMuted, setMonitorMuted] = useState(false);
   const [aiSpeaking, setAiSpeaking] = useState(false);
-  const [silenced, setSilenced] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
   // Listening in. On a real call this is an Asterisk snoop bridged to this
   // browser's SIP leg; on a test call the AI's voice only ever existed in the tab
   // that started it, so a monitoring tab speaks the transcript itself.
@@ -82,15 +130,13 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
 
   const listenerRef = useRef(null);
   const recorderRef = useRef(null);
-  const ringtoneRef = useRef(null);
   const monitorMutedRef = useRef(false);
   const sendingRef = useRef(false);
   const greetedRef = useRef(false);
   const localeRef = useRef("en-IN");
-  const heldByAiRef = useRef(false);
+  const scrollRef = useRef(null);
 
   localeRef.current = locale;
-
   monitorMutedRef.current = monitorMuted;
 
   const transcript = useMemo(
@@ -108,23 +154,52 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
   // speech engines. Keying this on `mode` put an Asterisk test call down the
   // browser path and left it mute.
   const isLive = call.provider === "asterisk";
+  // The AI held this call at some point, so a ring on it is a HANDOVER. The
+  // column is stamped once by store.transition, which is why it still reads true
+  // after the status has moved on — and after a page reload mid-call.
+  const heldByAi = !!call.ai_started_at;
 
   // ── Event feed ─────────────────────────────────────────────────────────────
+  // The high-water mark is a ref, not state, for two reasons that both showed up
+  // as the transcript printing itself twice: as state it went into `pull`'s deps,
+  // so every fetch rebuilt `pull` and re-ran the effect; and two fetches that
+  // overlap (a version bump landing on top of the mount fetch) both read the same
+  // stale value. The id filter is the belt to that braces — appending blind is
+  // what produced duplicate React keys.
+  const lastIdRef = useRef(0);
   const pull = useCallback(async () => {
     try {
-      const data = await getEvents(callId, lastId);
-      if (data.events?.length) {
-        setEvents((prev) => [...prev, ...data.events]);
-        setLastId(data.events[data.events.length - 1].id);
-      }
+      const data = await getEvents(callId, lastIdRef.current);
+      const incoming = data.events || [];
+      if (!incoming.length) return;
+      lastIdRef.current = Math.max(lastIdRef.current, ...incoming.map((e) => e.id));
+      setEvents((prev) => {
+        const seen = new Set(prev.map((e) => e.id));
+        const fresh = incoming.filter((e) => !seen.has(e.id));
+        return fresh.length ? [...prev, ...fresh] : prev;
+      });
     } catch {
       /* transient — the next version bump or tick tries again */
     }
-  }, [callId, lastId]);
+  }, [callId]);
 
   useEffect(() => {
     pull();
   }, [pull, version]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [transcript.length]);
+
+  useEffect(() => {
+    const since = new Date(call.created_at).getTime();
+    const tick = () => setElapsed(Math.max(0, Math.round((Date.now() - since) / 1000)));
+    tick();
+    if (isTerminal) return undefined;
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [call.created_at, isTerminal]);
 
   useEffect(() => {
     if (!listening || isLive) return;
@@ -157,43 +232,15 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
     };
   }, [callId]);
 
-  // ── Ringtone while this device is being rung ──────────────────────────────
-  // Remember whether the AI ever held this call, because that is what makes the
-  // ring a HANDOVER rather than a plain incoming call — and by the time it rings,
-  // the status has already moved off AI_ACTIVE.
-  if (AI_STATES.includes(status)) heldByAiRef.current = true;
-
-  useEffect(() => {
-    const shouldRing = RINGING_STATES.includes(status) && !silenced;
-    // Two different sounds on purpose: a call the AI has been handling arrives as
-    // a rising three-note motif, so whoever answers knows they are joining a
-    // conversation already in progress, not starting a new one.
-    const kind = heldByAiRef.current ? "handover" : "incoming";
-    if (shouldRing) {
-      if (!ringtoneRef.current || ringtoneRef.current.kind !== kind) {
-        ringtoneRef.current?.stop();
-        ringtoneRef.current = createRingtone(kind);
-        ringtoneRef.current.start();
-      }
-    } else {
-      ringtoneRef.current?.stop();
-      ringtoneRef.current = null;
-    }
-    return () => {
-      ringtoneRef.current?.stop();
-      ringtoneRef.current = null;
-    };
-  }, [status, silenced]);
-
   // The moment this device actually takes the call, a short rising chime confirms
   // it — audible even if the staff member was not looking at the screen.
   const prevStatus = useRef(status);
   useEffect(() => {
-    if (prevStatus.current !== "HUMAN_ACTIVE" && status === "HUMAN_ACTIVE" && heldByAiRef.current) {
+    if (prevStatus.current !== "HUMAN_ACTIVE" && status === "HUMAN_ACTIVE" && heldByAi) {
       handoverChime();
     }
     prevStatus.current = status;
-  }, [status]);
+  }, [status, heldByAi]);
 
   // ── The conversational turn ───────────────────────────────────────────────
   const sendCustomerLine = useCallback(
@@ -266,8 +313,8 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
   // diagnosis; bytesReceived is.
   useEffect(() => {
     if (!isLive || isTerminal) return undefined;
-    const t = setInterval(async () => setAudio(await softphone.audioStats()), 2000);
-    return () => clearInterval(t);
+    const timer = setInterval(async () => setAudio(await softphone.audioStats()), 2000);
+    return () => clearInterval(timer);
   }, [isLive, isTerminal]);
 
   // ── Controls ──────────────────────────────────────────────────────────────
@@ -323,106 +370,99 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
     }
   }, [callId, run, onChanged, isLive]);
 
-  // Accept / Decline pressed on the notification itself, forwarded by the service
-  // worker. Runs the identical path as the on-screen buttons, so the server still
-  // arbitrates the race.
-  useEffect(() => {
-    if (!pendingAction || pendingAction.callId !== callId) return;
-    const { action } = pendingAction;
-    onActionHandled?.();
-    if (!RINGING_STATES.includes(status)) return;
-    (async () => {
-      if (action === "silence") {
-        setSilenced(true);
-        await run(() => silenceCall(callId, deviceId), "Silenced on this device only.");
-        return;
-      }
-      if (action === "decline") {
-        if (isLive) await softphone.reject();
-        await run(() => declineCall(callId, deviceId), "Declined.");
-        return;
-      }
-      softphone.primeAudio();
-      const won = await run(() => answerCall(callId, deviceId), "You answered.");
-      if (!isLive) return;
-      if (won) await softphone.accept();
-      else await softphone.reject();
-    })();
-  }, [pendingAction, callId, status, deviceId, isLive, run, onActionHandled]);
-
-  // Clear the lock-screen notification once the call is gone, so a stale
-  // "Incoming call" does not sit there after someone else answered.
-  useEffect(() => {
-    if (RINGING_STATES.includes(status)) return;
-    navigator.serviceWorker?.controller?.postMessage({
-      type: "call_cleared",
-      call_id: callId,
-    });
-  }, [status, callId]);
-
   const aiHolds = AI_STATES.includes(status);
   const humanHolds = status === "HUMAN_ACTIVE";
   const ringing = RINGING_STATES.includes(status);
+  const meta = STATUS_META[status] || { label: status, key: "faint" };
+  const tone = t[meta.key] || t.faint;
 
   return (
-    <Paper elevation={0} sx={{ border: "1px solid", borderColor: "divider", borderRadius: 2, overflow: "hidden" }}>
+    <Paper
+      elevation={0}
+      sx={{
+        border: "1px solid",
+        borderColor: t.border,
+        borderRadius: 3,
+        overflow: "hidden",
+        bgcolor: t.card,
+        boxShadow: t.shadow,
+      }}
+    >
+      <Box sx={{ height: 3, bgcolor: tone }} />
+
       {/* Header */}
-      <Box sx={{ px: 2, py: 1.5, display: "flex", alignItems: "center", gap: 1.5, flexWrap: "wrap" }}>
-        <Typography sx={{ fontWeight: 700, fontSize: 15 }}>
-          CALL #{callId.slice(0, 8)}
-        </Typography>
-        <Chip size="small" label={status} color={STATUS_COLOUR[status] || "default"} />
-        {call.mode === "test" && <Chip size="small" color="warning" label="TEST MODE" />}
-        <Typography sx={{ fontSize: 13, color: "text.secondary" }}>
-          +{call.caller_number}
-          {call.customer_name ? ` · ${call.customer_name}` : " · new caller"}
-        </Typography>
-        <Box sx={{ flexGrow: 1 }} />
-        <Chip size="small" variant="outlined" label={locale} sx={{ fontFamily: "monospace" }} />
-        {isLive && audio && (
-          <Tooltip title="Live WebRTC counters. Bytes climbing means audio is arriving in this tab.">
-            <Chip
-              size="small"
-              variant="outlined"
-              color={audio.bytesReceived > 0 ? "success" : "warning"}
-              sx={{ fontFamily: "monospace" }}
-              label={`${audio.ice || audio.state} · ${audio.remoteTracks || 0} trk · ${audio.bytesReceived || 0}B · ${audio.element}`}
-            />
-          </Tooltip>
-        )}
-        {aiSpeaking && <Chip size="small" color="primary" icon={<AiIcon />} label="AI SPEAKING" />}
-        {!aiSpeaking && aiHolds && <Chip size="small" variant="outlined" label="AI LISTENING" />}
+      <Box sx={{ px: { xs: 1.75, sm: 2.25 }, py: 1.75, display: "flex", alignItems: "center", gap: 1.5, flexWrap: "wrap" }}>
+        <Avatar sx={{ bgcolor: `${tone}22`, color: tone, width: 42, height: 42 }}>
+          <PersonIcon />
+        </Avatar>
+        <Box sx={{ minWidth: 0, flexGrow: 1 }}>
+          <Typography noWrap sx={{ fontWeight: 750, fontSize: 16, color: t.text }}>
+            {call.customer_name || `+${call.caller_number}`}
+          </Typography>
+          <Typography noWrap sx={{ fontSize: 12, color: t.sub }}>
+            {call.customer_name ? `+${call.caller_number}` : "new caller"} · #{callId.slice(0, 8)} · {clock(elapsed)}
+          </Typography>
+        </Box>
+        <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+          <Chip
+            size="small"
+            label={meta.label}
+            sx={{ bgcolor: `${tone}1f`, color: tone, border: "1px solid", borderColor: `${tone}55` }}
+          />
+          {call.mode === "test" && (
+            <Chip size="small" variant="outlined" color="warning" label="TEST" />
+          )}
+          <Chip size="small" variant="outlined" label={locale} sx={{ fontFamily: "monospace" }} />
+          {isLive && audio && (
+            <Tooltip title="Live WebRTC counters. Bytes climbing means audio is arriving in this tab.">
+              <Chip
+                size="small"
+                variant="outlined"
+                color={audio.bytesReceived > 0 ? "success" : "warning"}
+                sx={{ fontFamily: "monospace", display: { xs: "none", md: "inline-flex" } }}
+                label={`${audio.ice || audio.state} · ${audio.remoteTracks || 0} trk · ${audio.bytesReceived || 0}B · ${audio.element}`}
+              />
+            </Tooltip>
+          )}
+          {aiSpeaking && <Chip size="small" color="primary" icon={<AiIcon />} label="AI speaking" />}
+          {!aiSpeaking && aiHolds && <Chip size="small" variant="outlined" label="AI listening" />}
+        </Stack>
       </Box>
       {busy && <LinearProgress />}
-      <Divider />
+      <Divider sx={{ borderColor: t.border }} />
 
-      {ringing && heldByAiRef.current && (
-        // Said as well as sounded: the ring for this call is the rising handover
-        // motif, not the standard ring, and the reason is worth one line on screen.
-        <Alert severity="warning" icon={<TakeOverIcon fontSize="small" />} sx={{ borderRadius: 0, fontWeight: 600 }}>
-          AI → HUMAN HANDOVER — the AI has been on this call. Answering joins a
-          conversation already in progress.
+      {ringing && (
+        <Alert
+          severity={heldByAi ? "warning" : "info"}
+          icon={heldByAi ? <TakeOverIcon fontSize="small" /> : <RingIcon fontSize="small" />}
+          sx={{ borderRadius: 0, fontWeight: 600 }}
+        >
+          {heldByAi
+            ? "AI → HUMAN HANDOVER — answering joins a conversation already in progress."
+            : "Ringing every available device."}{" "}
+          Use the call card in the top right to accept, decline, listen or silence.
         </Alert>
       )}
       {error && <Alert severity="error" onClose={() => setError("")} sx={{ borderRadius: 0 }}>{error}</Alert>}
       {notice && <Alert severity="info" onClose={() => setNotice("")} sx={{ borderRadius: 0 }}>{notice}</Alert>}
 
-      <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", md: "1fr 1fr" } }}>
-        {/* ── Left: the handset ─────────────────────────────────────────── */}
-        <Box sx={{ p: 2, borderRight: { md: "1px solid" }, borderColor: { md: "divider" } }}>
-          <Typography sx={{ fontSize: 11, fontWeight: 700, letterSpacing: 0.8, color: "text.secondary", mb: 1 }}>
-            {isLive ? "LIVE CALL — audio is on your softphone leg" : "SIMULATED CALLER — speak or type as the customer"}
-          </Typography>
+      <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", md: "minmax(0,1fr) minmax(0,1fr)" } }}>
+        {/* ── Left: the console ─────────────────────────────────────────── */}
+        <Box sx={{ p: { xs: 1.75, sm: 2.25 }, borderRight: { md: "1px solid" }, borderColor: { md: t.border } }}>
+          <Label t={t} sx={{ mb: 1 }}>
+            {isLive ? "LIVE CALL — AUDIO IS ON YOUR SOFTPHONE LEG" : "SIMULATED CALLER — SPEAK OR TYPE AS THE CUSTOMER"}
+          </Label>
+
           {isLive && (
             <Alert severity="info" sx={{ mb: 1.5, fontSize: 12 }}>
-              This is a real caller. Press <strong>Accept</strong> to take the audio in this tab.
-              The transcript below is still written by the AI leg.
+              This is a real caller. The transcript is written by the AI leg.
             </Alert>
           )}
 
           <Stack
             direction="row"
             spacing={1}
+            alignItems="center"
             sx={{ mb: 1.5, display: isLive || !speechSupported() ? "none" : "flex" }}
           >
             <Button
@@ -450,6 +490,11 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
                 </IconButton>
               </span>
             </Tooltip>
+            {micOn && (
+              <Typography sx={{ fontSize: 12, color: t.ok, fontWeight: 700 }}>
+                ● Listening{interim ? "" : " — say something"}
+              </Typography>
+            )}
           </Stack>
 
           {!speechSupported() && (
@@ -464,14 +509,8 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
               No speech synthesis here, so the AI's replies appear as text only.
             </Alert>
           )}
-
-          {micOn && (
-            <Typography sx={{ fontSize: 12, color: "success.main", mb: 0.5, fontWeight: 600 }}>
-              ● Listening{interim ? "" : " — say something"}
-            </Typography>
-          )}
           {interim && (
-            <Typography sx={{ fontSize: 13, fontStyle: "italic", color: "text.secondary", mb: 1 }}>
+            <Typography sx={{ fontSize: 13, fontStyle: "italic", color: t.sub, mb: 1 }}>
               “{interim}”
             </Typography>
           )}
@@ -499,61 +538,30 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
               onChange={(e) => setTyped(e.target.value)}
               placeholder={humanHolds ? "Speak as the staff member…" : "Say something as the caller…"}
             />
-            <Button type="submit" variant="contained" size="small" disabled={!typed.trim() || isTerminal}>
-              Send
+            <Button
+              type="submit"
+              variant="contained"
+              size="small"
+              disabled={!typed.trim() || isTerminal}
+              sx={{ minWidth: 44, px: 1.5 }}
+            >
+              <SendIcon fontSize="small" />
             </Button>
           </Box>
 
-          <Divider sx={{ my: 2 }} />
+          <Divider sx={{ my: 2, borderColor: t.border }} />
 
-          <Typography sx={{ fontSize: 11, fontWeight: 700, letterSpacing: 0.8, color: "text.secondary", mb: 1 }}>
-            STAFF CONTROLS
-          </Typography>
-          <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ "& > *": { flexGrow: { xs: 1, sm: 0 } } }}>
-            {ringing && (
-              <>
-                <Button
-                  size="small" variant="contained" color="success" startIcon={<AnswerIcon />}
-                  onClick={async () => {
-                    // Safari will not play the stream unless a gesture preceded it,
-                    // and this click is that gesture.
-                    softphone.primeAudio();
-                    // The SERVER decides who won. Only then is the INVITE accepted;
-                    // a device that lost rejects its own, so the race never moves
-                    // into the client.
-                    const won = await run(() => answerCall(callId, deviceId), "You answered.");
-                    if (!isLive) return;
-                    if (won) await softphone.accept();
-                    else await softphone.reject();
-                  }}
-                >
-                  Accept
-                </Button>
-                <Button
-                  size="small" variant="outlined" startIcon={<SilenceIcon />}
-                  onClick={async () => {
-                    // SILENCE IS LOCAL. It stops the ringtone here and nothing
-                    // else — the call stays ringing everywhere else.
-                    setSilenced(true);
-                    await run(() => silenceCall(callId, deviceId), "Silenced on this device only.");
-                  }}
-                >
-                  Silence
-                </Button>
-                <Button
-                  size="small" variant="outlined" color="error"
-                  onClick={async () => {
-                    if (isLive) await softphone.reject();
-                    await run(() => declineCall(callId, deviceId), "Declined on this device.");
-                  }}
-                >
-                  Decline
-                </Button>
-              </>
-            )}
+          <Label t={t} sx={{ mb: 1 }}>STAFF CONTROLS</Label>
+          <Box
+            sx={{
+              display: "grid",
+              gridTemplateColumns: { xs: "1fr 1fr", sm: "repeat(auto-fit, minmax(150px, 1fr))" },
+              gap: 1,
+            }}
+          >
             {(aiHolds || humanHolds) && (
               <Button
-                size="small"
+                size="medium"
                 variant={listening ? "contained" : "outlined"}
                 color={listening ? "info" : "inherit"}
                 startIcon={<HeadsetIcon />}
@@ -571,7 +579,7 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
                   // moment the server call returns, and an INVITE that arrives
                   // before the client is armed just rings unanswered.
                   if (isLive) softphone.expectMonitor();
-                  const r = await run(() => listenToCall(callId, deviceId, false));
+                  const r = await run(() => listenToCall(callId, deviceId(), false));
                   if (r) setListening(true);
                   else if (isLive) await softphone.stopMonitor();
                 }}
@@ -582,66 +590,63 @@ export default function LiveCallPanel({ call, deviceId, version, onChanged, pend
             {aiHolds && (
               <>
                 <Button
-                  size="small" variant="contained" startIcon={<TakeOverIcon />}
-                  onClick={() => { stopSpeaking(); return run(() => takeoverCall(callId, deviceId), "You have the call."); }}
+                  size="medium" variant="contained" startIcon={<TakeOverIcon />}
+                  onClick={() => { stopSpeaking(); return run(() => takeoverCall(callId, deviceId()), "You have the call."); }}
                 >
-                  Take over call
+                  Take over
                 </Button>
-                <Button size="small" variant="outlined" onClick={() => run(() => requestHuman(callId, "staff requested"))}>
+                <Button size="medium" variant="outlined" startIcon={<RingIcon />} onClick={() => run(() => requestHuman(callId, "staff requested"))}>
                   Ring all staff
                 </Button>
               </>
             )}
             {humanHolds && (
-              <Button size="small" variant="outlined" startIcon={<AiIcon />} onClick={() => run(() => returnToAi(callId), "Back to the AI.")}>
+              <Button size="medium" variant="outlined" startIcon={<AiIcon />} onClick={() => run(() => returnToAi(callId), "Back to the AI.")}>
                 Return to AI
               </Button>
             )}
             <Button
-              size="small" variant="outlined" color="error" startIcon={<CallEndIcon />}
+              size="medium" variant="contained" color="error" startIcon={<CallEndIcon />}
               onClick={hangUp} disabled={isTerminal}
             >
-              End
+              End call
             </Button>
-          </Stack>
+          </Box>
         </Box>
 
         {/* ── Right: the monitor ────────────────────────────────────────── */}
-        <Box sx={{ p: 2, maxHeight: { xs: 340, md: 520 }, overflowY: "auto", bgcolor: "action.hover" }}>
-          <Typography sx={{ fontSize: 11, fontWeight: 700, letterSpacing: 0.8, color: "text.secondary", mb: 1 }}>
-            LIVE TRANSCRIPT
-          </Typography>
-          <Stack spacing={0.75}>
+        <Box sx={{ p: { xs: 1.75, sm: 2.25 }, bgcolor: t.cardAlt, borderTop: { xs: "1px solid", md: "none" }, borderColor: t.border }}>
+          <Label t={t} sx={{ mb: 1.25 }}>LIVE TRANSCRIPT</Label>
+          <Stack
+            ref={scrollRef}
+            spacing={1}
+            sx={{ maxHeight: { xs: 300, md: 430 }, overflowY: "auto", pr: 0.5, scrollBehavior: "smooth" }}
+          >
             {transcript.length === 0 && (
-              <Typography sx={{ fontSize: 13, color: "text.secondary" }}>Waiting for the first word…</Typography>
+              <Typography sx={{ fontSize: 13, color: t.sub }}>Waiting for the first word…</Typography>
             )}
-            {transcript.map((line) => {
-              const style = speakerStyle(line.speaker);
-              return (
-                <Box key={line.id}>
-                  <Typography component="span" sx={{ fontSize: 10, fontWeight: 800, color: style.color, mr: 1 }}>
-                    {style.label}
-                  </Typography>
-                  <Typography component="span" sx={{ fontSize: 13.5 }}>{line.text}</Typography>
-                </Box>
-              );
-            })}
+            {transcript.map((line) => (
+              <Bubble key={line.id} line={line} t={t} />
+            ))}
           </Stack>
 
           {tools.length > 0 && (
             <>
-              <Divider sx={{ my: 2 }} />
-              <Typography sx={{ fontSize: 11, fontWeight: 700, letterSpacing: 0.8, color: "text.secondary", mb: 1 }}>
-                TOOL CALLS — the existing services, live
-              </Typography>
-              <Stack spacing={0.5}>
+              <Divider sx={{ my: 2, borderColor: t.border }} />
+              <Label t={t} sx={{ mb: 1 }}>TOOL CALLS — THE EXISTING SERVICES, LIVE</Label>
+              <Stack spacing={0.75}>
                 {tools.map((tool) => (
-                  <Box key={tool.id} sx={{ fontFamily: "monospace", fontSize: 11.5, overflowWrap: "anywhere" }}>
+                  <Box
+                    key={tool.id}
+                    sx={{
+                      fontFamily: "monospace", fontSize: 11.5, overflowWrap: "anywhere",
+                      p: 1, borderRadius: 2, bgcolor: t.card, border: "1px solid", borderColor: t.border,
+                      color: t.sub,
+                    }}
+                  >
                     <Chip size="small" label={`${tool.latency_ms ?? "?"} ms`} sx={{ mr: 1, height: 18, fontSize: 10 }} />
-                    <strong>{tool.text}</strong>{" "}
-                    <span style={{ opacity: 0.7 }}>
-                      {JSON.stringify(tool.meta?.result || {}).slice(0, 160)}
-                    </span>
+                    <strong style={{ color: t.text }}>{tool.text}</strong>{" "}
+                    {JSON.stringify(tool.meta?.result || {}).slice(0, 160)}
                   </Box>
                 ))}
               </Stack>

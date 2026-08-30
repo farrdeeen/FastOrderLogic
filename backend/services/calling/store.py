@@ -46,7 +46,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
 from database import SessionLocal
 
@@ -287,22 +287,29 @@ def _row(row) -> Optional[dict]:
 
 # ── Version stamp (what the websocket carries) ────────────────────────────────
 
-def version() -> int:
+def version(db=None) -> int:
     """A monotonic number that moves whenever anything happens on a call.
 
     It is `MAX(call_events.id)` — every state change, transcript line, tool call
     and device action writes an event, so there is nothing to keep in step and no
     extra table. MySQL answers MAX() on an auto-increment primary key from the
-    index, so this is one seek."""
+    index, so this is one seek.
+
+    Pass `db` when the caller already holds a session. The engine runs with
+    pool_pre_ping, so every checkout costs an extra SELECT 1 — on the endpoints
+    that return the version alongside other data, borrowing the open session
+    halves the round trips."""
     if not ensure_schema():
         return 0
+    own = db is None
     try:
-        db = SessionLocal()
+        db = db or SessionLocal()
         try:
             row = db.execute(text("SELECT COALESCE(MAX(id), 0) FROM call_events")).first()
             return int(row[0] or 0)
         finally:
-            db.close()
+            if own:
+                db.close()
     except Exception as exc:
         logger.debug("calling: version probe failed: %s", exc)
         return 0
@@ -356,9 +363,24 @@ def add_event(
             db.close()
 
 
-def events(call_id: str, after_id: int = 0, limit: int = 500) -> List[dict]:
+def events_with_version(call_id: str, after_id: int = 0, limit: int = 500) -> tuple:
+    """The feed AND the version stamp, on one connection.
+
+    Every open call panel calls this on every change, so it is the hottest
+    per-call path there is; two separate sessions meant two pool pre-pings for
+    what is two index reads."""
     ensure_schema()
     db = SessionLocal()
+    try:
+        return events(call_id, after_id, limit, db=db), version(db)
+    finally:
+        db.close()
+
+
+def events(call_id: str, after_id: int = 0, limit: int = 500, db=None) -> List[dict]:
+    ensure_schema()
+    own = db is None
+    db = db or SessionLocal()
     try:
         rows = db.execute(
             text(
@@ -368,7 +390,8 @@ def events(call_id: str, after_id: int = 0, limit: int = 500) -> List[dict]:
             {"cid": call_id, "after": after_id, "lim": limit},
         ).fetchall()
     finally:
-        db.close()
+        if own:
+            db.close()
     out = []
     for row in rows:
         item = dict(row._mapping)
@@ -572,6 +595,14 @@ def active_calls() -> List[dict]:
         db.close()
 
 
+#: What the History table actually renders. get_call() still returns the row in
+#: full for the detail dialog.
+_CALL_LIST_COLUMNS = (
+    "id, caller_number, customer_name, created_at, duration_sec, language, "
+    "answered_by, answered_by_name, order_id, recording_path, outcome, status, mode, provider"
+)
+
+
 def list_calls(
     *,
     date_from: Optional[str] = None,
@@ -623,7 +654,11 @@ def list_calls(
     try:
         rows = db.execute(
             text(
-                f"SELECT * FROM calls WHERE {' AND '.join(where)} "
+                # Named columns, not SELECT * : this is a 100-row list and the
+                # star dragged `summary` (TEXT) across the wire for every row plus
+                # audio_token and recording_sha256, none of which the table
+                # renders and the last two of which have no business in a browser.
+                f"SELECT {_CALL_LIST_COLUMNS} FROM calls WHERE {' AND '.join(where)} "
                 "ORDER BY created_at DESC LIMIT :lim OFFSET :off"
             ),
             params,
@@ -876,16 +911,17 @@ def list_integrations(kind: Optional[str] = None, *, include_secrets: bool = Fal
     finally:
         db.close()
 
-    out = []
-    for row in rows:
-        item = dict(row._mapping)
-        item["config"] = _json(item.get("config"), {})
-        item["telemetry"] = _json(item.get("telemetry"), {})
-        item["enabled"] = bool(item.get("enabled"))
-        if not include_secrets:
-            item.pop("secret_enc", None)
-        out.append(item)
-    return out
+    return [_integration_row(row, include_secrets) for row in rows]
+
+
+def _integration_row(row, include_secrets: bool = False) -> dict:
+    item = dict(row._mapping)
+    item["config"] = _json(item.get("config"), {})
+    item["telemetry"] = _json(item.get("telemetry"), {})
+    item["enabled"] = bool(item.get("enabled"))
+    if not include_secrets:
+        item.pop("secret_enc", None)
+    return item
 
 
 def get_integration(integration_id: str, *, include_secrets: bool = False) -> Optional[dict]:
@@ -960,6 +996,88 @@ def gateway_heartbeat(ext_id: str, telemetry: dict) -> Optional[str]:
             {"ext": ext_id},
         ).first()
         return row[0] if row else None
+    finally:
+        db.close()
+
+
+def live_snapshot() -> dict:
+    """Everything GET /calling/live needs, on ONE connection.
+
+    This is the module's busiest query by a wide margin — every signed-in browser
+    holds a poller, and since the ring bar went sitewide that poller runs on every
+    page, not just this one. It used to be six calls that each opened their own
+    session (active_calls, list_devices, three kind-filtered list_integrations,
+    and a stale-gateway sweep), so a single page view cost six connections and,
+    worse, an UPDATE plus a COMMIT — a write on a pure read path.
+
+    Now: one session, one query per table, integrations grouped in Python, and the
+    stale-gateway write issued only when a row actually needs flipping, which on a
+    healthy install is never.
+    """
+    if not ensure_schema():
+        return {"calls": [], "devices": [], "integrations": {}, "version": 0}
+
+    live = [INCOMING, AI_ANSWERING, AI_ACTIVE, HUMAN_REQUESTED, HUMAN_RINGING, HUMAN_ACTIVE, TRANSFERRED]
+    placeholders = ", ".join(f":s{i}" for i in range(len(live)))
+    params = {f"s{i}": status for i, status in enumerate(live)}
+    device_cutoff = now() - timedelta(seconds=DEVICE_STALE_SECONDS)
+    gateway_cutoff = now() - timedelta(seconds=DEVICE_STALE_SECONDS * 2)
+
+    db = SessionLocal()
+    try:
+        calls = [
+            dict(r._mapping)
+            for r in db.execute(
+                text(f"SELECT * FROM calls WHERE status IN ({placeholders}) ORDER BY created_at DESC LIMIT 50"),
+                params,
+            ).fetchall()
+        ]
+
+        devices = []
+        for row in db.execute(
+            text("SELECT * FROM calling_devices ORDER BY last_seen DESC LIMIT 200")
+        ).fetchall():
+            item = dict(row._mapping)
+            if item["last_seen"] < device_cutoff:
+                item["status"] = OFFLINE
+            devices.append(item)
+
+        integrations: Dict[str, List[dict]] = {}
+        stale_gateways = []
+        for row in db.execute(
+            text("SELECT * FROM calling_integrations ORDER BY kind, created_at")
+        ).fetchall():
+            item = _integration_row(row)
+            if (
+                item.get("kind") == "gateway"
+                and item.get("status") == "CONNECTED"
+                and (item.get("last_seen") is None or item["last_seen"] < gateway_cutoff)
+            ):
+                # A gateway that stopped heartbeating is DISCONNECTED, not still
+                # CONNECTED. Corrected in the response either way; the write only
+                # happens because the next reader should not have to redo it.
+                item["status"] = "DISCONNECTED"
+                stale_gateways.append(item["id"])
+            integrations.setdefault(item["kind"], []).append(item)
+
+        if stale_gateways:
+            db.execute(
+                text("UPDATE calling_integrations SET status = 'DISCONNECTED' WHERE id IN :ids").bindparams(
+                    bindparam("ids", expanding=True)
+                ),
+                {"ids": stale_gateways},
+            )
+            db.commit()
+
+        return {
+            "calls": calls,
+            "devices": devices,
+            "integrations": integrations,
+            "version": version(db),
+        }
+    except Exception as exc:
+        logger.error("calling: live snapshot failed: %s", exc)
+        return {"calls": [], "devices": [], "integrations": {}, "version": 0}
     finally:
         db.close()
 

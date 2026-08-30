@@ -388,16 +388,21 @@ def list_devices(_=Depends(require_calling)):
 
 @router.get("/live")
 def live(_=Depends(require_calling)):
-    """Everything the Live tab needs in one round trip."""
-    store.mark_stale_gateways()
+    """Everything the Live tab needs in one round trip.
+
+    One store call, not six: this endpoint is polled by every signed-in browser
+    on every page (the ring bar is sitewide), so the connection-per-query version
+    of this was the module's heaviest read. See store.live_snapshot.
+    """
     active = provider.current()
-    gateways = store.list_integrations("gateway")
-    asterisk = store.list_integrations("asterisk")
-    exotel = store.list_integrations("exotel")
+    snap = store.live_snapshot()
+    gateways = snap["integrations"].get("gateway", [])
+    asterisk = snap["integrations"].get("asterisk", [])
+    exotel = snap["integrations"].get("exotel", [])
     return {
-        "calls": store.active_calls(),
-        "devices": store.list_devices(),
-        "version": store.version(),
+        "calls": snap["calls"],
+        "devices": snap["devices"],
+        "version": snap["version"],
         "provider": active.capabilities(),
         "test_mode": active.mode == "test",
         "scenarios": [
@@ -904,7 +909,8 @@ def call_events(call_id: str, after: int = 0, _=Depends(require_calling)):
     """Incremental feed for the live transcript. `after` is the last event id seen."""
     if not store.get_call(call_id):
         raise HTTPException(status_code=404, detail="Call not found")
-    return {"events": store.events(call_id, after_id=after), "version": store.version()}
+    events, stamp = store.events_with_version(call_id, after_id=after)
+    return {"events": events, "version": stamp}
 
 
 # ── Recording ─────────────────────────────────────────────────────────────────
