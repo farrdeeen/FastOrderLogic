@@ -73,6 +73,12 @@ backend/*.log
 # System folders or temporary uploads
 uploads/
 backend/media/
+# Call recordings. NOT optional: the deploy runs `git clean -fd`, which deletes
+# every untracked directory that is not ignored — and this one holds the only
+# copy of the call audio. It wiped all 27 recordings on 2026-08-30/31 before
+# anyone noticed. Live also sets CALL_RECORDING_ROOT outside the repo entirely
+# (the /var/www/fol_chroma convention); this covers the default path.
+backend/storage/
 tmp/
 temp/
 

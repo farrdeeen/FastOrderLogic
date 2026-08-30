@@ -363,7 +363,7 @@ const SPEEDS = [1, 1.25, 1.5, 1.75, 2];
 function RecordingPlayer({ callId, t }) {
   const [url, setUrl] = useState("");
   const [loaded, setLoaded] = useState(0);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState("");
   const [rate, setRate] = useState(1);
   const audioRef = useRef(null);
 
@@ -371,14 +371,20 @@ function RecordingPlayer({ callId, t }) {
     let dead = false;
     let made = "";
     setUrl("");
-    setFailed(false);
+    setFailed("");
     getRecordingBlobUrl(callId, (bytes) => !dead && setLoaded(bytes))
       .then((value) => {
         made = value;
         if (dead) URL.revokeObjectURL(value);
         else setUrl(value);
       })
-      .catch(() => !dead && setFailed(true));
+      // 410 is the server telling us the row survived but the file did not, which
+      // is a different problem from a failed request and must not read as one.
+      .catch((err) => !dead && setFailed(
+        err?.response?.status === 410
+          ? "This call's audio is no longer on the server."
+          : "The recording could not be fetched.",
+      ));
     return () => {
       dead = true;
       if (made) URL.revokeObjectURL(made);
@@ -389,7 +395,7 @@ function RecordingPlayer({ callId, t }) {
     if (audioRef.current) audioRef.current.playbackRate = rate;
   }, [rate, url]);
 
-  if (failed) return <Alert severity="warning">The recording could not be fetched.</Alert>;
+  if (failed) return <Alert severity="warning">{failed}</Alert>;
   if (!url) {
     return (
       <Stack direction="row" spacing={1.25} alignItems="center">
