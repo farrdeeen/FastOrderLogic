@@ -799,7 +799,11 @@ def create_bulk_batch_invoice(
 
     invoice_payload = {
         "customer_id": body.contact_id,
-        "reference_number": order_id,
+        # po_number, not order_id — every invoice in a batch must carry the
+        # same reference so they group under one PO in Zoho. The single-order
+        # flow above keeps order_id; that's a different reference scheme this
+        # must not touch.
+        "reference_number": po_number,
         "place_of_supply": addr["state_code"],
         "line_items": line_items,
         "salesperson_id": DEFAULT_SALESPERSON_ID,
