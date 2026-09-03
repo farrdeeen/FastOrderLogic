@@ -293,7 +293,7 @@ def get_salespersons():
 # CREATE INVOICE — request body schema
 # --------------------------------------------------
 from pydantic import BaseModel
-from typing import Optional
+from typing import Dict, Optional
 
 class InvoiceRequest(BaseModel):
     salesperson_id: Optional[str] = None
@@ -320,8 +320,16 @@ def _load_order(order_id: str, db: Session) -> Order:
     return order_row
 
 
-def _build_document_payload(order_id: str, order_row: Order, db: Session) -> dict:
-    # CUSTOMER
+def _line_rate_ex_gst(unit_price: float, delivery_per_unit: float, override: Optional[float]) -> float:
+    """GST-exclusive rate for one invoice line. An override replaces the
+    order's own pricing outright (no delivery folded in, no relation to
+    orders.total_amount) — it's the exact GST-inclusive price the operator
+    wants billed for that product, full stop."""
+    gross = float(override) if override is not None else float(unit_price) + delivery_per_unit
+    return round(gross / 1.18, 2)
+
+
+def _order_customer_row(order_row: Order, db: Session) -> dict:
     if order_row.customer_id:
         cust = db.execute(
             text("""
@@ -344,8 +352,22 @@ def _build_document_payload(order_id: str, order_row: Order, db: Session) -> dic
     if not cust:
         raise HTTPException(400, "Customer not found")
 
-    cust = dict(cust._mapping)
+    return dict(cust._mapping)
 
+
+# --------------------------------------------------
+# ORDER ADDRESS + PRICED LINE ITEMS
+#
+# Shared by the single-order flow below and the bulk-batch invoice flow
+# further down. item_prices, when given, is a {product_id: unit_price} map —
+# any product in it bills at that GST-inclusive price on every line for that
+# product, in place of the order's own order_items.unit_price, without
+# touching order_items or orders.total_amount. The packing slip keeps the
+# original figure; only what Zoho bills changes, and only for listed products.
+# --------------------------------------------------
+def _order_address_and_items(
+    order_id: str, order_row: Order, db: Session, item_prices: Optional[Dict[int, float]] = None,
+) -> tuple[dict, list]:
     # ADDRESS
     addr = db.execute(
         text("""
@@ -429,6 +451,59 @@ def _build_document_payload(order_id: str, order_row: Order, db: Session) -> dic
         round(delivery_charge / total_qty, 2)
         if total_qty else 0
     )
+
+    line_items = []
+    for item in items:
+        sku = db.execute(
+            text("SELECT zoho_sku FROM products WHERE product_id = :pid"),
+            {"pid": item["product_id"]},
+        ).scalar()
+
+        if not sku:
+            raise HTTPException(
+                400,
+                f"Zoho SKU not linked for product_id {item['product_id']}",
+            )
+
+        z = get_zoho_item_by_sku(sku)
+        if not z:
+            raise HTTPException(400, f"Zoho SKU {sku} not found")
+
+        product_name = db.execute(
+            text("SELECT name FROM products WHERE product_id = :pid"),
+            {"pid": item["product_id"]},
+        ).scalar() or z["name"]
+
+        device_sku = db.execute(
+            text("SELECT sku_id FROM products WHERE product_id = :pid"),
+            {"pid": item["product_id"]}
+        ).scalar()
+
+        serials = serial_map.get(device_sku, [])
+
+        desc = product_name + (
+            f" | Serial Numbers: {', '.join(serials)}"
+            if serials else ""
+        )
+
+        rate_ex_gst = _line_rate_ex_gst(
+            item["unit_price"], delivery_per_unit,
+            (item_prices or {}).get(item["product_id"]),
+        )
+
+        line_items.append({
+            "item_id": z["item_id"],
+            "quantity": item["quantity"],
+            "rate": rate_ex_gst,
+            "description": desc,
+        })
+
+    return addr, line_items
+
+
+def _build_document_payload(order_id: str, order_row: Order, db: Session) -> dict:
+    cust = _order_customer_row(order_row, db)
+    addr, line_items = _order_address_and_items(order_id, order_row, db)
 
     # --------------------------------------------------
     # CONTACT PAYLOAD
@@ -561,54 +636,9 @@ def _build_document_payload(order_id: str, order_row: Order, db: Session) -> dic
         # new column is needed on `orders`.
         "reference_number": order_id,
         "place_of_supply": addr["state_code"],
-        "line_items": [],
+        "line_items": line_items,
         "salesperson_id": DEFAULT_SALESPERSON_ID,
     }
-
-    for item in items:
-        sku = db.execute(
-            text("SELECT zoho_sku FROM products WHERE product_id = :pid"),
-            {"pid": item["product_id"]},
-        ).scalar()
-
-        if not sku:
-            raise HTTPException(
-                400,
-                f"Zoho SKU not linked for product_id {item['product_id']}",
-            )
-
-        z = get_zoho_item_by_sku(sku)
-        if not z:
-            raise HTTPException(400, f"Zoho SKU {sku} not found")
-
-        product_name = db.execute(
-            text("SELECT name FROM products WHERE product_id = :pid"),
-            {"pid": item["product_id"]},
-        ).scalar() or z["name"]
-
-        device_sku = db.execute(
-            text("SELECT sku_id FROM products WHERE product_id = :pid"),
-            {"pid": item["product_id"]}
-        ).scalar()
-
-        serials = serial_map.get(device_sku, [])
-
-        desc = product_name + (
-            f" | Serial Numbers: {', '.join(serials)}"
-            if serials else ""
-        )
-
-        rate_ex_gst = round(
-            (float(item["unit_price"]) + delivery_per_unit) / 1.18,
-            2,
-        )
-
-        payload["line_items"].append({
-            "item_id": z["item_id"],
-            "quantity": item["quantity"],
-            "rate": rate_ex_gst,
-            "description": desc,
-        })
 
     return payload
 
@@ -675,6 +705,150 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
         logger.warning("Could not close estimate for order %s: %s", order_id, exc)
 
     return res
+
+
+# --------------------------------------------------
+# BULK-BATCH INDIVIDUAL BILLING
+#
+# A bulk-order batch (routes/bulk_orders.py) is a stack of offline_customer
+# rows, one per consignee mobile — none of them carry an email. The per-order
+# flow above would search Zoho by phone and, failing that, create a brand new
+# throwaway contact per consignee. That is wrong for a wholesale batch: there
+# is one paying customer (the party typed at upload), and every order should
+# bill *that* Zoho contact while shipping to its own address from the sheet.
+#
+# So the contact is matched once, up front, by an email the operator supplies
+# (find_customer_by_email), and every subsequent invoice call takes that
+# contact_id directly rather than resolving it again. Invoices are still
+# created one order at a time from the browser — same reasoning as the courier
+# push above: looping 50+ Zoho calls inside a single request risks the gateway
+# timeout, and a one-at-a-time loop shows live progress and resumes cleanly.
+# --------------------------------------------------
+def _find_zoho_contact_by_email(email: str) -> Optional[dict]:
+    r = requests.get(
+        f"{ZOHO_API_BASE}/contacts",
+        headers=zoho_headers(),
+        params={"email": email, "contact_type": "customer"},
+    ).json()
+    if r.get("code") != 0:
+        raise HTTPException(400, r)
+    contacts = r.get("contacts") or []
+    return contacts[0] if contacts else None
+
+
+@router.get("/contacts/by-email")
+def find_customer_by_email(email: str, _=Depends(require_user)):
+    """The one Zoho customer a bulk batch bills to. Matched once here, then the
+    returned contact_id is passed to every /bulk-batch/.../invoice/{order_id}
+    call for that batch — see the note above."""
+    email = (email or "").strip()
+    if not email:
+        raise HTTPException(400, "Email is required")
+
+    contact = _find_zoho_contact_by_email(email)
+    if not contact:
+        raise HTTPException(
+            404,
+            f"No Zoho customer contact found for {email}. Create that contact "
+            "in Zoho Books first, then retry.",
+        )
+    return {"contact_id": contact["contact_id"], "contact_name": contact.get("contact_name")}
+
+
+class BulkBatchInvoiceRequest(BaseModel):
+    contact_id: str
+    # product_id -> GST-inclusive unit price to bill in Zoho, set once for the
+    # whole batch in the summary. orders.total_amount (the packing slip) is
+    # never touched; a product missing from this map bills the order's own
+    # unit_price, same maths as the single-order Invoice button above.
+    item_prices: Dict[int, float] = {}
+
+
+@router.post("/bulk-batch/{po_number}/invoice/{order_id}")
+def create_bulk_batch_invoice(
+    po_number: str,
+    order_id: str,
+    body: BulkBatchInvoiceRequest,
+    db: Session = Depends(get_db),
+    _=Depends(require_user),
+):
+    """One Zoho invoice for one order in a bulk batch, billed to body.contact_id
+    (matched once for the whole batch by /contacts/by-email) and shipped to this
+    order's own address — not the contact's address on file in Zoho."""
+    from routes.bulk_orders import _batch_order_ids  # local import: avoids a
+    # module-load-order dependency between the two route modules
+
+    if order_id not in _batch_order_ids(db, po_number):
+        raise HTTPException(404, f"Order {order_id} is not in batch {po_number}")
+
+    order_row = _load_order(order_id, db)
+    if order_row.invoice_id:
+        return {
+            "order_id": order_id,
+            "message": "Invoice already created",
+            "invoice_id": order_row.invoice_id,
+            "invoice_number": order_row.invoice_number,
+        }
+
+    addr, line_items = _order_address_and_items(
+        order_id, order_row, db, item_prices=body.item_prices,
+    )
+    cust = _order_customer_row(order_row, db)
+    addr_line1, addr_line2 = split_address(addr["address_line"])
+    mobile_10 = normalize_mobile(cust.get("mobile")) if cust.get("mobile") else ""
+
+    invoice_payload = {
+        "customer_id": body.contact_id,
+        "reference_number": order_id,
+        "place_of_supply": addr["state_code"],
+        "line_items": line_items,
+        "salesperson_id": DEFAULT_SALESPERSON_ID,
+        # Ships to this order's own address — the matched contact's own
+        # shipping address in Zoho would be the billing party's, not this
+        # consignee's, and is left alone.
+        "shipping_address": {
+            "attention": cust.get("name") or "",
+            "address": addr_line1,
+            "street2": addr_line2,
+            "city": addr["city"],
+            "state": addr["state_name"],
+            "zip": addr["pincode"],
+            "country": "India",
+            "phone": mobile_10,
+        },
+    }
+
+    res = requests.post(
+        f"{ZOHO_API_BASE}/invoices",
+        headers=zoho_headers(),
+        json=invoice_payload,
+    ).json()
+
+    if "invoice" not in res:
+        logger.error(
+            "Zoho bulk-batch invoice failed for order %s (code=%s): %s | payload=%s",
+            order_id, res.get("code"), res.get("message"), invoice_payload,
+        )
+        raise HTTPException(400, res)
+
+    inv = res["invoice"]
+    db.execute(
+        text("""
+            UPDATE orders
+            SET invoice_number = :inv_no,
+                invoice_id = :inv_id
+            WHERE order_id = :oid
+        """),
+        {"inv_no": inv["invoice_number"], "inv_id": inv["invoice_id"], "oid": order_id},
+    )
+    db.commit()
+
+    return {
+        "order_id": order_id,
+        "invoice_id": inv["invoice_id"],
+        "invoice_number": inv["invoice_number"],
+        "total": inv.get("total"),
+    }
 
 
 # --------------------------------------------------

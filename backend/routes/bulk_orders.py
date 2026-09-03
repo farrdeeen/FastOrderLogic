@@ -201,6 +201,12 @@ class InvoicePayload(BaseModel):
     invoice_number: str
 
 
+class AddOrderPayload(BaseModel):
+    payment_type: str = "cod"
+    send_whatsapp: bool = False
+    draft: Draft
+
+
 # ── Blank sheet ──────────────────────────────────────────────────────────────
 @router.get("/template")
 def download_template(db: Session = Depends(get_db)):
@@ -775,6 +781,40 @@ def save_batch_serials(po_number: str, payload: BatchSerialPayload, db: Session 
             failed.append({"order_id": entry.order_id, "error": str(exc)})
 
     return {"saved": saved, "failed": failed}
+
+
+@router.post("/batch/{po_number}/order")
+async def add_batch_order(po_number: str, payload: AddOrderPayload, db: Session = Depends(get_db)):
+    """One more order in an existing batch — for a row the sheet upload missed.
+
+    Goes through the exact same _create_one path a normal commit uses (same
+    validation, same offline_customer reuse-by-mobile, same address/order
+    creation), so the result is indistinguishable from the rest of the batch —
+    just skipping the sheet-parsing step since there's no row to parse.
+    """
+    ensure_schema(db)
+    row = db.execute(
+        text("SELECT bulk_party, remarks FROM orders WHERE bulk_po = :po LIMIT 1"),
+        {"po": po_number},
+    ).mappings().first()
+    if not row:
+        raise HTTPException(404, f"No orders found for batch {po_number}")
+
+    party = row["bulk_party"] or ""
+    po_date = _split_remarks(row["remarks"])["date"]
+    commit_payload = CommitPayload(
+        po_number=po_number, po_date=po_date, party=party,
+        payment_type=payload.payment_type, send_whatsapp=payload.send_whatsapp,
+        drafts=[payload.draft],
+    )
+
+    order_id, customer_name, reused_as = await _create_one(
+        db, payload.draft, commit_payload, po_number, party
+    )
+    result = {"order_id": order_id, "name": customer_name}
+    if reused_as:
+        result["note"] = f"mobile already on file as “{reused_as}” — customer record shared"
+    return result
 
 
 @router.post("/batch/{po_number}/invoice")

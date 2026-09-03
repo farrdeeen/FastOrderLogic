@@ -104,6 +104,233 @@ function SerialEditor({ order, draft, onChange }) {
   );
 }
 
+/* ─── Add one order the automated sheet commit missed ──────────────────────────
+   Goes through the same /bulk-orders/batch/{po}/order endpoint the sheet commit
+   itself uses (routes.bulk_orders._create_one) — same validation, same
+   offline_customer reuse by mobile, same address/order creation — so the result
+   lands in this batch indistinguishable from a row that came off the sheet. */
+function blankAddItem() {
+  return { product_id: "", qty: 1, unit_price: "", gst_percent: 18 };
+}
+
+function AddOrderForm({ poNumber, products, states, onCreated, onClose }) {
+  const [form, setForm] = useState({
+    name: "", mobile: "", address_line: "", locality: "", city: "",
+    state_id: "", pincode: "", landmark: "", amount: "", ko_code: "",
+    payment_type: "cod", send_whatsapp: false,
+  });
+  const [items, setItems] = useState([blankAddItem()]);
+  const [saving, setSaving] = useState(false);
+
+  const setField = (key, value) => setForm((f) => ({ ...f, [key]: value }));
+  const setItemField = (index, key, value) =>
+    setItems((rows) => rows.map((r, i) => (i === index ? { ...r, [key]: value } : r)));
+
+  const submit = async () => {
+    if (!form.name.trim()) return toast.error("Consignee name is required");
+    if (!form.state_id) return toast.error("Pick a state");
+    const draftItems = items
+      .filter((r) => r.product_id && Number(r.qty) > 0)
+      .map((r) => ({
+        product_id: Number(r.product_id),
+        qty: Number(r.qty),
+        unit_price: parseFloat(r.unit_price) || 0,
+        gst_percent: parseFloat(r.gst_percent) || 0,
+      }));
+    if (!draftItems.length) return toast.error("Add at least one item");
+
+    setSaving(true);
+    try {
+      const res = await api.post(`/bulk-orders/batch/${encodeURIComponent(poNumber)}/order`, {
+        payment_type: form.payment_type,
+        send_whatsapp: form.send_whatsapp,
+        draft: {
+          name: form.name,
+          mobile: form.mobile,
+          address_line: form.address_line,
+          locality: form.locality,
+          city: form.city,
+          state_id: Number(form.state_id),
+          pincode: form.pincode,
+          landmark: form.landmark,
+          amount: parseFloat(form.amount) || 0,
+          ko_code: form.ko_code,
+          items: draftItems,
+        },
+      });
+      toast.success(`Order ${res.data.order_id} created`);
+      if (res.data.note) toast.error(res.data.note);
+      onCreated?.();
+      onClose?.();
+    } catch (err) {
+      toast.error(errText(err, "Could not create the order"));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      style={{
+        border: "1px dashed var(--f-border,#e5e7eb)",
+        borderRadius: 8,
+        padding: 12,
+        marginBottom: 10,
+      }}
+    >
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <div className="f-field" style={{ flex: "1 1 160px" }}>
+          <label className="f-label">Consignee name</label>
+          <input className="f-input" value={form.name} onChange={(e) => setField("name", e.target.value)} />
+        </div>
+        <div className="f-field" style={{ flex: "0 1 130px" }}>
+          <label className="f-label">Mobile</label>
+          <input className="f-input mono" value={form.mobile} onChange={(e) => setField("mobile", e.target.value)} />
+        </div>
+        <div className="f-field" style={{ flex: "0 1 110px" }}>
+          <label className="f-label">DS/KO code</label>
+          <input className="f-input" value={form.ko_code} onChange={(e) => setField("ko_code", e.target.value)} />
+        </div>
+        <div className="f-field" style={{ flex: "0 1 120px" }}>
+          <label className="f-label">Packet amount</label>
+          <input
+            className="f-input mono right"
+            placeholder="auto"
+            value={form.amount}
+            onChange={(e) => setField("amount", e.target.value)}
+          />
+        </div>
+      </div>
+
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 6 }}>
+        <div className="f-field" style={{ flex: "1 1 220px" }}>
+          <label className="f-label">Address</label>
+          <input
+            className="f-input"
+            value={form.address_line}
+            onChange={(e) => setField("address_line", e.target.value)}
+          />
+        </div>
+        <div className="f-field" style={{ flex: "0 1 140px" }}>
+          <label className="f-label">Locality</label>
+          <input className="f-input" value={form.locality} onChange={(e) => setField("locality", e.target.value)} />
+        </div>
+        <div className="f-field" style={{ flex: "0 1 140px" }}>
+          <label className="f-label">City</label>
+          <input className="f-input" value={form.city} onChange={(e) => setField("city", e.target.value)} />
+        </div>
+        <div className="f-field" style={{ flex: "0 1 150px" }}>
+          <label className="f-label">State</label>
+          <select className="f-select" value={form.state_id} onChange={(e) => setField("state_id", e.target.value)}>
+            <option value="">Select…</option>
+            {states.map((s) => (
+              <option key={s.state_id} value={s.state_id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="f-field" style={{ flex: "0 1 90px" }}>
+          <label className="f-label">Pincode</label>
+          <input className="f-input mono" value={form.pincode} onChange={(e) => setField("pincode", e.target.value)} />
+        </div>
+        <div className="f-field" style={{ flex: "0 1 140px" }}>
+          <label className="f-label">Landmark</label>
+          <input className="f-input" value={form.landmark} onChange={(e) => setField("landmark", e.target.value)} />
+        </div>
+      </div>
+
+      <div style={{ marginTop: 8 }}>
+        <div className="f-rail-label" style={{ marginBottom: 4 }}>
+          Items
+        </div>
+        {items.map((row, index) => (
+          <div key={index} style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
+            <select
+              className="f-select"
+              style={{ flex: "1 1 220px" }}
+              value={row.product_id}
+              onChange={(e) => setItemField(index, "product_id", e.target.value)}
+            >
+              <option value="">Select product…</option>
+              {products.map((p) => (
+                <option key={p.product_id} value={p.product_id}>
+                  {p.name}
+                  {p.sku_id ? ` (${p.sku_id})` : ""}
+                </option>
+              ))}
+            </select>
+            <input
+              className="f-input mono right"
+              style={{ width: 56 }}
+              type="number"
+              min="1"
+              value={row.qty}
+              onChange={(e) => setItemField(index, "qty", e.target.value)}
+              placeholder="Qty"
+            />
+            <input
+              className="f-input mono right"
+              style={{ width: 90 }}
+              value={row.unit_price}
+              onChange={(e) => setItemField(index, "unit_price", e.target.value)}
+              placeholder="Unit ₹"
+            />
+            <input
+              className="f-input mono right"
+              style={{ width: 56 }}
+              value={row.gst_percent}
+              onChange={(e) => setItemField(index, "gst_percent", e.target.value)}
+              placeholder="GST%"
+            />
+            <button
+              className="f-btn f-btn-secondary f-btn-sm"
+              onClick={() => setItems((rows) => rows.filter((_, i) => i !== index))}
+              disabled={items.length === 1}
+            >
+              ✕
+            </button>
+          </div>
+        ))}
+        <button
+          className="f-btn f-btn-secondary f-btn-sm"
+          onClick={() => setItems((rows) => [...rows, blankAddItem()])}
+        >
+          + Add item
+        </button>
+      </div>
+
+      <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 10 }}>
+        <select
+          className="f-select"
+          style={{ width: 120 }}
+          value={form.payment_type}
+          onChange={(e) => setField("payment_type", e.target.value)}
+        >
+          <option value="cod">COD</option>
+          <option value="prepaid">Prepaid</option>
+          <option value="upi">UPI</option>
+          <option value="pending">Pending</option>
+        </select>
+        <label style={{ fontSize: 12, display: "flex", gap: 4, alignItems: "center" }}>
+          <input
+            type="checkbox"
+            checked={form.send_whatsapp}
+            onChange={(e) => setField("send_whatsapp", e.target.checked)}
+          />
+          Send WhatsApp
+        </label>
+        <button className="f-btn f-btn-primary f-btn-sm" onClick={submit} disabled={saving}>
+          {saving ? "Creating…" : "Create order"}
+        </button>
+        <button className="f-btn f-btn-secondary f-btn-sm" onClick={onClose}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /* ─── Page ──────────────────────────────────────────────────────────────────── */
 export default function BulkBatchWorkspace({
   poNumber,
@@ -123,9 +350,20 @@ export default function BulkBatchWorkspace({
   const [savingSerials, setSavingSerials] = useState(false);
   const [invoice, setInvoice] = useState("");
   const [savingInvoice, setSavingInvoice] = useState(false);
+  // Zoho individual billing: one matched contact for the whole batch, an
+  // optional per-item price override, and progress for the one-at-a-time push.
+  const [zohoEmail, setZohoEmail] = useState("");
+  const [zohoContact, setZohoContact] = useState(null); // {contact_id, contact_name}
+  const [matchingContact, setMatchingContact] = useState(false);
+  const [itemPrices, setItemPrices] = useState({}); // productId -> string unit-price override
+  const [zohoProgress, setZohoProgress] = useState(null);
   const [templateId, setTemplateId] = useState("");
   const [slipSize, setSlipSize] = useState("A5");
   const [pkg, setPkg] = useState({ weight: "0.5", length: "10", breadth: "10", height: "10" });
+  // Manual "order the sheet missed" form — products/states loaded lazily,
+  // only once the form is actually opened.
+  const [showAddOrder, setShowAddOrder] = useState(false);
+  const [addOrderOptions, setAddOrderOptions] = useState({ products: [], states: [] });
 
   const load = useCallback(async () => {
     if (!poNumber) {
@@ -152,11 +390,34 @@ export default function BulkBatchWorkspace({
     load();
   }, [load]);
 
+  // Switching batches — not every reload within one — clears the matched Zoho
+  // customer, since it was matched for the previous batch's party.
+  useEffect(() => {
+    setZohoEmail("");
+    setZohoContact(null);
+    setItemPrices({});
+    setZohoProgress(null);
+  }, [poNumber]);
+
   // Default to the first template once the page has loaded them, but never
   // stomp a choice the operator has already made.
   useEffect(() => {
     setTemplateId((cur) => cur || (templates[0] ? String(templates[0].template_id) : ""));
   }, [templates]);
+
+  const openAddOrder = async () => {
+    setShowAddOrder(true);
+    if (addOrderOptions.products.length && addOrderOptions.states.length) return;
+    try {
+      const [products, states] = await Promise.all([
+        api.get("/dropdowns/products/list"),
+        api.get("/states/list"),
+      ]);
+      setAddOrderOptions({ products: products.data || [], states: states.data || [] });
+    } catch (err) {
+      toast.error(errText(err, "Could not load products/states"));
+    }
+  };
 
   // Memoised so the empty-array fallback isn't a fresh identity every render,
   // which would re-run every dependent hook below it.
@@ -283,6 +544,66 @@ export default function BulkBatchWorkspace({
     }
   };
 
+  const matchZohoCustomer = async () => {
+    const email = zohoEmail.trim();
+    if (!email) return toast.error("Enter the customer's email");
+    setMatchingContact(true);
+    try {
+      const res = await api.get("/zoho/contacts/by-email", { params: { email } });
+      setZohoContact(res.data);
+      toast.success(`Matched Zoho customer: ${res.data.contact_name}`);
+    } catch (err) {
+      setZohoContact(null);
+      toast.error(errText(err, "No Zoho customer found for that email"));
+    } finally {
+      setMatchingContact(false);
+    }
+  };
+
+  // Every typed override, as { productId: number }. Blank entries are left
+  // out entirely so those products keep billing what the order itself charged.
+  const zohoItemPrices = useMemo(() => {
+    const out = {};
+    for (const [pid, val] of Object.entries(itemPrices)) {
+      if (val !== "" && val !== undefined && !Number.isNaN(parseFloat(val))) {
+        out[pid] = parseFloat(val);
+      }
+    }
+    return out;
+  }, [itemPrices]);
+
+  // One Zoho invoice per selected order, all billed to the matched contact but
+  // shipped to each order's own address — looped one at a time from the browser
+  // for the same reason pushSelected is, above (a batch endpoint would sit past
+  // any gateway timeout).
+  const createZohoInvoices = async () => {
+    if (!zohoContact) return toast.error("Match a Zoho customer by email first");
+    const targets = orders.filter((o) => selected.has(o.order_id));
+    if (!targets.length) return toast.error("Select at least one order");
+
+    setZohoProgress({ done: 0, total: targets.length, failed: [] });
+    const failed = [];
+    for (let i = 0; i < targets.length; i += 1) {
+      const order = targets[i];
+      try {
+        await api.post(`/zoho/bulk-batch/${encodeURIComponent(poNumber)}/invoice/${order.order_id}`, {
+          contact_id: zohoContact.contact_id,
+          item_prices: zohoItemPrices,
+        });
+      } catch (err) {
+        failed.push({ order_id: order.order_id, error: errText(err, "invoice failed") });
+      }
+      setZohoProgress({ done: i + 1, total: targets.length, failed: [...failed] });
+    }
+
+    await load();
+    onOrdersChanged?.();
+    const ok = targets.length - failed.length;
+    if (ok) toast.success(`${ok} Zoho invoices created`);
+    if (failed.length) toast.error(`${failed.length} failed — see the Zoho progress list`);
+    setZohoProgress((p) => (p ? { ...p, finished: true } : null));
+  };
+
   const exportBatch = async () => {
     try {
       const res = await api.get(
@@ -392,11 +713,23 @@ export default function BulkBatchWorkspace({
               </div>
             </div>
 
-            <div style={{ flex: "1 1 260px", minWidth: 0 }}>
+            <div style={{ flex: "1 1 300px", minWidth: 0 }}>
               <div className="f-rail-label" style={{ marginBottom: 4 }}>
                 Items in this batch
               </div>
               <table style={{ width: "100%", fontSize: 11.5, borderCollapse: "collapse" }}>
+                <thead>
+                  <tr>
+                    <th style={{ padding: "1px 0", textAlign: "left", fontWeight: 400 }} />
+                    <th style={{ padding: "1px 0", textAlign: "right", fontWeight: 400 }} />
+                    <th
+                      style={{ padding: "1px 4px", textAlign: "right", fontWeight: 400 }}
+                      title="Overwrites what Zoho bills per unit of this product across every order in this batch — the order slip amount is unaffected"
+                    >
+                      Invoice ₹/unit
+                    </th>
+                  </tr>
+                </thead>
                 <tbody>
                   {batch.summary.map((s) => (
                     <tr key={s.product_id}>
@@ -409,6 +742,17 @@ export default function BulkBatchWorkspace({
                         }}
                       >
                         {s.serials_assigned}/{s.quantity}
+                      </td>
+                      <td style={{ padding: "1px 0 1px 4px", textAlign: "right" }}>
+                        <input
+                          className="f-input mono right"
+                          style={{ width: 74, fontSize: 11, padding: "2px 5px" }}
+                          placeholder="order price"
+                          value={itemPrices[s.product_id] ?? ""}
+                          onChange={(e) =>
+                            setItemPrices((p) => ({ ...p, [s.product_id]: e.target.value }))
+                          }
+                        />
                       </td>
                     </tr>
                   ))}
@@ -440,7 +784,64 @@ export default function BulkBatchWorkspace({
                 </div>
               </div>
             </div>
+
+            <div style={{ flex: "0 1 260px" }}>
+              <div className="f-field">
+                <label className="f-label">Zoho customer (individual invoices)</label>
+                <div style={{ display: "flex", gap: 5 }}>
+                  <input
+                    className="f-input"
+                    style={{ flex: 1, minWidth: 0 }}
+                    value={zohoEmail}
+                    onChange={(e) => setZohoEmail(e.target.value)}
+                    placeholder="billing@party.com"
+                  />
+                  <button
+                    className="f-btn f-btn-primary f-btn-sm"
+                    onClick={matchZohoCustomer}
+                    disabled={matchingContact}
+                  >
+                    {matchingContact ? "…" : "Match"}
+                  </button>
+                </div>
+                <div style={{ fontSize: 10.5, marginTop: 3 }}>
+                  {zohoContact ? (
+                    <span style={{ color: "var(--f-green,#15803d)" }}>
+                      ✓ {zohoContact.contact_name} — every selected order gets its own
+                      invoice against this customer, shipped to its own address.
+                    </span>
+                  ) : (
+                    <span style={{ color: "var(--f-ink3,#98a2b3)" }}>
+                      Matched by email to an existing Zoho contact. Set "Invoice ₹/unit" on
+                      the items list to the left to overwrite what Zoho bills for that
+                      product — the order slip amount is unaffected.
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
           </div>
+
+          {!showAddOrder ? (
+            <button
+              className="f-btn f-btn-secondary f-btn-sm"
+              style={{ marginBottom: 10 }}
+              onClick={openAddOrder}
+            >
+              + Add an order the sheet missed
+            </button>
+          ) : (
+            <AddOrderForm
+              poNumber={poNumber}
+              products={addOrderOptions.products}
+              states={addOrderOptions.states}
+              onClose={() => setShowAddOrder(false)}
+              onCreated={async () => {
+                await load();
+                onOrdersChanged?.();
+              }}
+            />
+          )}
 
           {/* ── Toolbar ── */}
           <div
@@ -500,6 +901,14 @@ export default function BulkBatchWorkspace({
             <button className="f-btn f-btn-secondary f-btn-sm" onClick={exportBatch}>
               ⬇️ Download Excel
             </button>
+            <button
+              className="f-btn f-btn-primary f-btn-sm"
+              onClick={createZohoInvoices}
+              disabled={!zohoContact || (!!zohoProgress && !zohoProgress.finished)}
+              title="Creates one Zoho invoice per selected order against the matched customer"
+            >
+              🧾 Bill {selected.size || ""} in Zoho
+            </button>
 
             <div className="f-field" style={{ flex: "0 1 170px" }}>
               <label className="f-label">Slip template</label>
@@ -555,6 +964,21 @@ export default function BulkBatchWorkspace({
               {pushProgress.failed.length > 0 && (
                 <ul style={{ margin: "4px 0 0", paddingLeft: 18, color: "var(--f-red,#dc2626)" }}>
                   {pushProgress.failed.map((f) => (
+                    <li key={f.order_id}>
+                      {f.order_id}: {f.error}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {zohoProgress && (
+            <div style={{ fontSize: 12, marginBottom: 10 }}>
+              Billing in Zoho {zohoProgress.done}/{zohoProgress.total}…
+              {zohoProgress.failed.length > 0 && (
+                <ul style={{ margin: "4px 0 0", paddingLeft: 18, color: "var(--f-red,#dc2626)" }}>
+                  {zohoProgress.failed.map((f) => (
                     <li key={f.order_id}>
                       {f.order_id}: {f.error}
                     </li>
