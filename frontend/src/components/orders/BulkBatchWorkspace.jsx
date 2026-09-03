@@ -724,9 +724,9 @@ export default function BulkBatchWorkspace({
                     <th style={{ padding: "1px 0", textAlign: "right", fontWeight: 400 }} />
                     <th
                       style={{ padding: "1px 4px", textAlign: "right", fontWeight: 400 }}
-                      title="Overwrites what Zoho bills per unit of this product across every order in this batch — the order slip amount is unaffected"
+                      title="Overwrites what Zoho bills per unit of this product across every order in this batch (excl. GST, to match a purchase order) — the order slip amount is unaffected"
                     >
-                      Invoice ₹/unit
+                      Invoice ₹/unit (excl. GST)
                     </th>
                   </tr>
                 </thead>
@@ -747,7 +747,7 @@ export default function BulkBatchWorkspace({
                         <input
                           className="f-input mono right"
                           style={{ width: 74, fontSize: 11, padding: "2px 5px" }}
-                          placeholder="order price"
+                          placeholder="excl. GST"
                           value={itemPrices[s.product_id] ?? ""}
                           onChange={(e) =>
                             setItemPrices((p) => ({ ...p, [s.product_id]: e.target.value }))
@@ -812,9 +812,9 @@ export default function BulkBatchWorkspace({
                     </span>
                   ) : (
                     <span style={{ color: "var(--f-ink3,#98a2b3)" }}>
-                      Matched by email to an existing Zoho contact. Set "Invoice ₹/unit" on
-                      the items list to the left to overwrite what Zoho bills for that
-                      product — the order slip amount is unaffected.
+                      Matched by email to an existing Zoho contact. Set "Invoice ₹/unit
+                      (excl. GST)" on the items list to the left to overwrite what Zoho
+                      bills for that product — the order slip amount is unaffected.
                     </span>
                   )}
                 </div>

@@ -321,12 +321,14 @@ def _load_order(order_id: str, db: Session) -> Order:
 
 
 def _line_rate_ex_gst(unit_price: float, delivery_per_unit: float, override: Optional[float]) -> float:
-    """GST-exclusive rate for one invoice line. An override replaces the
-    order's own pricing outright (no delivery folded in, no relation to
-    orders.total_amount) — it's the exact GST-inclusive price the operator
-    wants billed for that product, full stop."""
-    gross = float(override) if override is not None else float(unit_price) + delivery_per_unit
-    return round(gross / 1.18, 2)
+    """GST-exclusive rate for one invoice line — what Zoho's `rate` field
+    actually stores. An override is taken as-is, already GST-exclusive (it's
+    meant to match a purchase order, which is quoted ex-GST) — no /1.18, no
+    delivery folded in, no relation to orders.total_amount. Without one, the
+    order's own unit_price + delivery is divided by 1.18 as usual."""
+    if override is not None:
+        return round(float(override), 2)
+    return round((float(unit_price) + delivery_per_unit) / 1.18, 2)
 
 
 def _order_customer_row(order_row: Order, db: Session) -> dict:
@@ -359,11 +361,12 @@ def _order_customer_row(order_row: Order, db: Session) -> dict:
 # ORDER ADDRESS + PRICED LINE ITEMS
 #
 # Shared by the single-order flow below and the bulk-batch invoice flow
-# further down. item_prices, when given, is a {product_id: unit_price} map —
-# any product in it bills at that GST-inclusive price on every line for that
-# product, in place of the order's own order_items.unit_price, without
-# touching order_items or orders.total_amount. The packing slip keeps the
-# original figure; only what Zoho bills changes, and only for listed products.
+# further down. item_prices, when given, is a {product_id: rate} map — rate
+# is GST-exclusive (matches how a purchase order is quoted), and any product
+# in the map bills at that rate on every line for that product, in place of
+# the order's own order_items.unit_price, without touching order_items or
+# orders.total_amount. The packing slip keeps the original figure; only what
+# Zoho bills changes, and only for listed products.
 # --------------------------------------------------
 def _order_address_and_items(
     order_id: str, order_row: Order, db: Session, item_prices: Optional[Dict[int, float]] = None,
@@ -757,10 +760,11 @@ def find_customer_by_email(email: str, _=Depends(require_user)):
 
 class BulkBatchInvoiceRequest(BaseModel):
     contact_id: str
-    # product_id -> GST-inclusive unit price to bill in Zoho, set once for the
-    # whole batch in the summary. orders.total_amount (the packing slip) is
-    # never touched; a product missing from this map bills the order's own
-    # unit_price, same maths as the single-order Invoice button above.
+    # product_id -> GST-exclusive rate to bill in Zoho (matches a purchase
+    # order), set once for the whole batch in the summary. orders.total_amount
+    # (the packing slip) is never touched; a product missing from this map
+    # bills the order's own unit_price, same maths as the single-order Invoice
+    # button above.
     item_prices: Dict[int, float] = {}
 
 
