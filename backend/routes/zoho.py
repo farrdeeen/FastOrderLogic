@@ -372,9 +372,16 @@ def _order_address_and_items(
     order_id: str, order_row: Order, db: Session, item_prices: Optional[Dict[int, float]] = None,
 ) -> tuple[dict, list]:
     # ADDRESS
+    # name/mobile come from the address, not the customer: on a bulk batch a
+    # repeated mobile makes several consignees share one offline_customer row,
+    # so the customer's name is whoever was entered first. The address carries
+    # this dispatch's own consignee — the same thing the slip and the courier
+    # use (see routes/bulk_orders.py._create_one).
     addr = db.execute(
         text("""
             SELECT
+                a.name AS consignee_name,
+                a.mobile AS consignee_mobile,
                 a.address_line,
                 a.city,
                 a.pincode,
@@ -799,7 +806,11 @@ def create_bulk_batch_invoice(
     )
     cust = _order_customer_row(order_row, db)
     addr_line1, addr_line2 = split_address(addr["address_line"])
-    mobile_10 = normalize_mobile(cust.get("mobile")) if cust.get("mobile") else ""
+    # The address owns this dispatch's consignee; the customer row is only a
+    # fallback for older rows that predate a name/mobile being stored on it.
+    ship_name = addr.get("consignee_name") or cust.get("name") or ""
+    ship_mobile = addr.get("consignee_mobile") or cust.get("mobile") or ""
+    mobile_10 = normalize_mobile(ship_mobile) if ship_mobile else ""
 
     invoice_payload = {
         "customer_id": body.contact_id,
@@ -811,11 +822,11 @@ def create_bulk_batch_invoice(
         "place_of_supply": addr["state_code"],
         "line_items": line_items,
         "salesperson_id": DEFAULT_SALESPERSON_ID,
-        # Ships to this order's own address — the matched contact's own
-        # shipping address in Zoho would be the billing party's, not this
-        # consignee's, and is left alone.
+        # Billed to the matched contact, shipped to this order's own address
+        # and consignee. The matched contact's own shipping address in Zoho is
+        # the billing party's, not this consignee's, and is left alone.
         "shipping_address": {
-            "attention": cust.get("name") or "",
+            "attention": ship_name,
             "address": addr_line1,
             "street2": addr_line2,
             "city": addr["city"],
