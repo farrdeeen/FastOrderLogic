@@ -758,6 +758,16 @@ _LOOSE_SPECS: list[dict] = [
         "default": ("services.ai_order_service", "_DUP_ORDER_UNPAID"),
     },
     {
+        "id": "msg_out_of_stock", "title": "Message — Item is out of stock",
+        "group": "Fixed messages", "kind": KIND_MESSAGE,
+        "where": "Sent instead of an order confirmation when the item has 0 units in the "
+                 "storefront's stock (product_colors.stock_quantity, checked live at the moment "
+                 "the order is placed). No order and no payment link is created. {product} is "
+                 "filled in by the server.",
+        "placeholders": ["{product}"],
+        "default": ("services.ai_order_service", "_OUT_OF_STOCK"),
+    },
+    {
         "id": "msg_bulk_handover_en", "title": "Message — Bulk enquiry sent to the team (English)",
         "group": "Fixed messages", "kind": KIND_MESSAGE,
         "where": "Sent when a customer asks for a bulk quantity of a product that has NO "

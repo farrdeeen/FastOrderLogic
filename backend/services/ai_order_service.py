@@ -54,6 +54,10 @@ _DUP_ORDER_UNPAID = (
     "Aapka order {order_id} pehle se placed hai aur {amount} ka payment pending hai. "
     "Payment complete kar dein to hum turant dispatch kar denge 🙏"
 )
+_OUT_OF_STOCK = (
+    "Sorry 🙏 {product} abhi stock me nahi hai. Stock aate hi hum aapko turant update "
+    "kar denge — tab tak koi aur model dekhna chahein to bataiye 🙂"
+)
 
 # Has this customer already got this exact product on a recent order? Keyed on the
 # PHONE across BOTH identity tables — the same way customer_rag resolves a caller
@@ -76,6 +80,40 @@ DEDUP_SQL = """
     ORDER BY o.created_at DESC
     LIMIT 1
 """
+
+
+# Stock lives in the storefront's product_colors, one row per colour, so a
+# product's real stock is the SUM over its colour rows — a product with a Silver
+# row at 0 and a White row at 4 is IN stock. (Verified against live
+# n_mtm_store_db 2026-09-04: this sum equals the `stock` the store's
+# /api/products returns, for all 88 catalogue products.)
+STOCK_SQL = """
+    SELECT COALESCE(SUM(stock_quantity), 0) AS on_hand,
+           COUNT(*)                         AS colour_rows
+    FROM product_colors
+    WHERE product_id = :pid
+"""
+
+
+def stock_for_product(product_id, db: Session) -> Optional[int]:
+    """Units on hand for one catalogue product, read LIVE from product_colors.
+
+    Returns 0 for out of stock, and None when the product has no colour row at
+    all. None means *unknown*, never zero: the misc/legacy products that have
+    never had a colour row would otherwise become unsellable, which is a worse
+    failure than selling one unit we have to back-order.
+
+    Deliberately live rather than the catalogue's cached `in_stock` flag — that
+    copy is refreshed hourly, and placing an order is the moment stock has to be
+    right. Never raises; an unreadable stock table must not cost us an order."""
+    try:
+        row = db.execute(text(STOCK_SQL), {"pid": product_id}).fetchone()
+    except Exception:
+        logger.warning("stock lookup failed for product_id=%s", product_id, exc_info=True)
+        return None
+    if not row or not row.colour_rows:
+        return None
+    return int(row.on_hand or 0)
 
 
 def _unpaid_dedup_days() -> int:
@@ -321,6 +359,26 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
             "unit_price":  item_price,
             "total_price": item_price * item_qty,
         })
+
+    # ── 1d. Stock check — every line this order would create ──────────────────
+    # Runs over line_items, not just the main SKU, so a combo add-on or an extra
+    # catalogue item can't ship out of stock behind an in-stock main product.
+    # Before the dedup query and before any row is written, so a refused order
+    # leaves no customer/address/order behind. Only a real 0 blocks; unknown
+    # stock (no colour row) goes through — see stock_for_product.
+    for li in line_items:
+        on_hand = stock_for_product(li["product_id"], db)
+        if on_hand is not None and on_hand <= 0:
+            logger.info("AI order refused: %s (product_id=%s) is out of stock",
+                        li["name"], li["product_id"])
+            return {
+                "success":      False,
+                "out_of_stock": True,
+                "order_id":     None,
+                "product_name": li["name"],
+                "total":        None,
+                "message":      _msg("msg_out_of_stock", _OUT_OF_STOCK, product=li["name"]),
+            }
 
     subtotal = sum((li["total_price"] for li in line_items), Decimal("0"))
     total_items_count = sum(li["quantity"] for li in line_items)

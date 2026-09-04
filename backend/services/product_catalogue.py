@@ -29,6 +29,11 @@ logger = logging.getLogger(__name__)
 
 _REFRESH_MINS  = int(os.getenv("CATALOGUE_REFRESH_MINUTES", "60"))
 
+# Safety ceiling on the catalogue block in the system prompt — NOT a tuning knob.
+# It sits far above the live catalogue (88 products) precisely so it never fires;
+# a product missing from this block is invisible to the agent entirely.
+_PROMPT_PRODUCT_LIMIT = int(os.getenv("CATALOGUE_PROMPT_LIMIT", "250"))
+
 # The line that opens the catalogue layer of every system prompt. It is a rule —
 # it decides which link the agent is willing to send — so it lives in the Brain Map
 # (Core Rules → Retrieved knowledge) with this literal as its default and its
@@ -254,12 +259,23 @@ def get_catalogue_summary_for_prompt() -> str:
     Return a compact text summary of the catalogue for injection into the AI system prompt.
     Shows the effective selling price (sale price if discounted, else regular price).
     Keeps token count low — names, SKUs, prices only.
+
+    Every product is listed. The old cap of 60 silently hid 28 of the 88 live
+    products from the agent — not just their stock line but their existence, so
+    it could not quote, link or sell them at all, and the 60 that survived were
+    whichever the store's API happened to return first. The whole catalogue is
+    ~4.2k tokens against ~2.9k for 60: the wrong answer is not worth 1.3k tokens.
     """
     if not _catalogue:
         return "Product catalogue not loaded yet."
 
+    # Out-of-stock products sort last, so if the ceiling below ever does bite it
+    # drops things we cannot sell today rather than an arbitrary slice.
+    # ponytail: flat list; group by category if the catalogue outgrows the prompt.
+    ordered = sorted(_catalogue, key=lambda p: p.get("in_stock") is False)
+
     lines = [_catalogue_header()]
-    for p in _catalogue[:60]:   # cap at 60 to keep prompt lean
+    for p in ordered[:_PROMPT_PRODUCT_LIMIT]:
         name  = p.get("name") or "?"
         sku   = p.get("sku") or "?"
         stock = "In Stock" if p.get("in_stock") else "Out of Stock"
@@ -286,8 +302,8 @@ def get_catalogue_summary_for_prompt() -> str:
             line += f" | {link}"
         lines.append(line)
 
-    if len(_catalogue) > 60:
-        lines.append(f"... and {len(_catalogue) - 60} more products.")
+    if len(_catalogue) > _PROMPT_PRODUCT_LIMIT:
+        lines.append(f"... and {len(_catalogue) - _PROMPT_PRODUCT_LIMIT} more products.")
 
     return "\n".join(lines)
 

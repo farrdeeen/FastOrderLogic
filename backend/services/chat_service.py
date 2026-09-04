@@ -2872,7 +2872,7 @@ async def handle_inbound_message(
             # fresh "order confirmed" message.
             confirm_msg   = (
                 result.get("message")
-                if result.get("duplicate")
+                if result.get("duplicate") or result.get("out_of_stock")
                 else build_order_confirmation_message(result, customer_name)
             )
             order_id      = result.get("order_id")
@@ -2908,6 +2908,11 @@ async def handle_inbound_message(
             )
             if result.get("success"):
                 confirm_meta = {"order_id": result.get("order_id"), "flow": "ai_order_placed"}
+            elif result.get("out_of_stock"):
+                # Not an AI failure — the item simply isn't there. The customer
+                # gets the stock message as-is; escalating this to a human would
+                # only have them repeat it.
+                confirm_meta = {"flow": "ai_order_out_of_stock", "order_data": order_data}
             else:
                 # Failed placement — surface on the dashboard AI-failure log.
                 confirm_meta = {
