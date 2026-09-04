@@ -353,6 +353,9 @@ export default function BulkBatchWorkspace({
   // Zoho individual billing: one matched contact for the whole batch, an
   // optional per-item price override, and progress for the one-at-a-time push.
   const [zohoEmail, setZohoEmail] = useState("");
+  // Invoice reference_number, same on every invoice in the batch. Defaults to
+  // the bare PO; ops usually want the "074/07-08-2026" form.
+  const [zohoRef, setZohoRef] = useState("");
   const [zohoContact, setZohoContact] = useState(null); // {contact_id, contact_name}
   const [matchingContact, setMatchingContact] = useState(false);
   const [itemPrices, setItemPrices] = useState({}); // productId -> string unit-price override
@@ -397,6 +400,7 @@ export default function BulkBatchWorkspace({
     setZohoContact(null);
     setItemPrices({});
     setZohoProgress(null);
+    setZohoRef(poNumber || "");
   }, [poNumber]);
 
   // Default to the first template once the page has loaded them, but never
@@ -589,6 +593,7 @@ export default function BulkBatchWorkspace({
         await api.post(`/zoho/bulk-batch/${encodeURIComponent(poNumber)}/invoice/${order.order_id}`, {
           contact_id: zohoContact.contact_id,
           item_prices: zohoItemPrices,
+          reference: zohoRef.trim() || null,
         });
       } catch (err) {
         failed.push({ order_id: order.order_id, error: errText(err, "invoice failed") });
@@ -804,6 +809,17 @@ export default function BulkBatchWorkspace({
                     {matchingContact ? "…" : "Match"}
                   </button>
                 </div>
+                <label className="f-label" style={{ marginTop: 6 }}>
+                  Invoice reference (PO)
+                </label>
+                <input
+                  className="f-input mono"
+                  style={{ width: "100%" }}
+                  value={zohoRef}
+                  onChange={(e) => setZohoRef(e.target.value)}
+                  placeholder={poNumber}
+                  title="Goes into reference_number on every invoice in this batch"
+                />
                 <div style={{ fontSize: 10.5, marginTop: 3 }}>
                   {zohoContact ? (
                     <span style={{ color: "var(--f-green,#15803d)" }}>

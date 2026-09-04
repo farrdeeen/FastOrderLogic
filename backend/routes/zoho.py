@@ -773,6 +773,10 @@ class BulkBatchInvoiceRequest(BaseModel):
     # bills the order's own unit_price, same maths as the single-order Invoice
     # button above.
     item_prices: Dict[int, float] = {}
+    # What lands in the invoice's reference_number. Defaults to the batch's
+    # bulk_po; the operator can type the fuller "074/07-08-2026" form. The path
+    # param stays the real bulk_po — it is what the batch lookup matches on.
+    reference: Optional[str] = None
 
 
 @router.post("/bulk-batch/{po_number}/invoice/{order_id}")
@@ -818,7 +822,7 @@ def create_bulk_batch_invoice(
         # same reference so they group under one PO in Zoho. The single-order
         # flow above keeps order_id; that's a different reference scheme this
         # must not touch.
-        "reference_number": po_number,
+        "reference_number": (body.reference or "").strip() or po_number,
         "place_of_supply": addr["state_code"],
         "line_items": line_items,
         "salesperson_id": DEFAULT_SALESPERSON_ID,
