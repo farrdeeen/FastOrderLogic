@@ -266,27 +266,48 @@ def split_address(address_line: str) -> tuple[str, str]:
 @router.get("/salespersons")
 def get_salespersons():
     """
-    Returns active salespersons from Zoho for the frontend dropdown.
+    Salespersons for the invoice dropdown.
     Response shape: {"salespersons": [{"salesperson_id": "...", "name": "..."}]}
-    """
-    r = requests.get(
-        f"{ZOHO_API_BASE}/users",
-        headers=zoho_headers(),
-    ).json()
 
+    Not /users: a salesperson is its own entity in Zoho and its id is NOT a
+    user_id — the four ids actually carried on our invoices all 404 against
+    /users/{id}, and this endpoint used to filter /users on an "is_active" key
+    Zoho never returns, so it always answered with an empty list.
+
+    /salespersons is the right endpoint but answers empty for this org, so the
+    fallback reads the ids off recent invoices. Those are by construction ids
+    Zoho accepts on an invoice, which is the only property that matters here.
+    """
+    headers = zoho_headers()
+
+    listed = requests.get(f"{ZOHO_API_BASE}/salespersons", headers=headers).json()
+    if listed.get("code") == 0 and listed.get("salespersons"):
+        return {
+            "salespersons": [
+                {"salesperson_id": s["salesperson_id"], "name": s.get("salesperson_name") or ""}
+                for s in listed["salespersons"]
+            ]
+        }
+
+    r = requests.get(
+        f"{ZOHO_API_BASE}/invoices",
+        headers=headers,
+        params={"per_page": 200},
+    ).json()
     if r.get("code") != 0:
         raise HTTPException(400, r)
 
-    salespersons = [
-        {
-            "salesperson_id": u["user_id"],
-            "name": u["name"],
-        }
-        for u in r.get("users", [])
-        if u.get("is_active", False)
-    ]
+    seen: dict = {}
+    for inv in r.get("invoices", []):
+        sid = inv.get("salesperson_id")
+        if sid and sid not in seen:
+            seen[sid] = inv.get("salesperson_name") or ""
 
-    return {"salespersons": salespersons}
+    return {
+        "salespersons": [
+            {"salesperson_id": sid, "name": name} for sid, name in seen.items()
+        ]
+    }
 
 
 # --------------------------------------------------
@@ -746,6 +767,28 @@ def _find_zoho_contact_by_email(email: str) -> Optional[dict]:
     return contacts[0] if contacts else None
 
 
+def _contact_billing_address(contact_id: str) -> Optional[dict]:
+    """The matched customer's own billing address, shaped for an invoice.
+
+    Supplying shipping_address without billing_address leaves the invoice's
+    bill-to EMPTY — verified on PO 074, where 39 of 54 invoices came out with
+    no billing address at all. Zoho does not backfill it from the contact once
+    you override the other side, so it has to be sent explicitly.
+
+    The contact search endpoint does not return addresses, hence the fetch.
+    # ponytail: one GET per order; cache per contact_id if a batch ever gets
+    # big enough for it to show, but item lookups already cost more than this.
+    """
+    r = requests.get(f"{ZOHO_API_BASE}/contacts/{contact_id}", headers=zoho_headers()).json()
+    billing = (r.get("contact") or {}).get("billing_address") or {}
+    if not (billing.get("address") or "").strip():
+        return None
+    return {
+        key: billing.get(key) or ""
+        for key in ("attention", "address", "street2", "city", "state", "zip", "country", "phone")
+    }
+
+
 @router.get("/contacts/by-email")
 def find_customer_by_email(email: str, _=Depends(require_user)):
     """The one Zoho customer a bulk batch bills to. Matched once here, then the
@@ -777,6 +820,9 @@ class BulkBatchInvoiceRequest(BaseModel):
     # bulk_po; the operator can type the fuller "074/07-08-2026" form. The path
     # param stays the real bulk_po — it is what the batch lookup matches on.
     reference: Optional[str] = None
+    # Chosen from /zoho/salespersons. Falls back to the same default the
+    # single-order flow uses when the operator picks nothing.
+    salesperson_id: Optional[str] = None
 
 
 @router.post("/bulk-batch/{po_number}/invoice/{order_id}")
@@ -815,6 +861,7 @@ def create_bulk_batch_invoice(
     ship_name = addr.get("consignee_name") or cust.get("name") or ""
     ship_mobile = addr.get("consignee_mobile") or cust.get("mobile") or ""
     mobile_10 = normalize_mobile(ship_mobile) if ship_mobile else ""
+    billing_address = _contact_billing_address(body.contact_id)
 
     invoice_payload = {
         "customer_id": body.contact_id,
@@ -823,9 +870,12 @@ def create_bulk_batch_invoice(
         # flow above keeps order_id; that's a different reference scheme this
         # must not touch.
         "reference_number": (body.reference or "").strip() or po_number,
+        # The consignee's state, not the customer's — this is what makes Zoho
+        # charge IGST outside the org's own state instead of falling back to
+        # the customer's registered (Maharashtra) place of contact.
         "place_of_supply": addr["state_code"],
         "line_items": line_items,
-        "salesperson_id": DEFAULT_SALESPERSON_ID,
+        "salesperson_id": body.salesperson_id or DEFAULT_SALESPERSON_ID,
         # Billed to the matched contact, shipped to this order's own address
         # and consignee. The matched contact's own shipping address in Zoho is
         # the billing party's, not this consignee's, and is left alone.
@@ -839,6 +889,7 @@ def create_bulk_batch_invoice(
             "country": "India",
             "phone": mobile_10,
         },
+        **({"billing_address": billing_address} if billing_address else {}),
     }
 
     res = requests.post(

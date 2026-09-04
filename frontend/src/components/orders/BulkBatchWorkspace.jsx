@@ -356,6 +356,8 @@ export default function BulkBatchWorkspace({
   // Invoice reference_number, same on every invoice in the batch. Defaults to
   // the bare PO; ops usually want the "074/07-08-2026" form.
   const [zohoRef, setZohoRef] = useState("");
+  const [salespersons, setSalespersons] = useState([]);
+  const [salespersonId, setSalespersonId] = useState("");
   const [zohoContact, setZohoContact] = useState(null); // {contact_id, contact_name}
   const [matchingContact, setMatchingContact] = useState(false);
   const [itemPrices, setItemPrices] = useState({}); // productId -> string unit-price override
@@ -401,6 +403,7 @@ export default function BulkBatchWorkspace({
     setItemPrices({});
     setZohoProgress(null);
     setZohoRef(poNumber || "");
+    setSalespersonId("");
   }, [poNumber]);
 
   // Default to the first template once the page has loaded them, but never
@@ -555,6 +558,15 @@ export default function BulkBatchWorkspace({
     try {
       const res = await api.get("/zoho/contacts/by-email", { params: { email } });
       setZohoContact(res.data);
+      // Same moment the operator commits to a customer is when they pick who sold it.
+      if (!salespersons.length) {
+        try {
+          const sp = await api.get("/zoho/salespersons");
+          setSalespersons(sp.data?.salespersons || []);
+        } catch {
+          setSalespersons([]);
+        }
+      }
       toast.success(`Matched Zoho customer: ${res.data.contact_name}`);
     } catch (err) {
       setZohoContact(null);
@@ -599,6 +611,7 @@ export default function BulkBatchWorkspace({
             contact_id: zohoContact.contact_id,
             item_prices: zohoItemPrices,
             reference: zohoRef.trim() || null,
+            salesperson_id: salespersonId || null,
           },
         );
       } catch (err) {
@@ -826,6 +839,25 @@ export default function BulkBatchWorkspace({
                   placeholder={poNumber}
                   title="Goes into reference_number on every invoice in this batch"
                 />
+                <label className="f-label" style={{ marginTop: 6 }}>
+                  Salesperson
+                </label>
+                <select
+                  className="f-select"
+                  style={{ width: "100%" }}
+                  value={salespersonId}
+                  onChange={(e) => setSalespersonId(e.target.value)}
+                  disabled={!salespersons.length}
+                >
+                  <option value="">
+                    {salespersons.length ? "Default (mtm-store)" : "Match a customer first…"}
+                  </option>
+                  {salespersons.map((s) => (
+                    <option key={s.salesperson_id} value={s.salesperson_id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
                 <div style={{ fontSize: 10.5, marginTop: 3 }}>
                   {zohoContact ? (
                     <span style={{ color: "var(--f-green,#15803d)" }}>
