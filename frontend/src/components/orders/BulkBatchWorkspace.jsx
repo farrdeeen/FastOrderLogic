@@ -590,11 +590,17 @@ export default function BulkBatchWorkspace({
     for (let i = 0; i < targets.length; i += 1) {
       const order = targets[i];
       try {
-        await api.post(`/zoho/bulk-batch/${encodeURIComponent(poNumber)}/invoice/${order.order_id}`, {
-          contact_id: zohoContact.contact_id,
-          item_prices: zohoItemPrices,
-          reference: zohoRef.trim() || null,
-        });
+        // order_id MUST be encoded: it contains '#', which a browser reads as
+        // the start of the URL fragment — "05495#05974" would reach the server
+        // as just "05495" and 404 as not in the batch.
+        await api.post(
+          `/zoho/bulk-batch/${encodeURIComponent(poNumber)}/invoice/${encodeURIComponent(order.order_id)}`,
+          {
+            contact_id: zohoContact.contact_id,
+            item_prices: zohoItemPrices,
+            reference: zohoRef.trim() || null,
+          },
+        );
       } catch (err) {
         failed.push({ order_id: order.order_id, error: errText(err, "invoice failed") });
       }
