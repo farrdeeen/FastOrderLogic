@@ -735,6 +735,14 @@ export default function BulkBatchWorkspace({
                 {batch.pushed_count}/{batch.order_count} pushed ·{" "}
                 {batch.serials_done}/{batch.order_count} serials done
               </div>
+              {batch.master_customer_name && (
+                <div
+                  style={{ fontSize: 11, marginTop: 4, color: "var(--f-accent,#007a64)" }}
+                  title="Every order in this batch is filed under one customer, so the Consignee column shows each address's own name and number"
+                >
+                  👤 Master customer: {batch.master_customer_name}
+                </div>
+              )}
             </div>
 
             <div style={{ flex: "1 1 300px", minWidth: 0 }}>

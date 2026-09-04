@@ -86,11 +86,15 @@ function draftIssues(draft) {
  *
  * Flagged rather than silently merged or silently dropped. Both consignees have
  * a real parcel to ship, so the fix is to correct the number in the grid (which
- * clears the flag), not to lose one of them. */
-function rowIssues(draft, allDrafts) {
+ * clears the flag), not to lose one of them.
+ *
+ * None of that applies once a master customer is chosen: nothing is looked up
+ * by mobile then, so a number repeated down the whole sheet is the expected
+ * shape rather than a collision. */
+function rowIssues(draft, allDrafts, hasMaster) {
   const issues = draftIssues(draft);
   const mobile = oneLine(draft.mobile);
-  if (mobile.length === 10) {
+  if (mobile.length === 10 && !hasMaster) {
     const others = allDrafts.filter(
       (d) => d !== draft && oneLine(d.mobile) === mobile,
     );
@@ -568,6 +572,11 @@ export default function BulkOrdersPage({ onBack, onOrdersCreated }) {
   const [poDate, setPoDate] = useState("");
   const [party, setParty] = useState("");
   const [knownParties, setKnownParties] = useState([]);
+  // Master customer: every consignee in the batch filed under one account,
+  // for buyers who put a single contact number on the whole sheet.
+  const [masterCustomer, setMasterCustomer] = useState(null);
+  const [masterQuery, setMasterQuery] = useState("");
+  const [masterResults, setMasterResults] = useState([]);
   const [paymentType, setPaymentType] = useState("cod");
   const [sendWhatsApp, setSendWhatsApp] = useState(false);
   const [parsing, setParsing] = useState(false);
@@ -681,14 +690,30 @@ export default function BulkOrdersPage({ onBack, onOrdersCreated }) {
   // Keyed by row so ReviewRow and the commit guard read the same verdict.
   const issuesByRow = useMemo(() => {
     const map = new Map();
-    drafts.forEach((d) => map.set(d.row, rowIssues(d, drafts)));
+    drafts.forEach((d) => map.set(d.row, rowIssues(d, drafts, !!masterCustomer)));
     return map;
-  }, [drafts]);
+  }, [drafts, masterCustomer]);
 
   const includedDrafts = useMemo(
     () => drafts.filter((d) => !d.skip && !(issuesByRow.get(d.row) || []).length),
     [drafts, issuesByRow],
   );
+
+  /* Offline customers only — a bulk order's orders.offline_customer_id and the
+     address rows both point at that table, so an online customer cannot be the
+     account these consignees are filed under. */
+  const searchMaster = async (q) => {
+    setMasterQuery(q);
+    if (q.trim().length < 2) return setMasterResults([]);
+    try {
+      const res = await api.get("/dropdowns/customers/search", {
+        params: { q: q.trim(), limit: 25 },
+      });
+      setMasterResults((res.data || []).filter((c) => c.type === "offline"));
+    } catch {
+      setMasterResults([]);
+    }
+  };
 
   const commit = async () => {
     if (!includedDrafts.length) return toast.error("No rows selected");
@@ -703,6 +728,7 @@ export default function BulkOrdersPage({ onBack, onOrdersCreated }) {
         party,
         payment_type: paymentType,
         send_whatsapp: sendWhatsApp,
+        master_customer_id: masterCustomer?.id ?? null,
         drafts: includedDrafts.map((d) => ({
           row: d.row,
           name: d.name,
@@ -843,6 +869,73 @@ export default function BulkOrdersPage({ onBack, onOrdersCreated }) {
                   <option key={p} value={p} />
                 ))}
               </datalist>
+            </div>
+            <div className="f-field" style={{ flex: "2 1 240px", position: "relative" }}>
+              <label className="f-label">Master customer (optional)</label>
+              {masterCustomer ? (
+                <div
+                  style={{
+                    display: "flex", alignItems: "center", gap: 8, minHeight: 38,
+                    padding: "6px 10px", borderRadius: 6,
+                    border: "1px solid var(--f-border,#e5e7eb)",
+                    background: "var(--f-accent-lt, rgba(0,122,100,.08))",
+                  }}
+                >
+                  <span style={{ fontSize: 12.5, flex: 1, minWidth: 0 }}>
+                    <strong>{masterCustomer.name}</strong>
+                    {masterCustomer.mobile ? ` · ${masterCustomer.mobile}` : ""}
+                  </span>
+                  <button
+                    className="f-btn f-btn-secondary f-btn-sm"
+                    onClick={() => {
+                      setMasterCustomer(null);
+                      setMasterQuery("");
+                      setMasterResults([]);
+                    }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              ) : (
+                <input
+                  className="f-input"
+                  value={masterQuery}
+                  onChange={(e) => searchMaster(e.target.value)}
+                  placeholder="Search name or mobile…"
+                />
+              )}
+              {!masterCustomer && masterResults.length > 0 && (
+                <div
+                  style={{
+                    position: "absolute", top: "100%", left: 0, right: 0, zIndex: 20,
+                    maxHeight: 220, overflowY: "auto",
+                    background: "var(--f-surface,#fff)",
+                    border: "1px solid var(--f-border,#e5e7eb)",
+                    borderRadius: 6, boxShadow: "0 6px 18px rgba(0,0,0,.10)",
+                  }}
+                >
+                  {masterResults.map((c) => (
+                    <div
+                      key={c.id}
+                      onClick={() => {
+                        setMasterCustomer(c);
+                        setMasterResults([]);
+                      }}
+                      style={{ padding: "6px 10px", fontSize: 12.5, cursor: "pointer" }}
+                    >
+                      {c.name}
+                      <span style={{ color: "var(--f-ink3,#98a2b3)" }}>
+                        {c.mobile ? ` · ${c.mobile}` : ""}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div style={{ fontSize: 10.5, color: "var(--f-ink3,#98a2b3)", marginTop: 3 }}>
+                {masterCustomer
+                  ? "All rows file under this account; each address keeps its own name and number."
+                  : "Leave blank for the usual one-customer-per-mobile behaviour."}
+              </div>
             </div>
             <div className="f-field" style={{ flex: "1 1 110px" }}>
               <label className="f-label">PO number</label>

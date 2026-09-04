@@ -7,8 +7,9 @@
            invoice number, the slip payloads, and the export
   slips    the branding templates those labels print with
 
-The only thing separating a bulk order from any other is orders.bulk_po and
-orders.bulk_party, two nullable columns this module provisions itself. Channel
+The only thing separating a bulk order from any other is orders.bulk_po,
+orders.bulk_party and orders.bulk_master_customer_id, three nullable columns
+this module provisions itself. Channel
 stays "offline", the order id comes from the same generator, and the items land
 in order_items the same way — so bulk orders show up in the main orders table,
 the dashboard and the courier flows with nothing special about them.
@@ -94,6 +95,12 @@ CREATE TABLE IF NOT EXISTS dispatch_templates (
 _BULK_COLUMNS = {
     "bulk_po": "ALTER TABLE orders ADD COLUMN bulk_po VARCHAR(40) NULL",
     "bulk_party": "ALTER TABLE orders ADD COLUMN bulk_party VARCHAR(120) NULL",
+    # Set only on batches the operator billed to one master customer. It is
+    # the same value as offline_customer_id on every row of such a batch, but
+    # kept separately because it records an intent: that these consignees were
+    # deliberately filed under one account, so the workspace must show each
+    # address's own name rather than the shared customer's.
+    "bulk_master_customer_id": "ALTER TABLE orders ADD COLUMN bulk_master_customer_id INT NULL",
 }
 
 
@@ -170,6 +177,10 @@ class CommitPayload(BaseModel):
     party: str = ""
     payment_type: str = "cod"
     send_whatsapp: bool = False
+    # When set, every row is filed under this existing offline_customer instead
+    # of one customer per mobile. For buyers who put a single contact number on
+    # the whole sheet, which the per-mobile rule would otherwise reject.
+    master_customer_id: Optional[int] = None
     drafts: List[Draft]
 
 
@@ -298,11 +309,15 @@ async def commit_drafts(payload: CommitPayload, db: Session = Depends(get_db)):
     # customer, and committing both hands that customer two orders out of a single
     # batch. The review grid flags it first; this is the gate that actually holds,
     # since the grid can be bypassed by calling the API directly.
+    #
+    # A master customer makes that whole question moot: nothing is looked up by
+    # mobile, so a repeated number is expected rather than a collision.
     seen_mobiles: dict = {}
+    master_id = payload.master_customer_id
 
     for draft in payload.drafts:
         mobile = re.sub(r"\D", "", draft.mobile or "")[-10:]
-        if mobile and mobile in seen_mobiles:
+        if mobile and not master_id and mobile in seen_mobiles:
             failed.append({
                 "row": draft.row,
                 "name": draft.name,
@@ -353,6 +368,43 @@ async def _create_one(
         raise HTTPException(400, "Address is blank")
 
     customer_name = customer_name_for(draft.name, party)
+
+    # A master customer short-circuits the whole per-mobile identity dance: the
+    # operator already named the account these consignees belong to. The
+    # address still carries this row's own name and number, which is what the
+    # slip, the courier and (for such a batch) the workspace table all show.
+    if payload.master_customer_id:
+        master = db.execute(
+            text("SELECT customer_id FROM offline_customer WHERE customer_id = :cid"),
+            {"cid": payload.master_customer_id},
+        ).scalar()
+        if not master:
+            raise HTTPException(400, f"Master customer {payload.master_customer_id} not found")
+        address = create_customer_address(
+            AddressCreate(
+                offline_customer_id=master,
+                name=customer_name,
+                mobile=mobile,
+                pincode=re.sub(r"\D", "", draft.pincode),
+                locality=(draft.locality or "").strip() or " ",
+                address_line=(draft.address_line or "").strip(),
+                city=(draft.city or "").strip(),
+                state_id=draft.state_id,
+                landmark=(draft.landmark or "").strip() or None,
+                address_type="HOME",
+            ),
+            db,
+        )
+        try:
+            return await _finish_order(
+                db, draft, payload, po_number, party, master, address, items,
+                customer_name, "",
+            )
+        except Exception:
+            # Only the address is ours to undo — the master customer is
+            # pre-existing and shared by every other row in the batch.
+            _discard_partial_row(db, address["address_id"], None)
+            raise
 
     # offline_customer.mobile is UNIQUE, so one mobile is exactly one customer.
     # Matching on the composed name as well (as this first did) misses the
@@ -509,13 +561,14 @@ async def _finish_order(
     order_id = result["order_id"]
     db.execute(
         text(
-            "UPDATE orders SET bulk_po = :po, bulk_party = :party, remarks = :remarks "
-            "WHERE order_id = :oid"
+            "UPDATE orders SET bulk_po = :po, bulk_party = :party, remarks = :remarks, "
+            "bulk_master_customer_id = :master WHERE order_id = :oid"
         ),
         {
             "po": po_number,
             "party": party or None,
             "remarks": remarks_for(po_number, payload.po_date, draft.ko_code) or None,
+            "master": payload.master_customer_id,
             "oid": order_id,
         },
     )
@@ -626,7 +679,14 @@ def _batch_orders(db: Session, po_number: str) -> list:
             SELECT o.order_id, o.bulk_po, o.bulk_party, o.remarks, o.created_at,
                    o.total_amount, o.awb_number, o.courier_partner, o.courier_wbn,
                    o.payment_status, o.payment_type, o.delivery_status, o.invoice_number,
-                   oc.name AS customer_name, oc.mobile AS customer_mobile,
+                   o.bulk_master_customer_id,
+                   -- Under a master customer every row shares one customer
+                   -- record, so its name says nothing about who this parcel is
+                   -- for. The address does. Batches without one are unchanged.
+                   CASE WHEN o.bulk_master_customer_id IS NOT NULL
+                        THEN a.name ELSE oc.name END AS customer_name,
+                   CASE WHEN o.bulk_master_customer_id IS NOT NULL
+                        THEN a.mobile ELSE oc.mobile END AS customer_mobile,
                    a.address_line, a.locality, a.city, a.pincode, a.landmark,
                    s.name AS state_name
             FROM orders o
@@ -729,9 +789,22 @@ def get_batch(po_number: str, db: Session = Depends(get_db)):
 
     meta = _split_remarks(orders[0].get("remarks"))
     invoices = {o["invoice_number"] for o in orders if o["invoice_number"]}
+
+    master_id = orders[0].get("bulk_master_customer_id")
+    master_name = ""
+    if master_id:
+        master_name = db.execute(
+            text("SELECT name FROM offline_customer WHERE customer_id = :cid"),
+            {"cid": master_id},
+        ).scalar() or ""
+
     return {
         "po_number": po_number,
         "party": orders[0].get("bulk_party") or "",
+        # Present only on batches filed under one account. The workspace uses it
+        # to say so, and to explain why the consignee column reads off addresses.
+        "master_customer_id": master_id,
+        "master_customer_name": master_name,
         "po_date": meta["date"],
         "order_count": len(orders),
         "total_amount": sum(float(o["total_amount"] or 0) for o in orders),
@@ -794,7 +867,10 @@ async def add_batch_order(po_number: str, payload: AddOrderPayload, db: Session 
     """
     ensure_schema(db)
     row = db.execute(
-        text("SELECT bulk_party, remarks FROM orders WHERE bulk_po = :po LIMIT 1"),
+        text(
+            "SELECT bulk_party, remarks, bulk_master_customer_id "
+            "FROM orders WHERE bulk_po = :po LIMIT 1"
+        ),
         {"po": po_number},
     ).mappings().first()
     if not row:
@@ -805,6 +881,9 @@ async def add_batch_order(po_number: str, payload: AddOrderPayload, db: Session 
     commit_payload = CommitPayload(
         po_number=po_number, po_date=po_date, party=party,
         payment_type=payload.payment_type, send_whatsapp=payload.send_whatsapp,
+        # Inherited, not asked for again: a row added to a master-customer batch
+        # belongs to the same account as the rest of it.
+        master_customer_id=row["bulk_master_customer_id"],
         drafts=[payload.draft],
     )
 
