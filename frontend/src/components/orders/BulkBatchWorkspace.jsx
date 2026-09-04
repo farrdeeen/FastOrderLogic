@@ -84,7 +84,7 @@ function SerialEditor({ order, draft, onChange }) {
                   key={index}
                   ref={(el) => (refs.current[`${item.item_id}-${index}`] = el)}
                   className="f-input mono"
-                  style={{ width: 150, fontSize: 11, padding: "4px 6px" }}
+                  style={{ width: 150 }}
                   value={value}
                   placeholder={`#${index + 1}`}
                   onChange={(e) => {
@@ -708,122 +708,115 @@ export default function BulkBatchWorkspace({
 
       {batch && !loading && (
         <>
-          {/* ── Summary card: counts, item/qty rollup, invoice ── */}
-          <div
-            style={{
-              display: "flex",
-              gap: 16,
-              flexWrap: "wrap",
-              border: "1px solid var(--f-border,#e5e7eb)",
-              borderRadius: 8,
-              padding: "10px 14px",
-              margin: "12px 0",
-            }}
-          >
-            <div style={{ minWidth: 170 }}>
-              <div style={{ fontSize: 15, fontWeight: 700 }}>
-                PO {batch.po_number}
-              </div>
-              <div style={{ fontSize: 12, color: "var(--f-ink3,#98a2b3)" }}>
-                {batch.party || "no party"} {batch.po_date ? `· ${batch.po_date}` : ""}
-              </div>
-              <div style={{ fontSize: 12, marginTop: 6 }}>
-                {batch.order_count} orders · {batch.total_qty} units ·{" "}
-                {fmtCurrency(batch.total_amount)}
-              </div>
-              <div style={{ fontSize: 12, color: "var(--f-ink3,#98a2b3)" }}>
-                {batch.pushed_count}/{batch.order_count} pushed ·{" "}
-                {batch.serials_done}/{batch.order_count} serials done
+          {/* ── Summary: identity, the item/price rollup, and the two
+                 invoice paths. Three panels that stack on a phone. ── */}
+          <div className="bw-panels">
+            <div className="bw-card">
+              <div className="bw-po">PO {batch.po_number}</div>
+              <div className="bw-po-sub">
+                {batch.party || "no party"}
+                {batch.po_date ? ` · ${batch.po_date}` : ""}
               </div>
               {batch.master_customer_name && (
                 <div
-                  style={{ fontSize: 11, marginTop: 4, color: "var(--f-accent,#007a64)" }}
-                  title="Every order in this batch is filed under one customer, so the Consignee column shows each address's own name and number"
+                  className="bw-master"
+                  title="Every order here is filed under one customer, so the Consignee column shows each address's own name and number"
                 >
-                  👤 Master customer: {batch.master_customer_name}
+                  👤 {batch.master_customer_name}
                 </div>
               )}
-            </div>
-
-            <div style={{ flex: "1 1 300px", minWidth: 0 }}>
-              <div className="f-rail-label" style={{ marginBottom: 4 }}>
-                Items in this batch
+              <div className="bw-stat-row">
+                <div>
+                  <div className="bw-stat-n">{batch.order_count}</div>
+                  <div className="bw-stat-l">Orders</div>
+                </div>
+                <div>
+                  <div className="bw-stat-n">{batch.total_qty}</div>
+                  <div className="bw-stat-l">Units</div>
+                </div>
+                <div>
+                  <div className="bw-stat-n">{fmtCurrency(batch.total_amount)}</div>
+                  <div className="bw-stat-l">Packet value</div>
+                </div>
+                <div>
+                  <div className="bw-stat-n">
+                    {batch.pushed_count}/{batch.order_count}
+                  </div>
+                  <div className="bw-stat-l">Pushed</div>
+                </div>
+                <div>
+                  <div className="bw-stat-n">
+                    {batch.serials_done}/{batch.order_count}
+                  </div>
+                  <div className="bw-stat-l">Serials</div>
+                </div>
               </div>
-              <table style={{ width: "100%", fontSize: 11.5, borderCollapse: "collapse" }}>
-                <thead>
-                  <tr>
-                    <th style={{ padding: "1px 0", textAlign: "left", fontWeight: 400 }} />
-                    <th style={{ padding: "1px 0", textAlign: "right", fontWeight: 400 }} />
-                    <th
-                      style={{ padding: "1px 4px", textAlign: "right", fontWeight: 400 }}
-                      title="Overwrites what Zoho bills per unit of this product across every order in this batch (excl. GST, to match a purchase order) — the order slip amount is unaffected"
-                    >
-                      Invoice ₹/unit (excl. GST)
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {batch.summary.map((s) => (
-                    <tr key={s.product_id}>
-                      <td style={{ padding: "1px 0" }}>{s.product_name}</td>
-                      <td
-                        style={{
-                          padding: "1px 0",
-                          textAlign: "right",
-                          fontFamily: "var(--f-mono,monospace)",
-                        }}
-                      >
-                        {s.serials_assigned}/{s.quantity}
-                      </td>
-                      <td style={{ padding: "1px 0 1px 4px", textAlign: "right" }}>
-                        <input
-                          className="f-input mono right"
-                          style={{ width: 74, fontSize: 11, padding: "2px 5px" }}
-                          placeholder="excl. GST"
-                          value={itemPrices[s.product_id] ?? ""}
-                          onChange={(e) =>
-                            setItemPrices((p) => ({ ...p, [s.product_id]: e.target.value }))
-                          }
-                        />
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
             </div>
 
-            <div style={{ flex: "0 1 220px" }}>
-              <div className="f-field">
+            <div className="bw-card">
+              <div className="bw-card-title">
+                Items in this batch · Invoice ₹/unit (excl. GST)
+              </div>
+              <div className="bw-items">
+                {batch.summary.map((s) => (
+                  <div className="bw-item" key={s.product_id}>
+                    <div className="bw-item-name">{s.product_name}</div>
+                    <div className="bw-item-meta">
+                      {s.serials_assigned}/{s.quantity} serials
+                      {s.sku_id ? ` · ${s.sku_id}` : ""}
+                    </div>
+                    <div className="bw-item-price">
+                      <input
+                        className="bw-price-input"
+                        inputMode="decimal"
+                        placeholder="order price"
+                        value={itemPrices[s.product_id] ?? ""}
+                        onChange={(e) =>
+                          setItemPrices((p) => ({ ...p, [s.product_id]: e.target.value }))
+                        }
+                        title="Overwrites what Zoho bills per unit of this product across every order in this batch. The order slip amount is unaffected."
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="bw-hint">
+                Blank bills the order's own price. Entered figures are GST-exclusive,
+                to match a purchase order.
+              </div>
+            </div>
+
+            <div className="bw-card">
+              <div className="bw-card-title">Invoicing</div>
+
+              <div className="bw-field">
                 <label className="f-label">Batch invoice number</label>
-                <div style={{ display: "flex", gap: 5 }}>
+                <div className="bw-row">
                   <input
                     className="f-input mono"
-                    style={{ flex: 1, minWidth: 0 }}
                     value={invoice}
                     onChange={(e) => setInvoice(e.target.value)}
                     placeholder="INV-2026-074"
                   />
                   <button
-                    className="f-btn f-btn-primary f-btn-sm"
+                    className="f-btn f-btn-secondary f-btn-sm"
                     onClick={applyInvoice}
                     disabled={savingInvoice}
                   >
                     Apply
                   </button>
                 </div>
-                <div style={{ fontSize: 10.5, color: "var(--f-ink3,#98a2b3)", marginTop: 3 }}>
-                  Sets the same invoice number on all {batch.order_count} orders.
+                <div className="bw-hint">
+                  Stamps the same number on all {batch.order_count} orders.
                 </div>
               </div>
-            </div>
 
-            <div style={{ flex: "0 1 260px" }}>
-              <div className="f-field">
-                <label className="f-label">Zoho customer (individual invoices)</label>
-                <div style={{ display: "flex", gap: 5 }}>
+              <div className="bw-field">
+                <label className="f-label">Zoho customer</label>
+                <div className="bw-row">
                   <input
                     className="f-input"
-                    style={{ flex: 1, minWidth: 0 }}
+                    inputMode="email"
                     value={zohoEmail}
                     onChange={(e) => setZohoEmail(e.target.value)}
                     placeholder="billing@party.com"
@@ -836,23 +829,28 @@ export default function BulkBatchWorkspace({
                     {matchingContact ? "…" : "Match"}
                   </button>
                 </div>
-                <label className="f-label" style={{ marginTop: 6 }}>
-                  Invoice reference (PO)
-                </label>
+                <div className={`bw-hint${zohoContact ? " ok" : ""}`}>
+                  {zohoContact
+                    ? `✓ ${zohoContact.contact_name} — each selected order gets its own invoice against this customer, shipped to its own address.`
+                    : "Matched by email to an existing Zoho contact."}
+                </div>
+              </div>
+
+              <div className="bw-field">
+                <label className="f-label">Invoice reference (PO)</label>
                 <input
                   className="f-input mono"
-                  style={{ width: "100%" }}
                   value={zohoRef}
                   onChange={(e) => setZohoRef(e.target.value)}
                   placeholder={poNumber}
                   title="Goes into reference_number on every invoice in this batch"
                 />
-                <label className="f-label" style={{ marginTop: 6 }}>
-                  Salesperson
-                </label>
+              </div>
+
+              <div className="bw-field">
+                <label className="f-label">Salesperson</label>
                 <select
                   className="f-select"
-                  style={{ width: "100%" }}
                   value={salespersonId}
                   onChange={(e) => setSalespersonId(e.target.value)}
                   disabled={!salespersons.length}
@@ -866,20 +864,6 @@ export default function BulkBatchWorkspace({
                     </option>
                   ))}
                 </select>
-                <div style={{ fontSize: 10.5, marginTop: 3 }}>
-                  {zohoContact ? (
-                    <span style={{ color: "var(--f-green,#15803d)" }}>
-                      ✓ {zohoContact.contact_name} — every selected order gets its own
-                      invoice against this customer, shipped to its own address.
-                    </span>
-                  ) : (
-                    <span style={{ color: "var(--f-ink3,#98a2b3)" }}>
-                      Matched by email to an existing Zoho contact. Set "Invoice ₹/unit
-                      (excl. GST)" on the items list to the left to overwrite what Zoho
-                      bills for that product — the order slip amount is unaffected.
-                    </span>
-                  )}
-                </div>
               </div>
             </div>
           </div>
@@ -906,15 +890,7 @@ export default function BulkBatchWorkspace({
           )}
 
           {/* ── Toolbar ── */}
-          <div
-            style={{
-              display: "flex",
-              gap: 8,
-              alignItems: "flex-end",
-              flexWrap: "wrap",
-              marginBottom: 10,
-            }}
-          >
+          <div className="bw-toolbar">
             <div className="f-field" style={{ flex: "0 1 150px" }}>
               <label className="f-label">Courier (default)</label>
               <select
@@ -929,21 +905,24 @@ export default function BulkBatchWorkspace({
                 ))}
               </select>
             </div>
-            {[
-              ["weight", "Wt kg"],
-              ["length", "L cm"],
-              ["breadth", "B cm"],
-              ["height", "H cm"],
-            ].map(([key, label]) => (
-              <div className="f-field" key={key} style={{ flex: "0 1 68px" }}>
-                <label className="f-label">{label}</label>
-                <input
-                  className="f-input mono right"
-                  value={pkg[key]}
-                  onChange={(e) => setPkg((p) => ({ ...p, [key]: e.target.value }))}
-                />
-              </div>
-            ))}
+            <div className="bw-pkg">
+              {[
+                ["weight", "Wt kg"],
+                ["length", "L cm"],
+                ["breadth", "B cm"],
+                ["height", "H cm"],
+              ].map(([key, label]) => (
+                <div className="f-field" key={key}>
+                  <label className="f-label">{label}</label>
+                  <input
+                    className="f-input mono right"
+                    inputMode="decimal"
+                    value={pkg[key]}
+                    onChange={(e) => setPkg((p) => ({ ...p, [key]: e.target.value }))}
+                  />
+                </div>
+              ))}
+            </div>
 
             <button
               className="f-btn f-btn-secondary f-btn-sm"
@@ -1051,13 +1030,11 @@ export default function BulkBatchWorkspace({
           )}
 
           {/* ── The table ── */}
-          <div style={{ overflowX: "auto" }}>
-            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+          <div className="bw-scroll">
+            <table className="bw-table">
               <thead>
-                <tr
-                  style={{ textAlign: "left", borderBottom: "2px solid var(--f-border,#e5e7eb)" }}
-                >
-                  <th style={{ padding: 6, width: 32 }}>
+                <tr>
+                  <th style={{ width: 32 }}>
                     <input
                       type="checkbox"
                       checked={allSelected}
@@ -1069,13 +1046,13 @@ export default function BulkBatchWorkspace({
                       title="Select all"
                     />
                   </th>
-                  <th style={{ padding: 6 }}>Order ID</th>
-                  <th style={{ padding: 6 }}>Consignee</th>
-                  <th style={{ padding: 6 }}>Items</th>
-                  <th style={{ padding: 6 }}>Serials</th>
-                  <th style={{ padding: 6 }}>Courier</th>
-                  <th style={{ padding: 6 }}>AWB / Tracking</th>
-                  <th style={{ padding: 6 }}>Invoice</th>
+                  <th>Order ID</th>
+                  <th>Consignee</th>
+                  <th>Items</th>
+                  <th>Serials</th>
+                  <th>Courier</th>
+                  <th>AWB / Tracking</th>
+                  <th>Invoice</th>
                 </tr>
               </thead>
               <tbody>
@@ -1092,40 +1069,31 @@ export default function BulkBatchWorkspace({
                   );
                   return (
                     <Fragment key={order.order_id}>
-                      <tr
-                        style={{
-                          borderBottom: open
-                            ? "none"
-                            : "1px solid var(--f-border,#e5e7eb)",
-                          background: selected.has(order.order_id)
-                            ? "var(--f-accent-lt, rgba(0,122,100,.08))"
-                            : "transparent",
-                        }}
-                      >
-                        <td style={{ padding: 6 }}>
+                      <tr className={selected.has(order.order_id) ? "is-selected" : ""}>
+                        <td>
                           <input
                             type="checkbox"
                             checked={selected.has(order.order_id)}
                             onChange={() => toggleSelected(order.order_id)}
                           />
                         </td>
-                        <td style={{ padding: 6, fontFamily: "'DM Mono',monospace" }}>
+                        <td style={{ fontFamily: "var(--f-mono,monospace)", whiteSpace: "nowrap" }}>
                           {order.order_id}
                         </td>
-                        <td style={{ padding: 6 }}>
+                        <td>
                           {order.customer_name}
                           <div style={{ fontSize: 10.5, color: "var(--f-ink3,#98a2b3)" }}>
                             {order.city} · {order.pincode}
                           </div>
                         </td>
-                        <td style={{ padding: 6, fontSize: 11.5 }}>
+                        <td style={{ fontSize: 11.5 }}>
                           {order.items.map((i) => (
                             <div key={i.item_id}>
                               {i.product_name} × {i.quantity}
                             </div>
                           ))}
                         </td>
-                        <td style={{ padding: 6 }}>
+                        <td>
                           <button
                             className="f-btn f-btn-secondary f-btn-sm"
                             onClick={() => toggleExpanded(order.order_id)}
@@ -1139,7 +1107,7 @@ export default function BulkBatchWorkspace({
                             {open ? "▾" : "▸"} {done}/{order.serials_required}
                           </button>
                         </td>
-                        <td style={{ padding: 6 }}>
+                        <td>
                           {order.pushed ? (
                             <span style={{ color: theme?.cssVar, fontWeight: 600 }}>
                               {theme?.label}
@@ -1147,7 +1115,7 @@ export default function BulkBatchWorkspace({
                           ) : (
                             <select
                               className="f-select"
-                              style={{ width: 110, fontSize: 11.5, padding: "3px 6px" }}
+                              style={{ width: 116 }}
                               value={courier}
                               onChange={(e) =>
                                 setRowCourier((p) => ({
@@ -1164,7 +1132,7 @@ export default function BulkBatchWorkspace({
                             </select>
                           )}
                         </td>
-                        <td style={{ padding: 6, fontSize: 11 }}>
+                        <td style={{ fontSize: 11 }}>
                           {order.pushed ? (
                             <>
                               <div style={{ fontFamily: "'DM Mono',monospace" }}>
@@ -1185,16 +1153,16 @@ export default function BulkBatchWorkspace({
                             <span style={{ color: "var(--f-ink3,#98a2b3)" }}>not pushed</span>
                           )}
                         </td>
-                        <td style={{ padding: 6, fontSize: 11 }}>
+                        <td style={{ fontSize: 11 }}>
                           {order.invoice_number || (
                             <span style={{ color: "var(--f-ink3,#98a2b3)" }}>—</span>
                           )}
                         </td>
                       </tr>
                       {open && (
-                        <tr style={{ borderBottom: "1px solid var(--f-border,#e5e7eb)" }}>
+                        <tr>
                           <td />
-                          <td colSpan={7} style={{ padding: "0 6px 8px" }}>
+                          <td colSpan={7} style={{ padding: "0 6px 10px" }}>
                             <SerialEditor
                               order={order}
                               draft={drafted}

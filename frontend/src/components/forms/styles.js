@@ -943,6 +943,168 @@ export const FORM_CSS = `
     .f-cf-col-span-2,
     .f-cf-col-span-3 { grid-column: span 1; }
   }
+  /* ══ Dark theme ═════════════════════════════════════════════════════════════
+     Driven by <html data-fol-theme="dark">, the same switch the rest of the app
+     uses (components/orders/styles.js). Only the tokens move; every rule below
+     is written against them, so nothing else needs a dark variant.
+
+     Surfaces and ink are matched to the app palette so the bulk pages sit in the
+     same visual family. The accent stays this system's teal rather than becoming
+     the app's blue — it is lightened for contrast on a near-black surface, the
+     same treatment the app's own dark block gives its courier colours. ══ */
+  :root[data-fol-theme="dark"] {
+    --f-bg:        #0c111c;
+    --f-surface:   #141b2a;
+    --f-surface2:  #1b2333;
+    --f-surface3:  #222b3d;
+    --f-border:    #2a3346;
+    --f-border2:   #3a4459;
+    --f-ink:       #e9eef8;
+    --f-ink2:      #aab6cf;
+    --f-ink3:      #828ea7;
+    --f-accent:    #2dd4bf;
+    --f-accent-lt: rgba(45,212,191,.14);
+    --f-accent-dk: #5eead4;
+    --f-green:     #34d399;
+    --f-green-lt:  rgba(52,211,153,.15);
+    --f-red:       #fb7185;
+    --f-red-lt:    rgba(251,113,133,.15);
+    --f-amber:     #fbbf24;
+    --f-amber-lt:  rgba(251,191,36,.15);
+    --f-shadow:    0 1px 3px rgba(0,0,0,.5);
+    --f-shadow-md: 0 4px 12px rgba(0,0,0,.55);
+    --f-shadow-lg: 0 16px 32px rgba(0,0,0,.7);
+  }
+  :root[data-fol-theme="dark"] .f-input,
+  :root[data-fol-theme="dark"] .f-select {
+    background: var(--f-surface2);
+    color: var(--f-ink);
+    border-color: var(--f-border);
+  }
+  :root[data-fol-theme="dark"] .f-input::placeholder { color: var(--f-ink3); }
+
+  /* ══ Bulk batch workspace ════════════════════════════════════════════════════
+     One column on a phone, side-by-side panels from tablet up. Everything is
+     token-driven, so it themes itself.
+
+     The 16px input rule is not cosmetic: iOS Safari zooms the viewport whenever
+     a focused field computes under 16px, which on this screen meant every tap
+     into a price or serial box jumped the layout. Desktop keeps the denser
+     sizes. Inline font sizes must NOT be reintroduced on these inputs — an
+     inline style outranks the media query and brings the zoom straight back. ══ */
+  .bw-panels {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: var(--sp-md);
+    align-items: start;
+    margin: var(--sp-md) 0;
+  }
+  @media (min-width: 900px) {
+    .bw-panels { grid-template-columns: minmax(210px,.85fr) minmax(320px,1.5fr) minmax(240px,1fr); }
+  }
+  .bw-card {
+    background: var(--f-surface);
+    border: 1px solid var(--f-border);
+    border-radius: var(--f-radius-lg);
+    padding: var(--sp-md) var(--sp-lg);
+    box-shadow: var(--f-shadow);
+    min-width: 0;
+  }
+  .bw-card-title {
+    font-size: 11px; font-weight: 600; letter-spacing: .06em;
+    text-transform: uppercase; color: var(--f-ink3);
+    margin-bottom: var(--sp-sm);
+  }
+  .bw-po { font-size: 19px; font-weight: 600; letter-spacing: -.01em; color: var(--f-ink); }
+  .bw-po-sub { font-size: 12.5px; color: var(--f-ink2); margin-top: 2px; }
+  .bw-stat-row {
+    display: flex; flex-wrap: wrap; gap: var(--sp-sm) var(--sp-lg);
+    margin-top: var(--sp-md); padding-top: var(--sp-md);
+    border-top: 1px solid var(--f-border);
+  }
+  .bw-stat-n { font-size: 15px; font-weight: 600; color: var(--f-ink); font-family: var(--f-mono); }
+  .bw-stat-l { font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--f-ink3); }
+  .bw-master {
+    margin-top: var(--sp-sm); font-size: 11.5px; color: var(--f-accent);
+    background: var(--f-accent-lt); border-radius: var(--f-radius);
+    padding: 5px 8px; display: inline-block;
+  }
+
+  /* Items list — a ruled row per product so the eye tracks name -> price. */
+  .bw-items { display: flex; flex-direction: column; }
+  .bw-item {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    grid-template-areas: "name price" "meta price";
+    align-items: center;
+    gap: 2px var(--sp-md);
+    padding: 9px 0;
+    border-bottom: 1px solid var(--f-border);
+  }
+  .bw-item:first-of-type { border-top: 1px solid var(--f-border); }
+  .bw-item:last-child { border-bottom: 0; }
+  .bw-item-name {
+    grid-area: name; font-size: 12.5px; color: var(--f-ink);
+    line-height: 1.35; overflow-wrap: anywhere;
+  }
+  .bw-item-meta { grid-area: meta; font-size: 11px; color: var(--f-ink3); font-family: var(--f-mono); }
+  .bw-item-price { grid-area: price; }
+  .bw-price-input {
+    width: 108px; text-align: right; font-family: var(--f-mono);
+    font-size: 13px; padding: 7px 9px;
+    border: 1px solid var(--f-border2); border-radius: var(--f-radius);
+    background: var(--f-surface); color: var(--f-ink);
+    transition: border-color var(--f-transition), box-shadow var(--f-transition);
+  }
+  .bw-price-input:focus {
+    outline: none; border-color: var(--f-accent);
+    box-shadow: 0 0 0 3px var(--f-accent-lt);
+  }
+  .bw-price-input::placeholder { color: var(--f-ink3); font-size: 11.5px; }
+  .bw-hint { font-size: 10.5px; color: var(--f-ink3); margin-top: 4px; line-height: 1.45; }
+  .bw-hint.ok { color: var(--f-green); }
+
+  .bw-field + .bw-field { margin-top: var(--sp-md); }
+  .bw-row { display: flex; gap: 6px; }
+  .bw-row > .f-input { flex: 1; min-width: 0; }
+
+  /* Toolbar wraps into a tidy block on a phone instead of a ragged line. */
+  .bw-toolbar {
+    display: flex; flex-wrap: wrap; gap: var(--sp-sm);
+    align-items: flex-end; margin-bottom: var(--sp-md);
+    padding-bottom: var(--sp-md); border-bottom: 1px solid var(--f-border);
+  }
+  .bw-toolbar .f-field { margin: 0; }
+  .bw-pkg { display: flex; gap: 6px; }
+  .bw-pkg .f-field { flex: 0 1 66px; }
+
+  .bw-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .bw-table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 720px; }
+  .bw-table th {
+    text-align: left; padding: 8px 6px; font-size: 10.5px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: .05em; color: var(--f-ink3);
+    border-bottom: 1px solid var(--f-border2); white-space: nowrap;
+    position: sticky; top: 0; background: var(--f-surface); z-index: 1;
+  }
+  .bw-table td { padding: 8px 6px; border-bottom: 1px solid var(--f-border); vertical-align: top; }
+  .bw-table tbody tr.is-selected > td { background: var(--f-accent-lt); }
+  .bw-table tbody tr:hover > td { background: var(--f-surface2); }
+
+  @media (max-width: 768px) {
+    /* The zoom guard. Keep these at 16px. */
+    .bw-price-input,
+    .f-input, .f-select, .f-textarea,
+    input[type="text"], input[type="number"], input[type="email"], input[type="tel"] {
+      font-size: 16px;
+    }
+    .bw-price-input { width: 120px; padding: 9px 10px; }
+    .bw-card { padding: var(--sp-md); border-radius: var(--f-radius); }
+    .bw-item { padding: 11px 0; }
+    .bw-toolbar .f-btn { flex: 1 1 auto; }
+    .bw-pkg { flex: 1 1 100%; }
+    .bw-pkg .f-field { flex: 1; }
+  }
+
 `;
 
 let injected = false;
