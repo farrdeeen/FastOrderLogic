@@ -20,6 +20,7 @@ import {
   Save,
   Search,
   Send,
+  ShoppingCart,
   Sparkles,
   Clock,
   Trash2,
@@ -658,6 +659,170 @@ function ProductLinkPreview({ meta }) {
           {hostFromUrl(link)}
         </Typography>
       </Box>
+    </Box>
+  );
+}
+
+// ── WhatsApp catalogue order ──────────────────────────────────────────────────
+// The cart a customer sends from the in-WhatsApp product catalogue. Drawn the way
+// WhatsApp draws it — thumbnail, item, quantity × price, order total — because
+// the team reads this thread to answer the customer and needs to see what they
+// see. Before this the message never reached the transcript at all.
+function CatalogueOrderCard({ meta, onPreview }) {
+  const items = Array.isArray(meta.items) ? meta.items : [];
+  // A product photo that 404s (a delisted or renamed image) must fall back to the
+  // placeholder, not leave a broken-image icon sitting in the customer's order.
+  const [broken, setBroken] = useState({});
+  const money = (n) =>
+    `₹${Number(n || 0).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
+  const total =
+    meta.total != null
+      ? Number(meta.total)
+      : items.reduce((sum, it) => sum + Number(it.total_price || 0), 0);
+
+  if (!items.length) return null;
+
+  return (
+    <Box
+      sx={{
+        width: "min(320px, 100%)",
+        marginTop: "2px",
+        borderRadius: "8px",
+        overflow: "hidden",
+        background: "rgba(255,255,255,0.72)",
+        border: `1px solid ${WA.borderMid}`,
+        boxSizing: "border-box",
+      }}
+    >
+      <Box
+        sx={{
+          display: "flex",
+          alignItems: "center",
+          gap: "6px",
+          padding: "7px 10px",
+          background: WA.greenTint,
+          borderBottom: `1px solid ${WA.border}`,
+          color: WA.greenDark,
+          fontSize: 11.5,
+          fontWeight: 800,
+          letterSpacing: ".02em",
+        }}
+      >
+        <ShoppingCart size={14} />
+        {`Catalogue order · ${items.length} ${items.length === 1 ? "item" : "items"}`}
+      </Box>
+
+      {items.map((item, index) => {
+        const image = broken[index] ? "" : resolveMediaUrl(item.image_url);
+        return (
+          <Box
+            key={`${item.sku || item.name}-${index}`}
+            sx={{
+              display: "grid",
+              gridTemplateColumns: "46px 1fr auto",
+              gap: "9px",
+              alignItems: "center",
+              padding: "8px 10px",
+              borderTop: index ? `1px solid ${WA.border}` : "none",
+            }}
+          >
+            {image ? (
+              <Box
+                component="img"
+                src={image}
+                alt={item.name || "product"}
+                onClick={() =>
+                  onPreview && onPreview({ url: image, fileName: item.name })
+                }
+                onError={() => setBroken((b) => ({ ...b, [index]: true }))}
+                sx={{
+                  width: 46,
+                  height: 46,
+                  borderRadius: "6px",
+                  objectFit: "cover",
+                  border: `1px solid ${WA.border}`,
+                  cursor: onPreview ? "zoom-in" : "default",
+                  background: "#fff",
+                }}
+              />
+            ) : (
+              <Box
+                sx={{
+                  width: 46,
+                  height: 46,
+                  borderRadius: "6px",
+                  background: WA.greenTint,
+                  border: `1px solid ${WA.border}`,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  color: WA.greenDark,
+                }}
+              >
+                <Package size={19} />
+              </Box>
+            )}
+
+            <Box sx={{ minWidth: 0 }}>
+              <Typography
+                sx={{
+                  fontSize: 12.5,
+                  fontWeight: 700,
+                  color: WA.textPrimary,
+                  lineHeight: 1.3,
+                  display: "-webkit-box",
+                  WebkitLineClamp: 2,
+                  WebkitBoxOrient: "vertical",
+                  overflow: "hidden",
+                }}
+              >
+                {item.name}
+              </Typography>
+              <Typography sx={{ fontSize: 11.5, color: WA.textSub, mt: "2px" }}>
+                {`${item.quantity} × ${money(item.unit_price)}`}
+              </Typography>
+            </Box>
+
+            <Typography
+              sx={{ fontSize: 12.5, fontWeight: 700, color: WA.textPrimary }}
+            >
+              {money(item.total_price)}
+            </Typography>
+          </Box>
+        );
+      })}
+
+      <Box
+        sx={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          padding: "8px 10px",
+          borderTop: `1px solid ${WA.borderMid}`,
+          background: "rgba(255,255,255,0.5)",
+        }}
+      >
+        <Typography sx={{ fontSize: 12, fontWeight: 700, color: WA.textSub }}>
+          Total
+        </Typography>
+        <Typography sx={{ fontSize: 14, fontWeight: 800, color: WA.greenDark }}>
+          {money(total)}
+        </Typography>
+      </Box>
+
+      {meta.note ? (
+        <Box
+          sx={{
+            padding: "7px 10px",
+            borderTop: `1px solid ${WA.border}`,
+            fontSize: 12,
+            color: WA.textPrimary,
+            lineHeight: 1.4,
+          }}
+        >
+          {meta.note}
+        </Box>
+      ) : null}
     </Box>
   );
 }
@@ -2209,9 +2374,19 @@ function MessageBubble({ msg, onPreview, operatorImage, onReply }) {
   );
   const hasProductLinkPreview =
     meta.flow === "operator_product_share" && meta.product_link && !hasMedia;
-  // Only show the text if it's NOT a pure media placeholder string
+  const hasCatalogueOrder =
+    meta.flow === "catalogue_order" &&
+    Array.isArray(meta.items) &&
+    meta.items.length > 0;
+  // Only show the text if it's NOT a pure media placeholder string. The
+  // catalogue-order stub ("[catalogue_order] …") is the card's own summary, so
+  // showing it above the card would print the order twice.
   const showText =
-    msg.message && (!hasMedia || !isMediaPlaceholder(msg.message));
+    msg.message &&
+    !hasCatalogueOrder &&
+    (!hasMedia || !isMediaPlaceholder(msg.message));
+  // Any attachment-shaped body: the bubble gets card padding rather than text padding.
+  const hasRichCard = hasMedia || hasProductLinkPreview || hasCatalogueOrder;
 
   // ── System messages ────────────────────────────────────────────────────────
   if (sender === "system") {
@@ -2336,25 +2511,21 @@ function MessageBubble({ msg, onPreview, operatorImage, onReply }) {
           ...chatStyles.bubble(sender),
           display: "flex",
           flexDirection: "column",
-          gap: hasMedia || hasProductLinkPreview ? "8px" : 0,
-          padding:
-            hasMedia || hasProductLinkPreview
-              ? "6px"
-              : chatStyles.bubble(sender).padding,
+          gap: hasRichCard ? "8px" : 0,
+          padding: hasRichCard ? "6px" : chatStyles.bubble(sender).padding,
         }}
       >
         {replyTo && <QuotedReply replyTo={replyTo} />}
         {showText && (
-          <span
-            style={{
-              padding: hasMedia || hasProductLinkPreview ? "2px 4px" : 0,
-            }}
-          >
+          <span style={{ padding: hasRichCard ? "2px 4px" : 0 }}>
             {msg.message}
           </span>
         )}
         {hasMedia && <MediaAttachment meta={meta} onPreview={onPreview} />}
         {hasProductLinkPreview && <ProductLinkPreview meta={meta} />}
+        {hasCatalogueOrder && (
+          <CatalogueOrderCard meta={meta} onPreview={onPreview} />
+        )}
       </Box>
       {canReply && (
         <Box

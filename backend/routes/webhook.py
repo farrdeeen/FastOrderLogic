@@ -21,7 +21,11 @@ from sqlalchemy import text
 from typing import Optional
 
 from database import SessionLocal
-from services.whatsapp_service import extract_incoming_message, mark_message_read
+from services.whatsapp_service import (
+    extract_incoming_message,
+    extract_incoming_order,
+    mark_message_read,
+)
 from services.chat_service import handle_inbound_message, save_message
 
 logger = logging.getLogger(__name__)
@@ -95,11 +99,43 @@ async def receive_webhook(
         background.add_task(_process_inbound_media, media)
         return {"status": "ok"}
 
+    # Catalogue order — the cart a customer sends from the WhatsApp catalogue.
+    order = extract_incoming_order(body)
+    if order:
+        background.add_task(mark_message_read, order["wa_message_id"])
+        background.add_task(_process_inbound_order, order)
+        return {"status": "ok"}
+
     statuses = extract_status_updates(body)
     if statuses:
         background.add_task(_process_status_updates, statuses)
+        return {"status": "ok"}
 
+    _log_unhandled_message(body)
     return {"status": "ok"}
+
+
+def _log_unhandled_message(body: dict) -> None:
+    """Say so when an inbound message matches no extractor.
+
+    A WhatsApp catalogue order used to land here and vanish: every extractor
+    returned None, this endpoint returned 200, and nothing was written to the
+    chat or the log — so from the dashboard the customer had simply never
+    messaged. An unsupported type is fine; an invisible one is not.
+    """
+    try:
+        value    = body["entry"][0]["changes"][0]["value"]
+        messages = value.get("messages") or []
+        if not messages:
+            return
+        msg = messages[0]
+    except (KeyError, IndexError, TypeError):
+        return
+    logger.warning(
+        "Unhandled inbound WA message type=%r from %s (id=%s) — nothing saved to chat. "
+        "Payload keys: %s",
+        msg.get("type"), msg.get("from"), msg.get("id"), sorted(msg.keys()),
+    )
 
 
 
@@ -122,6 +158,26 @@ async def _process_inbound(incoming: dict):
         logger.exception("Error processing inbound WA message from %s", incoming.get("phone"))
     finally:
         db.close()
+
+async def _process_inbound_order(order: dict):
+    from services.chat_service import handle_inbound_order
+    db = SessionLocal()
+    try:
+        await handle_inbound_order(
+            db=db,
+            phone=order["phone"],
+            items=order["items"],
+            note=order.get("note", ""),
+            catalog_id=order.get("catalog_id", ""),
+            contact_name=order.get("contact_name", ""),
+            wa_message_id=order["wa_message_id"],
+            reply_to_wa_id=order.get("reply_to_wa_id", ""),
+        )
+    except Exception:
+        logger.exception("Error processing catalogue order from %s", order.get("phone"))
+    finally:
+        db.close()
+
 
 async def _process_inbound_media(media: dict):
     from services.chat_service import handle_inbound_media

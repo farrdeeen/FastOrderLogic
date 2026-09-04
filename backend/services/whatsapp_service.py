@@ -358,7 +358,9 @@ def extract_incoming_message(webhook_body: dict) -> Optional[dict]:
 
         msg = messages[0]
         if msg.get("type") != "text":
-            # could extend here for image / audio / interactive
+            # Media is picked up by extract_incoming_media, catalogue orders by
+            # extract_incoming_order. Anything still unhandled is logged by the
+            # webhook rather than dropped in silence — see routes/webhook.py.
             return None
 
         contacts = value.get("contacts", [{}])
@@ -376,6 +378,78 @@ def extract_incoming_message(webhook_body: dict) -> Optional[dict]:
         }
     except (KeyError, IndexError, TypeError):
         return None
+
+
+def extract_incoming_order(webhook_body: dict) -> Optional[dict]:
+    """Parse a WhatsApp CATALOGUE order — the cart a customer sends from the
+    business catalogue inside WhatsApp ("type": "order").
+
+    Meta's shape:
+        {"type": "order",
+         "order": {"catalog_id": "...", "text": "<customer note>",
+                   "product_items": [{"product_retailer_id": "<our sku_id>",
+                                      "quantity": 2, "item_price": 2361,
+                                      "currency": "INR"}]}}
+
+    product_retailer_id is our own sku_id: services/meta_datafeed_service.py
+    publishes the feed with `"id": sku`, so it maps straight back to products.
+
+    item_price is the price Meta had for that product when the customer built
+    the cart — the number they actually saw and agreed to — so it is carried
+    through as-is rather than re-priced from our catalogue.
+
+    Returns None for anything that isn't an order message.
+    """
+    try:
+        value = webhook_body["entry"][0]["changes"][0]["value"]
+        if "statuses" in value:
+            return None
+        messages = value.get("messages", [])
+        if not messages:
+            return None
+
+        msg = messages[0]
+        if msg.get("type") != "order":
+            return None
+
+        order = msg.get("order") or {}
+        items = []
+        for raw in (order.get("product_items") or []):
+            retailer_id = str((raw or {}).get("product_retailer_id") or "").strip()
+            if not retailer_id:
+                continue
+            try:
+                quantity = max(1, int(raw.get("quantity") or 1))
+            except (TypeError, ValueError):
+                quantity = 1
+            try:
+                unit_price = float(raw.get("item_price") or 0)
+            except (TypeError, ValueError):
+                unit_price = 0.0
+            items.append({
+                "retailer_id": retailer_id,
+                "quantity":    quantity,
+                "unit_price":  unit_price,
+                "currency":    str(raw.get("currency") or "INR"),
+            })
+        if not items:
+            return None
+
+        contacts = value.get("contacts", [{}])
+        return {
+            "phone":          msg["from"],
+            "wa_message_id":  msg["id"],
+            "catalog_id":     str(order.get("catalog_id") or ""),
+            "note":           str(order.get("text") or "").strip(),
+            "items":          items,
+            "contact_name":   contacts[0].get("profile", {}).get("name", ""),
+            "timestamp":      int(msg.get("timestamp", 0)),
+            "reply_to_wa_id": (msg.get("context") or {}).get("id") or "",
+        }
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
 async def send_image_message(to: str, image_url: str, caption: str = "") -> dict:
     """Send an image by URL via WhatsApp Cloud API."""
     if not _check_credentials():

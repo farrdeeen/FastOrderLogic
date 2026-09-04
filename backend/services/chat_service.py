@@ -1382,8 +1382,140 @@ def get_conversation_history(db: Session, session_id: int, limit: int = 40) -> l
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Media handler
+# Rich inbound handlers — catalogue orders and media
 # ─────────────────────────────────────────────────────────────────────────────
+
+async def handle_inbound_order(
+    db: Session,
+    phone: str,
+    items: list,
+    note: str = "",
+    catalog_id: str = "",
+    contact_name: str = "",
+    wa_message_id: Optional[str] = None,
+    reply_to_wa_id: str = "",
+) -> str:
+    """A cart sent from the WhatsApp catalogue ("type": "order").
+
+    Until this existed the message matched no extractor and was dropped by the
+    webhook: no chat row, no reply, no log line — the customer's own order was
+    invisible to the team and unanswered. It is now saved as the customer's
+    message with the items on its meta (so the dashboard can draw the same card
+    WhatsApp shows: photo, item, quantity, amount), then handed to the ordinary
+    pipeline as a customer turn so Aria answers it like any other order request.
+
+    `item_price` comes from Meta and is the price the customer actually saw in
+    the catalogue when they built the cart, so it is what gets shown. Names and
+    photos are resolved from our catalogue by sku (product_retailer_id).
+    """
+    phone      = normalize_phone(phone)
+    session    = get_or_create_session(db, phone, contact_name)
+    session_id = session["id"]
+
+    if wa_message_id:
+        existing = db.execute(
+            text("SELECT id FROM chat_messages WHERE wa_message_id = :wid"),
+            {"wid": wa_message_id},
+        ).fetchone()
+        if existing:
+            return ""
+
+    resolved = await _resolve_catalogue_order_items(items)
+    total    = sum(li["total_price"] for li in resolved)
+    currency = (resolved[0]["currency"] if resolved else "INR")
+
+    summary = ", ".join(
+        f"{li['name']} × {li['quantity']}" for li in resolved
+    ) or "items"
+    logger.info(
+        "WA catalogue order from %s: %s (total ₹%.0f, catalog_id=%s)",
+        phone, summary, total, catalog_id or "?",
+    )
+
+    meta = {
+        "flow":       "catalogue_order",
+        "catalog_id": catalog_id,
+        "items":      resolved,
+        "total":      total,
+        "currency":   currency,
+        "note":       note,
+    }
+    quoted = _resolve_quoted_message(db, reply_to_wa_id, session_id=session_id)
+    if quoted:
+        meta["reply_to"] = quoted
+    save_message(
+        db, session_id, "user",
+        f"[catalogue_order] {summary} — ₹{total:,.0f}",
+        wa_message_id=wa_message_id,
+        meta=meta,
+    )
+
+    # From here it is an ordinary customer turn: the same pipeline that sells a
+    # typed model name collects the address, applies the wholesale ladder and
+    # places the order. Written as the customer's own words so the model treats
+    # it as a request, not as a system note it should summarise back.
+    lines = "\n".join(
+        f"- {li['name']} (SKU {li['sku']}) × {li['quantity']} @ ₹{li['unit_price']:,.0f}"
+        for li in resolved
+    )
+    turn = (
+        f"Maine WhatsApp catalogue se ye order bheja hai:\n{lines}\n"
+        f"Total: ₹{total:,.0f}"
+    )
+    if note:
+        turn += f"\nMera message: {note}"
+
+    directive = (
+        "NOTE: This turn is a WhatsApp CATALOGUE ORDER the customer sent from the "
+        "product catalogue — they have already chosen these exact items, quantities "
+        "and prices. Do not re-pitch the products or ask which model they want. "
+        "Confirm the items back briefly and collect what is still missing to place "
+        "the order (name, full address, city, state, pincode)."
+    )
+    return await handle_inbound_message(
+        db=db,
+        phone=phone,
+        text_body=turn,
+        contact_name=contact_name,
+        reply_to_wa_id=reply_to_wa_id,
+        prior_turn_note=directive,
+    )
+
+
+async def _resolve_catalogue_order_items(items: list) -> list:
+    """Turn Meta's product_items into displayable lines: name and photo from our
+    own catalogue (product_retailer_id IS our sku_id — meta_datafeed_service
+    publishes the feed with `"id": sku`), price and quantity from the order.
+
+    A sku we no longer publish still yields a line, keyed by the retailer id —
+    an unrecognised product must not make the customer's order disappear, which
+    is the whole failure this handler exists to end."""
+    try:
+        from services.product_catalogue import get_catalogue
+        catalogue = await get_catalogue()
+    except Exception as exc:
+        logger.warning("catalogue unavailable while resolving a WA order: %s", exc)
+        catalogue = []
+    by_sku = {(p.get("sku") or "").strip().lower(): p for p in catalogue}
+
+    resolved = []
+    for item in items or []:
+        sku      = str(item.get("retailer_id") or "").strip()
+        product  = by_sku.get(sku.lower()) or {}
+        quantity = int(item.get("quantity") or 1)
+        unit     = float(item.get("unit_price") or 0)
+        resolved.append({
+            "sku":         sku,
+            "name":        product.get("name") or sku or "Item",
+            "image_url":   product.get("image_url") or product.get("og_image_url") or "",
+            "link":        product.get("link") or "",
+            "quantity":    quantity,
+            "unit_price":  unit,
+            "total_price": unit * quantity,
+            "currency":    str(item.get("currency") or "INR"),
+        })
+    return resolved
+
 
 async def handle_inbound_media(
     db: Session,
@@ -1519,7 +1651,7 @@ async def handle_inbound_media(
             text_body=turn,
             contact_name=contact_name,
             reply_to_wa_id=reply_to_wa_id,
-            image_note=directive or " ",
+            prior_turn_note=directive or " ",
         )
 
     # Audio / video / an unreadable photo / vision switched off: we still can't act
@@ -1799,16 +1931,17 @@ async def handle_inbound_message(
     contact_name: str = "",
     wa_message_id: Optional[str] = None,
     reply_to_wa_id: str = "",
-    image_note: str = "",
+    prior_turn_note: str = "",
 ) -> str:
     """The whole inbound pipeline for one customer turn.
 
-    `image_note` is set only when this turn came from a PHOTO: handle_inbound_media
-    has already saved the customer's image message and read the picture, and
-    `text_body` is that reading rewritten as the customer's words. The note itself
-    is the directive that tells the model it is looking at a described photo. It
-    also means "the message row already exists" — saving it again would put a
-    duplicate text bubble in the transcript beside the image."""
+    `prior_turn_note` is set when this turn arrived as something richer than text
+    — a PHOTO (handle_inbound_media) or a WhatsApp CATALOGUE ORDER
+    (handle_inbound_order). Those handlers have already saved the customer's real
+    message and `text_body` is that message rewritten as the customer's words;
+    the note is the directive telling the model what it is actually looking at.
+    It also means "the message row already exists" — saving it again would put a
+    duplicate text bubble in the transcript beside the image or the order card."""
     phone      = normalize_phone(phone)
     session    = get_or_create_session(db, phone, contact_name)
     session_id = session["id"]
@@ -1826,7 +1959,7 @@ async def handle_inbound_message(
     # If the customer quote-replied to an older message, record it on the user
     # message so the dashboard shows the tag and the AI knows the context.
     quoted = _resolve_quoted_message(db, reply_to_wa_id, session_id=session_id)
-    if not image_note:
+    if not prior_turn_note:
         save_message(
             db, session_id, "user", text_body, wa_message_id=wa_message_id,
             meta=({"reply_to": quoted} if quoted else None),
@@ -1857,11 +1990,11 @@ async def handle_inbound_message(
     history = get_conversation_history(db, session_id, limit=40)
     if history and history[-1]["role"] == "user" and history[-1]["content"] == text_body:
         history_for_context = history[:-1]
-    elif image_note and history and history[-1]["role"] == "user" \
-            and history[-1]["content"].startswith("[media:"):
-        # This turn IS that photo — text_body is its reading. Leaving the stub in
-        # would describe the same picture to the model twice, in two wordings,
-        # which reads as two different photos.
+    elif prior_turn_note and history and history[-1]["role"] == "user" \
+            and history[-1]["content"].startswith(("[media:", "[catalogue_order]")):
+        # This turn IS that photo / catalogue order — text_body is its reading.
+        # Leaving the stub in would describe the same thing to the model twice,
+        # in two wordings, which reads as two separate messages.
         history_for_context = history[:-1]
     else:
         history_for_context = history
@@ -1872,10 +2005,11 @@ async def handle_inbound_message(
     # Auto-detect language from the customer's message (script + typed words) —
     # no language menu is shown.
     preferred_language = session.get("preferred_language") or ""
-    if image_note:
-        # text_body here is the vision model's ENGLISH description of the photo, so
-        # detecting the language from it would answer every photo in English.
-        # Carry the language the customer has actually been typing in.
+    if prior_turn_note:
+        # text_body here is OUR wording (a vision reading, or an order summary),
+        # not the customer's, so detecting the language from it would answer every
+        # photo and every catalogue order in English. Carry the language the
+        # customer has actually been typing in.
         language = preferred_language or _chat_language(db, session_id)
     else:
         language = preferred_language or _infer_language(text_body)
@@ -2632,10 +2766,11 @@ async def handle_inbound_message(
     except Exception as exc:
         logger.warning("RAG context build failed: %s", exc)
         rag_context = ""
-    # This turn is a photo, already read and described. Say so, so the model
-    # answers the picture instead of apologising for not being able to see it.
-    if image_note and image_note.strip():
-        rag_context = (rag_context + "\n\n" + image_note).strip() if rag_context else image_note
+    # This turn arrived as a photo or a catalogue order, already read and written
+    # out above. Say so, so the model answers the thing itself instead of
+    # apologising for not being able to see it.
+    if prior_turn_note and prior_turn_note.strip():
+        rag_context = (rag_context + "\n\n" + prior_turn_note).strip() if rag_context else prior_turn_note
     # Make the AI aware of the quoted/tagged message the customer is replying to.
     if quoted and quoted.get("text"):
         who = "your earlier message" if quoted.get("sender") != "user" else "their own earlier message"
