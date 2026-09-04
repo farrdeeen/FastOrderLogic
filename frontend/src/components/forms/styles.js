@@ -1091,12 +1091,11 @@ export const FORM_CSS = `
   .bw-table tbody tr:hover > td { background: var(--f-surface2); }
 
   @media (max-width: 768px) {
-    /* The zoom guard. Keep these at 16px. */
-    .bw-price-input,
-    .f-input, .f-select, .f-textarea,
-    input[type="text"], input[type="number"], input[type="email"], input[type="tel"] {
-      font-size: 16px;
-    }
+    /* Font size is deliberately absent here: src/mobileInputZoom.js already
+       forces every control to 16px app-wide with !important, and its query also
+       catches a landscape iPhone (wider than 768px, still auto-zooms). Setting
+       it again here would only shadow the real guard. What this block owns is
+       the touch sizing — a bigger tap target and room for the figure. */
     .bw-price-input { width: 120px; padding: 9px 10px; }
     .bw-card { padding: var(--sp-md); border-radius: var(--f-radius); }
     .bw-item { padding: 11px 0; }

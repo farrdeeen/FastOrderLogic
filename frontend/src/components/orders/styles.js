@@ -1049,6 +1049,11 @@ export const STYLES = `
      shared theme store). Only re-points the tokens + a few hard-coded colours;
      the printable .pod-* label is intentionally left light. ── */
   :root[data-fol-theme="dark"] {
+    /* Tells the browser to render its OWN widgets dark: the file input's
+       "Choose file" button and filename label, checkboxes, date pickers and the
+       default scrollbar. Nothing else reaches inside those — a bare file input
+       on a dark card was drawing black text on black until this was declared. */
+    color-scheme: dark;
     --bg: #0c111c;
     --surface: #141b2a;
     --surface2: #1b2333;
