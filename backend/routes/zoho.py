@@ -783,7 +783,31 @@ def find_customer_by_email(email: str, _=Depends(require_user)):
             f"No Zoho customer contact found for {email}. Create that contact "
             "in Zoho Books first, then retry.",
         )
-    return {"contact_id": contact["contact_id"], "contact_name": contact.get("contact_name")}
+
+    # The id of the customer's default billing address, resolved once here and
+    # then sent on every invoice in the batch. Zoho leaves an invoice's bill-to
+    # EMPTY when given neither a billing_address nor a billing_address_id — it
+    # does not fall back to the contact — but it also rejects the address
+    # inlined ("billing_address has less than 100 characters", thrown against
+    # this customer's own 64-character address). Referencing it by id sends no
+    # string for Zoho to validate. The contact search omits addresses, so this
+    # is a second call, made once per batch rather than once per order.
+    billing_address_id = None
+    try:
+        detail = requests.get(
+            f"{ZOHO_API_BASE}/contacts/{contact['contact_id']}", headers=zoho_headers(),
+        ).json()
+        billing_address_id = (
+            (detail.get("contact") or {}).get("billing_address") or {}
+        ).get("address_id")
+    except Exception as exc:
+        logger.warning("Could not read billing address for %s: %s", email, exc)
+
+    return {
+        "contact_id": contact["contact_id"],
+        "contact_name": contact.get("contact_name"),
+        "billing_address_id": billing_address_id,
+    }
 
 
 class BulkBatchInvoiceRequest(BaseModel):
@@ -801,6 +825,9 @@ class BulkBatchInvoiceRequest(BaseModel):
     # Chosen from /zoho/salespersons. Falls back to the same default the
     # single-order flow uses when the operator picks nothing.
     salesperson_id: Optional[str] = None
+    # The customer's default billing address, by id (see /contacts/by-email).
+    # Sent by reference because Zoho rejects the address inlined.
+    billing_address_id: Optional[str] = None
 
 
 @router.post("/bulk-batch/{po_number}/invoice/{order_id}")
@@ -867,12 +894,13 @@ def create_bulk_batch_invoice(
             "phone": mobile_10,
         },
     }
-    # No billing_address key on purpose. Zoho rejects one it will happily store
-    # on the contact itself — "Please ensure that the billing_address has less
-    # than 100 characters" against Vakrangee's own address, which failed 17
-    # orders of PO 075. Omitting it lets the invoice bill the customer's default
-    # address, which is what it should show anyway, and is what the long-standing
-    # single-order flow above has always done.
+    # Bill-to by reference, never inlined. Zoho rejects the address as a value
+    # ("billing_address has less than 100 characters", against the customer's
+    # own 64-character address — it failed all 17 attempted orders of PO 075),
+    # and omitting it entirely leaves the bill-to blank rather than falling back
+    # to the contact. The id sends nothing for Zoho to validate.
+    if body.billing_address_id:
+        invoice_payload["billing_address_id"] = body.billing_address_id
 
     res = requests.post(
         f"{ZOHO_API_BASE}/invoices",

@@ -609,6 +609,7 @@ export default function BulkBatchWorkspace({
           `/zoho/bulk-batch/${encodeURIComponent(poNumber)}/invoice/${encodeURIComponent(order.order_id)}`,
           {
             contact_id: zohoContact.contact_id,
+            billing_address_id: zohoContact.billing_address_id || null,
             item_prices: zohoItemPrices,
             reference: zohoRef.trim() || null,
             salesperson_id: salespersonId || null,
