@@ -32,6 +32,23 @@ function errText(err, fallback) {
   return err?.message || fallback;
 }
 
+/* The states endpoint does not answer in one shape. /states/list is served by
+   routes/address_routes.py (registered before routes/states.py, so it wins the
+   path) and returns {id, name}; /dropdowns/states/list returns {state_id, name}.
+   Reading only s.state_id therefore yielded undefined, React dropped the option's
+   value attribute, and the browser substituted the option's TEXT — so the form
+   posted state_id: Number("Andhra Pradesh") = NaN and the server answered
+   "State is not set". forms/CreateOrderForm.jsx carries the same normaliser for
+   the same reason. */
+function normaliseStates(raw = []) {
+  return (Array.isArray(raw) ? raw : (raw?.data ?? []))
+    .map((s) => ({
+      state_id: s.state_id ?? s.id ?? s.value ?? null,
+      name: s.name ?? s.label ?? s.state_name ?? "",
+    }))
+    .filter((s) => s.state_id !== null && s.state_id !== undefined && s.name);
+}
+
 /* Serial slots are derived from quantity, never stored short: an item for 3
    units always shows 3 boxes so a half-filled order is visible at a glance. */
 function slotsFor(item) {
@@ -128,7 +145,8 @@ function AddOrderForm({ poNumber, products, states, onCreated, onClose }) {
 
   const submit = async () => {
     if (!form.name.trim()) return toast.error("Consignee name is required");
-    if (!form.state_id) return toast.error("Pick a state");
+    const stateId = parseInt(form.state_id, 10);
+    if (!Number.isFinite(stateId) || stateId <= 0) return toast.error("Pick a state");
     const draftItems = items
       .filter((r) => r.product_id && Number(r.qty) > 0)
       .map((r) => ({
@@ -150,7 +168,7 @@ function AddOrderForm({ poNumber, products, states, onCreated, onClose }) {
           address_line: form.address_line,
           locality: form.locality,
           city: form.city,
-          state_id: Number(form.state_id),
+          state_id: stateId,
           pincode: form.pincode,
           landmark: form.landmark,
           amount: parseFloat(form.amount) || 0,
@@ -224,7 +242,7 @@ function AddOrderForm({ poNumber, products, states, onCreated, onClose }) {
           <select className="f-select" value={form.state_id} onChange={(e) => setField("state_id", e.target.value)}>
             <option value="">Select…</option>
             {states.map((s) => (
-              <option key={s.state_id} value={s.state_id}>
+              <option key={String(s.state_id)} value={String(s.state_id)}>
                 {s.name}
               </option>
             ))}
@@ -417,10 +435,14 @@ export default function BulkBatchWorkspace({
     if (addOrderOptions.products.length && addOrderOptions.states.length) return;
     try {
       const [products, states] = await Promise.all([
-        api.get("/dropdowns/products/list"),
-        api.get("/states/list"),
+        api.get("/dropdowns/products/list").catch(() => ({ data: [] })),
+        api
+          .get("/states/list")
+          .catch(() => api.get("/dropdowns/states/list").catch(() => ({ data: [] }))),
       ]);
-      setAddOrderOptions({ products: products.data || [], states: states.data || [] });
+      const list = normaliseStates(states.data);
+      if (!list.length) toast.error("Could not load the state list");
+      setAddOrderOptions({ products: products.data || [], states: list });
     } catch (err) {
       toast.error(errText(err, "Could not load products/states"));
     }
