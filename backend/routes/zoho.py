@@ -767,28 +767,6 @@ def _find_zoho_contact_by_email(email: str) -> Optional[dict]:
     return contacts[0] if contacts else None
 
 
-def _contact_billing_address(contact_id: str) -> Optional[dict]:
-    """The matched customer's own billing address, shaped for an invoice.
-
-    Supplying shipping_address without billing_address leaves the invoice's
-    bill-to EMPTY — verified on PO 074, where 39 of 54 invoices came out with
-    no billing address at all. Zoho does not backfill it from the contact once
-    you override the other side, so it has to be sent explicitly.
-
-    The contact search endpoint does not return addresses, hence the fetch.
-    # ponytail: one GET per order; cache per contact_id if a batch ever gets
-    # big enough for it to show, but item lookups already cost more than this.
-    """
-    r = requests.get(f"{ZOHO_API_BASE}/contacts/{contact_id}", headers=zoho_headers()).json()
-    billing = (r.get("contact") or {}).get("billing_address") or {}
-    if not (billing.get("address") or "").strip():
-        return None
-    return {
-        key: billing.get(key) or ""
-        for key in ("attention", "address", "street2", "city", "state", "zip", "country", "phone")
-    }
-
-
 @router.get("/contacts/by-email")
 def find_customer_by_email(email: str, _=Depends(require_user)):
     """The one Zoho customer a bulk batch bills to. Matched once here, then the
@@ -861,7 +839,6 @@ def create_bulk_batch_invoice(
     ship_name = addr.get("consignee_name") or cust.get("name") or ""
     ship_mobile = addr.get("consignee_mobile") or cust.get("mobile") or ""
     mobile_10 = normalize_mobile(ship_mobile) if ship_mobile else ""
-    billing_address = _contact_billing_address(body.contact_id)
 
     invoice_payload = {
         "customer_id": body.contact_id,
@@ -889,8 +866,13 @@ def create_bulk_batch_invoice(
             "country": "India",
             "phone": mobile_10,
         },
-        **({"billing_address": billing_address} if billing_address else {}),
     }
+    # No billing_address key on purpose. Zoho rejects one it will happily store
+    # on the contact itself — "Please ensure that the billing_address has less
+    # than 100 characters" against Vakrangee's own address, which failed 17
+    # orders of PO 075. Omitting it lets the invoice bill the customer's default
+    # address, which is what it should show anyway, and is what the long-standing
+    # single-order flow above has always done.
 
     res = requests.post(
         f"{ZOHO_API_BASE}/invoices",
