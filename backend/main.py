@@ -7,8 +7,14 @@ import os
 # getLogger(__name__) and inherits root's default level, which is WARNING when
 # never configured. That silently drops every .info() call repo-wide — "poller
 # started", every "sent"/"dry-run" line — with no error, so a poller can run
-# correctly and still look dead. One root-level fix covers all of them.
-logging.getLogger().setLevel(logging.INFO)
+# correctly and still look dead. setLevel alone isn't enough either: without a
+# handler on root, records that make it past the level check still have
+# nowhere to go (verified live — zero non-wix_sync log lines ever reached the
+# journal). basicConfig gives root both a level and a handler in one call.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI

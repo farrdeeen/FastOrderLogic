@@ -232,16 +232,23 @@ def _seconds_until_run(now: Optional[datetime] = None) -> float:
 
 
 async def _loop() -> None:
+    # Runs once immediately (not just on the weekly countdown) because this app
+    # redeploys far more often than weekly — every restart used to reset the
+    # "wait until next Monday 3am" timer, so the window was frequently missed
+    # for weeks at a stretch. The lock still keeps it to one worker per pass.
+    first = True
     while True:
-        await asyncio.sleep(_seconds_until_run())
+        if not first:
+            await asyncio.sleep(_seconds_until_run())
+        first = False
         try:
             with _single_runner() as mine:
                 if not mine:
-                    logger.info("freight: weekly sync already running on another worker")
+                    logger.info("freight: sync already running on another worker")
                 else:
-                    logger.info("freight: weekly sync %s", await sync_once())
+                    logger.info("freight: sync %s", await sync_once())
         except Exception:
-            logger.exception("freight: weekly sync failed")
+            logger.exception("freight: sync failed")
 
 
 def start_weekly_freight_sync() -> None:
@@ -250,6 +257,6 @@ def start_weekly_freight_sync() -> None:
         return
     _TASK = asyncio.create_task(_loop())
     logger.info(
-        "freight: weekly sync scheduled (weekday=%s hour=%s, next run in %.1fh)",
-        RUN_WEEKDAY, RUN_HOUR, _seconds_until_run() / 3600,
+        "freight: sync scheduled (runs now, then weekday=%s hour=%s, ~every 7d)",
+        RUN_WEEKDAY, RUN_HOUR,
     )
