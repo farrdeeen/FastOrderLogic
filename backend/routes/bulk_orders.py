@@ -754,7 +754,13 @@ def list_parties(db: Session = Depends(get_db)):
 # Everything that happens after the orders exist: serial entry, courier choice,
 # the push, the batch invoice number, and the export. One batch = one bulk_po.
 
-_REMARKS_RE = re.compile(r"^(?:PO\s+(?P<po>[^|]*?))?\s*(?:\|\s*(?P<date>[^|]*?))?\s*(?:\|\s*KO:\s*(?P<ko>.*))?$")
+# The date segment must refuse a KO segment. remarks_for() drops the date when
+# the sheet had none ("PO 094 | KO: BOB"), and without the lookahead the date
+# group swallowed "KO: BOB" — which then printed as the Date column of the
+# export and as the PO date on the batch tile.
+_REMARKS_RE = re.compile(
+    r"^(?:PO\s+(?P<po>[^|]*?))?\s*(?:\|(?!\s*KO:)\s*(?P<date>[^|]*?))?\s*(?:\|\s*KO:\s*(?P<ko>.*))?$"
+)
 
 
 def _split_remarks(remarks: Optional[str]) -> dict:

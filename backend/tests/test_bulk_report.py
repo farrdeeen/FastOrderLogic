@@ -110,6 +110,16 @@ def test_the_report_carries_the_po_the_remark_and_a_real_awb_only():
     assert not unshipped[at("Courier")]
 
 
+def test_a_dateless_remarks_line_does_not_report_its_bank_code_as_a_date():
+    """remarks_for() writes "PO 094 | KO: BOB" when the sheet had no PO date —
+    two segments, not three. The parser has to see that for what it is."""
+    assert bo._split_remarks("PO PO094 | KO: BOB") == {"po": "PO094", "date": "", "ko": "BOB"}
+    assert bo._split_remarks("PO 079 | 24.08.2026 | KO: BOB") == {
+        "po": "079", "date": "24.08.2026", "ko": "BOB",
+    }
+    assert bo._split_remarks("PO 074 | 11.08.2026")["date"] == "11.08.2026"
+
+
 def test_a_remark_can_only_be_written_to_an_order_in_that_batch(monkeypatch):
     monkeypatch.setattr(bo, "notify_order_change", lambda *a, **k: None)
 
@@ -138,5 +148,6 @@ if __name__ == "__main__":
 
     test_every_report_row_is_as_wide_as_the_header_row()
     test_the_report_carries_the_po_the_remark_and_a_real_awb_only()
+    test_a_dateless_remarks_line_does_not_report_its_bank_code_as_a_date()
     test_a_remark_can_only_be_written_to_an_order_in_that_batch(_Monkey())
     print("bulk report + remark checks passed")
