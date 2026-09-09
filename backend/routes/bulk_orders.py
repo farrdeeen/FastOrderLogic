@@ -101,6 +101,10 @@ _BULK_COLUMNS = {
     # deliberately filed under one account, so the workspace must show each
     # address's own name rather than the shared customer's.
     "bulk_master_customer_id": "ALTER TABLE orders ADD COLUMN bulk_master_customer_id INT NULL",
+    # Dispatch-desk note, per order, typed in the batch workspace: "reattempt",
+    # "held at hub", "party asked to reship". Kept out of orders.remarks, which
+    # this module writes and re-parses (PO | date | KO) and would clobber.
+    "bulk_remark": "ALTER TABLE orders ADD COLUMN bulk_remark VARCHAR(255) NULL",
 }
 
 
@@ -210,6 +214,11 @@ class BatchSerialPayload(BaseModel):
 
 class InvoicePayload(BaseModel):
     invoice_number: str
+
+
+class RemarkPayload(BaseModel):
+    order_id: str
+    remark: str = ""
 
 
 class AddOrderPayload(BaseModel):
@@ -603,14 +612,27 @@ def list_bulk_orders(po_number: Optional[str] = None, limit: int = 500, db: Sess
     return [dict(r) for r in rows]
 
 
+# "Pushed" means a courier gave us a real AWB. The placeholder the order form
+# writes at creation is not one, and every count in this module has to agree
+# with the workspace table, which reads the same rule.
+_PUSHED_SQL = "(awb_number IS NOT NULL AND awb_number <> '' AND awb_number <> 'To be assigned')"
+_INVOICED_SQL = "(invoice_number IS NOT NULL AND invoice_number <> '')"
+
+
 @router.get("/po-numbers")
 def list_po_numbers(db: Session = Depends(get_db)):
+    """One row per batch, with enough to draw a tile without opening it."""
     ensure_schema(db)
     rows = db.execute(
         text(
-            """
+            f"""
             SELECT bulk_po, MAX(bulk_party) AS bulk_party,
-                   COUNT(*) AS orders, MAX(created_at) AS last_at
+                   COUNT(*) AS orders, MAX(created_at) AS last_at,
+                   MIN(remarks) AS any_remarks,
+                   COALESCE(SUM(total_items), 0) AS units,
+                   COALESCE(SUM(total_amount), 0) AS amount,
+                   SUM(CASE WHEN {_PUSHED_SQL} THEN 1 ELSE 0 END) AS pushed,
+                   SUM(CASE WHEN {_INVOICED_SQL} THEN 1 ELSE 0 END) AS invoiced
             FROM orders
             WHERE bulk_po IS NOT NULL AND bulk_po <> ''
             GROUP BY bulk_po
@@ -619,7 +641,98 @@ def list_po_numbers(db: Session = Depends(get_db)):
             """
         )
     ).mappings().all()
-    return [dict(r) for r in rows]
+    out = []
+    for row in rows:
+        entry = dict(row)
+        entry["po_date"] = _split_remarks(entry.pop("any_remarks", None))["date"]
+        entry["amount"] = float(entry["amount"] or 0)
+        for key in ("orders", "units", "pushed", "invoiced"):
+            entry[key] = int(entry[key] or 0)
+        out.append(entry)
+    return out
+
+
+# How many pending rows the summary panel is willing to name. A batch that has
+# just been created is entirely "pending push", and listing 500 of those would
+# make the panel useless as well as heavy — past this the tile shows the count
+# and says the rest are in the batch itself.
+_PENDING_ROW_LIMIT = 400
+
+
+@router.get("/pending-summary")
+def pending_summary(db: Session = Depends(get_db)):
+    """What is still owed across every batch: not pushed, and not invoiced.
+
+    Counts come from their own GROUP BY so they stay right no matter how many
+    detail rows the limit below allows through.
+    """
+    ensure_schema(db)
+    counts = db.execute(
+        text(
+            f"""
+            SELECT bulk_po, MAX(bulk_party) AS bulk_party, MAX(created_at) AS last_at,
+                   SUM(CASE WHEN NOT {_PUSHED_SQL} THEN 1 ELSE 0 END) AS pending_push,
+                   SUM(CASE WHEN NOT {_INVOICED_SQL} THEN 1 ELSE 0 END) AS pending_invoice
+            FROM orders
+            WHERE bulk_po IS NOT NULL AND bulk_po <> ''
+            GROUP BY bulk_po
+            HAVING pending_push > 0 OR pending_invoice > 0
+            ORDER BY last_at DESC
+            LIMIT 100
+            """
+        )
+    ).mappings().all()
+    if not counts:
+        return []
+
+    rows = db.execute(
+        text(
+            f"""
+            SELECT o.bulk_po, o.order_id, o.bulk_remark, o.awb_number, o.invoice_number,
+                   o.total_amount, o.delivery_status,
+                   CASE WHEN o.bulk_master_customer_id IS NOT NULL
+                        THEN a.name ELSE oc.name END AS customer_name,
+                   a.city,
+                   NOT {_PUSHED_SQL.replace("awb_number", "o.awb_number")} AS pending_push,
+                   NOT {_INVOICED_SQL.replace("invoice_number", "o.invoice_number")} AS pending_invoice
+            FROM orders o
+            LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
+            LEFT JOIN address a ON a.address_id = o.address_id
+            WHERE o.bulk_po IS NOT NULL AND o.bulk_po <> ''
+              AND (NOT {_PUSHED_SQL.replace("awb_number", "o.awb_number")}
+                   OR NOT {_INVOICED_SQL.replace("invoice_number", "o.invoice_number")})
+            ORDER BY o.created_at DESC, o.order_id DESC
+            LIMIT :lim
+            """
+        ),
+        {"lim": _PENDING_ROW_LIMIT},
+    ).mappings().all()
+
+    by_po: dict = {}
+    for row in rows:
+        by_po.setdefault(row["bulk_po"], []).append(
+            {
+                "order_id": row["order_id"],
+                "customer_name": row["customer_name"] or "",
+                "city": row["city"] or "",
+                "bulk_remark": row["bulk_remark"] or "",
+                "total_amount": float(row["total_amount"] or 0),
+                "delivery_status": row["delivery_status"] or "",
+                "pending_push": bool(row["pending_push"]),
+                "pending_invoice": bool(row["pending_invoice"]),
+            }
+        )
+
+    return [
+        {
+            "bulk_po": c["bulk_po"],
+            "bulk_party": c["bulk_party"] or "",
+            "pending_push": int(c["pending_push"] or 0),
+            "pending_invoice": int(c["pending_invoice"] or 0),
+            "orders": by_po.get(c["bulk_po"], []),
+        }
+        for c in counts
+    ]
 
 
 @router.get("/parties")
@@ -679,7 +792,7 @@ def _batch_orders(db: Session, po_number: str) -> list:
             SELECT o.order_id, o.bulk_po, o.bulk_party, o.remarks, o.created_at,
                    o.total_amount, o.awb_number, o.courier_partner, o.courier_wbn,
                    o.payment_status, o.payment_type, o.delivery_status, o.invoice_number,
-                   o.bulk_master_customer_id,
+                   o.bulk_master_customer_id, o.bulk_remark,
                    -- Under a master customer every row shares one customer
                    -- record, so its name says nothing about who this parcel is
                    -- for. The address does. Batches without one are unchanged.
@@ -920,16 +1033,125 @@ def set_batch_invoice(po_number: str, payload: InvoicePayload, db: Session = Dep
     return {"success": True, "invoice_number": invoice, "orders": len(order_ids)}
 
 
+@router.post("/batch/{po_number}/remark")
+def set_order_remark(po_number: str, payload: RemarkPayload, db: Session = Depends(get_db)):
+    """One order's dispatch-desk note. Saved on its own, the way a serial box is.
+
+    Scoped to the batch on purpose: this endpoint is reachable from the
+    workspace, so it may only write to orders that batch actually contains.
+    """
+    ensure_schema(db)
+    if payload.order_id not in set(_batch_order_ids(db, po_number)):
+        raise HTTPException(404, f"{payload.order_id} is not in batch {po_number}")
+
+    remark = one_line(payload.remark)[:255]
+    db.execute(
+        text("UPDATE orders SET bulk_remark = :r, updated_at = :now WHERE order_id = :oid"),
+        {"r": remark or None, "now": datetime.now(), "oid": payload.order_id},
+    )
+    db.commit()
+    notify_order_change(payload.order_id, "updated")
+    return {"success": True, "order_id": payload.order_id, "bulk_remark": remark}
+
+
+# ── Concise cross-batch report ───────────────────────────────────────────────
+_REPORT_HEADERS = [
+    "PO Number", "PO Date", "Party", "Order ID", "Consignee", "Mobile",
+    "City", "State", "Pincode", "Items", "Amount", "Courier", "AWB",
+    "Invoice No.", "Remark", "Payment", "Delivery Status",
+]
+_REPORT_WIDTHS = [11, 12, 22, 16, 26, 14, 16, 16, 10, 30, 12, 13, 20, 14, 30, 11, 14]
+
+
+@router.get("/report")
+def batch_report(party: Optional[str] = None, db: Session = Depends(get_db)):
+    """Every bulk order on one sheet, one line each, PO number in column A.
+
+    The per-batch export stays the full dispatch sheet; this is the short view
+    across batches, filtered to a party when the list is.
+    """
+    ensure_schema(db)
+    clause = "o.bulk_po IS NOT NULL AND o.bulk_po <> ''"
+    if party:
+        clause += " AND o.bulk_party = :party"
+    rows = db.execute(
+        text(
+            f"""
+            SELECT o.order_id, o.bulk_po, o.bulk_party, o.remarks, o.bulk_remark,
+                   o.total_amount, o.awb_number, o.courier_partner,
+                   o.invoice_number, o.payment_status, o.delivery_status,
+                   CASE WHEN o.bulk_master_customer_id IS NOT NULL
+                        THEN a.name ELSE oc.name END AS customer_name,
+                   CASE WHEN o.bulk_master_customer_id IS NOT NULL
+                        THEN a.mobile ELSE oc.mobile END AS customer_mobile,
+                   a.city, a.pincode, s.name AS state_name,
+                   -- Correlated on purpose: joining order_items and grouping
+                   -- would drag every other column into a GROUP BY that
+                   -- ONLY_FULL_GROUP_BY may or may not accept. Capped at 5000
+                   -- rows, and this is a download, not a screen.
+                   (SELECT GROUP_CONCAT(CONCAT(p.name, ' * ', oi.quantity) SEPARATOR ', ')
+                      FROM order_items oi
+                      LEFT JOIN products p ON p.product_id = oi.product_id
+                     WHERE oi.order_id = o.order_id) AS items
+            FROM orders o
+            LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
+            LEFT JOIN address a ON a.address_id = o.address_id
+            LEFT JOIN state s ON s.state_id = a.state_id
+            WHERE {clause}
+            ORDER BY o.created_at DESC, o.order_id DESC
+            LIMIT 5000
+            """
+        ),
+        {"party": party} if party else {},
+    ).mappings().all()
+
+    sheet_rows = []
+    for row in rows:
+        meta = _split_remarks(row["remarks"])
+        tracking = tracking_for(row)
+        pushed = bool(row["awb_number"] and row["awb_number"] != "To be assigned")
+        sheet_rows.append([
+            row["bulk_po"] or "",
+            meta["date"],
+            row["bulk_party"] or "",
+            row["order_id"],
+            row["customer_name"] or "",
+            row["customer_mobile"] or "",
+            row["city"] or "",
+            row["state_name"] or "",
+            row["pincode"] or "",
+            row["items"] or "",
+            float(row["total_amount"] or 0),
+            tracking["label"] if pushed else "",
+            tracking["awb"] if pushed else "",
+            row["invoice_number"] or "",
+            row["bulk_remark"] or "",
+            row["payment_status"] or "",
+            row["delivery_status"] or "",
+        ])
+
+    label = re.sub(r"[^A-Za-z0-9._-]+", "-", party or "all-parties").strip("-") or "all"
+    blob = write_sheet(
+        _REPORT_HEADERS, sheet_rows, sheet_name="Bulk orders", widths=_REPORT_WIDTHS
+    )
+    filename = f"bulk-orders-{label}-{datetime.now():%Y%m%d}.xlsx"
+    return Response(
+        content=blob,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 # Mirrors the uploaded sheet's columns, then everything the batch gained since.
 _EXPORT_HEADERS = [
     "Sr. No.", "Date", "PO Number", "Party", "Consignee NAME", "Consignee MOBILE NO.",
     "DS/KO CODE/Bank Name", "Address", "POST OFFICE", "DISTRICT", "STATE", "PINCODE",
     "LANDMARK", "ITEM NAME * Quantity", "Amount on Packet",
     "Order ID", "Courier Partner", "AWB / Tracking No.", "Tracking Link",
-    "Serial Numbers", "Invoice No.", "Payment", "Delivery Status",
+    "Serial Numbers", "Invoice No.", "Remark", "Payment", "Delivery Status",
 ]
 _EXPORT_WIDTHS = [7, 12, 11, 20, 28, 16, 18, 44, 20, 18, 16, 10, 22, 34, 14,
-                  16, 14, 20, 48, 34, 14, 11, 14]
+                  16, 14, 20, 48, 34, 14, 30, 11, 14]
 
 
 @router.get("/batch/{po_number}/export")
@@ -971,6 +1193,7 @@ def export_batch(po_number: str, db: Session = Depends(get_db)):
                 for i in order["items"] if i["serials"]
             ),
             order.get("invoice_number") or "",
+            order.get("bulk_remark") or "",
             order.get("payment_status") or "",
             order.get("delivery_status") or "",
         ])

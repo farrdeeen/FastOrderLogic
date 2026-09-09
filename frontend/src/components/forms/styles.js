@@ -23,8 +23,11 @@ export const FORM_CSS = `
     --f-border:      #e2e0da;
     --f-border2:     #cccac3;
     --f-ink:         #1a1916;
-    --f-ink2:        #5a5650;
-    --f-ink3:        #9a9790;
+    --f-ink2:        #4d4942;
+    /* Muted, not faint: #9a9790 measured ~2.6:1 on white and every meta line,
+       hint and placeholder in this system is painted with it. #6d6960 is
+       ~5.1:1 — still clearly secondary, no longer a squint. */
+    --f-ink3:        #6d6960;
     --f-accent:      #007a64;
     --f-accent-lt:   rgba(0,122,100,.08);
     --f-accent-dk:   #006050;
@@ -960,8 +963,8 @@ export const FORM_CSS = `
     --f-border:    #2a3346;
     --f-border2:   #3a4459;
     --f-ink:       #e9eef8;
-    --f-ink2:      #aab6cf;
-    --f-ink3:      #828ea7;
+    --f-ink2:      #b7c2d8;
+    --f-ink3:      #94a0b8;
     --f-accent:    #2dd4bf;
     --f-accent-lt: rgba(45,212,191,.14);
     --f-accent-dk: #5eead4;
@@ -1089,8 +1092,123 @@ export const FORM_CSS = `
   .bw-table td { padding: 8px 6px; border-bottom: 1px solid var(--f-border); vertical-align: top; }
   .bw-table tbody tr.is-selected > td { background: var(--f-accent-lt); }
   .bw-table tbody tr:hover > td { background: var(--f-surface2); }
+  .bw-table td.bw-remark-cell { min-width: 170px; }
+
+  /* ══ Batch list ══════════════════════════════════════════════════════════════
+     The landing view of the workspace: what is still owed, then a tile per
+     batch. Tiles rather than a dropdown because a batch has state worth seeing
+     before you open it — how much of it is pushed, how much is billed. ══ */
+  .bw-head {
+    display: flex; align-items: flex-end; gap: var(--sp-sm);
+    flex-wrap: wrap; margin-bottom: var(--sp-md);
+  }
+  .bw-head .f-field { margin: 0; }
+  .bw-head-title { font-size: 15px; font-weight: 600; color: var(--f-ink); margin-right: auto; }
+  .bw-head-sub { font-size: 11.5px; color: var(--f-ink2); font-weight: 400; margin-left: 8px; }
+
+  .bw-tiles {
+    display: grid; gap: var(--sp-md);
+    grid-template-columns: repeat(auto-fill, minmax(232px, 1fr));
+  }
+  .bw-tile {
+    text-align: left; font: inherit; cursor: pointer;
+    background: var(--f-surface);
+    border: 1px solid var(--f-border);
+    border-radius: var(--f-radius-lg);
+    padding: 12px 14px;
+    box-shadow: var(--f-shadow);
+    transition: border-color var(--f-transition), box-shadow var(--f-transition),
+                transform var(--f-transition);
+  }
+  .bw-tile:hover {
+    border-color: var(--f-accent);
+    box-shadow: var(--f-shadow-md);
+    transform: translateY(-1px);
+  }
+  .bw-tile.is-open { border-color: var(--f-accent); background: var(--f-accent-lt); }
+  .bw-tile-po {
+    font-family: var(--f-mono); font-size: 15px; font-weight: 500;
+    color: var(--f-ink); letter-spacing: -.01em;
+  }
+  .bw-tile-party {
+    font-size: 12px; color: var(--f-ink2); margin-top: 1px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .bw-tile-nums {
+    display: flex; gap: 12px; margin: 9px 0 8px;
+    font-size: 11.5px; color: var(--f-ink2);
+  }
+  .bw-tile-nums b { font-family: var(--f-mono); font-weight: 500; color: var(--f-ink); }
+  .bw-tile-bars { display: flex; flex-direction: column; gap: 5px; }
+
+  /* One row = one thing that has to reach 100%. The bar is the whole story;
+     the label just says which thing. */
+  .bw-bar { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--f-ink2); }
+  .bw-bar-track {
+    flex: 1; height: 5px; border-radius: 3px;
+    background: var(--f-surface3); overflow: hidden;
+  }
+  .bw-bar-fill { height: 100%; border-radius: 3px; background: var(--f-accent); }
+  .bw-bar.done .bw-bar-fill { background: var(--f-green); }
+  .bw-bar-n { font-family: var(--f-mono); font-size: 10.5px; color: var(--f-ink2); }
+
+  .bw-pend-row {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 0; border-top: 1px solid var(--f-border);
+  }
+  .bw-pend-row:first-of-type { border-top: 0; }
+  .bw-pend-po { font-family: var(--f-mono); font-size: 12.5px; color: var(--f-ink); }
+  .bw-pend-party { font-size: 11.5px; color: var(--f-ink2); flex: 1; min-width: 0; }
+  .bw-chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    background: var(--f-surface3); color: var(--f-ink2); white-space: nowrap;
+  }
+  .bw-chip.warn  { background: var(--f-amber-lt); color: var(--f-amber); }
+  .bw-chip.info  { background: var(--f-accent-lt); color: var(--f-accent); }
+  .bw-chip.ok    { background: var(--f-green-lt);  color: var(--f-green); }
+  .bw-pend-detail {
+    border-top: 1px dashed var(--f-border);
+    padding: 6px 0 10px;
+  }
+  .bw-pend-line {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 5px 0 5px 10px; font-size: 11.5px; color: var(--f-ink2);
+    border-left: 2px solid var(--f-border); margin-left: 4px;
+  }
+  .bw-pend-line .mono { font-family: var(--f-mono); color: var(--f-ink); }
+  .bw-pend-note { color: var(--f-ink); font-style: italic; }
+
+  /* ── Product typeahead (add-an-order form) ── */
+  .bw-pick { position: relative; flex: 1 1 220px; min-width: 0; }
+  .bw-pick-list {
+    position: absolute; top: 100%; left: 0; right: 0; z-index: 30;
+    max-height: 240px; overflow-y: auto;
+    background: var(--f-surface);
+    border: 1px solid var(--f-border);
+    border-radius: var(--f-radius);
+    box-shadow: var(--f-shadow-md);
+    margin-top: 2px;
+  }
+  .bw-pick-opt {
+    padding: 7px 10px; font-size: 12.5px; cursor: pointer;
+    border-bottom: 1px solid var(--f-border);
+  }
+  .bw-pick-opt:last-child { border-bottom: 0; }
+  .bw-pick-opt:hover { background: var(--f-accent-lt); }
+  .bw-pick-sku { font-family: var(--f-mono); font-size: 10.5px; color: var(--f-ink2); }
+  .bw-pick-chosen {
+    display: flex; align-items: center; gap: 6px;
+    padding: 7px 10px; font-size: 12.5px;
+    border: 1px solid var(--f-border2); border-radius: var(--f-radius);
+    background: var(--f-surface2); color: var(--f-ink);
+  }
+  .bw-pick-chosen span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+                         white-space: nowrap; }
 
   @media (max-width: 768px) {
+    .bw-tiles { grid-template-columns: 1fr; }
+    .bw-head-title { width: 100%; margin-bottom: 4px; }
     /* Font size is deliberately absent here: src/mobileInputZoom.js already
        forces every control to 16px app-wide with !important, and its query also
        catches a landscape iPhone (wider than 768px, still auto-zooms). Setting
@@ -1126,8 +1244,8 @@ export const COLORS = {
   red: "#dc2626",
   amber: "#b45309",
   ink: "#1a1916",
-  ink2: "#5a5650",
-  ink3: "#9a9790",
+  ink2: "#4d4942",
+  ink3: "#6d6960",
   border: "#e2e0da",
   surface: "#ffffff",
   surface2: "#f9f8f6",

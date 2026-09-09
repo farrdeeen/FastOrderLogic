@@ -1104,6 +1104,7 @@ export default function BulkOrdersPage({ onBack, onOrdersCreated }) {
           poList={poList}
           templates={templates}
           onOrdersChanged={onOrdersCreated}
+          onReloadPoList={loadBatches}
         />
       )}
     </div>

@@ -1,7 +1,13 @@
 /* ─── Batch workspace — everything after the orders exist ─────────────────────
-   One table per batch (one bulk_po) carrying the whole post-confirmation
-   workflow: serial numbers in, courier chosen, pushed, slips printed, invoice
-   number stamped, sheet exported.
+   Two screens. The list is a tile per batch plus a "pending work" panel: what
+   is still unpushed and unbilled across every batch, counted per PO and
+   expandable to the handful of rows behind each count — the question the
+   dispatch desk actually opens this page with. Picking a tile opens the batch.
+
+   The batch itself is one table (one bulk_po) carrying the whole
+   post-confirmation workflow: serial numbers in, a dispatch remark per order,
+   courier chosen, pushed, slips printed, invoice number stamped, sheet
+   exported.
 
    Courier choice is a batch default with a per-row override, not a per-order
    comparison. Comparing quotes for 50 consignees is 100 external API calls to
@@ -128,6 +134,92 @@ function SerialEditor({ order, draft, onChange }) {
    lands in this batch indistinguishable from a row that came off the sheet. */
 function blankAddItem() {
   return { product_id: "", qty: 1, unit_price: "", gst_percent: 18 };
+}
+
+/* Type to find a product instead of scrolling a select with the whole
+   catalogue in it. Filters the list already loaded for this form — no request
+   per keystroke — and matches on name or SKU, since the dispatch desk knows
+   items by both. */
+function ProductPicker({ products, value, onChange }) {
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
+  const chosen = products.find((p) => String(p.product_id) === String(value));
+
+  const matches = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    const pool = needle
+      ? products.filter((p) =>
+          `${p.name} ${p.sku_id || ""}`.toLowerCase().includes(needle),
+        )
+      : products;
+    return pool.slice(0, 12);
+  }, [products, query]);
+
+  if (chosen) {
+    return (
+      <div className="bw-pick">
+        <div className="bw-pick-chosen">
+          <span title={chosen.name}>
+            {chosen.name}
+            {chosen.sku_id ? <span className="bw-pick-sku"> · {chosen.sku_id}</span> : null}
+          </span>
+          <button
+            type="button"
+            className="f-btn f-btn-secondary f-btn-sm"
+            onClick={() => {
+              onChange("");
+              setQuery("");
+              setOpen(true);
+            }}
+            title="Pick a different product"
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="bw-pick">
+      <input
+        className="f-input"
+        value={query}
+        placeholder="Search product or SKU…"
+        onChange={(e) => {
+          setQuery(e.target.value);
+          setOpen(true);
+        }}
+        onFocus={() => setOpen(true)}
+        // Blur fires before a click on an option registers, so the list is only
+        // torn down on the next tick; the option itself uses onMouseDown.
+        onBlur={() => setTimeout(() => setOpen(false), 120)}
+      />
+      {open && (
+        <div className="bw-pick-list">
+          {matches.length === 0 ? (
+            <div className="bw-pick-opt" style={{ color: "var(--f-ink2)" }}>
+              No product matches “{query.trim()}”
+            </div>
+          ) : (
+            matches.map((p) => (
+              <div
+                key={p.product_id}
+                className="bw-pick-opt"
+                onMouseDown={() => {
+                  onChange(String(p.product_id));
+                  setOpen(false);
+                }}
+              >
+                {p.name}
+                {p.sku_id ? <div className="bw-pick-sku">{p.sku_id}</div> : null}
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function AddOrderForm({ poNumber, products, states, onCreated, onClose }) {
@@ -264,20 +356,11 @@ function AddOrderForm({ poNumber, products, states, onCreated, onClose }) {
         </div>
         {items.map((row, index) => (
           <div key={index} style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
-            <select
-              className="f-select"
-              style={{ flex: "1 1 220px" }}
+            <ProductPicker
+              products={products}
               value={row.product_id}
-              onChange={(e) => setItemField(index, "product_id", e.target.value)}
-            >
-              <option value="">Select product…</option>
-              {products.map((p) => (
-                <option key={p.product_id} value={p.product_id}>
-                  {p.name}
-                  {p.sku_id ? ` (${p.sku_id})` : ""}
-                </option>
-              ))}
-            </select>
+              onChange={(id) => setItemField(index, "product_id", id)}
+            />
             <input
               className="f-input mono right"
               style={{ width: 56 }}
@@ -349,6 +432,158 @@ function AddOrderForm({ poNumber, products, states, onCreated, onClose }) {
   );
 }
 
+/* ─── Batch list ─────────────────────────────────────────────────────────────
+   A batch has state worth seeing before it is opened — how much of it is out
+   the door, how much is billed — which a dropdown cannot show. One tile per
+   bulk_po, two progress bars each. ─────────────────────────────────────────── */
+function Bar({ label, n, total }) {
+  const pct = total ? Math.round((n / total) * 100) : 0;
+  return (
+    <div className={`bw-bar${total && n >= total ? " done" : ""}`}>
+      <span style={{ width: 42 }}>{label}</span>
+      <div className="bw-bar-track">
+        <div className="bw-bar-fill" style={{ width: `${pct}%` }} />
+      </div>
+      <span className="bw-bar-n">
+        {n}/{total}
+      </span>
+    </div>
+  );
+}
+
+function BatchTiles({ list, onOpen }) {
+  if (!list.length) {
+    return (
+      <div className="f-empty" style={{ padding: 24 }}>
+        <div className="f-empty-icon">📦</div>
+        No batches for this party yet — upload a sheet on the Upload tab.
+      </div>
+    );
+  }
+  return (
+    <div className="bw-tiles">
+      {list.map((p) => (
+        <button
+          type="button"
+          key={p.bulk_po}
+          className="bw-tile"
+          onClick={() => onOpen(p.bulk_po)}
+          title={`Open batch ${p.bulk_po}`}
+        >
+          <div className="bw-tile-po">PO {p.bulk_po}</div>
+          <div className="bw-tile-party">
+            {p.bulk_party || "no party"}
+            {p.po_date ? ` · ${p.po_date}` : ""}
+          </div>
+          <div className="bw-tile-nums">
+            <span>
+              <b>{p.orders}</b> orders
+            </span>
+            {p.units ? (
+              <span>
+                <b>{p.units}</b> units
+              </span>
+            ) : null}
+            <span>
+              <b>{fmtCurrency(p.amount || 0)}</b>
+            </span>
+          </div>
+          <div className="bw-tile-bars">
+            <Bar label="Pushed" n={p.pushed || 0} total={p.orders} />
+            <Bar label="Billed" n={p.invoiced || 0} total={p.orders} />
+          </div>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/* What the desk still owes, across every batch: not pushed, and not billed.
+   Counts up front because that is the daily question; the rows behind them are
+   what a finished batch leaves over — two or three stragglers, not a list. */
+function PendingPanel({ rows, onOpen }) {
+  const [open, setOpen] = useState(() => new Set());
+  const toggle = (po) =>
+    setOpen((prev) => {
+      const next = new Set(prev);
+      next.has(po) ? next.delete(po) : next.add(po);
+      return next;
+    });
+
+  const totalPush = rows.reduce((sum, r) => sum + r.pending_push, 0);
+  const totalInvoice = rows.reduce((sum, r) => sum + r.pending_invoice, 0);
+
+  return (
+    <div className="bw-card" style={{ marginBottom: 12 }}>
+      <div className="bw-card-title" style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <span style={{ marginRight: "auto" }}>Pending work</span>
+        {rows.length > 0 && (
+          <>
+            <span className="bw-chip warn">🚚 {totalPush} to push</span>
+            <span className="bw-chip info">🧾 {totalInvoice} to bill</span>
+          </>
+        )}
+      </div>
+
+      {rows.length === 0 ? (
+        <div className="bw-hint ok">✓ Every batch is pushed and billed.</div>
+      ) : (
+        rows.map((row) => {
+          const isOpen = open.has(row.bulk_po);
+          return (
+            <Fragment key={row.bulk_po}>
+              <div className="bw-pend-row">
+                <span className="bw-pend-po">PO {row.bulk_po}</span>
+                <span className="bw-pend-party">{row.bulk_party || "no party"}</span>
+                {row.pending_push > 0 && (
+                  <span className="bw-chip warn">🚚 {row.pending_push}</span>
+                )}
+                {row.pending_invoice > 0 && (
+                  <span className="bw-chip info">🧾 {row.pending_invoice}</span>
+                )}
+                <button
+                  className="f-btn f-btn-secondary f-btn-sm"
+                  onClick={() => toggle(row.bulk_po)}
+                  title="Show the orders behind these counts"
+                >
+                  {isOpen ? "▾ Hide" : "▸ Details"}
+                </button>
+                <button className="f-btn f-btn-secondary f-btn-sm" onClick={() => onOpen(row.bulk_po)}>
+                  Open
+                </button>
+              </div>
+              {isOpen && (
+                <div className="bw-pend-detail">
+                  {row.orders.length === 0 ? (
+                    <div className="bw-hint">
+                      Too many pending rows to list here — open the batch to work through them.
+                    </div>
+                  ) : (
+                    row.orders.map((o) => (
+                      <div className="bw-pend-line" key={o.order_id}>
+                        <span className="mono">{o.order_id}</span>
+                        <span style={{ flex: 1, minWidth: 120 }}>
+                          {o.customer_name}
+                          {o.city ? ` · ${o.city}` : ""}
+                        </span>
+                        {o.pending_push && <span className="bw-chip warn">not pushed</span>}
+                        {o.pending_invoice && <span className="bw-chip info">not billed</span>}
+                        {o.bulk_remark ? (
+                          <span className="bw-pend-note">“{o.bulk_remark}”</span>
+                        ) : null}
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </Fragment>
+          );
+        })
+      )}
+    </div>
+  );
+}
+
 /* ─── Page ──────────────────────────────────────────────────────────────────── */
 export default function BulkBatchWorkspace({
   poNumber,
@@ -356,8 +591,14 @@ export default function BulkBatchWorkspace({
   poList,
   templates = [],
   onOrdersChanged,
+  onReloadPoList,
 }) {
   const [batch, setBatch] = useState(null);
+  // Batch list view
+  const [partyFilter, setPartyFilter] = useState("");
+  const [pending, setPending] = useState([]);
+  // orderId -> unsaved remark text. Absent means "what the server has".
+  const [remarkDrafts, setRemarkDrafts] = useState({});
   const [loading, setLoading] = useState(false);
   const [expanded, setExpanded] = useState(() => new Set());
   const [serialDrafts, setSerialDrafts] = useState({}); // orderId -> {itemId: [..]}
@@ -388,6 +629,9 @@ export default function BulkBatchWorkspace({
   const [showAddOrder, setShowAddOrder] = useState(false);
   const [addOrderOptions, setAddOrderOptions] = useState({ products: [], states: [] });
 
+  const reloadList = useRef(onReloadPoList);
+  reloadList.current = onReloadPoList;
+
   const load = useCallback(async () => {
     if (!poNumber) {
       setBatch(null);
@@ -401,6 +645,10 @@ export default function BulkBatchWorkspace({
       setSerialDrafts({});
       setRowCourier({});
       setSelected(new Set());
+      setRemarkDrafts({});
+      // Pushing and billing happen in here, so the tiles behind this view are
+      // stale the moment anything succeeds. One place to refresh them.
+      reloadList.current?.();
     } catch (err) {
       setBatch(null);
       toast.error(errText(err, "Could not load the batch"));
@@ -409,9 +657,25 @@ export default function BulkBatchWorkspace({
     }
   }, [poNumber]);
 
+  const loadPending = useCallback(async () => {
+    try {
+      const res = await api.get("/bulk-orders/pending-summary");
+      setPending(res.data || []);
+    } catch {
+      /* the list still works without it; the tiles carry the same counts */
+      setPending([]);
+    }
+  }, []);
+
   useEffect(() => {
     load();
   }, [load]);
+
+  // Only while the list is on screen — reopening it after working a batch is
+  // exactly when these numbers have moved.
+  useEffect(() => {
+    if (!poNumber) loadPending();
+  }, [poNumber, loadPending]);
 
   // Switching batches — not every reload within one — clears the matched Zoho
   // customer, since it was matched for the previous batch's party.
@@ -651,23 +915,76 @@ export default function BulkBatchWorkspace({
     setZohoProgress((p) => (p ? { ...p, finished: true } : null));
   };
 
+  /* One order's dispatch note, saved when the field loses focus — the same
+     shape as a serial box, minus the batch Save button, because a remark is
+     typed one at a time rather than scanned down a shelf. */
+  const saveRemark = async (order) => {
+    const draft = remarkDrafts[order.order_id];
+    const clear = () =>
+      setRemarkDrafts((prev) => {
+        const next = { ...prev };
+        delete next[order.order_id];
+        return next;
+      });
+    if (draft === undefined) return;
+    if (draft.trim() === (order.bulk_remark || "")) return clear();
+    try {
+      const res = await api.post(
+        `/bulk-orders/batch/${encodeURIComponent(poNumber)}/remark`,
+        { order_id: order.order_id, remark: draft },
+      );
+      // Patched in place rather than reloading the batch: a reload would throw
+      // away serials typed but not yet saved on other rows.
+      setBatch((prev) =>
+        prev && {
+          ...prev,
+          orders: prev.orders.map((o) =>
+            o.order_id === order.order_id ? { ...o, bulk_remark: res.data.bulk_remark } : o,
+          ),
+        },
+      );
+      clear();
+      onOrdersChanged?.();
+    } catch (err) {
+      toast.error(errText(err, "Could not save the remark"));
+    }
+  };
+
+  // Both exports need the Clerk header, so neither can be a plain <a href>.
+  const saveBlob = (blob, filename) => {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
+
   const exportBatch = async () => {
     try {
       const res = await api.get(
         `/bulk-orders/batch/${encodeURIComponent(poNumber)}/export`,
         { responseType: "blob" },
       );
-      // The endpoint needs the Clerk header, so it cannot be a plain <a href>.
-      const url = URL.createObjectURL(res.data);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `dispatch-${poNumber}.xlsx`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
+      saveBlob(res.data, `dispatch-${poNumber}.xlsx`);
     } catch (err) {
       toast.error(errText(err, "Could not build the export"));
+    }
+  };
+
+  /* The short view across batches — one line per order with its PO number —
+     as opposed to the per-batch export, which is the full dispatch sheet. */
+  const exportReport = async () => {
+    try {
+      const res = await api.get("/bulk-orders/report", {
+        params: partyFilter ? { party: partyFilter } : {},
+        responseType: "blob",
+      });
+      saveBlob(res.data, `bulk-orders-${partyFilter || "all"}.xlsx`);
+    } catch (err) {
+      toast.error(errText(err, "Could not build the report"));
     }
   };
 
@@ -687,27 +1004,80 @@ export default function BulkBatchWorkspace({
 
   const allSelected = orders.length > 0 && selected.size === orders.length;
 
+  const parties = useMemo(
+    () => [...new Set(poList.map((p) => p.bulk_party).filter(Boolean))].sort(),
+    [poList],
+  );
+  const visibleBatches = useMemo(
+    () => (partyFilter ? poList.filter((p) => p.bulk_party === partyFilter) : poList),
+    [poList, partyFilter],
+  );
+  const visiblePending = useMemo(
+    () => (partyFilter ? pending.filter((p) => p.bulk_party === partyFilter) : pending),
+    [pending, partyFilter],
+  );
+
+  /* ── The batch list: pending work first, then a tile per batch ── */
+  if (!poNumber) {
+    return (
+      <div className="f-section">
+        <div className="bw-head">
+          <span className="bw-head-title">
+            Batches
+            <span className="bw-head-sub">
+              {visibleBatches.length} of {poList.length}
+            </span>
+          </span>
+          <div className="f-field" style={{ flex: "0 1 220px" }}>
+            <label className="f-label">Party</label>
+            <select
+              className="f-select"
+              value={partyFilter}
+              onChange={(e) => setPartyFilter(e.target.value)}
+            >
+              <option value="">All parties</option>
+              {parties.map((party) => (
+                <option key={party} value={party}>
+                  {party}
+                </option>
+              ))}
+            </select>
+          </div>
+          <button
+            className="f-btn f-btn-secondary f-btn-sm"
+            onClick={exportReport}
+            title="One line per order, across every batch shown, with its PO number"
+          >
+            ⬇️ Download Excel
+          </button>
+          <button
+            className="f-btn f-btn-secondary f-btn-sm"
+            onClick={() => {
+              onReloadPoList?.();
+              loadPending();
+            }}
+          >
+            ↻ Refresh
+          </button>
+        </div>
+
+        <PendingPanel rows={visiblePending} onOpen={onPoChange} />
+        <BatchTiles list={visibleBatches} onOpen={onPoChange} />
+      </div>
+    );
+  }
+
   return (
     <div className="f-section">
-      {/* ── Batch picker + summary ── */}
-      <div style={{ display: "flex", gap: 10, alignItems: "flex-end", flexWrap: "wrap" }}>
-        <div className="f-field" style={{ flex: "1 1 240px" }}>
-          <label className="f-label">Batch</label>
-          <select
-            className="f-select"
-            value={poNumber || ""}
-            onChange={(e) => onPoChange(e.target.value)}
-          >
-            <option value="">Select a batch…</option>
-            {poList.map((p) => (
-              <option key={p.bulk_po} value={p.bulk_po}>
-                PO {p.bulk_po}
-                {p.bulk_party ? ` — ${p.bulk_party}` : ""} ({p.orders})
-              </option>
-            ))}
-          </select>
-        </div>
-        <button className="f-btn f-btn-secondary f-btn-sm" onClick={load} disabled={!poNumber}>
+      <div className="bw-head">
+        <button className="f-btn f-btn-secondary f-btn-sm" onClick={() => onPoChange("")}>
+          ← All batches
+        </button>
+        <span className="bw-head-title">
+          PO {poNumber}
+          {batch?.party ? <span className="bw-head-sub">{batch.party}</span> : null}
+        </span>
+        <button className="f-btn f-btn-secondary f-btn-sm" onClick={load}>
           ↻ Refresh
         </button>
       </div>
@@ -718,15 +1088,8 @@ export default function BulkBatchWorkspace({
         </div>
       )}
 
-      {!loading && !batch && poNumber && (
+      {!loading && !batch && (
         <div className="f-empty" style={{ padding: 20 }}>Batch not found.</div>
-      )}
-
-      {!loading && !poNumber && (
-        <div className="f-empty" style={{ padding: 20 }}>
-          <div className="f-empty-icon">📦</div>
-          Pick a batch, or upload a sheet on the Upload tab.
-        </div>
       )}
 
       {batch && !loading && (
@@ -1076,6 +1439,7 @@ export default function BulkBatchWorkspace({
                   <th>Courier</th>
                   <th>AWB / Tracking</th>
                   <th>Invoice</th>
+                  <th>Remark</th>
                 </tr>
               </thead>
               <tbody>
@@ -1181,11 +1545,28 @@ export default function BulkBatchWorkspace({
                             <span style={{ color: "var(--f-ink3,#98a2b3)" }}>—</span>
                           )}
                         </td>
+                        <td className="bw-remark-cell">
+                          <input
+                            className="f-input"
+                            value={remarkDrafts[order.order_id] ?? order.bulk_remark ?? ""}
+                            placeholder="Add a note…"
+                            maxLength={255}
+                            onChange={(e) =>
+                              setRemarkDrafts((prev) => ({
+                                ...prev,
+                                [order.order_id]: e.target.value,
+                              }))
+                            }
+                            onBlur={() => saveRemark(order)}
+                            onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+                            title="Saved when you click away or press Enter"
+                          />
+                        </td>
                       </tr>
                       {open && (
                         <tr>
                           <td />
-                          <td colSpan={7} style={{ padding: "0 6px 10px" }}>
+                          <td colSpan={8} style={{ padding: "0 6px 10px" }}>
                             <SerialEditor
                               order={order}
                               draft={drafted}
