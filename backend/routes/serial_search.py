@@ -13,6 +13,7 @@ in_out codes: 1 = IN (stock arrival), 2 = OUT (sold/shipped), 3 = RETURN
 """
 
 import re
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
@@ -316,9 +317,24 @@ def _order_with_serials(order_id: str, db: Session) -> dict:
 # ORDER SERIALS → EXCEL
 # ================================
 _EXPORT_HEADERS = [
-    "Order ID", "Product", "SKU", "Serial Number", "Assigned On", "Remarks",
+    "Order ID", "Product", "SKU", "Serial Number", "Sale Date", "Remarks",
 ]
 _EXPORT_WIDTHS = [16, 34, 16, 28, 20, 30]
+
+
+def _sale_date(value):
+    """The serial's OUT date as a real date cell.
+
+    _order_with_serials hands back an ISO string for the JSON search; handing
+    that straight to the sheet writes text, which Excel will not sort as a date.
+    Parsed back, the writer renders it dd.mm.yyyy like the dispatch exports.
+    """
+    if not value:
+        return ""
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return str(value)
 
 
 @router.get("/by-order/export")
@@ -334,7 +350,7 @@ def export_order_serials(
             item.get("product_name") or "",
             item.get("sku_id") or "",
             serial["device_srno"],
-            serial["create_date"] or "",
+            _sale_date(serial["create_date"]),
             serial["remarks"] or "",
         ]
         for item in data["items"]

@@ -454,6 +454,14 @@ export default function OrderLightbox({
      becomes the export instead. Icon-only: the full label does not fit. */
   const serialsComplete = details?.serial_status === "complete";
 
+  /* The download is gated on there being something to download, NOT on
+     completeness. An invoiced order that is one serial short would otherwise
+     lose both buttons — the assign panel to isFulfilled, the export to a
+     "partial" status — and its serials would be unreachable for good.
+     serial_items only carries items that actually hold serials (see
+     get_order_details in routes/orders.py). */
+  const hasSerials = (details?.serial_items?.length || 0) > 0;
+
   const downloadSerials = async () => {
     setSerialDownloading(true);
     try {
@@ -2252,7 +2260,7 @@ export default function OrderLightbox({
               </span>
             )}
 
-            {serialsComplete && (
+            {hasSerials && (
               <button
                 className="lb-btn lb-btn-secondary"
                 onClick={downloadSerials}

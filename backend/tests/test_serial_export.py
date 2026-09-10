@@ -25,7 +25,11 @@ PAYLOAD = {
             "product_name": "Router X",
             "sku_id": "RX-1",
             "serials": [
-                {"device_srno": "SN1", "create_date": "2026-01-02", "remarks": None},
+                {
+                    "device_srno": "SN1",
+                    "create_date": "2026-01-02 15:47:30",
+                    "remarks": None,
+                },
                 {"device_srno": "SN2", "create_date": None, "remarks": "swapped"},
             ],
         },
@@ -45,6 +49,9 @@ def test_one_row_per_serial():
     assert len(rows) == 3, rows  # header + two serials, the empty item skipped
     assert [r[3] for r in rows[1:]] == ["SN1", "SN2"], rows
     assert rows[1][:3] == ["ORD-1", "Router X", "RX-1"], rows[1]
+    # A real date cell, rendered dd.mm.yyyy — not the raw ISO timestamp, which
+    # Excel would treat as text and refuse to sort chronologically.
+    assert rows[1][4] == "02.01.2026", rows[1]
     # A blank cell must still hold its place, or "swapped" lands under a date.
     assert not rows[2][4] and rows[2][5] == "swapped", rows[2]
 
