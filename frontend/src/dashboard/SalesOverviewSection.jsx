@@ -3,7 +3,7 @@
 // stacked bar chart (approved vs pending, with new/repeat trend lines), filtered
 // by 15 days / 3 / 6 / 12 months. Pure inline-SVG, mobile-safe (no chart dep).
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   fetchSalesOverview,
   fetchChatSummaryLatest,
@@ -152,6 +152,14 @@ const themedLab = (ct) => ({ ...lab, color: ct.labMuted });
 function useMeasure() {
   const ref = useRef(null);
   const [w, setW] = useState(760);
+  // Seed from the real container BEFORE the first paint. Starting at the 760
+  // default and letting the observer correct it a frame later drew every chart
+  // at desktop width first — on a 390px phone that is a visible jump each time
+  // the section mounts.
+  useLayoutEffect(() => {
+    const cw = ref.current?.getBoundingClientRect().width;
+    if (cw) setW(cw);
+  }, []);
   useEffect(() => {
     if (!ref.current || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver((es) => {

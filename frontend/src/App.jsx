@@ -1,4 +1,4 @@
-import { SignedIn, SignedOut, UserButton } from "@clerk/clerk-react";
+import { UserButton } from "@clerk/clerk-react";
 
 import { useEffect, useRef, useState, useCallback, useMemo, lazy, Suspense } from "react";
 import api from "./api/axiosInstance";
@@ -10,6 +10,7 @@ import ChatPage from "./chat/ChatPage";
 import ChatNotificationListener from "./chat/ChatNotificationListener";
 import ChatPeekHost from "./chat/ChatPeekHost";
 import PublicSite from "./landing/PublicSite";
+import { holdDecision, SESSION_GRACE_MS } from "./auth/sessionHold";
 // Lazily loaded so three.js lands in its own chunk. A static import would put
 // ~150 kB gzipped of 3D engine into the main bundle that every dashboard user
 // downloads on every visit, for a page only public visitors ever open.
@@ -248,8 +249,70 @@ export default function App() {
   return <AppInner />;
 }
 
-function AppInner() {
+/* ── Session hysteresis ──────────────────────────────────────────────────────
+   Clerk's <SignedIn>/<SignedOut> switch on the very first frame `isSignedIn`
+   turns false. This app runs a Clerk *development* instance, where the session
+   lives on clerk.accounts.dev and every refresh needs a third-party-cookie
+   handshake against our domain — Safari's ITP and the partitioned cookie jar of
+   an iOS home-screen PWA block that often enough for the flag to flicker
+   several times a minute. Each flicker unmounted the entire app and flashed the
+   public landing page in its place, re-running ~10 API calls, three WebSockets
+   and the service-worker registration on the way back. That was the "jitter".
+
+   So once signed in we keep rendering across a gap of up to SESSION_GRACE_MS
+   before believing it. This does not loosen access control: every API call is
+   still verified server-side against Clerk's JWKS, so a session that is really
+   gone yields 401s and no new data, grace or no grace. Signing out is exempt —
+   see the patch below — so it still takes effect instantly.
+   ────────────────────────────────────────────────────────────────────────── */
+function useStickySignedIn() {
   const { isLoaded, isSignedIn } = useAuth();
+  const [held, setHeld] = useState(false);
+
+  useEffect(() => {
+    const decision = holdDecision({
+      isLoaded,
+      isSignedIn,
+      held,
+      deliberateSignOut: window.__folDeliberateSignOut,
+    });
+    if (decision === "grab") {
+      window.__folDeliberateSignOut = false;
+      setHeld(true);
+      return undefined;
+    }
+    if (decision === "release") {
+      setHeld(false);
+      return undefined;
+    }
+    if (decision === "schedule") {
+      const timer = setTimeout(() => setHeld(false), SESSION_GRACE_MS);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [isLoaded, isSignedIn, held]);
+
+  // Clerk's <UserButton> calls Clerk.signOut() directly, so that call IS the
+  // signal that a sign-out is deliberate rather than a dropped handshake.
+  // Patched once and guarded: if Clerk stops exposing it, the worst case is
+  // that signing out waits out the grace above.
+  useEffect(() => {
+    const clerk = window.Clerk;
+    if (!isLoaded || typeof clerk?.signOut !== "function") return;
+    if (clerk.__folSignOutPatched) return;
+    const signOut = clerk.signOut.bind(clerk);
+    clerk.signOut = (...args) => {
+      window.__folDeliberateSignOut = true;
+      return signOut(...args);
+    };
+    clerk.__folSignOutPatched = true;
+  }, [isLoaded]);
+
+  return { isLoaded, isSignedIn: isSignedIn || held };
+}
+
+function AppInner() {
+  const { isLoaded, isSignedIn } = useStickySignedIn();
   const { user } = useUser();
 
   // ── Orders state ──────────────────────────────────────────────────────────
@@ -330,7 +393,11 @@ function AppInner() {
         if (!cancelled) setServerAccess(res.data || null);
       })
       .catch(() => {
-        if (!cancelled) setServerAccess(null);
+        // Deliberately keeps the last known good access. Nulling it here used to
+        // collapse `access` to the defaults mid-session, which bounced the
+        // operator off whatever page they were on every time the network (or the
+        // Clerk handshake) hiccuped. The signed-out branch above is the only
+        // place that should clear it.
       });
 
     return () => {
@@ -683,12 +750,11 @@ function AppInner() {
   return (
     <AccessProvider access={access}>
       {/* ═════════════ SIGNED OUT ═════════════ */}
-      <SignedOut>
-        <PublicSite />
-      </SignedOut>
+      {isLoaded && !isSignedIn && <PublicSite />}
 
       {/* ═════════════ SIGNED IN ═════════════ */}
-      <SignedIn>
+      {isSignedIn && (
+        <>
         <AppToast toast={appToast} onClose={() => setAppToast(null)} />
         <Dialog
           open={Boolean(invoiceConfirmOrderId)}
@@ -1154,7 +1220,8 @@ function AppInner() {
             </Fade>
           </Box>
         </Box>
-      </SignedIn>
+        </>
+      )}
     </AccessProvider>
   );
 }

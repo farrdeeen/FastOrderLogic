@@ -1,6 +1,8 @@
 # auth/clerk_auth.py
 
 import os
+import time
+
 import requests
 from fastapi import Depends, Request, HTTPException
 from jose import jwt, JWTError
@@ -13,24 +15,83 @@ from services.access_control import (
 )
 
 
+# The Clerk instance that signs session tokens.
+#
+# A *development* instance (`pk_test_` / `sk_test_`, issuer `*.clerk.accounts.dev`)
+# keeps the session on Clerk's own domain, so every token refresh needs a
+# third-party-cookie handshake against the app domain. Safari blocks that, and an
+# iOS home-screen PWA has its own partitioned cookie jar — which is why the app
+# was restarting roughly once a second on an iPhone. A *production* instance sets
+# `__session` first-party on the app's own domain and needs no handshake.
+#
+# Moving to one is a config change, not a code change: set CLERK_ISSUER to
+# https://clerk.<your-domain> and swap the two keys. Nothing below is pinned to
+# an instance.
 CLERK_ISSUER = os.getenv(
     "CLERK_ISSUER",
     "https://prompt-piranha-26.clerk.accounts.dev",
-)
+).strip().rstrip("/")
 
 JWKS_URL = f"{CLERK_ISSUER}/.well-known/jwks.json"
 
 ALGORITHMS = ["RS256"]
 
+# Swapping the keys but not the issuer 401s every request in the entire app, and
+# "Invalid or expired token" gives no hint why. Say it once, loudly, at startup.
+if os.getenv("CLERK_SECRET_KEY", "").strip().startswith("sk_live_") and (
+    ".clerk.accounts.dev" in CLERK_ISSUER
+):
+    print(
+        "CLERK CONFIG MISMATCH: CLERK_SECRET_KEY is a production key but "
+        f"CLERK_ISSUER is still the development instance ({CLERK_ISSUER}). "
+        "Set CLERK_ISSUER=https://clerk.<your-domain> or every token will be "
+        "rejected.",
+        flush=True,
+    )
 
-def get_jwks():
+# Clerk rotates its signing keys, and the key set changes outright when the
+# instance does. Both used to be fatal here: the JWKS was fetched once at import
+# (so a Clerk blip during a deploy stopped the app from starting at all) and then
+# cached for the life of the process (so a rotated key 401'd every single request
+# until somebody restarted gunicorn). Fetch lazily, keep the last good copy, and
+# re-fetch when a token arrives signed by a key we have not seen.
+_JWKS_CACHE = {"keys": None, "fetched_at": 0.0}
+_JWKS_REFETCH_COOLDOWN = 60  # seconds
+
+
+def get_jwks(force: bool = False) -> dict:
+    """The Clerk key set, cached; *force* re-fetches (rate-limited)."""
+    cached = _JWKS_CACHE["keys"]
+    now = time.time()
+
+    if cached is not None and not force:
+        return cached
+    if force and now - _JWKS_CACHE["fetched_at"] < _JWKS_REFETCH_COOLDOWN:
+        # A token signed by a genuinely bogus key must not turn into one Clerk
+        # request per API call — that is a self-inflicted flood.
+        return cached or {"keys": []}
+
     try:
-        return requests.get(JWKS_URL).json()
+        response = requests.get(JWKS_URL, timeout=10)
+        response.raise_for_status()
+        fetched = response.json()
     except Exception:
-        raise HTTPException(status_code=500, detail="Failed to fetch Clerk JWKS")
+        if cached is not None:
+            return cached  # a Clerk outage must not sign everyone out
+        raise HTTPException(status_code=503, detail="Clerk JWKS unavailable")
+
+    _JWKS_CACHE["keys"] = fetched
+    _JWKS_CACHE["fetched_at"] = now
+    return fetched
 
 
-JWKS = get_jwks()
+def _signing_key(kid: str):
+    """The JWK for *kid*, re-fetching once if the key set looks stale."""
+    for source in (get_jwks(), get_jwks(force=True)):
+        key = next((k for k in source.get("keys", []) if k.get("kid") == kid), None)
+        if key:
+            return key
+    return None
 
 
 def get_current_user(request: Request):
@@ -45,7 +106,7 @@ def get_current_user(request: Request):
         unverified_header = jwt.get_unverified_header(token)
         kid = unverified_header.get("kid")
 
-        key = next((k for k in JWKS["keys"] if k["kid"] == kid), None)
+        key = _signing_key(kid)
         if not key:
             raise HTTPException(status_code=401, detail="Invalid token key")
 
