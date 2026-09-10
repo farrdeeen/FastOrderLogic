@@ -1,3 +1,5 @@
+import api from "../../api/axiosInstance";
+
 export const fmtCurrency = (v) =>
   v != null
     ? `₹${Number(v).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`
@@ -21,4 +23,22 @@ export const fmtDateTime = (d) => {
     hour: "2-digit",
     minute: "2-digit",
   });
+};
+
+/* Serial numbers for one order as .xlsx. The Clerk header rules out a plain
+   <a href>, so the blob comes back through axios and is saved by hand — same
+   shape as the bulk dispatch export. */
+export const downloadOrderSerials = async (orderId) => {
+  const res = await api.get("/serial-search/by-order/export", {
+    params: { order_id: orderId },
+    responseType: "blob",
+  });
+  const url = URL.createObjectURL(res.data);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `serials-${orderId}.xlsx`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
 };

@@ -11,6 +11,7 @@
 
 import { useState, useRef, useCallback } from "react";
 import api from "../api/axiosInstance";
+import { downloadOrderSerials } from "./orders/helpers";
 
 // ─── Colour / status helpers ──────────────────────────────────────────────────
 const STATUS_COLORS = {
@@ -118,6 +119,21 @@ const css = {
     padding: "20px 24px",
     marginBottom: 24,
     boxShadow: "0 1px 4px rgba(0,0,0,.06)",
+  },
+  exportBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 5,
+    padding: "6px 12px",
+    borderRadius: 8,
+    border: "1.5px solid #86efac",
+    background: "#fff",
+    color: "#166534",
+    fontFamily: "inherit",
+    fontWeight: 700,
+    fontSize: 12,
+    cursor: "pointer",
+    whiteSpace: "nowrap",
   },
   modeBtn: (active) => ({
     padding: "7px 18px",
@@ -483,6 +499,19 @@ function SerialResults({ data }) {
 
 // ─── RESULT: Order Search ──────────────────────────────────────────────────────
 function OrderResults({ data }) {
+  // Toasts need a ToastContainer and this page has none, so a failed export
+  // says so on the button itself. Above the guard below — it is a hook.
+  const [dl, setDl] = useState("");
+  const download = async () => {
+    setDl("busy");
+    try {
+      await downloadOrderSerials(data.order.order_id);
+      setDl("");
+    } catch {
+      setDl("error");
+    }
+  };
+
   if (!data?.order)
     return (
       <div style={css.emptyState}>
@@ -527,6 +556,16 @@ function OrderResults({ data }) {
           <span style={{ marginLeft: "auto", fontWeight: 700, fontSize: 15 }}>
             {fmt(order.total_amount)}
           </span>
+          {totalAssigned > 0 && (
+            <button
+              onClick={download}
+              disabled={dl === "busy"}
+              title={`Download all ${totalAssigned} serial numbers as Excel`}
+              style={css.exportBtn}
+            >
+              {dl === "busy" ? "⏳" : dl === "error" ? "⚠ Failed" : "⬇️ Serials (Excel)"}
+            </button>
+          )}
         </div>
         <div style={css.cardBody}>
           <div style={css.grid2}>

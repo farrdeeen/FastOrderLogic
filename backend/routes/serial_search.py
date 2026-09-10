@@ -6,15 +6,20 @@ Provides two search endpoints:
       → full history of a device_srno across in/out/return transactions
   GET /serial-search/by-order?order_id=<id>
       → all serials associated with an order, grouped by product/item
+  GET /serial-search/by-order/export?order_id=<id>
+      → the same serials as a one-row-per-serial .xlsx download
 
 in_out codes: 1 = IN (stock arrival), 2 = OUT (sold/shipped), 3 = RETURN
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+import re
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from typing import Optional
 from database import SessionLocal
+from services.xlsx_writer import write_sheet
 
 router = APIRouter(prefix="/serial-search", tags=["Serial Search"])
 
@@ -162,6 +167,12 @@ def search_by_order(
     Returns every serial number linked to an order, grouped by order_item / product.
     Also returns order header + customer + address.
     """
+    return _order_with_serials(order_id, db)
+
+
+def _order_with_serials(order_id: str, db: Session) -> dict:
+    """Order header + items with their OUT serials — the payload behind both the
+    by-order search and its Excel export."""
     # ── Order header ──────────────────────────────────────────────────────────
     order_row = db.execute(text("""
         SELECT
@@ -300,3 +311,46 @@ def search_by_order(
         "order": order_header,
         "items": items,
     }
+
+# ================================
+# ORDER SERIALS → EXCEL
+# ================================
+_EXPORT_HEADERS = [
+    "Order ID", "Product", "SKU", "Serial Number", "Assigned On", "Remarks",
+]
+_EXPORT_WIDTHS = [16, 34, 16, 28, 20, 30]
+
+
+@router.get("/by-order/export")
+def export_order_serials(
+    order_id: str = Query(..., min_length=1),
+    db: Session = Depends(get_db),
+):
+    """Every serial on an order as one .xlsx — one row per serial."""
+    data = _order_with_serials(order_id, db)
+    rows = [
+        [
+            data["order"]["order_id"],
+            item.get("product_name") or "",
+            item.get("sku_id") or "",
+            serial["device_srno"],
+            serial["create_date"] or "",
+            serial["remarks"] or "",
+        ]
+        for item in data["items"]
+        for serial in item["serials"]
+    ]
+    if not rows:
+        raise HTTPException(status_code=404, detail="No serial numbers on this order")
+
+    blob = write_sheet(
+        _EXPORT_HEADERS, rows, sheet_name="Serials", widths=_EXPORT_WIDTHS
+    )
+    safe_id = re.sub(r"[^A-Za-z0-9._-]+", "-", order_id).strip("-") or "order"
+    return Response(
+        content=blob,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="serials-{safe_id}.xlsx"'
+        },
+    )

@@ -8,7 +8,7 @@ import {
   InvoiceButton,
   QuoteButton,
 } from "./Badges";
-import { fmtCurrency, fmtDateTime } from "./helpers";
+import { fmtCurrency, fmtDateTime, downloadOrderSerials } from "./helpers";
 import { toast } from "./ToastSystem";
 import AddAddressForm from "./AddAddressForm";
 import AddProductPanel from "./AddProductPanel";
@@ -174,6 +174,7 @@ export default function OrderLightbox({
   const [serialOpen, setSerialOpen] = useState(false);
   const [serialItems, setSerialItems] = useState([]);
   const [serialLoading, setSerialLoading] = useState(false);
+  const [serialDownloading, setSerialDownloading] = useState(false);
   const serialInputRefs = useRef({});
 
   const [remarksVal, setRemarksVal] = useState(details?.remarks || "");
@@ -446,6 +447,21 @@ export default function OrderLightbox({
       toast.error("Failed to load serial numbers");
     } finally {
       setSerialLoading(false);
+    }
+  };
+
+  /* Every slot filled — the panel has nothing left to assign, so the button
+     becomes the export instead. Icon-only: the full label does not fit. */
+  const serialsComplete = details?.serial_status === "complete";
+
+  const downloadSerials = async () => {
+    setSerialDownloading(true);
+    try {
+      await downloadOrderSerials(order.order_id);
+    } catch {
+      toast.error("Could not build the serial export");
+    } finally {
+      setSerialDownloading(false);
     }
   };
 
@@ -2202,15 +2218,17 @@ export default function OrderLightbox({
                   </span>
                 )}
 
-                <button
-                  className="lb-btn lb-btn-secondary"
-                  onClick={
-                    serialOpen ? () => setSerialOpen(false) : openSerials
-                  }
-                  disabled={serialLoading}
-                >
-                  {serialLoading ? "…" : "🔢 Serials"}
-                </button>
+                {!serialsComplete && (
+                  <button
+                    className="lb-btn lb-btn-secondary"
+                    onClick={
+                      serialOpen ? () => setSerialOpen(false) : openSerials
+                    }
+                    disabled={serialLoading}
+                  >
+                    {serialLoading ? "…" : "🔢 Serials"}
+                  </button>
+                )}
 
                 <InvoiceButton
                   orderId={order.order_id}
@@ -2232,6 +2250,18 @@ export default function OrderLightbox({
               <span className="badge badge-green" style={{ fontSize: 12 }}>
                 🔒 Order Fulfilled — editing disabled
               </span>
+            )}
+
+            {serialsComplete && (
+              <button
+                className="lb-btn lb-btn-secondary"
+                onClick={downloadSerials}
+                disabled={serialDownloading}
+                title="Download this order's serial numbers as Excel"
+                aria-label="Download serial numbers as Excel"
+              >
+                {serialDownloading ? "…" : "🔢⬇️"}
+              </button>
             )}
 
             {/* ── POD buttons ── */}
