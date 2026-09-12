@@ -18,6 +18,7 @@ const AiAgentsPage = lazy(() => import("./landing/AiAgentsPage"));
 import DeviceTransactionForm from "./components/DeviceTransactionForm";
 import DashboardPage from "./dashboard/DashboardPage";
 import SerialSearchPage from "./components/SerialSearchPage";
+import ShipmentsPage from "./components/orders/ShipmentsPage";
 // Lazy on purpose — these two are the heaviest pages in the app and neither is
 // on the landing path. Knowledge pulls in d3-force for the Brain Map, Marketing
 // pulls in three.js for the agent constellation; statically imported they rode
@@ -331,6 +332,10 @@ function AppInner() {
   });
 
   const [activePage, setActivePage] = useState("dashboard");
+  // Which parcel the Shipments page should open on arrival (notification tap
+  // or ?shipment=… deep link), and the alert count shown on its button.
+  const [focusShipment, setFocusShipment] = useState(null);
+  const [shipmentAlerts, setShipmentAlerts] = useState(0);
   const { dark } = useThemeController();
   // Dashboard, Orders, Chat and Knowledge are dark-aware; the shell goes dark on
   // those pages. A page missing from this list renders its own dark cards on a
@@ -463,21 +468,58 @@ function AppInner() {
   }, [access, activePage, canAccess, isLoaded, isSignedIn]);
 
   useEffect(() => {
-    if (!isLoaded || !isSignedIn || !canAccess("chat")) return;
+    if (!isLoaded || !isSignedIn) return;
     const params = new URLSearchParams(window.location.search);
     // ?chat_session=… (a deep link to one conversation) or ?page=chat (open the
     // chat workspace in a standalone tab, so operators can keep Orders open beside it).
-    if (params.get("chat_session") || params.get("page") === "chat") setActivePage("chat");
+    if ((params.get("chat_session") || params.get("page") === "chat") && canAccess("chat"))
+      setActivePage("chat");
     // ?page=calling (optionally with &call=<id>) — this app has no router, so a
     // query parameter is how a page is deep-linked.
     if (params.get("page") === "calling" && canAccess("calling")) setActivePage("calling");
+    // ?page=shipments&shipment=<order_id> — a shipment alert tapped with the
+    // app closed (the service worker opens this URL).
+    if (params.get("page") === "shipments" && canAccess("shipments")) {
+      setFocusShipment(params.get("shipment") || null);
+      setActivePage("shipments");
+    }
   }, [canAccess, isLoaded, isSignedIn]);
+
+  // A shipment alert tapped while the app is open: the service worker focuses
+  // this window and posts the packet id instead of navigating (same pattern
+  // as call and chat notifications).
+  useEffect(() => {
+    const onWorkerMessage = (event) => {
+      if (event.data?.type !== "shipment_notification_click") return;
+      setFocusShipment(event.data.order_id || null);
+      window.dispatchEvent(new CustomEvent("app:navigate", { detail: { page: "shipments" } }));
+    };
+    navigator.serviceWorker?.addEventListener?.("message", onWorkerMessage);
+    return () => navigator.serviceWorker?.removeEventListener?.("message", onWorkerMessage);
+  }, []);
+
+  // Alert count on the Shipments button. Read once per visit to Orders, and
+  // again whenever the tracker relays a change over the orders socket.
+  useEffect(() => {
+    if (!isLoaded || !isSignedIn || activePage !== "orders" || !canAccess("shipments")) return;
+    let cancelled = false;
+    api
+      .get("/couriers/shipments/summary")
+      .then((res) => {
+        if (!cancelled) setShipmentAlerts((res.data?.delayed || 0) + (res.data?.ndr || 0));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activePage, canAccess, isLoaded, isSignedIn]);
 
   const pageTitle = {
     dashboard: "📊 Dashboard",
     orders: "📦 Orders Management",
     chat: "💬 Chat Support",
     "create-order": "🆕 Create New Order",
+    shipments: "🚚 Shipments",
     "bulk-orders": "📥 Bulk Orders",
     "device-entry": "Bulk Device In/Out",
     "serial-search": "🔎 Serial & Order Search",
@@ -1059,6 +1101,15 @@ function AppInner() {
                       🔎 Serial Search
                     </Button>
                   )}
+                  {canAccess("shipments") && (
+                    <Button
+                      variant="contained"
+                      color={shipmentAlerts > 0 ? "error" : "primary"}
+                      onClick={() => setActivePage("shipments")}
+                    >
+                      🚚 Shipments{shipmentAlerts > 0 ? ` (${shipmentAlerts})` : ""}
+                    </Button>
+                  )}
                 </Box>
                 <SearchBar filters={filters} setFilters={setFilters} orders={orders} />
 
@@ -1166,6 +1217,27 @@ function AppInner() {
                   ⬅ Back to Orders
                 </Button>
                 <SerialSearchPage />
+              </div>
+            </Fade>
+            {/* ═══════════ SHIPMENTS PAGE ═══════════
+                Gated on orders: it is a view over dispatched orders. */}
+            <Fade
+              in={activePage === "shipments" && canAccess("shipments")}
+              mountOnEnter
+              unmountOnExit
+            >
+              <div style={{ width: "100%", minWidth: 0 }}>
+                <Button
+                  variant="outlined"
+                  onClick={() => setActivePage("orders")}
+                  sx={{ mb: 2 }}
+                >
+                  ⬅ Back to Orders
+                </Button>
+                <ShipmentsPage
+                  focusOrderId={focusShipment}
+                  onFocusConsumed={() => setFocusShipment(null)}
+                />
               </div>
             </Fade>
             {/* ═══════════ DASHBOARD PAGE ═══════════ */}

@@ -118,7 +118,10 @@ const ADMIN_ROLES = ["admin"];
 
 const PAGE_ALIASES = {
   dashboard: ["dashboard", "home"],
-  orders: ["orders", "order"],
+  // "shipments" (the dispatched-parcels board) is a view of orders, gated the
+  // same way — and, like bulk-orders below, it must be mapped here to be
+  // reachable at all.
+  orders: ["orders", "order", "shipments", "shipment"],
   // "bulk-orders" is an alias, not a page of its own: entering orders in bulk is
   // entering orders, and the backend router is likewise gated on create-order.
   //

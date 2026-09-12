@@ -3,7 +3,7 @@ import api from "../../api/axiosInstance";
 import { injectStyles } from "./styles";
 import { ToastContainer, toast } from "./ToastSystem";
 import { PaymentBadge, DeliveryBadge, InvoiceCell } from "./Badges";
-import { fmtCurrency, fmtDate } from "./helpers";
+import { fmtCurrency, fmtDate, getOrdersWsUrl } from "./helpers";
 import DeliveryCell from "./DeliveryCell";
 import OrderLightbox from "./OrderLightbox";
 import TrackingModal from "./TrackingModal";
@@ -259,15 +259,6 @@ function SyncIndicator({ syncing, lastSync }) {
   );
 }
 
-function getOrdersWsUrl() {
-  const base = api.defaults.baseURL || window.location.origin;
-  const url = new URL(base, window.location.origin);
-  const rootPath = url.pathname.replace(/\/$/, "");
-  url.pathname = `${rootPath}/orders/ws`;
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.search = "";
-  return url.toString();
-}
 
 /* ═══════════════════════════════════════════════════════════════════════════
    CLIENT-SIDE FILTER — maps quick_status + other fields to row visibility
@@ -514,6 +505,9 @@ export default function OrdersTable({
         }
 
         if (payload.type !== "orders_changed") return;
+        // Tracking-only changes (services/shipment_tracker) touch nothing this
+        // table shows; the Shipments page listens for them on the same socket.
+        if (payload.action === "shipment") return;
 
         if (payload.action === "deleted" && payload.order_id) {
           onOrdersDelete && onOrdersDelete(payload.order_id);

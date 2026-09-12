@@ -282,6 +282,26 @@ def send_chat_push_notification(session_id: int, message_id: int, message: str) 
         db.close()
 
 
+def send_push_to_all(payload: dict) -> dict:
+    """Push one payload to every enabled subscription — every staff device.
+    Blocking (pywebpush); callers on the event loop run it in an executor."""
+    db = SessionLocal()
+    try:
+        if not is_web_push_configured():
+            return {"success": False, "sent": 0, "error": "web_push_not_configured"}
+        sent = 0
+        subscriptions = _active_subscriptions(db)
+        for subscription in subscriptions:
+            if _send_to_subscription(db, subscription, payload).get("ok"):
+                sent += 1
+        return {"success": True, "sent": sent, "subscriptions": len(subscriptions)}
+    except Exception as exc:
+        logger.exception("send_push_to_all failed")
+        return {"success": False, "sent": 0, "error": str(exc)}
+    finally:
+        db.close()
+
+
 def queue_chat_push_notification(session_id: int, message_id: int, message: str) -> None:
     if not is_web_push_configured():
         logger.warning(

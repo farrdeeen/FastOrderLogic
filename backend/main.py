@@ -167,6 +167,16 @@ async def on_startup():
         import logging
         logging.getLogger(__name__).warning("Freight sync failed to start: %s", exc)
 
+    # Shipments board: polls both couriers for every in-flight parcel, flags
+    # delayed / NDR and pushes to staff. Behind its own GET_LOCK, so one worker
+    # per cycle; the alert claims are atomic UPDATEs.
+    try:
+        from services.shipment_tracker import start_shipment_tracker
+        start_shipment_tracker()
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Shipment tracker failed to start: %s", exc)
+
     # Watches the price-book version counter so an edit on another gunicorn
     # worker still reaches this worker's dashboards.
     try:

@@ -60,6 +60,8 @@ self.addEventListener("push", (event) => {
           url: data.url || self.location.origin,
           session_id: data.session_id,
           message_id: data.message_id,
+          kind: data.kind,
+          order_id: data.order_id,
         },
       };
 
@@ -133,6 +135,28 @@ self.addEventListener("notificationclick", (event) => {
     event.notification?.data?.url || self.location.origin,
     self.location.origin,
   ).href;
+
+  // Shipment alert: an open window is told which packet to show (it cannot be
+  // navigated without reloading the app); a closed app is opened on the
+  // deep link, which App.jsx reads on boot.
+  if (event.notification?.data?.kind === "shipment") {
+    const orderId = event.notification.data.order_id;
+    event.waitUntil(
+      self.clients
+        .matchAll({ type: "window", includeUncontrolled: true })
+        .then((clientList) => {
+          for (const client of clientList) {
+            if ("focus" in client) {
+              client.postMessage({ type: "shipment_notification_click", order_id: orderId });
+              return client.focus();
+            }
+          }
+          if (self.clients.openWindow) return self.clients.openWindow(targetUrl);
+          return undefined;
+        }),
+    );
+    return;
+  }
 
   event.waitUntil(
     self.clients

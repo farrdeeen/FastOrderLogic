@@ -204,20 +204,21 @@ async def sync_once(*, days: Optional[int] = None) -> dict:
 
 # ── weekly scheduler ──────────────────────────────────────────────────────────
 @contextmanager
-def _single_runner():
+def _single_runner(name: str = _LOCK_NAME):
     """True for exactly one gunicorn worker.
 
     Every worker starts this scheduler, so without a lock the ledger would be
     paged through once per worker. GET_LOCK lives on the connection, so the
     connection is held open for the whole run rather than borrowed per query.
+    Shared with services/shipment_tracker under its own lock name.
     """
     conn = engine.connect()
     try:
-        got = conn.exec_driver_sql(f"SELECT GET_LOCK('{_LOCK_NAME}', 0)").scalar()
+        got = conn.exec_driver_sql(f"SELECT GET_LOCK('{name}', 0)").scalar()
         yield got == 1
     finally:
         try:
-            conn.exec_driver_sql(f"SELECT RELEASE_LOCK('{_LOCK_NAME}')")
+            conn.exec_driver_sql(f"SELECT RELEASE_LOCK('{name}')")
         finally:
             conn.close()
 

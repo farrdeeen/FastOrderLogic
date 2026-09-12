@@ -20,6 +20,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from database import SessionLocal
@@ -161,3 +162,101 @@ async def track_order(order_id: str, db: Session = Depends(get_db)):
 
     result["courier_label"] = COURIER_LABELS.get(courier, courier)
     return result
+
+
+# ─── Shipments board ──────────────────────────────────────────────────────────
+# Reads services/shipment_tracker's one table. "delayed" is the tracker's own
+# DELAYED_SQL so the list, the counts and the push alerts can never disagree.
+from services import shipment_tracker as tracker  # noqa: E402
+
+_SHIPMENT_FILTERS = {
+    "all": "1=1",
+    "delayed": tracker.DELAYED_SQL,
+    "ndr": "s.state = 'ndr'",
+    "active": "s.state IN ('in_transit','ndr')",
+    "delivered": "s.state = 'delivered'",
+}
+
+_SHIPMENTS_SQL = f"""
+    SELECT s.order_id, s.courier, s.awb, s.shipped_at, s.state, s.status, s.last_scan,
+           s.last_scan_at, s.edd, s.attempts, s.ndr_reason, s.delivered_at, s.handled_at,
+           s.polled_at,
+           {tracker.DELAYED_SQL} AS is_delayed,
+           CASE WHEN s.edd IS NOT NULL THEN TIMESTAMPDIFF(MINUTE, s.edd, NOW()) END AS minutes_past_edd,
+           COALESCE(NULLIF(c.name, ''), NULLIF(oc.name, ''))     AS customer_name,
+           COALESCE(NULLIF(c.mobile, ''), NULLIF(oc.mobile, '')) AS customer_mobile,
+           o.total_amount, o.courier_partner, o.awb_number
+      FROM shipment_tracking s
+      JOIN orders o ON o.order_id = s.order_id
+      LEFT JOIN customer c          ON c.customer_id  = o.customer_id
+      LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
+     WHERE {{where}}
+     ORDER BY (s.state = 'ndr') DESC, {tracker.DELAYED_SQL} DESC,
+              minutes_past_edd DESC, s.last_scan_at DESC, s.shipped_at DESC
+     LIMIT :lim
+"""
+
+
+@router.get("/shipments")
+def list_shipments(
+    filter: str = "active",
+    limit: int = 500,
+    db: Session = Depends(get_db),
+):
+    """Every tracked parcel for the Shipments page, worst first."""
+    where = _SHIPMENT_FILTERS.get(filter)
+    if where is None:
+        raise HTTPException(400, f"Unknown filter '{filter}'")
+    tracker.ensure_table(db)
+    rows = db.execute(
+        text(_SHIPMENTS_SQL.format(where=where)), {"lim": max(1, min(limit, 2000))}
+    ).mappings()
+    return {"filter": filter, "rows": [dict(r) for r in rows]}
+
+
+@router.get("/shipments/summary")
+def shipments_summary(db: Session = Depends(get_db)):
+    """Counts for the tabs and the button badge."""
+    tracker.ensure_table(db)
+    row = db.execute(
+        text(f"""
+            SELECT COALESCE(SUM({tracker.DELAYED_SQL}), 0)                       AS `delayed`,  -- reserved word, hence quoted
+                   COALESCE(SUM(s.state = 'ndr'), 0)                             AS ndr,
+                   COALESCE(SUM(s.state IN ('in_transit','ndr')), 0)             AS active,
+                   COALESCE(SUM(s.state = 'delivered'), 0)                       AS delivered,
+                   COUNT(*)                                                      AS total,
+                   MAX(s.polled_at)                                              AS polled_at
+              FROM shipment_tracking s
+        """)
+    ).mappings().first()
+    return {k: (int(v) if k != "polled_at" and v is not None else v) for k, v in dict(row).items()}
+
+
+@router.post("/shipments/{order_id}/handled")
+def toggle_shipment_handled(order_id: str, db: Session = Depends(get_db)):
+    """Staff dealt with it (ticket raised, customer called): clears the red for everyone."""
+    tracker.ensure_table(db)
+    updated = db.execute(
+        text(
+            "UPDATE shipment_tracking "
+            "   SET handled_at = IF(handled_at IS NULL, NOW(), NULL) "
+            " WHERE order_id = :oid"
+        ),
+        {"oid": order_id},
+    ).rowcount
+    db.commit()
+    if not updated:
+        raise HTTPException(404, "Shipment not tracked")
+    handled_at = db.execute(
+        text("SELECT handled_at FROM shipment_tracking WHERE order_id = :oid"), {"oid": order_id}
+    ).scalar()
+    from routes.orders import notify_order_change
+
+    notify_order_change(None, "shipment")
+    return {"order_id": order_id, "handled_at": handled_at}
+
+
+@router.post("/shipments/poll")
+async def poll_shipments_now():
+    """Run one tracker cycle now instead of waiting for the next tick."""
+    return await tracker.run_once()

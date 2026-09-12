@@ -573,6 +573,9 @@ async def track_shipment(waybill: str):
             "location": scan_detail.get("ScannedLocation", ""),
             "remark":   scan_detail.get("Instructions", ""),
         })
+    # Delhivery lists scans oldest-first; the UI highlights index 0 as the latest
+    # event (Ekart's route already flips for the same reason).
+    timeline.reverse()
 
     return {
         "waybill":         waybill,

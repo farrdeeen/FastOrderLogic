@@ -42,3 +42,15 @@ export const downloadOrderSerials = async (orderId) => {
   link.remove();
   URL.revokeObjectURL(url);
 };
+
+/* The orders change socket (routes/orders.py /ws). Shared by the Orders table
+   and the Shipments page, which listens on the same socket for tracker relays. */
+export function getOrdersWsUrl() {
+  const base = api.defaults.baseURL || window.location.origin;
+  const url = new URL(base, window.location.origin);
+  const rootPath = url.pathname.replace(/\/$/, "");
+  url.pathname = `${rootPath}/orders/ws`;
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.search = "";
+  return url.toString();
+}
