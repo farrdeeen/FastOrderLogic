@@ -882,7 +882,7 @@ export default function OrdersTable({
                                 border: "none",
                                 padding: 0,
                                 font: "inherit",
-                                color: "var(--brand, #075e54)",
+                                color: "var(--green)",
                                 textDecoration: "underline",
                                 cursor: "pointer",
                               }}

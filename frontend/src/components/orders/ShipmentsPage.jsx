@@ -64,9 +64,12 @@ const STYLES = `
     padding: 10px 14px; border: 1px solid var(--border); border-radius: var(--radius-lg);
     background: var(--surface); box-shadow: var(--shadow-sm); transition: background .15s;
   }
-  .sp-row:hover { background: var(--surface2); }
-  .sp-row.ndr { background: var(--amber-bg); border-color: var(--amber); }
-  .sp-row.late { background: var(--red-bg); border-color: var(--red); }
+  .sp-row:hover { background-color: var(--surface2); }
+  /* Tints are layered over the opaque surface, not composited onto whatever
+     shell is behind the row: the dark tokens are translucent, and a
+     translucent amber over a light shell is cream with white text on it. */
+  .sp-row.ndr  { background-image: linear-gradient(var(--amber-bg), var(--amber-bg)); border-color: var(--amber); }
+  .sp-row.late { background-image: linear-gradient(var(--red-bg), var(--red-bg)); border-color: var(--red); }
   .sp-row.handled { opacity: .6; }
   .sp-row.focus { outline: 3px solid var(--accent); animation: sp-flash 1.2s ease 2; }
   @keyframes sp-flash { 50% { outline-color: transparent; } }
@@ -76,7 +79,7 @@ const STYLES = `
   .sp-cust { font-size: 13px; font-weight: 500; display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
   .sp-phone {
     background: none; border: none; padding: 0; font: inherit; font-family: 'DM Mono', monospace;
-    font-size: 11.5px; color: var(--brand, #075e54); text-decoration: underline; cursor: pointer;
+    font-size: 11.5px; color: var(--green); text-decoration: underline; cursor: pointer;
   }
   .sp-scan { font-size: 12.5px; color: var(--text); }
   .sp-scan small { color: var(--text3); }

@@ -341,7 +341,7 @@ function AppInner() {
   // those pages. A page missing from this list renders its own dark cards on a
   // #f7f6f3 shell — which is exactly how Bulk Orders looked wrong long after its
   // own stylesheet had been themed. Add the page here when you theme it.
-  const shellDark = dark && ["dashboard", "orders", "chat", "knowledge", "marketing", "calling", "bulk-orders"].includes(activePage);
+  const shellDark = dark && ["dashboard", "orders", "chat", "knowledge", "marketing", "calling", "bulk-orders", "shipments"].includes(activePage);
   const shellBg = shellDark ? "#070b16" : "#f7f6f3";
 
   // Drive the global theme attribute that the Orders + Chat stylesheets key off
