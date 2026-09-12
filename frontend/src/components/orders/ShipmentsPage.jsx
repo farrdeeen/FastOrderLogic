@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import api from "../../api/axiosInstance";
 import { injectStyles } from "./styles";
 import { toast, ToastContainer } from "./ToastSystem";
-import { fmtDate, getOrdersWsUrl } from "./helpers";
+import { downloadShipments, fmtDate, getOrdersWsUrl } from "./helpers";
 import { courierTheme } from "./courierTheme";
 import TrackingModal from "./TrackingModal";
 import OfflinePOD from "./OfflinePOD";
@@ -127,6 +127,7 @@ export default function ShipmentsPage({ focusOrderId, onFocusConsumed }) {
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [polling, setPolling] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [trackOrder, setTrackOrder] = useState(null);
   const [podData, setPodData] = useState(null);
   const [focused, setFocused] = useState(null);
@@ -257,6 +258,17 @@ export default function ShipmentsPage({ focusOrderId, onFocusConsumed }) {
     }
   };
 
+  const exportExcel = async () => {
+    setExporting(true);
+    try {
+      await downloadShipments(tab);
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Export failed");
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const count = (key) => summary?.[key] ?? "";
 
   return (
@@ -284,9 +296,19 @@ export default function ShipmentsPage({ focusOrderId, onFocusConsumed }) {
           {summary?.polled_at ? `Couriers last checked ${ago(summary.polled_at)}` : "Not checked yet"}
           {" · "}delayed = more than a day past the courier's EDD
         </span>
-        <button className="lb-btn lb-btn-secondary" onClick={pollNow} disabled={polling}>
-          {polling ? "Checking…" : "↻ Check couriers now"}
-        </button>
+        <span style={{ display: "flex", gap: 6 }}>
+          <button
+            className="lb-btn lb-btn-secondary"
+            onClick={exportExcel}
+            disabled={exporting || !tab || rows.length === 0}
+            title="This tab as an Excel sheet, rows coloured as here — to share with a client"
+          >
+            {exporting ? "Preparing…" : "⬇ Excel"}
+          </button>
+          <button className="lb-btn lb-btn-secondary" onClick={pollNow} disabled={polling}>
+            {polling ? "Checking…" : "↻ Check couriers now"}
+          </button>
+        </span>
       </div>
 
       {loading && rows.length === 0 ? (

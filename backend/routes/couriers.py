@@ -16,6 +16,7 @@ The per-courier routers stay mounted and keep working on their own.
 
 import asyncio
 import logging
+from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -197,13 +198,7 @@ _SHIPMENTS_SQL = f"""
 """
 
 
-@router.get("/shipments")
-def list_shipments(
-    filter: str = "active",
-    limit: int = 500,
-    db: Session = Depends(get_db),
-):
-    """Every tracked parcel for the Shipments page, worst first."""
+def _shipment_rows(db: Session, filter: str, limit: int) -> list[dict]:
     where = _SHIPMENT_FILTERS.get(filter)
     if where is None:
         raise HTTPException(400, f"Unknown filter '{filter}'")
@@ -211,7 +206,82 @@ def list_shipments(
     rows = db.execute(
         text(_SHIPMENTS_SQL.format(where=where)), {"lim": max(1, min(limit, 2000))}
     ).mappings()
-    return {"filter": filter, "rows": [dict(r) for r in rows]}
+    return [dict(r) for r in rows]
+
+
+@router.get("/shipments")
+def list_shipments(
+    filter: str = "active",
+    limit: int = 500,
+    db: Session = Depends(get_db),
+):
+    """Every tracked parcel for the Shipments page, worst first."""
+    return {"filter": filter, "rows": _shipment_rows(db, filter, limit)}
+
+
+def shipment_status_label(row: dict) -> str:
+    """The one word a client reads first — same precedence as the page."""
+    if row.get("is_delayed"):
+        days = int(row.get("minutes_past_edd") or 0) // 1440
+        return f"Delayed {days} day{'s' if days != 1 else ''}"
+    return {
+        "ndr": f"Attempt failed — {row.get('ndr_reason') or 'not delivered'}",
+        "delivered": "Delivered",
+        "rto": "Returning to sender",
+        "cancelled": "Cancelled",
+        "unknown": "No tracking",
+    }.get(row.get("state"), "In transit")
+
+
+@router.get("/shipments/export")
+def export_shipments(
+    filter: str = "active",
+    limit: int = 2000,
+    db: Session = Depends(get_db),
+):
+    """The open tab as .xlsx, rows filled the colours the page shows — to
+    forward to a client without giving them the dashboard."""
+    from fastapi import Response
+
+    from services.courier_tracking import tracking_for
+    from services.xlsx_writer import (
+        STYLE_AMBER, STYLE_GREEN, STYLE_PLAIN, STYLE_RED, write_sheet,
+    )
+
+    rows = _shipment_rows(db, filter, limit)
+    headers = [
+        "Order ID", "Customer", "Mobile", "Courier", "AWB", "Status", "Shipped on",
+        "Expected delivery", "Last update", "Updated at", "Attempts", "Delivered on",
+        "Handled", "Track",
+    ]
+    data, styles = [], []
+    for r in rows:
+        label = COURIER_LABELS.get(r["courier"], r["courier"])
+        data.append([
+            r["order_id"], r.get("customer_name"), r.get("customer_mobile"), label,
+            r["awb"], shipment_status_label(r), r.get("shipped_at"), r.get("edd"),
+            r.get("last_scan"), r.get("last_scan_at"), r.get("attempts") or None,
+            r.get("delivered_at"), "Yes" if r.get("handled_at") else None,
+            tracking_for({"courier_partner": r["courier"], "awb_number": r["awb"]})["link"],
+        ])
+        styles.append(
+            STYLE_RED if r.get("is_delayed")
+            else STYLE_AMBER if r["state"] == "ndr"
+            else STYLE_GREEN if r["state"] == "delivered"
+            else STYLE_PLAIN
+        )
+
+    blob = write_sheet(
+        headers, data, sheet_name=f"Shipments - {filter}",
+        widths=[14, 24, 13, 10, 16, 30, 12, 15, 40, 12, 9, 12, 8, 50],
+        row_styles=styles,
+    )
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    return Response(
+        content=blob,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="shipments-{filter}-{stamp}.xlsx"'},
+    )
 
 
 @router.get("/shipments/summary")

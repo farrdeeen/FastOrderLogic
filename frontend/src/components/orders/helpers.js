@@ -25,22 +25,36 @@ export const fmtDateTime = (d) => {
   });
 };
 
-/* Serial numbers for one order as .xlsx. The Clerk header rules out a plain
-   <a href>, so the blob comes back through axios and is saved by hand — same
-   shape as the bulk dispatch export. */
+/* Save a blob the browser fetched through axios. The Clerk header rules out a
+   plain <a href> to the API, so every export comes back as a blob and is
+   handed to the browser by hand — same shape as the bulk dispatch export. */
+export const saveBlob = (blob, filename) => {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+};
+
+/* Serial numbers for one order as .xlsx. */
 export const downloadOrderSerials = async (orderId) => {
   const res = await api.get("/serial-search/by-order/export", {
     params: { order_id: orderId },
     responseType: "blob",
   });
-  const url = URL.createObjectURL(res.data);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = `serials-${orderId}.xlsx`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
+  saveBlob(res.data, `serials-${orderId}.xlsx`);
+};
+
+/* The Shipments page's open tab as .xlsx, rows coloured like the page. */
+export const downloadShipments = async (filter) => {
+  const res = await api.get("/couriers/shipments/export", {
+    params: { filter },
+    responseType: "blob",
+  });
+  saveBlob(res.data, `shipments-${filter}-${new Date().toISOString().slice(0, 10)}.xlsx`);
 };
 
 /* The orders change socket (routes/orders.py /ws). Shared by the Orders table

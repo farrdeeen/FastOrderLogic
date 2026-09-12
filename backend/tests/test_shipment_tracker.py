@@ -186,6 +186,40 @@ def test_delayed_is_edd_plus_one_day_and_only_while_active():
     assert is_delayed("ndr", p["edd"], now=datetime(2026, 9, 12, 17, 0))
 
 
+
+
+# ── Excel export: the colour band survives the trip into the file ─────────────
+def test_export_rows_are_filled_like_the_page():
+    import re
+    from zipfile import ZipFile
+    from io import BytesIO
+    from routes.couriers import shipment_status_label
+    from services.xlsx_writer import STYLE_AMBER, STYLE_GREEN, STYLE_PLAIN, STYLE_RED, write_sheet
+
+    late = {"is_delayed": 1, "minutes_past_edd": 7912, "state": "in_transit"}
+    ndr = {"is_delayed": 0, "state": "ndr", "ndr_reason": "Customer Unavailable"}
+    assert shipment_status_label(late) == "Delayed 5 days"
+    assert shipment_status_label(ndr) == "Attempt failed — Customer Unavailable"
+    assert shipment_status_label({"state": "delivered"}) == "Delivered"
+    assert shipment_status_label({"state": "in_transit"}) == "In transit"
+
+    blob = write_sheet(
+        ["Order", "Note"],
+        [["A", None], ["B", "x"], ["C", "y"], ["D", "z"]],
+        row_styles=[STYLE_RED, STYLE_AMBER, STYLE_GREEN, STYLE_PLAIN],
+    )
+    with ZipFile(BytesIO(blob)) as z:
+        sheet = z.read("xl/worksheets/sheet1.xml").decode()
+        styles = z.read("xl/styles.xml").decode()
+    # One solid fill per colour, in the order the STYLE_* ids point at.
+    assert re.findall(r'fgColor rgb="(\w+)"', styles) == ["FFFFC7CE", "FFFFEB9C", "FFC6EFCE"]
+    assert f'<c r="A2" t="inlineStr" s="{STYLE_RED}">' in sheet
+    assert f'<c r="B2" s="{STYLE_RED}"/>' in sheet            # blank cell keeps the band
+    assert f'<c r="A3" t="inlineStr" s="{STYLE_AMBER}">' in sheet
+    assert f'<c r="A4" t="inlineStr" s="{STYLE_GREEN}">' in sheet
+    assert '<c r="A5" t="inlineStr">' in sheet                  # plain row: no style
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
