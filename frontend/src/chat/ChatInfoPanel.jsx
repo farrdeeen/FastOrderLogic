@@ -14,6 +14,7 @@ import {
   saveChatContact,
   sendDispatchSlip,
   sendOrderConfirmation,
+  sendPaymentReceipt,
   unrejectOrder,
   updateSessionFlag,
 } from "./chatApi";
@@ -603,6 +604,8 @@ export default function ChatInfoPanel({
   const [dispatchSending, setDispatchSending] = useState(false);
   const [dispatchSent, setDispatchSent] = useState(null);
   const [dispatchError, setDispatchError] = useState(null);
+  const [receiptSending, setReceiptSending] = useState(false);
+  const [receiptStatus, setReceiptStatus] = useState(null);
   const [contactName, setContactName] = useState(chat?.name || "");
   const [contactPhone, setContactPhone] = useState(chat?.phone || "");
   // 1 = Wholesaler, 2 = Retailer, 3 = Consumer (null = not classified yet)
@@ -633,6 +636,7 @@ export default function ChatInfoPanel({
     setDispatchOrderId(chat?.linked_order_id || "");
     setDispatchSent(null);
     setDispatchError(null);
+    setReceiptStatus(null);
     setContactName(chat?.name || "");
     setContactPhone(chat?.phone || "");
     setContactCategory(chat?.customer_category ?? null);
@@ -780,6 +784,32 @@ export default function ChatInfoPanel({
       setDispatchError(err?.response?.data?.detail || "Failed to send dispatch update.");
     } finally {
       setDispatchSending(false);
+    }
+  };
+
+  // Re-sends the order's receipt image. It never records a payment — that only
+  // happens when the accounts number confirms on WhatsApp — so an order with
+  // nothing on record is refused server-side and the message says so.
+  const handlePaymentReceipt = async () => {
+    const orderId = dispatchOrderId.trim();
+    if (!orderId || receiptSending) return;
+    setReceiptSending(true);
+    setReceiptStatus(null);
+    try {
+      const result = await sendPaymentReceipt({ sessionId: chat.id, orderId });
+      setReceiptStatus({
+        type: result?.errors?.length ? "error" : "success",
+        message: result?.errors?.length
+          ? `Receipt ${result.receipt_number} recorded but WhatsApp send failed.`
+          : `Receipt ${result.receipt_number} sent${result.full ? " (paid in full)" : ` — balance ${formatMoney(result.balance)}`}.`,
+      });
+    } catch (err) {
+      setReceiptStatus({
+        type: "error",
+        message: err?.response?.data?.detail || "Failed to send payment receipt.",
+      });
+    } finally {
+      setReceiptSending(false);
     }
   };
 
@@ -1133,8 +1163,9 @@ export default function ChatInfoPanel({
             setDispatchOrderId(e.target.value);
             setDispatchError(null);
             setDispatchSent(null);
+            setReceiptStatus(null);
           }}
-          placeholder="Order ID for dispatch slip"
+          placeholder="Order ID for dispatch slip / receipt"
           style={dispatchInputStyle}
         />
         <button
@@ -1163,6 +1194,35 @@ export default function ChatInfoPanel({
         {dispatchError && (
           <Typography sx={{ fontSize: 12, color: "#E53935", mt: "2px" }}>
             {dispatchError}
+          </Typography>
+        )}
+        <button
+          onClick={handlePaymentReceipt}
+          disabled={receiptSending || !dispatchOrderId.trim()}
+          style={{
+            ...chatStyles.actionBtn,
+            opacity: receiptSending || !dispatchOrderId.trim() ? 0.6 : 1,
+            cursor: receiptSending || !dispatchOrderId.trim() ? "not-allowed" : "pointer",
+          }}
+        >
+          <ReceiptText size={15} />
+          {receiptSending ? "Sending payment receipt…" : "Send payment receipt"}
+          {!receiptSending && (
+            <ChevronRight
+              size={14}
+              style={{ marginLeft: "auto", color: WA.textSub }}
+            />
+          )}
+        </button>
+        {receiptStatus && (
+          <Typography
+            sx={{
+              fontSize: 12,
+              color: receiptStatus.type === "success" ? WA.okText : "#E53935",
+              mt: "2px",
+            }}
+          >
+            {receiptStatus.message}
           </Typography>
         )}
       </Box>

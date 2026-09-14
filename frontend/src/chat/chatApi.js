@@ -225,6 +225,15 @@ export async function sendDispatchSlip({ sessionId, orderId }) {
   return res.data;
 }
 
+// POST /chat/send-payment-receipt  (re-send the order's payment receipt image)
+export async function sendPaymentReceipt({ sessionId, orderId }) {
+  const res = await api.post("/chat/send-payment-receipt", {
+    session_id: sessionId,
+    order_id: orderId,
+  });
+  return res.data;
+}
+
 // POST /chat/sessions/{id}/save-contact  (save WA contact into customer table)
 export async function saveChatContact(sessionId, { name, phone, category }) {
   const res = await api.post(`/chat/sessions/${sessionId}/save-contact`, {

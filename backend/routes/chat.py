@@ -1883,6 +1883,33 @@ async def send_dispatch_slip_message(
     return result
 
 
+# ─── POST /chat/send-payment-receipt ─────────────────────────────────────────
+
+@router.post("/send-payment-receipt")
+async def send_payment_receipt_message(
+    payload: DispatchSlipPayload,
+    _=Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    """Re-send the order's payment receipt image to the open chat. Never records
+    money — that only happens when the accounts number confirms on WhatsApp."""
+    from services.payment_receipt_service import send_payment_receipt
+
+    if not payload.order_id.strip():
+        raise HTTPException(status_code=400, detail="Order ID is required")
+
+    result = await send_payment_receipt(db, payload.order_id.strip(), session_id=payload.session_id)
+    if not result.get("success"):
+        detail = {
+            "no_payment_recorded": "No payment on record for this order — accounts must confirm it first.",
+            "order_not_found": "Order not found.",
+            "order_rejected": "Order is rejected.",
+            "whatsapp_disabled_for_order": "WhatsApp is switched off for this order.",
+        }.get(result.get("error"), result.get("error") or "Receipt send failed")
+        raise HTTPException(status_code=400, detail=detail)
+    return result
+
+
 # ─── POST /chat/send-order-confirmation ──────────────────────────────────────
 
 @router.post("/send-order-confirmation")

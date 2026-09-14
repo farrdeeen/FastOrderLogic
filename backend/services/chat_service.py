@@ -1965,6 +1965,13 @@ async def handle_inbound_message(
             meta=({"reply_to": quoted} if quoted else None),
         )
 
+    # The accounts number is staff, not a customer: its only job is to confirm
+    # payments by quote-replying "received", so it never reaches the AI.
+    from services.payment_receipt_service import ACCOUNTS_PHONE, handle_accounts_reply
+    if phone == ACCOUNTS_PHONE:
+        await handle_accounts_reply(db, session_id, phone, text_body, quoted)
+        return ""
+
     if session.get("is_human"):
         logger.info("Human mode ON for session %s — skipping AI", session_id)
         return ""

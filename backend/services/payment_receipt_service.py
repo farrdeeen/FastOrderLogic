@@ -1,0 +1,359 @@
+"""Payment receipt — one image per order, sent to the customer's WhatsApp chat.
+
+Two ways in, one rule: money only enters through the accounts number.
+
+  • Staff type `Order: X, UTR: Y, Amount: Z, Date: D` into the dashboard chat
+    with ACCOUNTS_PHONE. The accountant quote-replies "received" from their
+    phone → the amount is added to the order and the receipt goes out.
+  • The "Send payment receipt" button in the chat info panel re-sends the
+    order's current receipt. It never adds money and refuses an order with no
+    payment on record, so nobody can mark an order paid from the chat page.
+
+The receipt number is generated once and reused on every re-send; the UNIQUE
+index makes a second order with the same number impossible. Every receipt
+prints "received so far / balance due", so a part-payment receipt can never
+pass as proof of full payment. Layout lives in build_payment_receipt_image().
+"""
+
+import logging
+import os
+import re
+import secrets
+from datetime import datetime
+from io import BytesIO
+from typing import Optional
+
+from PIL import Image, ImageDraw
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+from services.chat_media_service import is_public_http_url, save_media_bytes
+from services.chat_service import _wa_message_id, get_or_create_session, normalize_phone, save_message
+from services.dispatch_slip_service import (
+    DISPATCH_SELLER_NAME,
+    DISPATCH_WEBSITE,
+    _draw_centered,
+    _font,
+    _money,
+    _paste_logo,
+    _wrap,
+    get_dispatch_pod_data,
+)
+from services.whatsapp_service import send_image_message, send_text_message
+
+logger = logging.getLogger(__name__)
+
+ACCOUNTS_PHONE = normalize_phone(os.getenv("ACCOUNTS_WHATSAPP", "9311886444"))
+_RECEIVED = re.compile(r"\b(received|recieved|recd|ok|okay|done|confirm(?:ed)?)\b|✅", re.I)
+_FIELD_SPLIT = re.compile(r"\b(order|utr|amount|amt|date)\s*(?:id|no\.?|number)?\s*[:=]\s*", re.I)
+_DATE_FORMATS = ("%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y", "%Y-%m-%d", "%d %b %Y", "%d %B %Y", "%d.%m.%Y")
+_COLUMNS_READY = False
+
+
+def ensure_receipt_columns(db) -> None:
+    """Add receipt_number / paid_at / amount_paid to orders once. Both gunicorn
+    workers race here; the loser's ALTER fails on the duplicate column and is
+    ignored, same as order_preferences.ensure_order_preference_columns."""
+    global _COLUMNS_READY
+    if _COLUMNS_READY:
+        return
+    try:
+        existing = {row[0] for row in db.execute(text("SHOW COLUMNS FROM orders")).fetchall()}
+        adds = []
+        if "receipt_number" not in existing:
+            adds.append("ADD COLUMN receipt_number VARCHAR(12) NULL UNIQUE")
+        if "paid_at" not in existing:
+            adds.append("ADD COLUMN paid_at DATETIME NULL")
+        if "amount_paid" not in existing:
+            adds.append("ADD COLUMN amount_paid DECIMAL(10,2) NOT NULL DEFAULT 0")
+        if adds:
+            db.execute(text("ALTER TABLE orders " + ", ".join(adds)))
+            db.commit()
+        _COLUMNS_READY = True
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Receipt columns migration skipped: %s", exc)
+
+
+def parse_payment_note(note: str) -> dict:
+    """`Order: X, UTR: Y, Amount: Z, Date: D` — labels in any order, separated by
+    commas, newlines or plain spaces. Returns order_id / utr / amount / paid_on
+    (None where missing or unreadable)."""
+    parts = _FIELD_SPLIT.split(note or "")
+    fields = {parts[i].lower(): parts[i + 1].strip(" ,;\t\r\n") for i in range(1, len(parts) - 1, 2)}
+    amount_text = re.sub(r"[^\d.]", "", fields.get("amount") or fields.get("amt") or "")
+    try:
+        amount = float(amount_text) if amount_text else None
+    except ValueError:
+        amount = None
+    paid_on = None
+    for fmt in _DATE_FORMATS:
+        try:
+            paid_on = datetime.strptime((fields.get("date") or "").strip(), fmt)
+            break
+        except ValueError:
+            continue
+    return {
+        "order_id": fields.get("order") or None,
+        "utr": fields.get("utr") or None,
+        "amount": amount,
+        "paid_on": paid_on,
+    }
+
+
+def build_payment_receipt_image(
+    order: dict,
+    items: list,
+    *,
+    receipt_number: str,
+    this_payment: Optional[float],
+    utr: Optional[str],
+    total: float,
+    received: float,
+    paid_at: datetime,
+) -> dict:
+    """Draw the receipt PNG and save it to chat media. Edit the layout here."""
+    balance = max(total - received, 0.0)
+    full = balance < 0.5
+
+    image = Image.new("RGB", (1000, 1300), "white")
+    draw = ImageDraw.Draw(image)
+    title_font = _font(40, bold=True)
+    head_font = _font(24, bold=True)
+    body_font = _font(24)
+    small_font = _font(19)
+    x, right = 70, 930
+
+    logo_bottom = _paste_logo(image, x, 60, max_w=190, max_h=90)
+    draw.text((x, max(logo_bottom, 150) + 6), DISPATCH_WEBSITE, fill="#333333", font=small_font)
+    _draw_centered(draw, 760, 62, "PAYMENT RECEIPT", title_font)
+    _draw_centered(draw, 760, 116, receipt_number, head_font, "#087A3E")
+    _draw_centered(draw, 760, 152, paid_at.strftime("%d %b %Y"), small_font, "#333333")
+    y = 210
+    draw.line((x, y, right, y), fill="#111111", width=3)
+    y += 30
+
+    def line(label, value, font=body_font, fill="#111111"):
+        nonlocal y
+        draw.text((x, y), label, fill="#111111", font=head_font)
+        draw.text((x + 260, y), str(value or "-"), fill=fill, font=font)
+        y += 42
+
+    line("Order", order.get("order_id"))
+    line("Customer", order.get("customer_name") or order.get("customer_mobile"))
+    line("Mobile", order.get("customer_mobile"))
+
+    y += 10
+    draw.text((x, y), "Items", fill="#111111", font=head_font)
+    y += 40
+    for item in items[:8]:
+        name = item.get("product_name") or "Product"
+        qty = item.get("quantity") or 1
+        for wrapped in _wrap(draw, f"{name}  x{qty}", body_font, 820):
+            draw.text((x + 20, y), wrapped, fill="#111111", font=body_font)
+            y += 34
+    if len(items) > 8:
+        draw.text((x + 20, y), f"+{len(items) - 8} more", fill="#555555", font=small_font)
+        y += 34
+
+    y += 16
+    draw.line((x, y, right, y), fill="#888888", width=2)
+    y += 26
+    if this_payment is not None:
+        line("This payment", _money(this_payment), fill="#087A3E")
+    line("UTR", utr or order.get("utr_number"))
+    line("Order total", _money(total))
+    line("Received", _money(received))
+    line("Balance due", _money(balance), fill="#087A3E" if full else "#B42318")
+
+    # Stamp: what the customer can and cannot claim with this piece of paper.
+    y += 20
+    stamp = "PAID IN FULL" if full else "PART PAYMENT"
+    stamp_fill, stamp_bg = ("#087A3E", "#EAF7EF") if full else ("#A84A00", "#FFF7E6")
+    draw.rounded_rectangle((x, y, x + 420, y + 78), radius=12, fill=stamp_bg, outline=stamp_fill, width=4)
+    _draw_centered(draw, x + 210, y + 16, stamp, _font(36, bold=True), stamp_fill)
+
+    y += 120
+    draw.line((x, y, right, y), fill="#cccccc", width=2)
+    draw.text((x, y + 20), DISPATCH_SELLER_NAME, fill="#555555", font=small_font)
+    draw.text((x, y + 50), f"Generated {datetime.now().strftime('%d %b %Y, %I:%M %p')}", fill="#555555", font=small_font)
+    image = image.crop((0, 0, 1000, min(y + 100, image.height)))
+
+    buf = BytesIO()
+    image.save(buf, format="PNG", optimize=True)
+    safe_order = str(order.get("order_id") or "").replace("/", "-")
+    return save_media_bytes(
+        buf.getvalue(),
+        filename=f"receipt-{receipt_number}.png",
+        folder=f"receipts/{safe_order}",
+        content_type="image/png",
+    )
+
+
+async def send_payment_receipt(
+    db,
+    order_id: str,
+    session_id: Optional[int] = None,
+    utr: Optional[str] = None,
+    amount: Optional[float] = None,
+    paid_on: Optional[datetime] = None,
+) -> dict:
+    """Record `amount` (if given) against the order, then send the receipt to
+    the customer's chat. With no amount it re-sends the current receipt."""
+    data = get_dispatch_pod_data(db, order_id)
+    if not data:
+        return {"success": False, "error": "order_not_found"}
+    order, items = data["order"], data["items"]
+    if str(order.get("send_whatsapp", 1)).strip().lower() in {"0", "false", "no", "off"}:
+        return {"success": False, "error": "whatsapp_disabled_for_order"}
+    if str(order.get("order_status") or "").strip().upper() == "REJECTED":
+        return {"success": False, "error": "order_rejected"}
+
+    ensure_receipt_columns(db)
+    money = db.execute(
+        text("SELECT total_amount, amount_paid, payment_status, utr_number, receipt_number, paid_at "
+             "FROM orders WHERE order_id = :oid"),
+        {"oid": order_id},
+    ).mappings().first()
+    total = float(money["total_amount"] or 0)
+    received = float(money["amount_paid"] or 0)
+
+    if amount is not None:
+        if amount <= 0:
+            return {"success": False, "error": "amount_invalid"}
+        if amount > total - received + 0.5:
+            return {"success": False, "error": "amount_exceeds_balance", "balance": total - received}
+        received += amount
+    elif received <= 0:
+        if str(money["payment_status"] or "").lower() != "paid":
+            return {"success": False, "error": "no_payment_recorded"}
+        received = total  # marked paid on the Orders page before this existed
+
+    full = received >= total - 0.5
+    paid_at = paid_on or (money["paid_at"] if amount is None else None) or datetime.now()
+    receipt_number = money["receipt_number"]
+    for _ in range(3):
+        receipt_number = receipt_number or f"RC{secrets.token_hex(5).upper()}"
+        try:
+            db.execute(
+                text("""
+                    UPDATE orders
+                    SET amount_paid = :received,
+                        receipt_number = :rc,
+                        paid_at = :paid_at,
+                        utr_number = COALESCE(:utr, utr_number),
+                        payment_status = IF(:full, 'paid', payment_status),
+                        payment_type = IF(:full, 'prepaid', payment_type),
+                        order_status = IF(:full AND (order_status IS NULL OR UPPER(order_status) IN ('PEND', 'PENDING')),
+                                          'APPR', order_status),
+                        updated_at = NOW()
+                    WHERE order_id = :oid
+                """),
+                {"received": received, "rc": receipt_number, "paid_at": paid_at, "utr": utr,
+                 "full": full, "oid": order_id},
+            )
+            db.commit()
+            break
+        except IntegrityError:
+            db.rollback()
+            receipt_number = None
+    else:
+        return {"success": False, "error": "receipt_number_collision"}
+
+    try:
+        from routes.orders import notify_order_change
+        notify_order_change(order_id, "updated")
+    except Exception:
+        logger.debug("order change notify failed for %s", order_id, exc_info=True)
+
+    if session_id:
+        session = db.execute(
+            text("SELECT id, phone_number FROM chat_sessions WHERE id = :sid"), {"sid": session_id}
+        ).mappings().first()
+        phone = normalize_phone(session["phone_number"]) if session else ""
+    else:
+        phone = normalize_phone(order.get("customer_mobile") or "")
+    if not phone:
+        return {"success": False, "error": "phone_missing", "receipt_number": receipt_number}
+    session_id = session_id or get_or_create_session(db, phone, order.get("customer_name") or "")["id"]
+
+    result = {
+        "success": True, "order_id": order_id, "receipt_number": receipt_number,
+        "customer_name": order.get("customer_name") or phone, "amount_paid": received,
+        "balance": max(total - received, 0.0), "full": full, "errors": [],
+    }
+    slip = build_payment_receipt_image(
+        order, items, receipt_number=receipt_number, this_payment=amount,
+        utr=utr, total=total, received=received, paid_at=paid_at,
+    )
+    caption = (
+        f"Payment of {_money(amount if amount is not None else received)} received for order {order_id}"
+        f" — thank you! Receipt no. {receipt_number}."
+        + ("" if full else f" Balance due: {_money(total - received)}.")
+        + " We will share the tracking details shortly."
+    )
+    try:
+        if not is_public_http_url(slip["public_url"]):
+            raise RuntimeError("Public media URL missing. Set CHAT_MEDIA_PUBLIC_BASE_URL or PUBLIC_BACKEND_URL.")
+        wa_resp = await send_image_message(phone, slip["public_url"], caption=caption)
+        save_message(
+            db, session_id, "system", caption, wa_message_id=_wa_message_id(wa_resp),
+            meta={
+                "flow": "payment_receipt", "order_id": order_id, "receipt_number": receipt_number,
+                "media_type": "image", "mime_type": "image/png", "media_url": slip["public_url"],
+                "download_url": slip["download_url"], "file_name": slip["filename"], "file_size": slip["size"],
+            },
+        )
+    except Exception as exc:
+        logger.error("Payment receipt send failed for %s: %s", phone, exc)
+        result["errors"].append(f"receipt:{exc}")
+        save_message(
+            db, session_id, "system", f"[payment_receipt_send_failed] {order_id}: {exc}",
+            meta={"flow": "payment_receipt_send_failed", "order_id": order_id,
+                  "media_url": slip["public_url"], "file_name": slip["filename"], "error": str(exc)},
+        )
+    result["slip_url"] = slip["public_url"]
+    return result
+
+
+async def _reply_to_accounts(db, session_id: int, phone: str, message: str) -> None:
+    try:
+        wa_resp = await send_text_message(phone, message)
+        save_message(db, session_id, "system", message, wa_message_id=_wa_message_id(wa_resp),
+                     meta={"flow": "payment_receipt_ack"})
+    except Exception:
+        logger.exception("Could not answer the accounts number")
+
+
+async def handle_accounts_reply(db, session_id: int, phone: str, text_body: str, quoted: Optional[dict]) -> None:
+    """The accounts number said something. Only a quote-reply that reads
+    "received" on one of OUR messages counts; everything else is ignored."""
+    if not _RECEIVED.search(text_body or ""):
+        return
+    if (not quoted or quoted.get("sender") == "user"
+            or quoted.get("missing") or quoted.get("matched_approximately")):
+        await _reply_to_accounts(db, session_id, phone,
+                                 "❌ Reply to the payment message itself (Order / UTR / Amount / Date) to confirm it.")
+        return
+    fields = parse_payment_note(quoted.get("text") or "")
+    if not fields["order_id"] or fields["amount"] is None:
+        await _reply_to_accounts(db, session_id, phone,
+                                 "❌ Couldn't read the order id / amount. Format: Order: X, UTR: Y, Amount: Z, Date: DD/MM/YYYY")
+        return
+    result = await send_payment_receipt(
+        db, fields["order_id"], utr=fields["utr"], amount=fields["amount"], paid_on=fields["paid_on"],
+    )
+    if result.get("success"):
+        msg = (
+            f"✅ {result['receipt_number']} sent to {result['customer_name']} for {fields['order_id']}: "
+            f"{_money(fields['amount'])} received, "
+            + ("PAID IN FULL." if result["full"] else f"balance {_money(result['balance'])}.")
+        )
+        if result.get("errors"):
+            msg += f"\n⚠️ Recorded, but the WhatsApp send failed: {result['errors'][0]}"
+    else:
+        detail = result.get("error")
+        if detail == "amount_exceeds_balance":
+            detail = f"{_money(fields['amount'])} is more than the {_money(result['balance'])} balance"
+        msg = f"❌ {fields['order_id']}: {detail}"
+    await _reply_to_accounts(db, session_id, phone, msg)
