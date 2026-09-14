@@ -564,7 +564,7 @@ def _template_reply_context(db: Session, session_id: int) -> Optional[str]:
         flow = (meta.get("flow") or "") if isinstance(meta, dict) else ""
         # Only fire "confirmed_dispatch" if an actual order exists in this session
         # (guards against false-triggering during order-detail collection).
-        if flow in ("order_confirmation_template", "address_confirm", "payment_received", "order_confirmation"):
+        if flow in ("order_confirmation_template", "address_confirm", "payment_received", "payment_receipt", "order_confirmation"):
             if _session_has_placed_order(db, session_id):
                 return "confirmed_dispatch"
             return None

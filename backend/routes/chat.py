@@ -1899,6 +1899,8 @@ async def send_payment_receipt_message(
         raise HTTPException(status_code=400, detail="Order ID is required")
 
     result = await send_payment_receipt(db, payload.order_id.strip(), session_id=payload.session_id)
+    if result.get("skipped"):
+        result = {"success": False, "error": result["reason"]}
     if not result.get("success"):
         detail = {
             "no_payment_recorded": "No payment on record for this order — accounts must confirm it first.",

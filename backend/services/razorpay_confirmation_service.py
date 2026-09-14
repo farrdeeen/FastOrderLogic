@@ -159,16 +159,8 @@ async def record_confirmed_razorpay_payment(
 
     row = db.execute(
         text("""
-            SELECT
-                o.order_id,
-                o.payment_status,
-                o.utr_number,
-                o.total_amount,
-                COALESCE(c.mobile, oc.mobile) AS mobile,
-                COALESCE(c.name, oc.name) AS customer_name
+            SELECT o.order_id, o.utr_number, o.total_amount
             FROM orders o
-            LEFT JOIN customer c ON c.customer_id = o.customer_id
-            LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
             WHERE o.order_id = :oid
             LIMIT 1
         """),
@@ -177,63 +169,60 @@ async def record_confirmed_razorpay_payment(
     if not row:
         return {"status": "order_not_found", "order_id": reference_id}
 
-    db.execute(
-        text("""
-            UPDATE orders
-            SET payment_status = 'paid',
-                order_status = 'APPR',
-                utr_number = COALESCE(:utr_number, utr_number),
-                updated_at = :updated_at
-            WHERE order_id = :oid
-        """),
-        {"oid": reference_id, "utr_number": utr_number, "updated_at": datetime.now()},
+    # Razorpay redelivers webhooks. The receipt message carries the payment id,
+    # and a UPI payment's rrn lands in utr_number — either one means "seen".
+    # ponytail: an order with no customer phone saves no message, so a card
+    # payment (no rrn) there could double-record on redelivery.
+    if _razorpay_payment_seen(db, razorpay_payment_id) or (utr_number and utr_number == row["utr_number"]):
+        return {"status": "already_notified", "order_id": reference_id}
+
+    from services.payment_receipt_service import send_payment_receipt
+
+    # The gateway already took the money: record it as-is (strict=False) and
+    # send the receipt image. The old order_confirmation template is only the
+    # fallback for when the customer's 24-hour window is closed.
+    result = await send_payment_receipt(
+        db, reference_id,
+        utr=utr_number or razorpay_payment_id,
+        amount=amount or float(row["total_amount"] or 0),
+        strict=False,
+        extra_meta={"razorpay_payment_id": razorpay_payment_id, "confirmed_by": "razorpay"},
     )
-    db.commit()
-
-    try:
-        from routes.orders import notify_order_change
-
-        notify_order_change(reference_id, "updated")
-    except Exception as exc:
-        logger.debug("Order websocket notify failed after Razorpay webhook: %s", exc)
-
-    if not row["mobile"]:
-        return {"status": "order_paid_no_customer_phone", "order_id": reference_id}
-
-    phone = normalize_phone(row["mobile"])
-    session = get_or_create_session(db, phone, row["customer_name"] or "Customer")
-    already_notified = _payment_note_exists(db, int(session["id"]), reference_id)
-    if already_notified:
-        return {"status": "already_notified", "order_id": reference_id, "session_id": session["id"]}
-
-    amount_text = _amount_label(amount or row["total_amount"])
-    ref_line = f"UTR: {utr_number}" if utr_number else f"Razorpay ID: {razorpay_payment_id or 'available in Razorpay'}"
-    save_message(
-        db,
-        int(session["id"]),
-        "system",
-        f"Payment received for Order {reference_id}: {amount_text}. {ref_line}. Confirmed by Razorpay.",
-        meta={
-            "flow": "payment_received",
-            "order_id": reference_id,
-            "amount": amount or float(row["total_amount"] or 0),
-            "utr_number": utr_number,
-            "razorpay_payment_id": razorpay_payment_id,
-            "confirmed_by": "razorpay",
-            "confirmed_at": datetime.now().isoformat(),
-        },
-    )
-
-    try:
-        await send_order_confirmation(phone, row["customer_name"] or "Customer", reference_id, amount_text)
-    except Exception as exc:
-        logger.error("Razorpay paid template WhatsApp send failed for %s: %s", phone, exc)
+    if not result.get("success"):
+        logger.error("Razorpay payment on %s could not be recorded: %s", reference_id, result.get("error"))
+        return {"status": "order_payment_failed", "order_id": reference_id, "error": result.get("error")}
+    if result.get("skipped"):
+        return {"status": "order_paid_not_notified", "order_id": reference_id, "reason": result["reason"]}
+    if result.get("errors"):
+        phone_row = db.execute(
+            text("""
+                SELECT COALESCE(c.mobile, oc.mobile) AS mobile, COALESCE(c.name, oc.name) AS customer_name
+                FROM orders o
+                LEFT JOIN customer c ON c.customer_id = o.customer_id
+                LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
+                WHERE o.order_id = :oid
+            """),
+            {"oid": reference_id},
+        ).mappings().first()
         try:
-            await send_text_message(
-                phone,
-                f"Payment received for Order {reference_id}. Your order is now confirmed and will be shipped soon.",
+            await send_order_confirmation(
+                normalize_phone(phone_row["mobile"]), phone_row["customer_name"] or "Customer",
+                reference_id, _amount_label(amount or row["total_amount"]),
             )
-        except Exception as fallback_exc:
-            logger.error("Razorpay paid text WhatsApp send failed for %s: %s", phone, fallback_exc)
+        except Exception as exc:
+            logger.error("Razorpay paid template WhatsApp send failed for %s: %s", reference_id, exc)
 
-    return {"status": "order_payment_recorded", "order_id": reference_id, "session_id": session["id"]}
+    return {"status": "order_payment_recorded", "order_id": reference_id,
+            "receipt_number": result.get("receipt_number")}
+
+
+def _razorpay_payment_seen(db: Session, razorpay_payment_id: Optional[str]) -> bool:
+    # ponytail: unindexed LIKE over chat_messages.meta (~80k rows, one webhook at a
+    # time); scope it by the customer's session if it ever shows up in slow logs.
+    if not razorpay_payment_id:
+        return False
+    row = db.execute(
+        text("SELECT id FROM chat_messages WHERE meta LIKE :marker LIMIT 1"),
+        {"marker": f'%"razorpay_payment_id": "{razorpay_payment_id}"%'},
+    ).first()
+    return bool(row)

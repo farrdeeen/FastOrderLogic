@@ -197,17 +197,23 @@ async def send_payment_receipt(
     utr: Optional[str] = None,
     amount: Optional[float] = None,
     paid_on: Optional[datetime] = None,
+    *,
+    strict: bool = True,
+    extra_meta: Optional[dict] = None,
 ) -> dict:
     """Record `amount` (if given) against the order, then send the receipt to
-    the customer's chat. With no amount it re-sends the current receipt."""
+    the customer's chat. With no amount it re-sends the current receipt.
+
+    `strict` refuses an amount over the balance — right for a hand-typed line,
+    wrong for a gateway that already took the money (Razorpay passes False).
+    A rejected / WhatsApp-off order still gets the money recorded; only the
+    send is skipped."""
     data = get_dispatch_pod_data(db, order_id)
     if not data:
         return {"success": False, "error": "order_not_found"}
     order, items = data["order"], data["items"]
-    if str(order.get("send_whatsapp", 1)).strip().lower() in {"0", "false", "no", "off"}:
-        return {"success": False, "error": "whatsapp_disabled_for_order"}
-    if str(order.get("order_status") or "").strip().upper() == "REJECTED":
-        return {"success": False, "error": "order_rejected"}
+    whatsapp_off = str(order.get("send_whatsapp", 1)).strip().lower() in {"0", "false", "no", "off"}
+    rejected = str(order.get("order_status") or "").strip().upper() == "REJECTED"
 
     ensure_receipt_columns(db)
     money = db.execute(
@@ -221,7 +227,7 @@ async def send_payment_receipt(
     if amount is not None:
         if amount <= 0:
             return {"success": False, "error": "amount_invalid"}
-        if amount > total - received + 0.5:
+        if strict and amount > total - received + 0.5:
             return {"success": False, "error": "amount_exceeds_balance", "balance": total - received}
         received += amount
     elif received <= 0:
@@ -282,6 +288,9 @@ async def send_payment_receipt(
         "customer_name": order.get("customer_name") or phone, "amount_paid": received,
         "balance": max(total - received, 0.0), "full": full, "errors": [],
     }
+    if rejected or whatsapp_off:
+        result.update({"skipped": True, "reason": "order_rejected" if rejected else "whatsapp_disabled_for_order"})
+        return result
     slip = build_payment_receipt_image(
         order, items, receipt_number=receipt_number, this_payment=amount,
         utr=utr, total=total, received=received, paid_at=paid_at,
@@ -302,6 +311,7 @@ async def send_payment_receipt(
                 "flow": "payment_receipt", "order_id": order_id, "receipt_number": receipt_number,
                 "media_type": "image", "mime_type": "image/png", "media_url": slip["public_url"],
                 "download_url": slip["download_url"], "file_name": slip["filename"], "file_size": slip["size"],
+                **(extra_meta or {}),
             },
         )
     except Exception as exc:
@@ -310,7 +320,8 @@ async def send_payment_receipt(
         save_message(
             db, session_id, "system", f"[payment_receipt_send_failed] {order_id}: {exc}",
             meta={"flow": "payment_receipt_send_failed", "order_id": order_id,
-                  "media_url": slip["public_url"], "file_name": slip["filename"], "error": str(exc)},
+                  "media_url": slip["public_url"], "file_name": slip["filename"], "error": str(exc),
+                  **(extra_meta or {})},
         )
     result["slip_url"] = slip["public_url"]
     return result
@@ -370,7 +381,13 @@ async def handle_accounts_reply(db, session_id: int, phone: str, text_body: str,
     result = await send_payment_receipt(
         db, fields["order_id"], utr=fields["utr"], amount=fields["amount"], paid_on=fields["paid_on"],
     )
-    if result.get("success"):
+    if result.get("success") and result.get("skipped"):
+        msg = (
+            f"⚠️ {_money(fields['amount'])} recorded on {fields['order_id']} "
+            f"({'PAID IN FULL' if result['full'] else 'balance ' + _money(result['balance'])}), "
+            f"but no receipt sent: {result['reason'].replace('_', ' ')}."
+        )
+    elif result.get("success"):
         msg = (
             f"✅ {result['receipt_number']} sent to {result['customer_name']} for {fields['order_id']}: "
             f"{_money(fields['amount'])} received, "
