@@ -703,15 +703,6 @@ function AppInner() {
   const handleAction = async (orderId, action, payload) => {
     try {
       switch (action) {
-        case "mark-paid":
-          await api.put(`/orders/${encodeURIComponent(orderId)}/mark-paid`);
-          break;
-        case "mark-paid-utr":
-          await api.put(
-            `/orders/${encodeURIComponent(orderId)}/mark-paid-utr`,
-            { utr_number: payload },
-          );
-          break;
         case "toggle-payment":
           await api.put(
             `/orders/${encodeURIComponent(orderId)}/toggle-payment`,

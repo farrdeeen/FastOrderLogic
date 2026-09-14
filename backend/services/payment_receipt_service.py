@@ -316,6 +316,33 @@ async def send_payment_receipt(
     return result
 
 
+async def post_payment_check(db, order_id: str, utr: str, amount: float) -> dict:
+    """Put the staff payment line into the accounts chat — the same message a
+    staffer would type there — so the accountant can quote-reply "received".
+    Called from the order lightbox when staff tick "full amount received"."""
+    amount_text = f"{amount:.2f}".rstrip("0").rstrip(".")
+    line = f"Order: {order_id}, UTR: {utr}, Amount: {amount_text}, Date: {datetime.now():%d/%m/%Y}"
+    session = get_or_create_session(db, ACCOUNTS_PHONE, "mTm Accounts")
+    message_id = save_message(
+        db, session["id"], "ai", line,
+        meta={"flow": "operator", "operator": True, "payment_check": order_id},
+    )
+    try:
+        wa_resp = await send_text_message(ACCOUNTS_PHONE, line)
+        wa_id = _wa_message_id(wa_resp)
+        if not wa_id:
+            raise RuntimeError(str((wa_resp or {}).get("error") or wa_resp or "no message id"))
+        db.execute(text("UPDATE chat_messages SET wa_message_id = :w, status = 'sent' WHERE id = :m"),
+                   {"w": wa_id, "m": message_id})
+        db.commit()
+        return {"notified": True, "line": line}
+    except Exception as exc:
+        db.execute(text("UPDATE chat_messages SET status = 'failed' WHERE id = :m"), {"m": message_id})
+        db.commit()
+        logger.error("Payment check line for %s could not reach accounts: %s", order_id, exc)
+        return {"notified": False, "line": line, "error": str(exc)}
+
+
 async def _reply_to_accounts(db, session_id: int, phone: str, message: str) -> None:
     try:
         wa_resp = await send_text_message(phone, message)

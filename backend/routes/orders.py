@@ -297,11 +297,11 @@ class OrderCreate(BaseModel):
     items: List[OrderItemIn]
     send_whatsapp: bool = False
 
-class UTRPayload(BaseModel):
-    utr_number: str
-
 class UTRUpdate(BaseModel):
     utr_number: str
+    # Staff ticked "full amount received": post the payment line into the accounts
+    # chat so the accountant can quote-reply "received" (payment_receipt_service).
+    notify_accounts: bool = False
 
 class EmailUpdate(BaseModel):
     email: str
@@ -1038,69 +1038,41 @@ def update_customer_address(
 # UPDATE UTR NUMBER
 # ================================
 @router.put("/{order_id}/update-utr")
-def update_utr_number(order_id: str, payload: UTRUpdate, db: Session = Depends(get_db)):
+async def update_utr_number(order_id: str, payload: UTRUpdate, db: Session = Depends(get_db)):
+    """Store the UTR only. Marking the order paid is the accountant's call — the
+    optional accounts notification is what starts that (see payment_receipt_service)."""
     order = db.query(Order).filter(Order.order_id == order_id).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     utr = payload.utr_number.strip()
     order.utr_number = utr if utr else None
-    if utr:
-        order.payment_status = "paid"
-        order.payment_type = "prepaid"
-        order.order_status = "APPR"
     order.updated_at = datetime.now()
     db.commit()
     db.refresh(order)
     notify_order_change(order_id, "updated")
-    return {
+    result = {
         "success": True,
         "order_id": order_id,
         "utr_number": order.utr_number,
         "payment_status": order.payment_status,
         "payment_type": order.payment_type,
         "order_status": order.order_status,
+        "accounts_notified": False,
     }
+    if utr and payload.notify_accounts and str(order.payment_status or "").lower() != "paid":
+        from services.payment_receipt_service import post_payment_check
+        check = await post_payment_check(db, order_id, utr, float(order.total_amount or 0))
+        result["accounts_notified"] = check["notified"]
+        result["accounts_error"] = check.get("error")
+    return result
 
 
 # ================================
 # Order Status Endpoints
 # ================================
-@router.put("/{order_id:path}/mark-paid")
-def mark_as_paid(order_id: str, db: Session = Depends(get_db)):
-    order = db.query(Order).filter(Order.order_id == order_id).first()
-    if not order:
-        raise HTTPException(404, "Order not found")
-    order.payment_status = "paid"
-    order.payment_type = "prepaid"
-    order.updated_at = datetime.now()
-    db.commit()
-    notify_order_change(order_id, "updated")
-    return {
-        "message": "Marked as paid",
-        "payment_status": order.payment_status,
-        "payment_type": order.payment_type,
-    }
-
-
-@router.put("/{order_id:path}/mark-paid-utr")
-def mark_paid_with_utr(order_id: str, payload: UTRPayload, db: Session = Depends(get_db)):
-    utr = payload.utr_number.strip()
-    if not utr:
-        raise HTTPException(status_code=400, detail="utr_number cannot be empty")
-    order = db.query(Order).filter(Order.order_id == order_id).first()
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
-    order.payment_status = "paid"
-    order.payment_type = "prepaid"
-    order.order_status = "APPR"
-    order.utr_number = utr
-    order.updated_at = datetime.now()
-    db.commit()
-    db.refresh(order)
-    notify_order_change(order_id, "updated")
-    return {"message": f"Order {order_id} marked as paid", "payment_status": order.payment_status,
-            "payment_type": order.payment_type, "utr_number": order.utr_number, "order_status": order.order_status}
-
+# mark-paid / mark-paid-utr were removed on purpose: an order becomes paid only
+# when the accounts number confirms the payment on WhatsApp
+# (services/payment_receipt_service.py). Staff record the UTR via update-utr.
 
 @router.put("/{order_id:path}/mark-fulfilled")
 def mark_as_fulfilled(order_id: str, db: Session = Depends(get_db)):

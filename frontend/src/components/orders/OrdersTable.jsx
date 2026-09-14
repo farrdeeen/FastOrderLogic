@@ -633,21 +633,6 @@ export default function OrdersTable({
 
       // Optimistic local patches
       switch (action) {
-        case "mark-paid":
-          applyLocalUpdate(id, {
-            payment_status: "paid",
-            payment_type: "prepaid",
-            order_status: "APPR",
-          });
-          break;
-        case "mark-paid-utr":
-          applyLocalUpdate(id, {
-            payment_status: "paid",
-            payment_type: "prepaid",
-            order_status: "APPR",
-            utr_number: payload?.utr_number || payload,
-          });
-          break;
         case "toggle-payment":
           // We don't know current state here, so invalidate and let sync handle it
           // But we DO know from context — find the order

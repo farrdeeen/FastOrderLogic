@@ -121,21 +121,22 @@ function TemplatePickModal({ open, templates, onClose, onPrint }) {
    Rules (checked in order):
    1. Has invoice_number  → FULFILLED  (all edits locked)
    2. Has awb_number      → SHIPPED
-   3. Has utr_number      → PAID / awaiting shipment
+   3. payment_status paid → PAID / awaiting shipment (a UTR alone is NOT paid —
+                            accounts confirms it on WhatsApp first)
    4. Has serials in DB   → PACKED / ready to ship
    5. Default             → PENDING
    ───────────────────────────────────────────────────────────────────────── */
 function deriveStatus({
   invoice_number,
   awb_number,
-  utr_number,
+  paid,
   serial_status,
 }) {
   if (invoice_number && invoice_number !== "NA" && invoice_number.trim() !== "")
     return "FULFILLED";
   if (awb_number && awb_number !== "To be assigned" && awb_number.trim() !== "")
     return "SHIPPED";
-  if (utr_number && utr_number.trim() !== "") return "PAID";
+  if (paid) return "PAID";
   if (serial_status === "complete" || serial_status === "partial")
     return "PACKED";
   return "PENDING";
@@ -169,8 +170,6 @@ export default function OrderLightbox({
   onAction,
   invoiceLoading,
 }) {
-  const [utrOpen, setUtrOpen] = useState(false);
-  const [utrValue, setUtrValue] = useState("");
   const [serialOpen, setSerialOpen] = useState(false);
   const [serialItems, setSerialItems] = useState([]);
   const [serialLoading, setSerialLoading] = useState(false);
@@ -185,6 +184,10 @@ export default function OrderLightbox({
     details?.utr_number || order.utr_number || "",
   );
   const [utrFieldEditing, setUtrFieldEditing] = useState(false);
+  // "Full amount received" — saving the UTR with this ticked posts the payment
+  // line into the accounts chat; the accountant's "received" marks the order
+  // paid. Part payments are typed into that chat by hand instead.
+  const [utrNotifyAccounts, setUtrNotifyAccounts] = useState(false);
 
   // AWB field (manual update)
   const [awbFieldVal, setAwbFieldVal] = useState(order.awb_number || "");
@@ -288,6 +291,7 @@ export default function OrderLightbox({
     }
     setAwbFieldVal(order.awb_number || "");
     setCourierPartner(order.courier_partner || null);
+    setLocalPayStatus(order.payment_status);
   }, [order]);
 
   useEffect(() => {
@@ -298,7 +302,7 @@ export default function OrderLightbox({
   const lifecycleStatus = deriveStatus({
     invoice_number: invoiceFieldVal,
     awb_number: awbFieldVal,
-    utr_number: utrFieldVal,
+    paid: localPayStatus === "paid",
     serial_status: details?.serial_status,
   });
   const isFulfilled = lifecycleStatus === "FULFILLED";
@@ -705,29 +709,28 @@ export default function OrderLightbox({
     );
   };
 
-  const submitUTR = async () => {
-    if (!utrValue.trim()) {
-      toast.warn("Enter UTR number");
-      return;
-    }
-    await onAction(order.order_id, "mark-paid-utr", utrValue.trim());
-    setLocalPayStatus("paid");
-    setUtrFieldVal(utrValue.trim());
-    setUtrOpen(false);
-    setUtrValue("");
-    onAction && onAction(order.order_id, "refresh");
-  };
-
   const saveUtrField = async () => {
     try {
-      await api.put(
+      const res = await api.put(
         `/orders/${encodeURIComponent(order.order_id)}/update-utr`,
         {
           utr_number: utrFieldVal,
+          notify_accounts: utrNotifyAccounts && !!utrFieldVal.trim(),
         },
       );
-      toast.success("UTR number updated");
+      if (res.data?.accounts_notified) {
+        toast.success(
+          `UTR saved — accounts asked to confirm ${fmtCurrency(localOrderTotal)}`,
+        );
+      } else if (res.data?.accounts_error) {
+        toast.warn(
+          `UTR saved, but WhatsApp to accounts failed: ${res.data.accounts_error}`,
+        );
+      } else {
+        toast.success("UTR number updated");
+      }
       setUtrFieldEditing(false);
+      setUtrNotifyAccounts(false);
       onAction && onAction(order.order_id, "refresh");
     } catch {
       toast.error("Failed to update UTR number");
@@ -1008,6 +1011,7 @@ export default function OrderLightbox({
     onChange,
     mono = false,
     placeholder = "",
+    extra = null,
   }) => (
     <div className="form-field">
       <label className="form-label">{label}</label>
@@ -1027,6 +1031,7 @@ export default function OrderLightbox({
             }}
             autoFocus
           />
+          {extra}
           <div style={{ display: "flex", gap: 7, marginTop: 5 }}>
             <button
               className="lb-btn lb-btn-primary lb-btn-sm"
@@ -1676,10 +1681,41 @@ export default function OrderLightbox({
                     editing={utrFieldEditing}
                     onEdit={() => setUtrFieldEditing(true)}
                     onSave={saveUtrField}
-                    onCancel={() => setUtrFieldEditing(false)}
+                    onCancel={() => {
+                      setUtrFieldEditing(false);
+                      setUtrNotifyAccounts(false);
+                    }}
                     onChange={setUtrFieldVal}
                     mono
                     placeholder="Transaction reference…"
+                    extra={
+                      localPayStatus !== "paid" && (
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "flex-start",
+                            gap: 7,
+                            marginTop: 7,
+                            fontSize: 12,
+                            lineHeight: 1.45,
+                            color: "var(--text2)",
+                            cursor: "pointer",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={utrNotifyAccounts}
+                            onChange={(e) => setUtrNotifyAccounts(e.target.checked)}
+                            style={{ marginTop: 2 }}
+                          />
+                          <span>
+                            Full amount <strong>{fmtCurrency(localOrderTotal)}</strong>{" "}
+                            received — ask accounts to confirm on WhatsApp.
+                            Part payment? Type it in the accounts chat instead.
+                          </span>
+                        </label>
+                      )
+                    }
                   />
                 </div>
 
@@ -1710,33 +1746,6 @@ export default function OrderLightbox({
                 </div>
               </div>
 
-              {/* UTR mark-paid box */}
-              {localPayStatus !== "paid" && utrOpen && (
-                <div className="utr-box">
-                  <label>Enter UTR / Transaction Reference Number</label>
-                  <div className="utr-input-row">
-                    <input
-                      className="utr-input"
-                      placeholder="e.g. UTR123456789012"
-                      value={utrValue}
-                      onChange={(e) => setUtrValue(e.target.value)}
-                      onKeyDown={(e) => e.key === "Enter" && submitUTR()}
-                    />
-                    <button
-                      className="lb-btn lb-btn-success"
-                      onClick={submitUTR}
-                    >
-                      Mark Paid
-                    </button>
-                    <button
-                      className="lb-btn lb-btn-secondary"
-                      onClick={() => setUtrOpen(false)}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              )}
             </div>
 
             {/* ── RIGHT COLUMN ── */}
@@ -2210,14 +2219,10 @@ export default function OrderLightbox({
           <div className="lb-actions">
             {!isFulfilled && (
               <>
-                {localPayStatus !== "paid" ? (
-                  <button
-                    className="lb-btn lb-btn-success"
-                    onClick={() => setUtrOpen((v) => !v)}
-                  >
-                    💳 Mark as Paid
-                  </button>
-                ) : (
+                {/* No "Mark as Paid" here: only the accountant's WhatsApp
+                    confirmation marks an order paid. Save the UTR above with
+                    the "full amount received" box ticked to start that. */}
+                {localPayStatus === "paid" && (
                   <span
                     className="badge badge-green"
                     style={{ fontSize: 11.5 }}

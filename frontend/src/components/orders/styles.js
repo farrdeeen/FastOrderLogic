@@ -319,18 +319,6 @@ export const STYLES = `
   .lb-btn-sm { padding: 4px 9px; font-size: 11.5px; }
   .lb-btn:disabled { opacity: .5; pointer-events: none; }
 
-  .utr-box {
-    background: var(--surface2); border: 1px solid var(--border);
-    border-radius: var(--radius); padding: 14px; margin-top: 6px;
-  }
-  .utr-box label { font-size: 11.5px; font-weight: 600; color: var(--text2); display: block; margin-bottom: 5px; }
-  .utr-input-row { display: flex; gap: 7px; }
-  .utr-input {
-    flex: 1; padding: 8px 11px; border: 1px solid var(--border2);
-    border-radius: var(--radius); font-family: 'DM Mono', monospace;
-    font-size: 12.5px; outline: none; transition: border .15s;
-  }
-  .utr-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(21,112,239,.12); }
 
   .serial-item { border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; margin-bottom: 10px; background: var(--surface2); }
   .serial-item h4 { font-size: 13px; font-weight: 600; margin: 0 0 8px; color: var(--text); }
@@ -994,7 +982,6 @@ export const STYLES = `
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    .utr-input-row,
     .dlv-modal-footer {
       flex-direction: column;
     }
