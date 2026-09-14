@@ -207,6 +207,16 @@ async def on_startup():
     # worker: the cart_reminders composite primary key makes the claim atomic.
     start_abandoned_cart_poller()
 
+    # Scheduled WhatsApp template batches (Marketing → WhatsApp Templates). Safe
+    # in every gunicorn worker: a conditional UPDATE claims each batch exactly once.
+    try:
+        from services.whatsapp_templates import start_wa_send_scheduler
+
+        start_wa_send_scheduler()
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("WA template scheduler failed to start: %s", exc)
+
     # IndiaMART leads. The push webhook is the fast path; this poller is the
     # backstop. Safe in every gunicorn worker because a lease row decides which
     # one of them may actually call IndiaMART — their limit is one hit per five

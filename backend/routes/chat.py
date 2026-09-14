@@ -358,7 +358,11 @@ def list_conversations(
                       SELECT MAX(cm2.timestamp) FROM chat_messages cm2
                       WHERE cm2.session_id = cs.id AND cm2.sender IN ('ai','system')
                   ), '2000-01-01')
-            ) AS unread_count
+            ) AS unread_count,
+            (cs.lead_source = 'admin' AND NOT EXISTS (
+                SELECT 1 FROM chat_messages cm5
+                WHERE cm5.session_id = cs.id AND cm5.sender = 'user'
+            )) AS awaiting_reply
             {match_select}
         FROM chat_sessions cs
         {extra_join}
@@ -1527,6 +1531,59 @@ async def send_shop_now_marketing(
         "product_name": fields["product_name"],
         "offer_price": fields["offer_price"],
     }
+
+
+# ─── Any approved template, to one number (the sidebar "+" dialog) ──────────
+
+class TemplateSendPayload(BaseModel):
+    phone: str
+    name: Optional[str] = None
+    template_name: str
+    values: Optional[dict] = None
+
+
+@router.get("/templates")
+async def chat_templates(_=Depends(require_user)):
+    """Approved templates only — the dialog can only send those."""
+    from services import whatsapp_templates as wt
+
+    try:
+        return {"templates": await wt.list_templates(approved_only=True)}
+    except wt.TemplateError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/templates/send")
+async def send_template_to_one(
+    payload: TemplateSendPayload,
+    _=Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    from services import whatsapp_templates as wt
+    from services.chat_service import normalize_phone
+    from services.whatsapp_service import extract_error_detail, looks_like_not_on_whatsapp
+
+    phone = normalize_phone(payload.phone or "")
+    if len(phone) != 12:
+        raise HTTPException(status_code=400, detail="Enter a valid 10-digit mobile number")
+
+    try:
+        template = await wt.get_template(payload.template_name.strip())
+        if not template or str(template.get("status") or "").upper() != "APPROVED":
+            raise wt.TemplateError(f"'{payload.template_name}' is not an approved template.")
+        result = await wt.send_to_number(
+            db, phone, template, payload.values or {}, contact_name=payload.name or ""
+        )
+    except wt.TemplateError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        detail = extract_error_detail(exc)
+        logger.warning("template %s send failed for %s: %s", payload.template_name, phone, detail)
+        if looks_like_not_on_whatsapp(exc):
+            raise HTTPException(status_code=400, detail=f"{phone} is not on WhatsApp. ({detail})")
+        raise HTTPException(status_code=502, detail=f"WhatsApp rejected the send: {detail}")
+
+    return {"success": True, "phone": phone, **result}
 
 
 # ─── Operator payment request ────────────────────────────────────────────────

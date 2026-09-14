@@ -17,6 +17,7 @@ import {
   Groups as TeamIcon, AccountBalanceWallet as WalletIcon,
   Hub as ConnectionsIcon, Movie as MovieIcon, Palette as ContentIcon,
   CalendarMonth as SocialIcon, Campaign as AdsIcon, Edit as ComposeIcon,
+  WhatsApp as WhatsAppIcon,
 } from "@mui/icons-material";
 import { useThemeController } from "../dashboard/theme";
 import ProductReelsPage from "../reels/ProductReelsPage";
@@ -27,6 +28,7 @@ import ContentTab from "./ContentTab";
 import SocialTab from "./SocialTab";
 import AdsTab from "./AdsTab";
 import ComposeTab from "./ComposeTab";
+import WhatsAppTemplatesTab from "./whatsapp/WhatsAppTemplatesTab";
 import useMarketingLive from "./useMarketingLive";
 import { makeMarketingMuiTheme, marketingTokens } from "./marketingTheme";
 import { getMarketingConfig, listWork } from "./marketingApi";
@@ -40,6 +42,7 @@ const TABS = [
   { id: "compose", label: "Compose", icon: <ComposeIcon fontSize="small" /> },
   { id: "content", label: "Content", icon: <ContentIcon fontSize="small" /> },
   { id: "social", label: "Social", icon: <SocialIcon fontSize="small" /> },
+  { id: "whatsapp", label: "WhatsApp Templates", icon: <WhatsAppIcon fontSize="small" /> },
   { id: "ads", label: "Ads", icon: <AdsIcon fontSize="small" /> },
   { id: "wallet", label: "AI Wallet", icon: <WalletIcon fontSize="small" /> },
   { id: "connections", label: "Connections", icon: <ConnectionsIcon fontSize="small" /> },
@@ -123,6 +126,7 @@ export default function MarketingPage() {
         {tab === "compose" && <ComposeTab t={t} />}
         {tab === "content" && <ContentTab t={t} config={config} />}
         {tab === "social" && <SocialTab t={t} />}
+        {tab === "whatsapp" && <WhatsAppTemplatesTab t={t} />}
         {tab === "ads" && <AdsTab t={t} />}
         {tab === "wallet" && <WalletTab t={t} />}
         {tab === "connections" && <ConnectionsTab t={t} />}

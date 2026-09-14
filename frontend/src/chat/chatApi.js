@@ -186,6 +186,23 @@ export async function previewShopNowTemplate({ sku = "", productId = "", phone =
   return res.data;
 }
 
+// GET /chat/templates — every APPROVED template on the WABA, for the "+" dialog.
+export async function fetchWaTemplates() {
+  const res = await api.get("/chat/templates", { timeout: PREVIEW_TIMEOUT_MS });
+  return res.data?.templates || [];
+}
+
+// POST /chat/templates/send — any approved template to one number. Same 60s
+// bound as shop_now, for the same reason: the server dedupes a retry.
+export async function sendWaTemplate({ phone, name = "", templateName, values }) {
+  const res = await api.post(
+    "/chat/templates/send",
+    { phone, name, template_name: templateName, values: values || {} },
+    { timeout: SEND_TIMEOUT_MS },
+  );
+  return res.data;
+}
+
 // POST /chat/marketing/shop-now/send
 export async function sendShopNowTemplate({ phone, name = "", sku = "", productId = "" }) {
   const res = await api.post(

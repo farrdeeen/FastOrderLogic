@@ -27,10 +27,15 @@ import { ArrowLeft, Check, Search, Send, X } from "lucide-react";
 
 import { WA, chatStyles } from "./styles";
 import {
+  fetchWaTemplates,
   previewShopNowTemplate,
   searchChatProducts,
   sendShopNowTemplate,
+  sendWaTemplate,
 } from "./chatApi";
+import TemplatePreview from "../marketing/whatsapp/TemplatePreview";
+import TemplateValuesForm from "../marketing/whatsapp/TemplateValuesForm";
+import { valuesComplete } from "../marketing/whatsapp/templateShape";
 
 const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
 
@@ -58,9 +63,17 @@ function errorText(err, fallback) {
 }
 
 export default function NewMarketingMessageDialog({ onClose, onSent }) {
-  const [step, setStep] = useState("number"); // number | product | preview
+  // number → template → (product → preview | values). shop_now keeps its
+  // server-resolved product flow; every other approved template takes the
+  // generic values step (Marketing → WhatsApp Templates owns the definitions).
+  const [step, setStep] = useState("number");
   const [phone, setPhone] = useState("");
   const [name, setName] = useState("");
+
+  const [templates, setTemplates] = useState(null);
+  const [templatesError, setTemplatesError] = useState(null);
+  const [template, setTemplate] = useState(null);
+  const [values, setValues] = useState({});
 
   const [query, setQuery] = useState("");
   const [products, setProducts] = useState([]);
@@ -91,6 +104,30 @@ export default function NewMarketingMessageDialog({ onClose, onSent }) {
       document.body.style.overflow = prevOverflow;
     };
   }, [onClose]);
+
+  // ── Approved templates, once ──
+  useEffect(() => {
+    if (step !== "template" || templates) return;
+    fetchWaTemplates()
+      .then((list) => {
+        // shop_now first: it is the one with its own product picker.
+        const sorted = [...list].sort((a, b) => (a.name === "shop_now" ? -1 : b.name === "shop_now" ? 1 : 0));
+        setTemplates(sorted);
+        setTemplatesError(null);
+      })
+      .catch((err) => {
+        // No WABA connected (or Meta down): shop_now still works on its own.
+        setTemplates([{ name: "shop_now", language: "en", category: "MARKETING", status: "APPROVED", components: [] }]);
+        setTemplatesError(errorText(err, "Could not load the template list."));
+      });
+  }, [step, templates]);
+
+  const chooseTemplate = (tpl) => {
+    setTemplate(tpl);
+    setValues({});
+    setError(null);
+    setStep(tpl.name === "shop_now" ? "product" : "values");
+  };
 
   // ── Product search (debounced) ──
   useEffect(() => {
@@ -148,18 +185,26 @@ export default function NewMarketingMessageDialog({ onClose, onSent }) {
   };
 
   const handleSend = async () => {
-    if (!preview || preview.missing?.length) return;
+    const generic = step === "values";
+    if (generic ? !valuesComplete(template, values) : !preview || preview.missing?.length) return;
     setSending(true);
     setError(null);
 
     let result;
     try {
-      result = await sendShopNowTemplate({
-        phone: digits,
-        name: name.trim(),
-        sku: selected?.sku || "",
-        productId: selected?.id ? String(selected.id) : "",
-      });
+      result = generic
+        ? await sendWaTemplate({
+            phone: digits,
+            name: name.trim(),
+            templateName: template.name,
+            values,
+          })
+        : await sendShopNowTemplate({
+            phone: digits,
+            name: name.trim(),
+            sku: selected?.sku || "",
+            productId: selected?.id ? String(selected.id) : "",
+          });
     } catch (err) {
       setError(errorText(err, "Could not send the message. Please try again."));
       return;
@@ -191,9 +236,15 @@ export default function NewMarketingMessageDialog({ onClose, onSent }) {
   const stepTitle =
     step === "number"
       ? "New marketing message"
-      : step === "product"
-        ? "Choose a product"
-        : "Review before sending";
+      : step === "template"
+        ? "Choose a template"
+        : step === "product"
+          ? "Choose a product"
+          : step === "values"
+            ? `Fill in ${template?.name || "the template"}`
+            : "Review before sending";
+  const backTo = { template: "number", product: "template", values: "template", preview: "product" };
+  const genericReady = step === "values" && template && valuesComplete(template, values);
 
   return (
     <Box
@@ -211,7 +262,7 @@ export default function NewMarketingMessageDialog({ onClose, onSent }) {
               type="button"
               onClick={() => {
                 setError(null);
-                setStep(step === "preview" ? "product" : "number");
+                setStep(backTo[step] || "number");
               }}
               aria-label="Back"
               sx={{ ...chatStyles.iconCircleBtn, width: 30, height: 30 }}
@@ -253,7 +304,7 @@ export default function NewMarketingMessageDialog({ onClose, onSent }) {
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && phoneValid) setStep("product");
+                    if (e.key === "Enter" && phoneValid) setStep("template");
                   }}
                   inputMode="numeric"
                   placeholder="10-digit mobile number"
@@ -275,8 +326,52 @@ export default function NewMarketingMessageDialog({ onClose, onSent }) {
               />
 
               <Typography sx={S.note}>
-                Sends the approved <strong>shop_now</strong> template — product
-                photo, price, and “Order Now” / “View Details” buttons.
+                Sends an approved WhatsApp template — <strong>shop_now</strong>{" "}
+                (product photo, price, Order Now / View Details) or any other one
+                from Marketing → WhatsApp Templates.
+              </Typography>
+            </>
+          )}
+
+          {step === "template" && (
+            <Box sx={S.productList}>
+              {templatesError && <Typography sx={S.errorBox}>{templatesError}</Typography>}
+              {!templates ? (
+                <Typography sx={S.muted}>Loading templates…</Typography>
+              ) : templates.length === 0 ? (
+                <Typography sx={S.muted}>No approved templates yet.</Typography>
+              ) : (
+                templates.map((tpl) => (
+                  <Box
+                    key={`${tpl.name}:${tpl.language}`}
+                    component="button"
+                    type="button"
+                    onClick={() => chooseTemplate(tpl)}
+                    sx={{ ...S.productRow, gridTemplateColumns: "1fr auto" }}
+                  >
+                    <Box sx={{ minWidth: 0 }}>
+                      <Typography sx={S.productName}>{tpl.name}</Typography>
+                      <Typography sx={S.productMeta}>
+                        {tpl.name === "shop_now"
+                          ? "Product photo, price, Order Now / View Details"
+                          : `${(tpl.category || "").toLowerCase()} · ${tpl.language}`}
+                      </Typography>
+                    </Box>
+                    <Check size={15} color={WA.greenDark} />
+                  </Box>
+                ))
+              )}
+            </Box>
+          )}
+
+          {step === "values" && template && (
+            <>
+              <TemplateValuesForm template={template} values={values} onChange={setValues} />
+              <Box sx={{ mt: "12px" }}>
+                <TemplatePreview template={template} values={values} width="100%" />
+              </Box>
+              <Typography sx={S.infoBox}>
+                Goes to +91 {digits}. If this number already has a conversation the message lands there.
               </Typography>
             </>
           )}
@@ -394,16 +489,28 @@ export default function NewMarketingMessageDialog({ onClose, onSent }) {
         {/* ── Footer ──
             The product step advances on tap, so it has no button — and an empty
             footer bar there just reads as a rendering fault. */}
-        <Box sx={step === "product" ? { ...S.foot, display: "none" } : S.foot}>
+        <Box sx={step === "product" || step === "template" ? { ...S.foot, display: "none" } : S.foot}>
           {step === "number" && (
             <Box
               component="button"
               type="button"
-              onClick={() => setStep("product")}
+              onClick={() => setStep("template")}
               disabled={!phoneValid}
               sx={{ ...S.primaryBtn, ...(phoneValid ? {} : S.btnDisabled) }}
             >
-              Choose product
+              Choose template
+            </Box>
+          )}
+          {step === "values" && (
+            <Box
+              component="button"
+              type="button"
+              onClick={handleSend}
+              disabled={sending || !genericReady}
+              sx={{ ...S.primaryBtn, ...(sending || !genericReady ? S.btnDisabled : {}) }}
+            >
+              <Send size={14} />
+              {sending ? "Sending…" : "Send template"}
             </Box>
           )}
           {step === "preview" && previewBlocked && (

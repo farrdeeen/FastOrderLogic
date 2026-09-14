@@ -84,6 +84,9 @@ function isHumanMode(value) {
 }
 
 function matchesFilter(conv, filterId) {
+  // A staff template nobody has replied to lives ONLY under Outreach.
+  if (conv.awaiting_reply) return filterId === "outreach";
+  if (filterId === "outreach") return false;
   if (filterId === "all") return true;
   if (filterId === "flagged") return conv.flag === "flagged";
   if (filterId === "urgent") return conv.flag === "urgent";

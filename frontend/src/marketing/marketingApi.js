@@ -196,6 +196,43 @@ export async function deleteConnection(connectionId) {
   return data;
 }
 
+// ── WhatsApp templates (the WhatsApp Templates tab) ───────────────────────────
+
+export async function listWaTemplates(all = true) {
+  const { data } = await api.get("/marketing/whatsapp/templates", {
+    params: all ? { all: 1 } : {},
+  });
+  return data.templates || [];
+}
+
+export async function createWaTemplate(spec) {
+  const { data } = await api.post("/marketing/whatsapp/templates", spec, {
+    // A media header sample is downloaded and re-uploaded to Meta first.
+    timeout: 120000,
+  });
+  return data;
+}
+
+export async function previewWaAudience(sql) {
+  const { data } = await api.post("/marketing/whatsapp/audience/preview", { sql });
+  return data;
+}
+
+export async function sendWaTemplate(payload) {
+  const { data } = await api.post("/marketing/whatsapp/send", payload);
+  return data;
+}
+
+export async function listWaSends(limit = 20) {
+  const { data } = await api.get("/marketing/whatsapp/sends", { params: { limit } });
+  return data.jobs || [];
+}
+
+export async function cancelWaSend(jobId) {
+  const { data } = await api.post(`/marketing/whatsapp/sends/${jobId}/cancel`);
+  return data;
+}
+
 // ── IndiaMART leads ───────────────────────────────────────────────────────────
 // A separate router (/indiamart) rather than /marketing, because these are
 // inbound enquiries rather than anything the agents produce — but the same page

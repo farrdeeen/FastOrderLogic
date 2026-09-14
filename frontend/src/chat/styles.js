@@ -1004,6 +1004,9 @@ export const chatStyles = {
 // ── Filter config ─────────────────────────────────────────────────────────────
 export const CHAT_FILTERS = [
   { id: "all", label: "All", activeVariant: "all" },
+  // Staff-sent templates the customer has not answered yet. They leave this
+  // list (and join the others) on the first inbound message.
+  { id: "outreach", label: "📨 Outreach", activeVariant: "all" },
   { id: "active", label: "Active", activeVariant: "all" },
   { id: "flagged", label: "Flagged", activeVariant: "flagged" },
   { id: "urgent", label: "Urgent", activeVariant: "urgent" },

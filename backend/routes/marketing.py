@@ -39,12 +39,14 @@ import os
 from typing import Any, Dict, List, Optional, Set
 
 from fastapi import (
-    APIRouter, Depends, File, HTTPException, UploadFile, WebSocket,
-    WebSocketDisconnect,
+    APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile,
+    WebSocket, WebSocketDisconnect,
 )
 from pydantic import BaseModel
+from sqlalchemy.orm import Session
 
-from auth.clerk_auth import require_marketing
+from auth.clerk_auth import require_marketing, require_super_admin
+from database import get_db
 from services.marketing import (
     agents as agent_registry,
     config,
@@ -419,31 +421,150 @@ def refresh_insights(days: int = 7, _=Depends(require_marketing)):
 
 
 @router.get("/whatsapp/templates")
-def whatsapp_templates(_=Depends(require_marketing)):
-    """Approved WhatsApp templates, for the Social tab to offer as a choice.
+async def whatsapp_templates(all_statuses: int = Query(0, alias="all"), _=Depends(require_marketing)):
+    """WhatsApp templates on the WABA.
 
-    Agents cannot compose WhatsApp marketing copy — only name an approved
-    template — so the UI needs the list to make that a real choice.
+    Default: approved only, the shape the Social tab has always consumed (agents
+    can only name an approved template). `?all=1` is the WhatsApp Templates tab —
+    every status, with Meta's rejection reason, so a pending one is visible.
     """
+    from services import whatsapp_templates as wt
     from services.marketing.channels import whatsapp_marketing
-    from services.marketing.channels.meta_graph import GraphError
 
-    rows = store.list_connections(config.CONN_WHATSAPP,
-                                  status=connections.STATUS_CONNECTED)
-    if not rows:
-        return {"templates": [], "message": "No WhatsApp Business Account connected."}
     try:
-        templates = whatsapp_marketing.list_templates(rows[0])
-    except GraphError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-    return {
-        "templates": templates,
-        "opt_in_window_days": whatsapp_marketing.OPTIN_WINDOW_DAYS,
-        "max_audience": whatsapp_marketing.MAX_AUDIENCE,
-        "audience_size": len(
-            whatsapp_marketing.opted_in_numbers(whatsapp_marketing.MAX_AUDIENCE)
-        ),
-    }
+        templates = await wt.list_templates(approved_only=not all_statuses)
+    except wt.TemplateError as exc:
+        if all_statuses:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"templates": [], "message": str(exc)}
+    out: Dict[str, Any] = {"templates": templates}
+    if not all_statuses:
+        out.update({
+            "opt_in_window_days": whatsapp_marketing.OPTIN_WINDOW_DAYS,
+            "max_audience": whatsapp_marketing.MAX_AUDIENCE,
+            "audience_size": len(
+                whatsapp_marketing.opted_in_numbers(whatsapp_marketing.MAX_AUDIENCE)
+            ),
+        })
+    return out
+
+
+class WaTemplateSpec(BaseModel):
+    name: str
+    language: str = "en"
+    category: str = "MARKETING"
+    header: Optional[Dict[str, Any]] = None
+    body: str = ""
+    body_samples: Optional[List[str]] = None
+    footer: str = ""
+    buttons: Optional[List[Dict[str, Any]]] = None
+    otp: Optional[Dict[str, Any]] = None
+
+
+@router.post("/whatsapp/templates")
+async def whatsapp_create_template(spec: WaTemplateSpec, _=Depends(require_marketing)):
+    """Create a template on the WABA — Meta puts it into review immediately."""
+    from services import whatsapp_templates as wt
+
+    try:
+        return await wt.create_template(spec.dict())
+    except wt.TemplateError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class WaAudienceQuery(BaseModel):
+    sql: str
+
+
+@router.post("/whatsapp/audience/preview", dependencies=[Depends(require_super_admin)])
+def whatsapp_audience_preview(payload: WaAudienceQuery):
+    """Run the admin's SELECT read-only and show who it would reach."""
+    from services import whatsapp_templates as wt
+
+    try:
+        out = wt.audience_from_sql(payload.sql, wt.audience_cap())
+    except wt.TemplateError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    out["cap"] = wt.audience_cap()
+    out["count"] = len(out["recipients"])
+    out["phones"] = [r["phone"] for r in out["recipients"]]
+    out.pop("recipients", None)
+    return out
+
+
+class WaSendPayload(BaseModel):
+    template_name: str
+    values: Optional[Dict[str, Any]] = None
+    sql: str
+    scheduled_for: Optional[str] = None  # ISO datetime; blank = now
+
+
+@router.post("/whatsapp/send", dependencies=[Depends(require_super_admin)])
+async def whatsapp_send(
+    payload: WaSendPayload,
+    background: BackgroundTasks,
+    user=Depends(require_marketing),
+    db: Session = Depends(get_db),
+):
+    """Queue one batch: the query is re-run at send time, so the row only keeps
+    the SQL. Due now → runs in the background of this request; later → the
+    scheduler loop (services/whatsapp_templates.start_wa_send_scheduler)."""
+    from datetime import datetime
+
+    from services import whatsapp_templates as wt
+
+    try:
+        template = await wt.get_template(payload.template_name.strip())
+        if not template or str(template.get("status") or "").upper() != "APPROVED":
+            raise wt.TemplateError(f"'{payload.template_name}' is not an approved template.")
+        audience = wt.audience_from_sql(payload.sql, wt.audience_cap())
+        if not audience["recipients"]:
+            raise wt.TemplateError("The query returned no valid mobile numbers.")
+        # Validate the values against the template now (filled from the first
+        # row, so `{name}` placeholders count), so a missing field is a 400 here
+        # and not a failure on every recipient an hour from now.
+        wt.build_send_components(
+            template, wt.fill_values(payload.values or {}, audience["recipients"][0]["row"])
+        )
+    except wt.TemplateError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    when = store.now()
+    if payload.scheduled_for:
+        try:
+            when = store.to_ist(datetime.fromisoformat(payload.scheduled_for.replace("Z", "+00:00")))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="scheduled_for must be an ISO datetime.") from exc
+        if when < store.now():
+            raise HTTPException(status_code=400, detail="The scheduled time is in the past.")
+
+    job_id = wt.create_job(
+        db, template_name=template["name"], sql=wt.check_sql(payload.sql),
+        values=payload.values or {}, scheduled_for=when,
+        total=len(audience["recipients"]), created_by=_actor(user),
+    )
+    due_now = when <= store.now()
+    if due_now and wt.claim_job(db, job_id):
+        background.add_task(wt.run_batch, job_id)
+    return {"job_id": job_id, "total": len(audience["recipients"]),
+            "scheduled_for": when.isoformat(), "started": due_now}
+
+
+@router.get("/whatsapp/sends")
+def whatsapp_sends(limit: int = Query(20, ge=1, le=100), _=Depends(require_marketing),
+                   db: Session = Depends(get_db)):
+    from services import whatsapp_templates as wt
+
+    return {"jobs": wt.list_jobs(db, limit)}
+
+
+@router.post("/whatsapp/sends/{job_id}/cancel", dependencies=[Depends(require_super_admin)])
+def whatsapp_cancel_send(job_id: str, db: Session = Depends(get_db)):
+    from services import whatsapp_templates as wt
+
+    if not wt.cancel_job(db, job_id):
+        raise HTTPException(status_code=409, detail="Only a scheduled batch can be cancelled.")
+    return {"ok": True}
 
 
 # ── Manual posting (the Compose tab) ──────────────────────────────────────────
