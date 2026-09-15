@@ -143,12 +143,18 @@ def _pending_out(row) -> PendingOut:
 async def bulk_create_device_transactions(
     payload: BulkDeviceTransactionIn,
     db: AsyncSession = Depends(get_db),
+    user: dict = Depends(require_device_entry),
 ):
     """
     Accepts a single transaction form submission and inserts one row per
     serial number.  All rows share the same vendor, model_name, price,
     in_out, and create_date (today).
     """
+    # Stock comes in only through the super admin's pending tasks now; staff
+    # scan serials against those (assign_pending) but never book an IN directly.
+    if payload.in_out == 1 and not user.get("fol_is_super_admin"):
+        raise HTTPException(status_code=403, detail="Only the super admin can record stock in.")
+
     unique_serials = _clean_serials(payload.serials)
 
     order_id = payload.order_id.strip() if payload.order_id else None

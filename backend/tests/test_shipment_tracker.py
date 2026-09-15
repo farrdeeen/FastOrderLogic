@@ -127,6 +127,23 @@ EK_NDR_BY_TEXT = {**EK_LATE, "status": "Undelivered",
                                 "location": "Kollam", "remark": "Customer not reachable"}]}
 EK_NDR_BY_FIELD = {**EK_LATE, "ndr_status": "CNA", "attempts": 1}
 
+# Live LUAP0001521412 (2026-09-15), trimmed: attempts is absent, the timeline
+# tells the story — OFD, undelivered, OFD again, delivered.
+def _ek(status, remark="", date="2026-09-14T10:00:00"):
+    return {"date": date, "status": status, "location": "BargurHub_BRR BARGUR", "remark": remark}
+
+EK_SECOND_TRY_TIMELINE = [                      # newest first, as track_shipment returns it
+    _ek("Delivered", date="2026-09-14T16:30:00"),
+    _ek("Out for Delivery", date="2026-09-14T16:13:00"),
+    _ek("Undelivered", "CUSTOMER_NO_RESPONSE", "2026-09-14T13:38:00"),
+    _ek("Out for Delivery", "OFD", "2026-09-14T10:30:00"),
+    _ek("In Transit", "Received at BargurHub_BRR", "2026-09-14T07:43:00"),
+]
+EK_DELIVERED_SECOND_TRY = {**EK_LATE, "status": "Delivered", "attempts": None, "timeline": EK_SECOND_TRY_TIMELINE}
+EK_FAILED_ONCE = {**EK_LATE, "status": "Undelivered", "attempts": None, "timeline": EK_SECOND_TRY_TIMELINE[2:]}
+EK_RETRY_IN_PROGRESS = {**EK_LATE, "status": "Out for Delivery", "ndr_status": "Delivery Rescheduled",
+                        "attempts": None, "timeline": EK_SECOND_TRY_TIMELINE[1:]}
+
 
 def test_delhivery_in_transit():
     p = classify_delhivery(DLV_IN_TRANSIT)
@@ -176,6 +193,18 @@ def test_ekart_states():
     assert classify_ekart(EK_NDR_BY_TEXT)["ndr_reason"] == "Customer not reachable"
     assert classify_ekart(EK_NDR_BY_FIELD)["state"] == "ndr"
     assert classify_ekart(EK_NDR_BY_FIELD)["ndr_reason"] == "CNA"
+
+
+def test_ekart_attempts_are_counted_from_out_for_delivery_scans():
+    assert classify_ekart(EK_DELIVERED_SECOND_TRY)["attempts"] == 2
+    assert classify_ekart(EK_DELIVERED_SECOND_TRY)["state"] == "delivered"
+    p = classify_ekart(EK_FAILED_ONCE)
+    assert p["state"] == "ndr" and p["attempts"] == 1 and p["ndr_reason"] == "CUSTOMER_NO_RESPONSE"
+    # Back out on the road: an attempt in progress, not a standing NDR — even
+    # though ndrStatus still says rescheduled.
+    p = classify_ekart(EK_RETRY_IN_PROGRESS)
+    assert p["state"] == "in_transit" and p["attempts"] == 2
+    assert classify_ekart(EK_NDR_BY_FIELD)["attempts"] == 1        # the field still counts when present
 
 
 def test_delayed_is_edd_plus_one_day_and_only_while_active():

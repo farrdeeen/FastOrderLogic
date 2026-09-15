@@ -22,6 +22,16 @@ const TABS = [
   ["all", "All"],
 ];
 
+// Delivery attempts so far. Delhivery reports them; Ekart's are counted from
+// its "Out for Delivery" scans (services/shipment_tracker.classify_ekart).
+const ATTEMPT_OPTIONS = [
+  ["", "Any attempts"],
+  ["0", "Not attempted"],
+  ["1", "1 attempt"],
+  ["2", "2 attempts"],
+  ["3+", "3+ attempts"],
+];
+
 const STATE_BADGE = {
   in_transit: ["badge-blue", "In transit"],
   ndr: ["badge-amber", "NDR"],
@@ -56,6 +66,10 @@ const STYLES = `
   .sp-bar {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     flex-wrap: wrap; margin-bottom: 10px; font-size: 12px; color: var(--text3);
+  }
+  .sp-select {
+    font: inherit; font-size: 12.5px; padding: 6px 8px; border-radius: 8px;
+    border: 1px solid var(--border2); background: var(--surface); color: var(--text);
   }
   .sp-list { display: flex; flex-direction: column; gap: 8px; }
   .sp-row {
@@ -123,6 +137,7 @@ export default function ShipmentsPage({ focusOrderId, onFocusConsumed }) {
   injectShipmentStyles();
 
   const [tab, setTab] = useState(null); // decided once the first summary lands
+  const [attempts, setAttempts] = useState("");
   const [summary, setSummary] = useState(null);
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -143,11 +158,11 @@ export default function ShipmentsPage({ focusOrderId, onFocusConsumed }) {
     }
   }, []);
 
-  const loadRows = useCallback(async (which) => {
+  const loadRows = useCallback(async (which, tries = "") => {
     if (!which) return;
     setLoading(true);
     try {
-      const res = await api.get(`/couriers/shipments?filter=${which}`);
+      const res = await api.get("/couriers/shipments", { params: { filter: which, attempts: tries || undefined } });
       setRows(res.data?.rows || []);
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Failed to load shipments");
@@ -170,9 +185,9 @@ export default function ShipmentsPage({ focusOrderId, onFocusConsumed }) {
   }, [tab, focusOrderId, loadSummary]);
 
   useEffect(() => {
-    loadRows(tab);
+    loadRows(tab, attempts);
     loadSummary();
-  }, [tab, loadRows, loadSummary]);
+  }, [tab, attempts, loadRows, loadSummary]);
 
   /* Live: the tracker writes one "shipment" relay event per cycle on the same
      /orders/ws the Orders table uses — no timers, no new route. */
@@ -194,7 +209,7 @@ export default function ShipmentsPage({ focusOrderId, onFocusConsumed }) {
         if (p.type !== "orders_changed" || p.action !== "shipment") return;
         window.clearTimeout(debounce);
         debounce = window.setTimeout(() => {
-          loadRows(tab);
+          loadRows(tab, attempts);
           loadSummary();
         }, 400);
       };
@@ -210,7 +225,7 @@ export default function ShipmentsPage({ focusOrderId, onFocusConsumed }) {
       window.clearTimeout(debounce);
       ws?.close();
     };
-  }, [tab, loadRows, loadSummary]);
+  }, [tab, attempts, loadRows, loadSummary]);
 
   /* A notification tap (or ?shipment=…) lands on its packet: scroll, flash, open. */
   useEffect(() => {
@@ -228,7 +243,7 @@ export default function ShipmentsPage({ focusOrderId, onFocusConsumed }) {
     try {
       const res = await api.post("/couriers/shipments/poll");
       toast.success(`Checked ${res.data?.polled ?? 0} parcels · ${res.data?.changed ?? 0} updated`);
-      await Promise.all([loadRows(tab), loadSummary()]);
+      await Promise.all([loadRows(tab, attempts), loadSummary()]);
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Refresh failed");
     } finally {
@@ -261,7 +276,7 @@ export default function ShipmentsPage({ focusOrderId, onFocusConsumed }) {
   const exportExcel = async () => {
     setExporting(true);
     try {
-      await downloadShipments(tab);
+      await downloadShipments(tab, attempts);
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Export failed");
     } finally {
@@ -296,7 +311,19 @@ export default function ShipmentsPage({ focusOrderId, onFocusConsumed }) {
           {summary?.polled_at ? `Couriers last checked ${ago(summary.polled_at)}` : "Not checked yet"}
           {" · "}delayed = more than a day past the courier's EDD
         </span>
-        <span style={{ display: "flex", gap: 6 }}>
+        <span style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          <select
+            className="sp-select"
+            value={attempts}
+            onChange={(e) => setAttempts(e.target.value)}
+            title="Filter by delivery attempts made so far"
+          >
+            {ATTEMPT_OPTIONS.map(([v, label]) => (
+              <option key={v} value={v}>
+                {label}
+              </option>
+            ))}
+          </select>
           <button
             className="lb-btn lb-btn-secondary"
             onClick={exportExcel}
@@ -315,7 +342,7 @@ export default function ShipmentsPage({ focusOrderId, onFocusConsumed }) {
         <div className="sp-empty">Loading…</div>
       ) : rows.length === 0 ? (
         <div className="sp-empty">
-          <div style={{ fontSize: 28, marginBottom: 6 }}>{tab === "delayed" || tab === "ndr" ? "🎉" : "📭"}</div>
+          <div style={{ fontSize: 28, marginBottom: 6 }}>{(tab === "delayed" || tab === "ndr") && !attempts ? "🎉" : "📭"}</div>
           Nothing here.
         </div>
       ) : (

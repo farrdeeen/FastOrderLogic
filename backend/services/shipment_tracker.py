@@ -25,7 +25,8 @@ can feed it later and the interval can stretch to hours.
 Live fields this is built on (probed 2026-09-12): Delhivery `Status.StatusType`
 UD/DL/RT, `DispatchCount`, `ExpectedDeliveryDate`, `DeliveryDate`,
 `RTOStartedDate`; Ekart `status`, `edd` (absent until pickup), `attempts`,
-`ndrStatus` (both absent on most shipments — read as 0 / "").
+`ndrStatus` (both absent on most shipments — read as 0 / ""); attempts are
+counted from "Out for Delivery" scans in `details` instead.
 """
 
 from __future__ import annotations
@@ -200,10 +201,17 @@ def classify_ekart(track: dict) -> dict:
     """Column patch from the normalised output of routes.ekart.track_shipment."""
     status = str(track.get("status") or "").strip()
     low = status.lower()
-    attempts = int(track.get("attempts") or 0)
     ndr = str(track.get("ndr_status") or "").strip()
-    latest = (track.get("timeline") or [{}])[0]
+    timeline = track.get("timeline") or [{}]
+    latest = timeline[0]
     last_at = _dt(latest.get("date"))
+    # Ekart's `attempts` field never arrives (0 on all 168 live rows), but its
+    # timeline logs one "Out for Delivery" scan per attempt — the same event
+    # Delhivery's DispatchCount counts. Verified on live NDR and delivered
+    # parcels 2026-09-15.
+    ofd_scans = sum(1 for e in timeline if str(e.get("status") or "").lower().startswith("out for delivery"))
+    attempts = max(int(track.get("attempts") or 0), ofd_scans)
+    out_for_delivery = low.startswith("out for delivery")
 
     if low.startswith("delivered"):
         state = "delivered"
@@ -211,7 +219,9 @@ def classify_ekart(track: dict) -> dict:
         state = "rto"
     elif "cancel" in low:
         state = "cancelled"
-    elif ndr or attempts >= 1 or _EKART_NDR.search(low):
+    # Same rule as Delhivery's "Dispatched": while the parcel is out on a
+    # (re)attempt nothing has failed yet, whatever the earlier scans say.
+    elif not out_for_delivery and (ndr or attempts >= 1 or _EKART_NDR.search(low)):
         state = "ndr"
     else:
         state = "in_transit"

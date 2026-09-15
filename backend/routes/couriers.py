@@ -198,10 +198,20 @@ _SHIPMENTS_SQL = f"""
 """
 
 
-def _shipment_rows(db: Session, filter: str, limit: int) -> list[dict]:
+# Delivery attempts: "0", "1", "2" exact, "3+" for three or more. Delhivery
+# reports DispatchCount; Ekart's are counted from its "Out for Delivery" scans.
+_ATTEMPT_FILTERS = {"0": "s.attempts = 0", "1": "s.attempts = 1", "2": "s.attempts = 2", "3+": "s.attempts >= 3"}
+
+
+def _shipment_rows(db: Session, filter: str, limit: int, attempts: Optional[str] = None) -> list[dict]:
     where = _SHIPMENT_FILTERS.get(filter)
     if where is None:
         raise HTTPException(400, f"Unknown filter '{filter}'")
+    if attempts:
+        clause = _ATTEMPT_FILTERS.get(attempts)
+        if clause is None:
+            raise HTTPException(400, f"Unknown attempts filter '{attempts}'")
+        where = f"({where}) AND {clause}"
     tracker.ensure_table(db)
     rows = db.execute(
         text(_SHIPMENTS_SQL.format(where=where)), {"lim": max(1, min(limit, 2000))}
@@ -212,11 +222,12 @@ def _shipment_rows(db: Session, filter: str, limit: int) -> list[dict]:
 @router.get("/shipments")
 def list_shipments(
     filter: str = "active",
+    attempts: Optional[str] = None,
     limit: int = 500,
     db: Session = Depends(get_db),
 ):
     """Every tracked parcel for the Shipments page, worst first."""
-    return {"filter": filter, "rows": _shipment_rows(db, filter, limit)}
+    return {"filter": filter, "attempts": attempts, "rows": _shipment_rows(db, filter, limit, attempts)}
 
 
 def shipment_status_label(row: dict) -> str:
@@ -236,6 +247,7 @@ def shipment_status_label(row: dict) -> str:
 @router.get("/shipments/export")
 def export_shipments(
     filter: str = "active",
+    attempts: Optional[str] = None,
     limit: int = 2000,
     db: Session = Depends(get_db),
 ):
@@ -248,7 +260,7 @@ def export_shipments(
         STYLE_AMBER, STYLE_GREEN, STYLE_PLAIN, STYLE_RED, write_sheet,
     )
 
-    rows = _shipment_rows(db, filter, limit)
+    rows = _shipment_rows(db, filter, limit, attempts)
     headers = [
         "Order ID", "Customer", "Mobile", "Courier", "AWB", "Status", "Shipped on",
         "Expected delivery", "Last update", "Updated at", "Attempts", "Delivered on",

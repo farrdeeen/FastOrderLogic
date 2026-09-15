@@ -6,7 +6,9 @@ export default function DeviceTransactionForm() {
   const { isSuperAdmin } = useAccess();
 
   const [vendor, setVendor] = useState("");
-  const [inOut, setInOut] = useState(1); // 1 = In, 2 = Out, 3 = Return
+  // 1 = In, 2 = Out, 3 = Return. Stock in is the super admin's: staff only
+  // ever scan serials against a pending task (see the pending list below).
+  const [inOut, setInOut] = useState(isSuperAdmin ? 1 : 2);
   const [modelName, setModelName] = useState("");
   const [price, setPrice] = useState("");
   const [remarks, setRemarks] = useState("");
@@ -55,7 +57,7 @@ export default function DeviceTransactionForm() {
     setOrderId("");
     setQuantity("");
     setSerials([""]);
-    setInOut(1);
+    setInOut(isSuperAdmin ? 1 : 2);
     setTask(null);
   };
 
@@ -346,7 +348,7 @@ export default function DeviceTransactionForm() {
                   </div>
                   <div style={styles.taskMeta}>
                     {row.vendor}
-                    {row.price != null && ` · ₹${row.price}`}
+                    {isSuperAdmin && row.price != null && ` · ₹${row.price}`}
                     {row.order_id && ` · ${row.order_id}`}
                     {` · ${row.create_date}`}
                   </div>
@@ -395,15 +397,17 @@ export default function DeviceTransactionForm() {
             <div style={styles.field}>
               <label style={styles.label}>Direction</label>
               <div style={styles.inOutGroup}>
-                <button
-                  style={{
-                    ...styles.inOutBtn,
-                    ...(inOut === 1 ? styles.inOutBtnIn : {}),
-                  }}
-                  onClick={() => setInOut(1)}
-                >
-                  ↓ In
-                </button>
+                {isSuperAdmin && (
+                  <button
+                    style={{
+                      ...styles.inOutBtn,
+                      ...(inOut === 1 ? styles.inOutBtnIn : {}),
+                    }}
+                    onClick={() => setInOut(1)}
+                  >
+                    ↓ In
+                  </button>
+                )}
                 <button
                   style={{
                     ...styles.inOutBtn,
@@ -439,7 +443,8 @@ export default function DeviceTransactionForm() {
             />
           </div>
 
-          {/* Price */}
+          {/* Price — the purchase price of a task is not for staff eyes */}
+          {(isSuperAdmin || !assignMode) && (
           <div style={styles.field}>
             <label style={styles.label}>Price (₹)</label>
             <input
@@ -453,6 +458,7 @@ export default function DeviceTransactionForm() {
               onChange={(e) => setPrice(e.target.value)}
             />
           </div>
+          )}
 
           {/* Quantity — only meaningful for a pending task */}
           {showQuantity && (

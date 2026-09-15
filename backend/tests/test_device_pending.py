@@ -109,7 +109,20 @@ check("edit → 404", raises_404(lambda: dt.update_pending(task.auto_id, dt.Pend
 check("delete → 404", raises_404(lambda: dt.delete_pending(task.auto_id, db)))
 check("no extra rows leaked", count("1=1") == 2)
 
-print("\n5. delete an open task")
+print("\n5. staff cannot book stock in directly")
+STAFF = {"fol_is_super_admin": False}
+SUPER = {"fol_is_super_admin": True}
+bulk_in = dt.BulkDeviceTransactionIn(vendor="FIA", in_out=1, model_name="Raivens_SBI-", serials=["S7"])
+try:
+    run(dt.bulk_create_device_transactions(bulk_in, db, STAFF)); check("staff IN → 403", False)
+except HTTPException as e:
+    check("staff IN → 403", e.status_code == 403)
+run(dt.bulk_create_device_transactions(dt.BulkDeviceTransactionIn(vendor="Shop", in_out=2, model_name="Raivens_SBI-", serials=["S1"]), db, STAFF))
+check("staff OUT still works", count("in_out = 2") == 1)
+run(dt.bulk_create_device_transactions(bulk_in, db, SUPER))
+check("super admin IN works", count("in_out = 1 AND device_srno = 'S7'") == 1)
+
+print("\n6. delete an open task")
 t2 = run(dt.create_pending(dt.PendingIn(vendor="Proedge", model_name="DaSh_antenna", quantity=10), db))
 run(dt.delete_pending(t2.auto_id, db))
 check("deleted", count("in_out = 9") == 0)

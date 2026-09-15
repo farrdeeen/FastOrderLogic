@@ -49,9 +49,9 @@ export const downloadOrderSerials = async (orderId) => {
 };
 
 /* The Shipments page's open tab as .xlsx, rows coloured like the page. */
-export const downloadShipments = async (filter) => {
+export const downloadShipments = async (filter, attempts) => {
   const res = await api.get("/couriers/shipments/export", {
-    params: { filter },
+    params: { filter, attempts: attempts || undefined },
     responseType: "blob",
   });
   saveBlob(res.data, `shipments-${filter}-${new Date().toISOString().slice(0, 10)}.xlsx`);

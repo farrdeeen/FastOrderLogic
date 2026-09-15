@@ -22,7 +22,16 @@ from typing import Optional
 from database import SessionLocal
 from services.xlsx_writer import write_sheet
 
-router = APIRouter(prefix="/serial-search", tags=["Serial Search"])
+from auth.clerk_auth import get_current_user
+
+# Was unauthenticated: purchase prices, customer names, mobiles and addresses
+# for anyone who could reach the API. Any signed-in dashboard user may search
+# (the Orders lightbox exports through here too, whatever pages it holds).
+router = APIRouter(
+    prefix="/serial-search",
+    tags=["Serial Search"],
+    dependencies=[Depends(get_current_user)],
+)
 
 
 def get_db():
@@ -49,6 +58,7 @@ def _enrich_tx(row: dict) -> dict:
 def search_by_serial(
     q: str = Query(..., min_length=1, description="Serial / IMEI number (partial match OK)"),
     db: Session = Depends(get_db),
+    user: dict = Depends(get_current_user),
 ):
     """
     Returns the full lifecycle of every serial number matching *q*.
@@ -101,6 +111,9 @@ def search_by_serial(
     if not rows:
         return {"serials": []}
 
+    # The IN row's price is what we paid the vendor — super admin's business only.
+    show_cost = bool(user.get("fol_is_super_admin"))
+
     # Group by serial number
     grouped: dict = {}
     for r in rows:
@@ -124,7 +137,7 @@ def search_by_serial(
             "in_out":      d["in_out"],
             "in_out_label": IN_OUT_LABEL.get(d["in_out"], str(d["in_out"])),
             "create_date": str(d["create_date"]) if d["create_date"] else None,
-            "price":       float(d["price"]) if d["price"] is not None else None,
+            "price":       float(d["price"]) if d["price"] is not None and (show_cost or d["in_out"] != 1) else None,
             "remarks":     d["remarks"],
             "order_id":    d["order_id"],
         }
