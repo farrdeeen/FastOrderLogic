@@ -48,6 +48,7 @@ _RECEIVED = re.compile(r"\b(received|recieved|recd|ok|okay|done|confirm(?:ed)?)\
 _FIELD_SPLIT = re.compile(r"\b(order|utr|amount|amt|date)\s*(?:id|no\.?|number)?\s*[:=]\s*", re.I)
 _DATE_FORMATS = ("%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y", "%Y-%m-%d", "%d %b %Y", "%d %B %Y", "%d.%m.%Y")
 _COLUMNS_READY = False
+RECEIPT_THANKS = "Thank you for choosing us. We value your trust and are committed to quality products and excellent service."
 
 
 def ensure_receipt_columns(db) -> None:
@@ -174,6 +175,10 @@ def build_payment_receipt_image(
     _draw_centered(draw, x + 210, y + 16, stamp, _font(36, bold=True), stamp_fill)
 
     y += 120
+    for wrapped in _wrap(draw, RECEIPT_THANKS, body_font, right - x):
+        _draw_centered(draw, 500, y, wrapped, body_font, "#333333")
+        y += 34
+    y += 16
     draw.line((x, y, right, y), fill="#cccccc", width=2)
     draw.text((x, y + 20), DISPATCH_SELLER_NAME, fill="#555555", font=small_font)
     draw.text((x, y + 50), f"Generated {datetime.now().strftime('%d %b %Y, %I:%M %p')}", fill="#555555", font=small_font)
