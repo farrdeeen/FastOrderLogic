@@ -2308,7 +2308,7 @@ function PostPickerPanel({
 }
 
 // ── Message bubble ────────────────────────────────────────────────────────────
-function QuotedReply({ replyTo }) {
+function QuotedReply({ replyTo, onJump }) {
   if (!replyTo) return null;
   if (replyTo.missing || replyTo.matched_approximately) return null;
   const who =
@@ -2324,6 +2324,7 @@ function QuotedReply({ replyTo }) {
       : "(message)");
   return (
     <Box
+      onClick={replyTo.wa_id && onJump ? () => onJump(replyTo.wa_id) : undefined}
       sx={{
         borderLeft: `3px solid ${WA.greenDark}`,
         background: "rgba(0,0,0,0.04)",
@@ -2332,6 +2333,7 @@ function QuotedReply({ replyTo }) {
         py: "4px",
         mb: "4px",
         maxWidth: "100%",
+        cursor: replyTo.wa_id && onJump ? "pointer" : "default",
       }}
     >
       <Box sx={{ fontSize: 11, fontWeight: 700, color: WA.greenDark }}>
@@ -2353,7 +2355,7 @@ function QuotedReply({ replyTo }) {
   );
 }
 
-function MessageBubble({ msg, onPreview, operatorImage, onReply }) {
+function MessageBubble({ msg, onPreview, operatorImage, onReply, onJump }) {
   const { sender } = msg;
   const meta = parseMeta(msg.meta);
   const replyTo = meta.reply_to || null;
@@ -2501,6 +2503,7 @@ function MessageBubble({ msg, onPreview, operatorImage, onReply }) {
 
   return (
     <Box
+      id={msg.wa_message_id ? `wa-${msg.wa_message_id}` : undefined}
       sx={{
         ...chatStyles.msgWrapper(sender),
         "&:hover .fol-reply-btn": { opacity: 1 },
@@ -2515,7 +2518,7 @@ function MessageBubble({ msg, onPreview, operatorImage, onReply }) {
           padding: hasRichCard ? "6px" : chatStyles.bubble(sender).padding,
         }}
       >
-        {replyTo && <QuotedReply replyTo={replyTo} />}
+        {replyTo && <QuotedReply replyTo={replyTo} onJump={onJump} />}
         {showText && (
           <span style={{ padding: hasRichCard ? "2px 4px" : 0 }}>
             {msg.message}
@@ -2737,6 +2740,25 @@ export default function ChatWindow({
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
   }, []);
+
+  // Clicking a quoted message scrolls to the original and flashes it. Only the
+  // last 100 messages are loaded, so an older original just gets a toast.
+  const jumpToMessage = useCallback((waId) => {
+    const el = document.getElementById(`wa-${waId}`);
+    if (!el) {
+      showToast("Original message isn't loaded in this view.", "error");
+      return;
+    }
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.animate(
+      [
+        { background: "rgba(37,211,102,0.35)" },
+        { background: "rgba(37,211,102,0.35)", offset: 0.6 },
+        { background: "transparent" },
+      ],
+      { duration: 1600, easing: "ease-out" },
+    );
+  }, [showToast]);
 
   const loadMessages = useCallback(
     async (sessionId, reset = false) => {
@@ -3425,6 +3447,7 @@ export default function ChatWindow({
                 setReplyTo(m);
                 textareaRef.current?.focus();
               }}
+              onJump={jumpToMessage}
             />
           ),
         )}
