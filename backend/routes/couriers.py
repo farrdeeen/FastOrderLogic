@@ -176,6 +176,7 @@ _SHIPMENT_FILTERS = {
     "ndr": "s.state = 'ndr'",
     "active": "s.state IN ('in_transit','ndr')",
     "delivered": "s.state = 'delivered'",
+    "rto": "s.state = 'rto'",
 }
 
 _SHIPMENTS_SQL = f"""
@@ -306,6 +307,7 @@ def shipments_summary(db: Session = Depends(get_db)):
                    COALESCE(SUM(s.state = 'ndr'), 0)                             AS ndr,
                    COALESCE(SUM(s.state IN ('in_transit','ndr')), 0)             AS active,
                    COALESCE(SUM(s.state = 'delivered'), 0)                       AS delivered,
+                   COALESCE(SUM(s.state = 'rto'), 0)                             AS rto,
                    COUNT(*)                                                      AS total,
                    MAX(s.polled_at)                                              AS polled_at
               FROM shipment_tracking s
