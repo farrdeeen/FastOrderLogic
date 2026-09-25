@@ -290,6 +290,7 @@ export default function OrderLightbox({
       setMobileValue(cust.mobile || "");
     }
     setAwbFieldVal(order.awb_number || "");
+    setInvoiceFieldVal(order.invoice_number || "");
     setCourierPartner(order.courier_partner || null);
     setLocalPayStatus(order.payment_status);
   }, [order]);

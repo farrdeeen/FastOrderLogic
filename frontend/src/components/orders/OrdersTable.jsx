@@ -985,7 +985,9 @@ export default function OrdersTable({
 
       {activeOrder && (
         <OrderLightbox
-          order={activeOrder}
+          order={
+            orders.find((o) => o.order_id === activeOrder.order_id) || activeOrder
+          }
           details={detailsCache[activeOrder.order_id]}
           loading={loadingDetails[activeOrder.order_id]}
           invoiceLoading={invoiceLoading[activeOrder.order_id]}

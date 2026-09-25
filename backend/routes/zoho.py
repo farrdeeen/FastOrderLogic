@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from auth.clerk_auth import get_current_user as require_user
 from database import get_db
 from models import Order
+from routes.orders import notify_order_change
 from services import razorpay_settlements, zoho_reconciliation
 
 load_dotenv()
@@ -685,6 +686,7 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
         return {
             "message": "Invoice already created",
             "invoice_id": order_row.invoice_id,
+            "invoice_number": order_row.invoice_number,
         }
 
     invoice_payload = _build_document_payload(order_id, order_row, db)
@@ -720,6 +722,10 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
         },
     )
     db.commit()
+    # Writing invoice_number is an order change like any other — without this the
+    # table's live socket never hears about it and the Invoice column stays empty
+    # until a reload.
+    notify_order_change(order_id, "updated")
 
     # If this order was quoted first, close the quotation off in Zoho so it does
     # not sit in the open-estimates list forever. Best effort only — the invoice
@@ -735,7 +741,9 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
     except Exception as exc:
         logger.warning("Could not close estimate for order %s: %s", order_id, exc)
 
-    return res
+    # Lifted out of res["invoice"] so the caller can patch its row immediately
+    # rather than waiting for the change event to come back round.
+    return {**res, "invoice_number": inv["invoice_number"]}
 
 
 # --------------------------------------------------
@@ -926,6 +934,7 @@ def create_bulk_batch_invoice(
         {"inv_no": inv["invoice_number"], "inv_id": inv["invoice_id"], "oid": order_id},
     )
     db.commit()
+    notify_order_change(order_id, "updated")
 
     return {
         "order_id": order_id,
