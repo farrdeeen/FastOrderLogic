@@ -80,6 +80,25 @@ def ensure_receipt_columns(db) -> None:
         logger.warning("Receipt columns migration skipped: %s", exc)
 
 
+def whatsapp_window_open(db, session_id: int, cutoff: Optional[datetime] = None) -> bool:
+    """Has the customer messaged us in the last 24 hours?
+
+    Meta accepts a free-form message — which the receipt image is — only inside
+    that window. Outside it the send API still answers 200 and the message dies
+    minutes later as error 131047, reported on the status webhook and nowhere
+    else, so no exception ever tells the caller. Asking first is the only way to
+    know: on 2026-09-25 five of six backfilled store/Wix receipts were accepted
+    and then silently dropped. Shut window → raise, and let the caller fall back
+    to an approved template, which is deliverable at any time.
+    """
+    row = db.execute(
+        text("SELECT 1 FROM chat_messages WHERE session_id = :sid AND sender = 'user' "
+             "AND timestamp > :cutoff LIMIT 1"),
+        {"sid": session_id, "cutoff": cutoff or (datetime.now() - timedelta(hours=24))},
+    ).first()
+    return bool(row)
+
+
 def parse_payment_note(note: str) -> dict:
     """`Order: X, UTR: Y, Amount: Z, Date: D` — labels in any order, separated by
     commas, newlines or plain spaces. Returns order_id / utr / amount / paid_on
@@ -313,6 +332,13 @@ async def send_payment_receipt(
     try:
         if not is_public_http_url(slip["public_url"]):
             raise RuntimeError("Public media URL missing. Set CHAT_MEDIA_PUBLIC_BASE_URL or PUBLIC_BACKEND_URL.")
+        # ponytail: a shut window costs the customer the receipt image — the
+        # caller can only fall back to a text template. Get a payment_received
+        # template with an image header approved and the PNG itself can go.
+        if not whatsapp_window_open(db, session_id):
+            raise RuntimeError(
+                "customer's 24-hour WhatsApp window is closed, a receipt image cannot be delivered"
+            )
         wa_resp = await send_image_message(phone, slip["public_url"], caption=caption)
         save_message(
             db, session_id, "system", caption, wa_message_id=_wa_message_id(wa_resp),

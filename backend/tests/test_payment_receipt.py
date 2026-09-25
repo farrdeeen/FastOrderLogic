@@ -65,6 +65,27 @@ def test_render(tmp_capture):
     Path(os.environ.get("RECEIPT_PREVIEW", "/dev/null")).write_bytes(data) if os.environ.get("RECEIPT_PREVIEW") else None
 
 
+def test_whatsapp_window():
+    """Only the customer's own inbound message inside 24h opens the window. Our
+    own outbound messages do not — that was the 131047 bounce."""
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    db = sessionmaker(bind=create_engine("sqlite://"))()
+    db.execute(text("CREATE TABLE chat_messages (session_id INT, sender TEXT, timestamp DATETIME)"))
+    for sid, sender, hours in [(1, "user", 2), (2, "user", 30), (3, "ai", 1), (3, "system", 1)]:
+        db.execute(text("INSERT INTO chat_messages VALUES (:s,:w,:t)"),
+                   {"s": sid, "w": sender, "t": datetime.now() - timedelta(hours=hours)})
+    db.commit()
+    try:
+        assert prs.whatsapp_window_open(db, 1) is True
+        assert prs.whatsapp_window_open(db, 2) is False, "30h-old reply must not count"
+        assert prs.whatsapp_window_open(db, 3) is False, "our own messages must not count"
+        assert prs.whatsapp_window_open(db, 99) is False, "no history at all"
+    finally:
+        db.close()
+
+
 def test_gateway_autosend():
     """The production SELECT + claim of autosend_gateway_receipts, run against
     real SQLite. Only a Razorpay `pay_…` capture may be receipted on its own —
@@ -136,5 +157,6 @@ if __name__ == "__main__":
     test_parse_note()
     test_received_regex()
     test_render(captured)
+    test_whatsapp_window()
     test_gateway_autosend()
     print("payment receipt: all checks passed")
