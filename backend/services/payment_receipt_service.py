@@ -1,6 +1,7 @@
 """Payment receipt — one image per order, sent to the customer's WhatsApp chat.
 
-Two ways in, one rule: money only enters through the accounts number.
+Three ways in. Money a human records only ever enters through the accounts
+number; money a payment gateway already took records itself.
 
   • Staff type `Order: X, UTR: Y, Amount: Z, Date: D` into the dashboard chat
     with ACCOUNTS_PHONE. The accountant quote-replies "received" from their
@@ -8,6 +9,9 @@ Two ways in, one rule: money only enters through the accounts number.
   • The "Send payment receipt" button in the chat info panel re-sends the
     order's current receipt. It never adds money and refuses an order with no
     payment on record, so nobody can mark an order paid from the chat page.
+  • autosend_gateway_receipts() picks up orders the mtm-store / Wix Razorpay
+    checkouts stamped with a captured `pay_…` id, which no webhook of ours ever
+    sees. Polled from order_notification_poller.
 
 The receipt number is generated once and reused on every re-send; the UNIQUE
 index makes a second order with the same number impossible. Every receipt
@@ -19,7 +23,7 @@ import logging
 import os
 import re
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import BytesIO
 from typing import Optional
 
@@ -330,6 +334,81 @@ async def send_payment_receipt(
         )
     result["slip_url"] = slip["public_url"]
     return result
+
+
+RECEIPT_AUTOSEND_DAYS = int(os.getenv("RECEIPT_AUTOSEND_DAYS", "2"))
+
+
+async def autosend_gateway_receipts(db, limit: int = 10) -> int:
+    """Receipt the gateway payments no webhook ever tells us about.
+
+    mtm-store and Wix take the money through Razorpay Checkout, not through our
+    payment links, so `payment_link.paid` never fires and the webhook in
+    routes/razorpay_webhook.py never sees them — verified live: of one week's 29
+    captured payments, only the 9 link payments produced a receipt. Their
+    Razorpay notes carry no order id either (the store puts `c0`, Wix puts
+    `wixOrderId`), and the payment exists before our order row does, so the
+    webhook could not resolve them even if it handled the event.
+
+    What both paths DO write is the captured `pay_…` id into orders.utr_number.
+    That is proof enough that the gateway took the money, which is the same
+    licence the webhook works under — so send the receipt the webhook would have
+    sent. Nothing else is trusted: a hand-typed bank UTR still belongs to the
+    accountant's quote-reply flow.
+
+    Bounded to RECEIPT_AUTOSEND_DAYS (default 2) so switching this on cannot
+    blast receipts at months of historical orders — 130 of them qualify today.
+    """
+    ensure_receipt_columns(db)
+    rows = db.execute(
+        text("""
+            SELECT order_id, utr_number, total_amount
+            FROM orders
+            WHERE payment_status = 'paid'
+              AND receipt_number IS NULL
+              AND COALESCE(amount_paid, 0) = 0
+              AND utr_number LIKE 'pay!_%' ESCAPE '!'
+              AND send_whatsapp = 1
+              AND created_at > :cutoff
+            ORDER BY created_at DESC
+            LIMIT :lim
+        """),
+        {"cutoff": datetime.now() - timedelta(days=RECEIPT_AUTOSEND_DAYS), "lim": limit},
+    ).mappings().all()
+
+    # The same function the webhook uses, so these orders get the identical
+    # treatment: money recorded, receipt image sent, and the order_confirmation
+    # template as the fallback when the customer's 24-hour window is shut — which
+    # for a store or Wix buyer who never messaged us is the normal case.
+    from services.razorpay_confirmation_service import record_confirmed_razorpay_payment
+
+    sent = 0
+    for row in rows:
+        order_id = row["order_id"]
+        try:
+            # Both gunicorn workers poll. Writing a receipt number first, onto a
+            # row that has none, IS the claim — the loser gets rowcount 0 and
+            # skips. send_payment_receipt then reuses the number we just wrote.
+            claimed = db.execute(
+                text("UPDATE orders SET receipt_number = :rc "
+                     "WHERE order_id = :oid AND receipt_number IS NULL"),
+                {"rc": f"RC{secrets.token_hex(5).upper()}", "oid": order_id},
+            ).rowcount
+            db.commit()
+            if claimed != 1:
+                continue
+            # utr_number stays None: it already holds this pay_ id, and passing it
+            # back would trip the webhook's "seen this one" guard on every order.
+            result = await record_confirmed_razorpay_payment(
+                db, order_id, float(row["total_amount"] or 0),
+                razorpay_payment_id=row["utr_number"],
+            )
+            sent += 1
+            logger.info("Gateway receipt for %s: %s", order_id, result.get("status"))
+        except Exception:
+            db.rollback()
+            logger.exception("Gateway receipt failed for %s", order_id)
+    return sent
 
 
 async def post_payment_check(db, order_id: str, utr: str, amount: float) -> dict:

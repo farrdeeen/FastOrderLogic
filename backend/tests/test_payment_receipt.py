@@ -10,7 +10,7 @@ Run: python tests/test_payment_receipt.py
 
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -65,6 +65,65 @@ def test_render(tmp_capture):
     Path(os.environ.get("RECEIPT_PREVIEW", "/dev/null")).write_bytes(data) if os.environ.get("RECEIPT_PREVIEW") else None
 
 
+def test_gateway_autosend():
+    """The production SELECT + claim of autosend_gateway_receipts, run against
+    real SQLite. Only a Razorpay `pay_…` capture may be receipted on its own —
+    everything else stays the accountant's call."""
+    import asyncio
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    engine = create_engine("sqlite://")
+    db = sessionmaker(bind=engine)()
+    db.execute(text("""
+        CREATE TABLE orders (order_id TEXT PRIMARY KEY, payment_status TEXT, receipt_number TEXT,
+                             amount_paid NUMERIC, total_amount NUMERIC, utr_number TEXT,
+                             send_whatsapp INT, created_at DATETIME)
+    """))
+    rows = [
+        # order_id, payment_status, receipt_number, amount_paid, utr, send_whatsapp, age_days
+        ("STORE-OK",      "paid",    None,   0, "pay_TgCeVzxLVEw448", 1, 0),   # the only one
+        ("WIX-OK",        "paid",    None,   0, "pay_Tg6mHtngDG0ogO", 1, 1),   # the only other one
+        ("ALREADY",       "paid",    "RC1",  0, "pay_x", 1, 0),
+        ("PART-PAID",     "paid",    None, 500, "pay_x", 1, 0),
+        ("NOT-PAID",      "pending", None,   0, "pay_x", 1, 0),
+        ("WA-OFF",        "paid",    None,   0, "pay_x", 0, 0),
+        ("TOO-OLD",       "paid",    None,   0, "pay_x", 1, 10),
+        ("BANK-UTR",      "paid",    None,   0, "412345678901", 1, 0),
+        ("NO-REFERENCE",  "paid",    None,   0, None, 1, 0),
+    ]
+    for oid, status, rc, paid, utr, wa, age in rows:
+        db.execute(text("INSERT INTO orders VALUES (:o,:s,:rc,:p,2451,:u,:w,:c)"),
+                   {"o": oid, "s": status, "rc": rc, "p": paid, "u": utr, "w": wa,
+                    "c": datetime.now() - timedelta(days=age)})
+    db.commit()
+
+    import services.razorpay_confirmation_service as rcs
+    seen = []
+    real = rcs.record_confirmed_razorpay_payment
+
+    async def fake_send(_db, order_id, amount, **kw):
+        seen.append((order_id, amount, kw.get("razorpay_payment_id")))
+        return {"status": "order_payment_recorded"}
+
+    rcs.record_confirmed_razorpay_payment = fake_send
+    try:
+        assert asyncio.run(prs.autosend_gateway_receipts(db)) == 2, seen
+        assert sorted(o for o, _a, _p in seen) == ["STORE-OK", "WIX-OK"], seen
+        # The order total is what was received, and the pay_ id goes through as
+        # the payment id — never as the utr, or the webhook's dedup guard fires.
+        assert ("STORE-OK", 2451.0, "pay_TgCeVzxLVEw448") in seen, seen
+        # Claimed rows carry a receipt number now, so a second pass is a no-op —
+        # which is also what stops the other gunicorn worker double-sending.
+        assert asyncio.run(prs.autosend_gateway_receipts(db)) == 0
+        assert len(seen) == 2, seen
+        claimed = db.execute(text("SELECT receipt_number FROM orders WHERE order_id='STORE-OK'")).scalar()
+        assert claimed and claimed.startswith("RC") and len(claimed) == 12, claimed
+    finally:
+        rcs.record_confirmed_razorpay_payment = real
+        db.close()
+
+
 if __name__ == "__main__":
     captured = {}
 
@@ -77,4 +136,5 @@ if __name__ == "__main__":
     test_parse_note()
     test_received_regex()
     test_render(captured)
+    test_gateway_autosend()
     print("payment receipt: all checks passed")

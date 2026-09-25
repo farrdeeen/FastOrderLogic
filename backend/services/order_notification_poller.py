@@ -288,6 +288,18 @@ async def run_order_notify_poll_once() -> int:
     return len(order_ids)
 
 
+async def run_receipt_autosend_poll_once() -> int:
+    """Receipt the orders a payment gateway marked paid behind our back — the
+    mtm-store and Wix checkouts, which never fire our Razorpay webhook."""
+    from services.payment_receipt_service import autosend_gateway_receipts
+
+    db = SessionLocal()
+    try:
+        return await autosend_gateway_receipts(db)
+    finally:
+        db.close()
+
+
 async def _order_notify_loop() -> None:
     interval = _env_int("ORDER_NOTIFY_POLL_SECONDS", 30)
     while True:
@@ -295,6 +307,11 @@ async def _order_notify_loop() -> None:
             await run_order_notify_poll_once()
         except Exception as exc:
             logger.exception("Order WhatsApp notify poll cycle failed: %s", exc)
+        # Its own try: a bad order must not stop order notifications.
+        try:
+            await run_receipt_autosend_poll_once()
+        except Exception as exc:
+            logger.exception("Gateway receipt poll cycle failed: %s", exc)
         await asyncio.sleep(interval)
 
 
