@@ -48,6 +48,20 @@ def test_invoice_creation_is_announced(monkeypatch):
     assert announced == [("12345#00001", "updated")], "no event → no live refresh"
 
 
+def test_pressing_invoice_again_still_announces(monkeypatch):
+    # Two staffers pressing Invoice on the same order is routine. The re-press
+    # returns the existing number to THAT browser; every other browser learns it
+    # only from the event, so the early return has to announce as well.
+    announced = []
+    _patch(monkeypatch, announced)
+    monkeypatch.setattr(zoho, "_load_order",
+                        lambda oid, db: type("O", (), {"invoice_id": "99887766",
+                                                      "invoice_number": "INV-000123"})())
+    res = zoho.create_invoice("12345#00001", db=_StubDB())
+    assert res["invoice_number"] == "INV-000123"
+    assert announced == [("12345#00001", "updated")], "re-press said nothing"
+
+
 def test_invoice_number_comes_back_at_the_top_level(monkeypatch):
     # The caller patches its own row from this, so it must not stay nested
     # inside res["invoice"].

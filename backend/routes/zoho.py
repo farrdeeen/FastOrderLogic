@@ -683,6 +683,10 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
     order_row = _load_order(order_id, db)
 
     if order_row.invoice_id:
+        # Announce here too. Two staffers pressing Invoice on the same order is
+        # routine, and the second press is the only signal the OTHER browsers get
+        # — without it they sit on an empty Invoice column until a reload.
+        notify_order_change(order_id, "updated")
         return {
             "message": "Invoice already created",
             "invoice_id": order_row.invoice_id,

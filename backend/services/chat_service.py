@@ -139,53 +139,43 @@ def _collect_unanswered_user_text(db: Session, session_id: int) -> str:
 # Official support contacts — ALWAYS appended (deterministically, not left to
 # the LLM) on every human-handover message: Support menu pick, service
 # escalation, and cancel escalation.
-# No hardcoded default: the WhatsApp support link is only ever sent when
-# SUPPORT_WA_LINK is set in the environment. Unset (the default) means the
-# handover footer carries the phone numbers and nothing else.
-_SUPPORT_WA_LINK = os.getenv("SUPPORT_WA_LINK", "").strip()
+# Solvo is our WhatsApp support agent — it holds the device troubleshooting,
+# installation and RD-service knowledge, so every support/installation/technical
+# turn hands the customer this link. Defaulted in code rather than left to the
+# environment: the env var was never set on the server, which meant the link was
+# never actually sent. SUPPORT_WA_LINK still overrides it.
+_SUPPORT_WA_LINK = os.getenv(
+    "SUPPORT_WA_LINK", "https://wa.me/message/YWM7XQZDBAECD1",
+).strip()
 _SUPPORT_PHONE = os.getenv("SUPPORT_PHONE", "9355754722")
 _SUPPORT_LANDLINE = os.getenv("SUPPORT_LANDLINE", "911147186444")
 
 
-def _has_purchase_history(db: Session, phone: str) -> bool:
-    """True if this phone has ANY non-rejected order on file — i.e. they're a
-    real customer who has actually bought something from us, not a browser who
-    never ordered. Deliberately NOT scoped to a specific SKU: a support/repair
-    conversation ("device kaam nahi kar raha", "installation kara dijiye") often
-    carries no in-session product card, so current_product is empty even though
-    the customer genuinely owns a device. WHETHER this is a support request is
-    decided entirely by the LLM intent classifier upstream (no keyword
-    triggers) — this check only confirms they're an existing customer before
-    handing them the direct WhatsApp support line."""
-    digits = re.sub(r"\D", "", str(phone or ""))[-10:]
-    if len(digits) < 7:
-        return False
-    tail = f"%{digits}"
-    try:
-        row = db.execute(
-            text("""
-                SELECT 1
-                FROM orders o
-                LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
-                LEFT JOIN customer c ON c.customer_id = o.customer_id
-                WHERE (oc.mobile LIKE :t OR c.mobile LIKE :t)
-                  AND LOWER(COALESCE(o.order_status,'')) <> 'rejected'
-                LIMIT 1
-            """),
-            {"t": tail},
-        ).first()
-        return bool(row)
-    except Exception as exc:
-        logger.debug("_has_purchase_history lookup failed: %s", exc)
-        return False
+def support_wa_line(language: str = "en") -> str:
+    """The one line that hands the customer Solvo, our WhatsApp support agent.
+
+    Single source for every place that offers device support: the service/support
+    escalation footer, an installation or driver/RD-service answer, and the review
+    message that follows a dispatch slip (see dispatch_slip_service)."""
+    if not _SUPPORT_WA_LINK:
+        return ""
+    hi = (language or "en").lower() != "en"
+    return (
+        (
+            "Device installation ya technical help ke liye hamare support agent Solvo se "
+            "WhatsApp par baat karein: "
+            if hi
+            else "For installation or device troubleshooting, message our support agent Solvo "
+            "on WhatsApp: "
+        )
+        + _SUPPORT_WA_LINK
+    )
 
 
 def _support_footer(language: str, include_wa_link: bool = False) -> str:
     """The fixed contact block every handover message must carry: call number
-    and office hours (Mon–Sat, 11:00 AM – 8:00 PM). The WhatsApp support link is
-    included only when BOTH SUPPORT_WA_LINK is configured in the environment and
-    the caller has verified (via _has_purchase_history) that this is a real
-    customer being handed off — never a blanket default to a browsing chat.
+    and office hours (Mon–Sat, 11:00 AM – 8:00 PM), plus — on a support handover —
+    the Solvo WhatsApp line.
 
     The wording of the opening line is a Brain-Map block (Fixed messages), so the
     hours and phrasing can be changed without a deploy; the numbers stay in the
@@ -195,11 +185,8 @@ def _support_footer(language: str, include_wa_link: bool = False) -> str:
         core_rules.text_for("msg_support_footer_hi" if hi else "msg_support_footer_en"),
         f"Phone: {_SUPPORT_LANDLINE} | Mobile: {_SUPPORT_PHONE}",
     ]
-    if include_wa_link and _SUPPORT_WA_LINK:
-        lines.append(
-            ("WhatsApp par message karein: " if hi else "Message our support team: ")
-            + _SUPPORT_WA_LINK
-        )
+    if include_wa_link:
+        lines.append(support_wa_line(language))
     # Drop empties so a switched-off message block can't leave a blank first line —
     # the phone numbers must survive whatever the admin does to the wording.
     return "\n".join(line for line in lines if line)
@@ -2352,11 +2339,11 @@ async def handle_inbound_message(
                                                 extra=core_rules.text_for("dir_service_handoff")),
         )
         # Deterministic: every service escalation carries the official contact
-        # block. The LLM intent classifier already decided this is a service
-        # request (no keyword triggers) — the wa.me link is added when that
-        # customer has real purchase history, i.e. they're not a stranger.
-        _wa_ok = _has_purchase_history(db, phone)
-        reply = f"{reply}\n\n{_support_footer(language, include_wa_link=_wa_ok)}"
+        # block AND Solvo's WhatsApp line. The LLM intent classifier already
+        # decided this is a device problem (no keyword triggers), and Solvo is
+        # where the troubleshooting knowledge lives — so it goes out every time,
+        # not only to customers we can match to a past order.
+        reply = f"{reply}\n\n{_support_footer(language, include_wa_link=True)}"
         await _send_text_and_save_ai(
             db,
             session_id,
@@ -3177,6 +3164,17 @@ async def handle_inbound_message(
     if _ORDER_SUMMARY_MARKER in clean_reply:
         clean_reply = clean_reply.replace(_ORDER_SUMMARY_MARKER, "").strip()
         _reply_meta["flow"] = "order_summary_confirm"
+
+    # Installation / driver / RD-service / "kaise use karein" questions are
+    # answered here from the training doc rather than escalated (see
+    # _is_support_query), so the service-escalation footer above never runs for
+    # them — which left the one place that genuinely needs Solvo without his
+    # link. Append it to the answer instead of handing the turn to a human.
+    if support_query and "flow" not in _reply_meta:
+        _wa_line = support_wa_line(language)
+        if _wa_line and _SUPPORT_WA_LINK not in clean_reply:
+            clean_reply = f"{clean_reply}\n\n{_wa_line}"
+            _reply_meta["support_wa_link"] = True
 
     if raw_intent in _POLICY_SENSITIVE_INTENTS:
         _run_policy_check_bg(session_id, clean_reply, reason=raw_intent)

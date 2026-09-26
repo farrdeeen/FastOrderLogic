@@ -15,6 +15,7 @@ from services.chat_service import (
     get_or_create_session,
     normalize_phone,
     save_message,
+    support_wa_line,
 )
 from services.order_preferences import ensure_order_preference_columns
 from services.whatsapp_service import send_document_message, send_image_message, send_text_message
@@ -390,12 +391,18 @@ async def send_order_dispatch_update(db, order_id: str, session_id: Optional[int
         )
 
     result["slip_url"] = slip["public_url"]
-    review_result = await _send_saved_reply_by_title(db, session_id, phone, "review")
+    # The parcel is on its way, so this is the moment the customer will next need
+    # help installing it — the review message carries Solvo's WhatsApp line.
+    review_result = await _send_saved_reply_by_title(
+        db, session_id, phone, "review", suffix=support_wa_line(),
+    )
     result["review_reply"] = review_result
     return result
 
 
-async def _send_saved_reply_by_title(db, session_id: int, phone: str, title: str) -> dict:
+async def _send_saved_reply_by_title(
+    db, session_id: int, phone: str, title: str, suffix: str = "",
+) -> dict:
     row = db.execute(
         text("""
             SELECT id, title, message, media_url, download_url, relative_path,
@@ -412,6 +419,13 @@ async def _send_saved_reply_by_title(db, session_id: int, phone: str, title: str
         return {"sent": False, "reason": "saved_reply_not_found", "title": title}
 
     message = (row.get("message") or "").strip()
+    if suffix:
+        # Skip it when the admin has already pasted the same link into the saved
+        # reply — match on the trailing URL, not the whole sentence, since they
+        # will have written their own wording around it.
+        marker = suffix.rsplit(" ", 1)[-1].strip() or suffix
+        if marker not in message:
+            message = f"{message}\n\n{suffix}".strip()
     media_url = row.get("media_url") or ""
     relative_path = row.get("relative_path") or ""
     file_name = row.get("file_name") or "saved-reply-photo"
