@@ -6,6 +6,7 @@ Place in your routers/ or api/ directory and include in main.py:
     app.include_router(device_transactions_router, prefix="/api")
 """
 
+import uuid
 from datetime import date
 from typing import List, Optional
 
@@ -29,19 +30,20 @@ router = APIRouter(
     dependencies=[Depends(require_device_entry)],
 )
 
-# A stock receipt whose serials haven't been scanned yet is a single placeholder
-# row in device_transaction: in_out = PENDING_IN and device_srno = "PENDING:<qty>".
-# It must NOT be in_out = 1 — dashboard stock recon, the last-IN-price lookups
-# and serial→model lookups all filter on in_out = 1 and would count a phantom
-# unit. Assigning serials replaces the placeholder with real in_out = 1 rows.
-PENDING_IN = 9
-PENDING_PREFIX = "PENDING:"
+# Staff book stock in on the spot (item + serials, real in_out = 1 rows, so
+# stock counts at once); the super admin later approves the batch with the
+# vendor, invoice and price, which staff never see. Until then the batch's rows
+# carry vendor = "AWAITING:<batch>" and price NULL. The last-IN-price lookups
+# (dropdowns, bulk_order_service) go by sku_id, which these rows never have, so
+# an unpriced row can't read as a ₹0 cost there.
+AWAITING_PREFIX = "AWAITING:"
 
 
 # ── Request / Response schemas ───────────────────────────────────────────────
 
 class BulkDeviceTransactionIn(BaseModel):
-    vendor: str = Field(..., max_length=255)
+    # Optional only for a staff IN, which the super admin completes on approval.
+    vendor: Optional[str] = Field(None, max_length=255)
     in_out: int = Field(..., ge=1, le=3, description="1 = In, 2 = Out, 3 = Return")
     model_name: str = Field(..., max_length=100)
     price: Optional[float] = Field(None, ge=0)
@@ -72,21 +74,20 @@ class BulkInsertResult(BaseModel):
     rows: List[DeviceTransactionOut]
 
 
-class PendingIn(BaseModel):
+class AwaitingBatch(BaseModel):
+    batch: str
+    model_name: str
+    create_date: date
+    remarks: Optional[str]
+    serials: List[str]
+
+
+class ApproveIn(BaseModel):
     vendor: str = Field(..., max_length=255)
     model_name: str = Field(..., max_length=100)
-    quantity: int = Field(..., ge=1)
     price: Optional[float] = Field(None, ge=0)
     order_id: Optional[str] = Field(None, max_length=50)
     remarks: Optional[str] = Field(None, max_length=255)
-
-
-class PendingOut(DeviceTransactionOut):
-    quantity: int
-
-
-class AssignIn(BaseModel):
-    serials: List[str] = Field(..., min_items=1)
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -127,9 +128,8 @@ def _insert_rows(db, fields: dict, serials: List[str]) -> List[DeviceTransaction
     return rows
 
 
-def _pending_out(row) -> PendingOut:
-    qty = row["device_srno"][len(PENDING_PREFIX):]
-    return PendingOut(**row, quantity=int(qty) if qty.isdigit() else 1)
+def _strip(value: Optional[str]) -> Optional[str]:
+    return value.strip() or None if value else None
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────────
@@ -149,183 +149,121 @@ async def bulk_create_device_transactions(
     Accepts a single transaction form submission and inserts one row per
     serial number.  All rows share the same vendor, model_name, price,
     in_out, and create_date (today).
-    """
-    # Stock comes in only through the super admin's pending tasks now; staff
-    # scan serials against those (assign_pending) but never book an IN directly.
-    if payload.in_out == 1 and not user.get("fol_is_super_admin"):
-        raise HTTPException(status_code=403, detail="Only the super admin can record stock in.")
 
+    A staff IN books the stock now, but vendor, price and invoice are dropped
+    here and filled in by approve_awaiting.
+    """
     unique_serials = _clean_serials(payload.serials)
 
-    order_id = payload.order_id.strip() if payload.order_id else None
-    if payload.in_out == 3 and not order_id:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Order ID is required for return transactions.",
-        )
-
-    inserted_rows = _insert_rows(
-        db,
-        {
+    if payload.in_out == 1 and not user.get("fol_is_super_admin"):
+        fields = {
             "model_name": payload.model_name.strip(),
-            "sku_id": payload.sku_id.strip() if payload.sku_id else None,
+            "sku_id": None,
+            "order_id": None,
+            "in_out": 1,
+            "price": None,
+            "remarks": _strip(payload.remarks),
+            "create_date": date.today(),
+            "vendor": f"{AWAITING_PREFIX}{uuid.uuid4().hex[:12]}",
+        }
+    else:
+        vendor = _strip(payload.vendor)
+        order_id = _strip(payload.order_id)
+        if not vendor:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Vendor is required.")
+        if payload.in_out == 3 and not order_id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Order ID is required for return transactions.",
+            )
+        fields = {
+            "model_name": payload.model_name.strip(),
+            "sku_id": _strip(payload.sku_id),
             "order_id": order_id,
             "in_out": payload.in_out,
             "price": payload.price,
-            "remarks": payload.remarks.strip() if payload.remarks else None,
+            "remarks": _strip(payload.remarks),
             "create_date": date.today(),
-            "vendor": payload.vendor.strip(),
-        },
-        unique_serials,
-    )
+            "vendor": vendor,
+        }
+
+    inserted_rows = _insert_rows(db, fields, unique_serials)
     db.commit()
 
     return BulkInsertResult(inserted=len(inserted_rows), rows=inserted_rows)
 
 
-@router.get(
-    "/device-transactions",
-    response_model=List[DeviceTransactionOut],
-    summary="List recent device transactions",
-)
-async def list_device_transactions(
-    limit: int = 50,
-    db: AsyncSession = Depends(get_db),
-):
-    result = db.execute(
-        text("SELECT * FROM device_transaction ORDER BY auto_id DESC LIMIT :limit"),
-        {"limit": limit},
-    )
-    return [DeviceTransactionOut(**row) for row in result.mappings().all()]
+# ── Staff IN awaiting approval ───────────────────────────────────────────────
+# Every write below matches on the AWAITING: vendor marker, which approval
+# overwrites — so an approved batch can't be approved twice or rejected; the
+# second writer just gets a 404.
 
-
-# ── Pending IN tasks ─────────────────────────────────────────────────────────
-# Super admin records the receipt (no serials); any device-entry user scans the
-# serials later. Every write below is guarded by `AND in_out = PENDING_IN`, so a
-# task that has already been assigned can't be edited, deleted or assigned twice —
-# the second writer just gets a 404.
-
-@router.get("/device-transactions/pending", response_model=List[PendingOut])
-async def list_pending(db: AsyncSession = Depends(get_db)):
+@router.get("/device-transactions/awaiting", response_model=List[AwaitingBatch])
+async def list_awaiting(db: AsyncSession = Depends(get_db)):
     rows = db.execute(
         text("""
-            SELECT auto_id, device_srno, model_name, sku_id, order_id,
-                   in_out, create_date, price, remarks, vendor
+            SELECT device_srno, model_name, create_date, remarks, vendor
             FROM device_transaction
-            WHERE in_out = :pending
-            ORDER BY auto_id DESC
+            WHERE in_out = 1 AND vendor LIKE :marker
+            ORDER BY auto_id
         """),
-        {"pending": PENDING_IN},
+        {"marker": f"{AWAITING_PREFIX}%"},
     ).mappings().all()
-    return [_pending_out(r) for r in rows]
+    batches: dict = {}
+    for r in rows:
+        b = batches.setdefault(r["vendor"], {
+            "batch": (r["vendor"] or "")[len(AWAITING_PREFIX):],
+            "model_name": r["model_name"],
+            "create_date": r["create_date"],
+            "remarks": r["remarks"],
+            "serials": [],
+        })
+        b["serials"].append(r["device_srno"])
+    return list(reversed(batches.values()))  # newest batch first
 
 
 @router.post(
-    "/device-transactions/pending",
-    response_model=PendingOut,
-    status_code=status.HTTP_201_CREATED,
+    "/device-transactions/awaiting/{batch}/approve",
     dependencies=[Depends(require_super_admin)],
 )
-async def create_pending(payload: PendingIn, db: AsyncSession = Depends(get_db)):
-    result = db.execute(
-        INSERT_SQL,
-        {
-            "device_srno": f"{PENDING_PREFIX}{payload.quantity}",
-            "model_name": payload.model_name.strip(),
-            "sku_id": None,
-            "order_id": payload.order_id.strip() if payload.order_id else None,
-            "in_out": PENDING_IN,
-            "price": payload.price,
-            "remarks": payload.remarks.strip() if payload.remarks else None,
-            "create_date": date.today(),
-            "vendor": payload.vendor.strip(),
-        },
-    )
-    row = db.execute(FETCH_SQL, {"auto_id": result.lastrowid}).mappings().one()
-    db.commit()
-    return _pending_out(row)
-
-
-@router.put(
-    "/device-transactions/pending/{auto_id}",
-    response_model=PendingOut,
-    dependencies=[Depends(require_super_admin)],
-)
-async def update_pending(auto_id: int, payload: PendingIn, db: AsyncSession = Depends(get_db)):
+async def approve_awaiting(batch: str, payload: ApproveIn, db: AsyncSession = Depends(get_db)):
+    """Fill in what staff couldn't: one UPDATE over every serial in the batch.
+    The rows keep their create_date — the day staff received the stock."""
+    vendor, model_name = _strip(payload.vendor), _strip(payload.model_name)
+    if not vendor or not model_name:
+        raise HTTPException(status_code=422, detail="Vendor and Item Name are required.")
     result = db.execute(
         text("""
             UPDATE device_transaction
-            SET device_srno = :device_srno, model_name = :model_name, order_id = :order_id,
-                price = :price, remarks = :remarks, vendor = :vendor
-            WHERE auto_id = :auto_id AND in_out = :pending
+            SET vendor = :vendor, model_name = :model_name,
+                price = :price, order_id = :order_id, remarks = :remarks
+            WHERE vendor = :marker AND in_out = 1
         """),
         {
-            "auto_id": auto_id,
-            "pending": PENDING_IN,
-            "device_srno": f"{PENDING_PREFIX}{payload.quantity}",
-            "model_name": payload.model_name.strip(),
-            "order_id": payload.order_id.strip() if payload.order_id else None,
+            "marker": f"{AWAITING_PREFIX}{batch}",
+            "vendor": vendor,
+            "model_name": model_name,
             "price": payload.price,
-            "remarks": payload.remarks.strip() if payload.remarks else None,
-            "vendor": payload.vendor.strip(),
+            "order_id": _strip(payload.order_id),
+            "remarks": _strip(payload.remarks),
         },
     )
     if result.rowcount == 0:
-        raise HTTPException(status_code=404, detail="Pending task not found (already assigned or deleted).")
-    row = db.execute(FETCH_SQL, {"auto_id": auto_id}).mappings().one()
+        raise HTTPException(status_code=404, detail="Batch not found (already approved or rejected).")
     db.commit()
-    return _pending_out(row)
+    return {"approved": result.rowcount}
 
 
 @router.delete(
-    "/device-transactions/pending/{auto_id}",
+    "/device-transactions/awaiting/{batch}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_super_admin)],
 )
-async def delete_pending(auto_id: int, db: AsyncSession = Depends(get_db)):
+async def reject_awaiting(batch: str, db: AsyncSession = Depends(get_db)):
     result = db.execute(
-        text("DELETE FROM device_transaction WHERE auto_id = :auto_id AND in_out = :pending"),
-        {"auto_id": auto_id, "pending": PENDING_IN},
+        text("DELETE FROM device_transaction WHERE vendor = :marker AND in_out = 1"),
+        {"marker": f"{AWAITING_PREFIX}{batch}"},
     )
     if result.rowcount == 0:
-        raise HTTPException(status_code=404, detail="Pending task not found (already assigned or deleted).")
+        raise HTTPException(status_code=404, detail="Batch not found (already approved or rejected).")
     db.commit()
-
-
-@router.post(
-    "/device-transactions/pending/{auto_id}/assign",
-    response_model=BulkInsertResult,
-    status_code=status.HTTP_201_CREATED,
-)
-async def assign_pending(auto_id: int, payload: AssignIn, db: AsyncSession = Depends(get_db)):
-    """Replace the placeholder with one in_out = 1 row per serial.
-
-    The IN rows keep the task's create_date — the day the stock was received,
-    not the day someone got round to scanning it.
-    """
-    unique_serials = _clean_serials(payload.serials)
-
-    task = db.execute(
-        text("""
-            SELECT model_name, sku_id, order_id, price, remarks, create_date, vendor
-            FROM device_transaction
-            WHERE auto_id = :auto_id AND in_out = :pending
-        """),
-        {"auto_id": auto_id, "pending": PENDING_IN},
-    ).mappings().first()
-    if task is None:
-        raise HTTPException(status_code=404, detail="Pending task not found (already assigned or deleted).")
-
-    inserted_rows = _insert_rows(db, {**task, "in_out": 1}, unique_serials)
-    # Two managers scanning the same task at once: only one DELETE hits a row,
-    # the other rolls its inserts back — no duplicate serials.
-    deleted = db.execute(
-        text("DELETE FROM device_transaction WHERE auto_id = :auto_id AND in_out = :pending"),
-        {"auto_id": auto_id, "pending": PENDING_IN},
-    ).rowcount
-    if deleted == 0:
-        db.rollback()
-        raise HTTPException(status_code=409, detail="Someone else just assigned this task.")
-    db.commit()
-
-    return BulkInsertResult(inserted=len(inserted_rows), rows=inserted_rows)

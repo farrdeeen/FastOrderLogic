@@ -6,26 +6,22 @@ export default function DeviceTransactionForm() {
   const { isSuperAdmin } = useAccess();
 
   const [vendor, setVendor] = useState("");
-  // 1 = In, 2 = Out, 3 = Return. Stock in is the super admin's: staff only
-  // ever scan serials against a pending task (see the pending list below).
-  const [inOut, setInOut] = useState(isSuperAdmin ? 1 : 2);
+  // 1 = In, 2 = Out, 3 = Return.
+  const [inOut, setInOut] = useState(1);
   const [modelName, setModelName] = useState("");
   const [price, setPrice] = useState("");
   const [remarks, setRemarks] = useState("");
   const [orderId, setOrderId] = useState("");
-  const [quantity, setQuantity] = useState("");
   const [serials, setSerials] = useState([""]);
   const [submitting, setSubmitting] = useState(false);
   const [toast, setToast] = useState(null);
 
-  // Pending IN tasks: the super admin records the receipt, anyone with this
-  // page scans the serials later. `task` is the one currently loaded into the
-  // form — mode "assign" (fields locked, serials editable) or "edit" (super
-  // admin fixing the details, no serials).
-  const [pending, setPending] = useState([]);
-  const [task, setTask] = useState(null);
-  const assignMode = task?.mode === "assign";
-  const editMode = task?.mode === "edit";
+  // Staff IN: staff scan the item + serials and the stock is in at once; the
+  // super admin approves the batch later with vendor / invoice / price — which
+  // staff never see. `batch` is the one loaded into the form for approval.
+  const [awaiting, setAwaiting] = useState([]);
+  const [batch, setBatch] = useState(null);
+  const staffIn = inOut === 1 && !isSuperAdmin && !batch;
 
   const inputRefs = useRef([]);
 
@@ -36,18 +32,18 @@ export default function DeviceTransactionForm() {
     setTimeout(() => setToast(null), ms);
   };
 
-  const loadPending = useCallback(async () => {
+  const loadAwaiting = useCallback(async () => {
     try {
-      const res = await axiosInstance.get("/device-transactions/pending");
-      setPending(res.data || []);
+      const res = await axiosInstance.get("/device-transactions/awaiting");
+      setAwaiting(res.data || []);
     } catch (err) {
-      console.warn("Pending tasks load failed:", err?.message);
+      console.warn("Awaiting approvals load failed:", err?.message);
     }
   }, []);
 
   useEffect(() => {
-    loadPending();
-  }, [loadPending]);
+    loadAwaiting();
+  }, [loadAwaiting]);
 
   const resetForm = () => {
     setVendor("");
@@ -55,22 +51,18 @@ export default function DeviceTransactionForm() {
     setPrice("");
     setRemarks("");
     setOrderId("");
-    setQuantity("");
     setSerials([""]);
-    setInOut(isSuperAdmin ? 1 : 2);
-    setTask(null);
+    setInOut(1);
+    setBatch(null);
   };
 
-  const loadTask = (row, mode) => {
-    setVendor(row.vendor || "");
-    setModelName(row.model_name || "");
-    setPrice(row.price != null ? String(row.price) : "");
-    setRemarks(row.remarks || "");
-    setOrderId(row.order_id || "");
-    setQuantity(String(row.quantity || ""));
-    setInOut(1);
-    setSerials([""]);
-    setTask({ ...row, mode });
+  // Vendor and invoice are left as they are: one purchase invoice usually
+  // covers several batches, approved one after another.
+  const loadBatch = (b) => {
+    setModelName(b.model_name || "");
+    setRemarks(b.remarks || "");
+    setPrice("");
+    setBatch(b);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
@@ -133,95 +125,55 @@ export default function DeviceTransactionForm() {
     inputRefs.current = inputRefs.current.filter((_, i) => i !== index);
   };
 
-  const taskPayload = () => ({
-    vendor: vendor.trim(),
-    model_name: modelName.trim(),
-    quantity: parseInt(quantity, 10),
-    price: price ? parseFloat(price) : null,
-    order_id: orderId.trim() || null,
-    remarks: remarks.trim() || null,
-  });
-
-  /* Super admin: record the receipt now, serials later. Also the "edit" save. */
-  const handleSaveTask = async () => {
-    if (!vendor.trim() || !modelName.trim() || !(parseInt(quantity, 10) > 0)) {
-      showToast("error", "Vendor, Item Name and Quantity are required for a pending task.");
+  const handleApprove = async () => {
+    if (!vendor.trim() || !modelName.trim()) {
+      showToast("error", "Vendor and Item Name are required to approve.");
       return;
     }
     setSubmitting(true);
     try {
-      if (editMode) {
-        await axiosInstance.put(`/device-transactions/pending/${task.auto_id}`, taskPayload());
-        showToast("success", "Task updated.", 3000);
-      } else {
-        await axiosInstance.post("/device-transactions/pending", taskPayload());
-        showToast("success", "Saved — serial entry is now pending. Add the next item from the same invoice, if any.", 3000);
-      }
-      const sameInvoice = !editMode;
+      const res = await axiosInstance.post(`/device-transactions/awaiting/${batch.batch}/approve`, {
+        vendor: vendor.trim(),
+        model_name: modelName.trim(),
+        price: price ? parseFloat(price) : null,
+        order_id: orderId.trim() || null,
+        remarks: remarks.trim() || null,
+      });
+      showToast("success", `${res.data.approved} serial(s) booked in.`, 3000);
       resetForm();
-      if (sameInvoice) {
-        // One purchase invoice usually has several item lines: keep the
-        // vendor / invoice / remarks so the next line is item + price + qty.
-        setVendor(vendor);
-        setOrderId(orderId);
-        setRemarks(remarks);
-      }
-      loadPending();
+      setVendor(vendor);
+      setOrderId(orderId);
     } catch (err) {
-      showToast("error", err?.response?.data?.detail || "Could not save the task.", 4000);
-      if (err?.response?.status === 404) {
-        resetForm();
-        loadPending();
-      }
+      showToast("error", err?.response?.data?.detail || "Approval failed. Please try again.", 4000);
+      if (err?.response?.status === 404) resetForm();
     } finally {
       setSubmitting(false);
+      loadAwaiting();
     }
   };
 
-  const handleDeleteTask = async (row) => {
-    if (!window.confirm(`Delete the pending task for ${row.model_name} (${row.quantity} pcs from ${row.vendor})?`)) return;
+  const handleReject = async (b) => {
+    if (!window.confirm(`Reject ${b.model_name} (${b.serials.length} serials from ${b.create_date})? The serials are removed from stock.`)) return;
     try {
-      await axiosInstance.delete(`/device-transactions/pending/${row.auto_id}`);
-      if (task?.auto_id === row.auto_id) resetForm();
-      showToast("success", "Task deleted.", 3000);
+      await axiosInstance.delete(`/device-transactions/awaiting/${b.batch}`);
+      if (batch?.batch === b.batch) resetForm();
+      showToast("success", "Batch rejected.", 3000);
     } catch (err) {
-      showToast("error", err?.response?.data?.detail || "Could not delete the task.", 4000);
+      showToast("error", err?.response?.data?.detail || "Could not reject the batch.", 4000);
     }
-    loadPending();
+    loadAwaiting();
   };
 
   const handleSubmit = async () => {
     const validSerials = serials.filter((s) => s.trim().length > 0);
 
-    if (assignMode) {
-      if (validSerials.length === 0) {
-        showToast("error", "Scan at least one serial number.");
-        return;
-      }
-      if (
-        validSerials.length !== task.quantity &&
-        !window.confirm(`${validSerials.length} scanned but ${task.quantity} expected. Assign anyway?`)
-      )
-        return;
-      setSubmitting(true);
-      try {
-        await axiosInstance.post(`/device-transactions/pending/${task.auto_id}/assign`, {
-          serials: validSerials,
-        });
-        showToast("success", `${validSerials.length} serial(s) assigned.`, 3000);
-        resetForm();
-      } catch (err) {
-        showToast("error", err?.response?.data?.detail || "Assignment failed. Please try again.", 4000);
-        if ([404, 409].includes(err?.response?.status)) resetForm();
-      } finally {
-        setSubmitting(false);
-        loadPending();
-      }
-      return;
-    }
-
-    if (!vendor.trim() || !modelName.trim() || validSerials.length === 0) {
-      showToast("error", "Vendor, Item Name, and at least one serial number are required.");
+    if (!modelName.trim() || validSerials.length === 0 || (!staffIn && !vendor.trim())) {
+      showToast(
+        "error",
+        staffIn
+          ? "Item Name and at least one serial number are required."
+          : "Vendor, Item Name, and at least one serial number are required.",
+      );
       return;
     }
 
@@ -233,16 +185,23 @@ export default function DeviceTransactionForm() {
     setSubmitting(true);
     try {
       await axiosInstance.post("/device-transactions/bulk", {
-        vendor: vendor.trim(),
+        vendor: staffIn ? null : vendor.trim(),
         in_out: inOut,
         model_name: modelName.trim(),
-        price: price ? parseFloat(price) : null,
+        price: !staffIn && price ? parseFloat(price) : null,
         serials: validSerials,
-        order_id: orderId.trim() || null,
+        order_id: (!staffIn && orderId.trim()) || null,
         remarks: remarks.trim() || null,
       });
-      showToast("success", `${validSerials.length} device(s) saved successfully.`, 3000);
+      showToast(
+        "success",
+        staffIn
+          ? `${validSerials.length} device(s) stocked in — vendor and price pending admin approval.`
+          : `${validSerials.length} device(s) saved successfully.`,
+        3000,
+      );
       resetForm();
+      if (staffIn) loadAwaiting();
     } catch (err) {
       showToast("error", err?.response?.data?.detail || "Submission failed. Please try again.", 4000);
     } finally {
@@ -250,68 +209,37 @@ export default function DeviceTransactionForm() {
     }
   };
 
-  const fieldsLocked = assignMode;
-  const showQuantity = editMode || (isSuperAdmin && inOut === 1 && !assignMode);
-
   return (
     <div style={styles.page}>
       {/* ── Top bar ── */}
       <div style={styles.topBar}>
         <div>
-          <h1 style={styles.pageTitle}>
-            {assignMode
-              ? "Assign Serial Numbers"
-              : editMode
-                ? "Edit Pending Task"
-                : "New Device Transaction"}
-          </h1>
+          <h1 style={styles.pageTitle}>{batch ? "Approve Stock In" : "New Device Transaction"}</h1>
           <p style={styles.pageSubtitle}>
-            {assignMode
-              ? `${task.model_name} · ${task.quantity} pcs from ${task.vendor}`
-              : editMode
-                ? "Details only — serials are scanned by staff later"
+            {batch
+              ? `${batch.model_name} · ${batch.serials.length} serials received ${batch.create_date}`
+              : staffIn
+                ? "Scan the serials — stock updates now, vendor and price are added on approval"
                 : "Scan serial numbers with a barcode scanner"}
           </p>
         </div>
         <div style={styles.topActions}>
-          {task && (
+          {batch && (
             <button style={styles.ghostBtn} onClick={resetForm} disabled={submitting}>
               Cancel
             </button>
           )}
-          {editMode ? (
-            <button
-              style={{ ...styles.submitBtn, opacity: submitting ? 0.6 : 1 }}
-              onClick={handleSaveTask}
-              disabled={submitting}
-            >
-              {submitting ? "Saving…" : "Update task"}
-            </button>
-          ) : (
-            <>
-              {!assignMode && isSuperAdmin && inOut === 1 && (
-                <button
-                  style={{ ...styles.secondaryBtn, opacity: submitting ? 0.6 : 1 }}
-                  onClick={handleSaveTask}
-                  disabled={submitting}
-                  title="Record the receipt now; serials get scanned later"
-                >
-                  Save for serial entry later
-                </button>
-              )}
-              <button
-                style={{ ...styles.submitBtn, opacity: submitting ? 0.6 : 1 }}
-                onClick={handleSubmit}
-                disabled={submitting}
-              >
-                {submitting
-                  ? "Saving…"
-                  : assignMode
-                    ? `Assign ${scannedCount} serial${scannedCount === 1 ? "" : "s"} →`
-                    : "Submit →"}
-              </button>
-            </>
-          )}
+          <button
+            style={{ ...styles.submitBtn, opacity: submitting ? 0.6 : 1 }}
+            onClick={batch ? handleApprove : handleSubmit}
+            disabled={submitting}
+          >
+            {submitting
+              ? "Saving…"
+              : batch
+                ? `Approve ${batch.serials.length} serial${batch.serials.length === 1 ? "" : "s"} →`
+                : "Submit →"}
+          </button>
         </div>
       </div>
 
@@ -329,46 +257,39 @@ export default function DeviceTransactionForm() {
         </div>
       )}
 
-      {/* ── Pending serial assignment ── */}
-      {pending.length > 0 && !task && (
+      {/* ── Stock in awaiting vendor / price ── */}
+      {awaiting.length > 0 && !batch && (
         <div style={styles.card}>
           <div style={styles.srHeader}>
-            <p style={styles.cardTitle}>Serial Number Assignment Pending</p>
+            <p style={styles.cardTitle}>Stock In — Vendor &amp; Price Pending</p>
             <span style={{ ...styles.badge, background: "#FEF3C7", color: "#78350F" }}>
-              {pending.length} task{pending.length === 1 ? "" : "s"}
+              {awaiting.length} batch{awaiting.length === 1 ? "" : "es"}
             </span>
           </div>
           <div style={styles.taskList}>
-            {pending.map((row) => (
-              <div key={row.auto_id} style={styles.taskCard}>
+            {awaiting.map((b) => (
+              <div key={b.batch} style={styles.taskCard}>
                 <div style={styles.taskMain}>
                   <div style={styles.taskTitle}>
-                    {row.model_name}
-                    <span style={styles.taskQty}>× {row.quantity}</span>
+                    {b.model_name}
+                    <span style={styles.taskQty}>× {b.serials.length}</span>
                   </div>
                   <div style={styles.taskMeta}>
-                    {row.vendor}
-                    {isSuperAdmin && row.price != null && ` · ₹${row.price}`}
-                    {row.order_id && ` · ${row.order_id}`}
-                    {` · ${row.create_date}`}
+                    {b.create_date} · {b.serials.slice(0, 4).join(", ")}
+                    {b.serials.length > 4 && ` +${b.serials.length - 4} more`}
                   </div>
-                  {row.remarks && <div style={styles.taskRemarks}>{row.remarks}</div>}
+                  {b.remarks && <div style={styles.taskRemarks}>{b.remarks}</div>}
                 </div>
-                <div style={styles.taskActions}>
-                  <button style={styles.assignBtn} onClick={() => loadTask(row, "assign")}>
-                    Assign serials
-                  </button>
-                  {isSuperAdmin && (
-                    <>
-                      <button style={styles.ghostBtn} onClick={() => loadTask(row, "edit")}>
-                        Edit
-                      </button>
-                      <button style={styles.dangerBtn} onClick={() => handleDeleteTask(row)}>
-                        Delete
-                      </button>
-                    </>
-                  )}
-                </div>
+                {isSuperAdmin && (
+                  <div style={styles.taskActions}>
+                    <button style={styles.assignBtn} onClick={() => loadBatch(b)}>
+                      Approve
+                    </button>
+                    <button style={styles.dangerBtn} onClick={() => handleReject(b)}>
+                      Reject
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -379,35 +300,34 @@ export default function DeviceTransactionForm() {
       <div style={styles.card}>
         <p style={styles.cardTitle}>Transaction Details</p>
         <div style={styles.fieldsGrid}>
-          {/* Vendor */}
-          <div style={styles.field}>
-            <label style={styles.label}>Vendor / Customer</label>
-            <input
-              style={styles.input}
-              type="text"
-              placeholder="e.g. Reliance Retail"
-              value={vendor}
-              disabled={fieldsLocked}
-              onChange={(e) => setVendor(e.target.value)}
-            />
-          </div>
+          {/* Vendor — on a staff IN the super admin fills it on approval */}
+          {!staffIn && (
+            <div style={styles.field}>
+              <label style={styles.label}>Vendor / Customer</label>
+              <input
+                style={styles.input}
+                type="text"
+                placeholder="e.g. Reliance Retail"
+                value={vendor}
+                onChange={(e) => setVendor(e.target.value)}
+              />
+            </div>
+          )}
 
-          {/* In / Out — a pending task is always In */}
-          {!task && (
+          {/* In / Out — an approval is always In */}
+          {!batch && (
             <div style={styles.field}>
               <label style={styles.label}>Direction</label>
               <div style={styles.inOutGroup}>
-                {isSuperAdmin && (
-                  <button
-                    style={{
-                      ...styles.inOutBtn,
-                      ...(inOut === 1 ? styles.inOutBtnIn : {}),
-                    }}
-                    onClick={() => setInOut(1)}
-                  >
-                    ↓ In
-                  </button>
-                )}
+                <button
+                  style={{
+                    ...styles.inOutBtn,
+                    ...(inOut === 1 ? styles.inOutBtnIn : {}),
+                  }}
+                  onClick={() => setInOut(1)}
+                >
+                  ↓ In
+                </button>
                 <button
                   style={{
                     ...styles.inOutBtn,
@@ -438,41 +358,22 @@ export default function DeviceTransactionForm() {
               type="text"
               placeholder="e.g. iPhone 15 Pro"
               value={modelName}
-              disabled={fieldsLocked}
               onChange={(e) => setModelName(e.target.value)}
             />
           </div>
 
-          {/* Price — the purchase price of a task is not for staff eyes */}
-          {(isSuperAdmin || !assignMode) && (
-          <div style={styles.field}>
-            <label style={styles.label}>Price (₹)</label>
-            <input
-              style={styles.input}
-              type="number"
-              placeholder="0.00"
-              step="0.01"
-              min="0"
-              value={price}
-              disabled={fieldsLocked}
-              onChange={(e) => setPrice(e.target.value)}
-            />
-          </div>
-          )}
-
-          {/* Quantity — only meaningful for a pending task */}
-          {showQuantity && (
+          {/* Price — the purchase price is not for staff eyes */}
+          {!staffIn && (
             <div style={styles.field}>
-              <label style={styles.label}>Qty received (for pending task)</label>
+              <label style={styles.label}>Price (₹)</label>
               <input
                 style={styles.input}
                 type="number"
-                inputMode="numeric"
-                placeholder="e.g. 50"
-                min="1"
-                step="1"
-                value={quantity}
-                onChange={(e) => setQuantity(e.target.value)}
+                placeholder="0.00"
+                step="0.01"
+                min="0"
+                value={price}
+                onChange={(e) => setPrice(e.target.value)}
               />
             </div>
           )}
@@ -485,41 +386,46 @@ export default function DeviceTransactionForm() {
               type="text"
               placeholder="Optional notes..."
               value={remarks}
-              disabled={fieldsLocked}
               onChange={(e) => setRemarks(e.target.value)}
             />
           </div>
 
           {/* Order ID */}
-          <div style={styles.field}>
-            <label style={styles.label}>Order ID / Invoice No.</label>
-            <input
-              style={styles.input}
-              type="text"
-              placeholder={inOut === 3 ? "Required for returns" : "Optional"}
-              value={orderId}
-              disabled={fieldsLocked}
-              onChange={(e) => setOrderId(e.target.value)}
-            />
-          </div>
+          {!staffIn && (
+            <div style={styles.field}>
+              <label style={styles.label}>Order ID / Invoice No.</label>
+              <input
+                style={styles.input}
+                type="text"
+                placeholder={inOut === 3 ? "Required for returns" : "Optional"}
+                value={orderId}
+                onChange={(e) => setOrderId(e.target.value)}
+              />
+            </div>
+          )}
         </div>
       </div>
 
       {/* ── Serial numbers card ── */}
-      {!editMode && (
+      {batch ? (
         <div style={styles.card}>
           <div style={styles.srHeader}>
             <p style={styles.cardTitle}>Serial Numbers</p>
-            <span
-              style={{
-                ...styles.badge,
-                ...(assignMode && scannedCount !== task.quantity
-                  ? { background: "#FEF3C7", color: "#78350F" }
-                  : {}),
-              }}
-            >
-              {assignMode ? `${scannedCount} / ${task.quantity} scanned` : `${scannedCount} scanned`}
-            </span>
+            <span style={styles.badge}>{batch.serials.length} received</span>
+          </div>
+          <div style={styles.srGrid}>
+            {batch.serials.map((s) => (
+              <span key={s} style={{ ...styles.srInput, ...styles.srInputFilled, padding: "9px 12px", boxSizing: "border-box", overflowWrap: "anywhere" }}>
+                {s}
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <div style={styles.card}>
+          <div style={styles.srHeader}>
+            <p style={styles.cardTitle}>Serial Numbers</p>
+            <span style={styles.badge}>{scannedCount} scanned</span>
           </div>
 
           {/* Desktop: horizontal wrap grid | Mobile: single column */}
@@ -606,19 +512,6 @@ const styles = {
     color: "#fff",
     cursor: "pointer",
     transition: "opacity 0.15s",
-    whiteSpace: "nowrap",
-    flex: "1 1 auto",
-  },
-  secondaryBtn: {
-    fontFamily: "inherit",
-    fontSize: 13,
-    fontWeight: 600,
-    padding: "10px 18px",
-    borderRadius: 8,
-    border: "0.5px solid #639922",
-    background: "#EAF3DE",
-    color: "#27500A",
-    cursor: "pointer",
     whiteSpace: "nowrap",
     flex: "1 1 auto",
   },

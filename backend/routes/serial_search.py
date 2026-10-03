@@ -58,7 +58,6 @@ def _enrich_tx(row: dict) -> dict:
 def search_by_serial(
     q: str = Query(..., min_length=1, description="Serial / IMEI number (partial match OK)"),
     db: Session = Depends(get_db),
-    user: dict = Depends(get_current_user),
 ):
     """
     Returns the full lifecycle of every serial number matching *q*.
@@ -111,9 +110,6 @@ def search_by_serial(
     if not rows:
         return {"serials": []}
 
-    # The IN row's price is what we paid the vendor — super admin's business only.
-    show_cost = bool(user.get("fol_is_super_admin"))
-
     # Group by serial number
     grouped: dict = {}
     for r in rows:
@@ -137,7 +133,8 @@ def search_by_serial(
             "in_out":      d["in_out"],
             "in_out_label": IN_OUT_LABEL.get(d["in_out"], str(d["in_out"])),
             "create_date": str(d["create_date"]) if d["create_date"] else None,
-            "price":       float(d["price"]) if d["price"] is not None and (show_cost or d["in_out"] != 1) else None,
+            # An IN row's price is what we paid the vendor — never shown here, not even to the super admin.
+            "price":       float(d["price"]) if d["price"] is not None and d["in_out"] != 1 else None,
             "remarks":     d["remarks"],
             "order_id":    d["order_id"],
         }
