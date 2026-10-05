@@ -10,6 +10,7 @@ What it changes
                  + wholesale_stage INT NOT NULL DEF 0  which rung of the ladder
                  + wholesale_unit_price   DECIMAL(12,2) the price last QUOTED
                  + wholesale_free_delivery TINYINT(1)   delivery conceded in it
+                 + wholesale_at   DATETIME NULL       last ladder touch (expiry)
 
 The last two are what the ORDER is billed at. Without them a negotiation settled a
 price in chat and the order still charged the single-piece catalogue price.
@@ -61,6 +62,8 @@ COLUMNS = [
      "COMMENT 'per-piece price last QUOTED — what the order is billed at'"),
     ("chat_sessions", "wholesale_free_delivery", "TINYINT(1) NOT NULL DEFAULT 0 "
      "COMMENT 'delivery was conceded in that quote'"),
+    ("chat_sessions", "wholesale_at", "DATETIME NULL "
+     "COMMENT 'last ladder touch; idle past the TTL = negotiation over'"),
 ]
 
 # (table, column) that must already exist for the feature to work end to end.

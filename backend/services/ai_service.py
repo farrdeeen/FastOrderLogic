@@ -632,6 +632,13 @@ _UNDERSTAND_SYSTEM = (
     '  "quantity": the number of PIECES this message asks for as an integer (understand words and '
     "Hinglish numerals too — \"das\", \"10 pcs\", \"ek dozen\" = 12), or null if no quantity is stated. "
     "This is what routes a bulk buyer to wholesale pricing, so read it carefully and never guess.\n"
+    '  "is_price_pushback": true ONLY if the customer is pushing back on a price the AGENT already quoted — '
+    "asks for less or a discount, calls it too high, or names a cheaper price/rate elsewhere ('kam karo', "
+    "'last price?', 'best rate do', 'zyada hai', 'mujhe 2250 mai mil raha hai'). Asking for the dealer / "
+    "wholesale / bulk rate or a price for a quantity ('dealer price?', '10 pc rate?', 'wholesale price?') is "
+    "a price QUESTION, not a push-back — false, even right after a retail price. Also false for repeating or "
+    "checking the quoted price back ('600 rs??', 'itna hi?'), a question about another product, or any other "
+    "reply. This lowers the price we offer, so when unsure use false.\n"
     '  "wants_more_items": true if the customer wants to ADD another product/quantity to the order they are '
     "placing ('add more items', 'aur bhi chahiye', 'ek antenna bhi', '2 aur'), else false\n"
     '  "is_negative": true if it means NO/disagree/stop (no, nahi, nhi, mat, cancel), else false\n'
@@ -719,7 +726,7 @@ async def understand_message(
                     ],
                     # Headroom for the full key set — a truncated JSON fails to parse
                     # and silently drops the caller back to the keyword heuristics.
-                    "max_tokens": 220,
+                    "max_tokens": 260,
                     "temperature": 0.0,
                     "response_format": {"type": "json_object"},
                 },
@@ -756,6 +763,7 @@ async def understand_message(
             "is_greeting": bool(data.get("is_greeting")),
             "confirms_order_summary": bool(data.get("confirms_order_summary")),
             "wants_more_items": bool(data.get("wants_more_items")),
+            "is_price_pushback": data.get("is_price_pushback") is True,
             "quantity": _as_qty(data.get("quantity")),
             "field_answer": field,
             "confidence": conf,

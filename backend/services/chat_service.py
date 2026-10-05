@@ -2147,6 +2147,9 @@ async def handle_inbound_message(
     _ws_qty = 0
     _ws_bulk_handover = None
     _ws_name = (current_product or {}).get("name", "")
+    # The ONLY thing that moves the ladder down a rung. No LLM read = no push-back:
+    # a missed haggle re-quotes the same price, a false one gives away margin.
+    _ws_pushback = bool((understanding or {}).get("is_price_pushback"))
     try:
         from services import wholesale_agent as wsa
         _ws_sku = (current_product or {}).get("sku") or ""
@@ -2161,17 +2164,12 @@ async def handle_inbound_message(
             if _ws_msg_qty:
                 logger.info("wholesale: quantity %s read from the text (LLM gave none), session=%s",
                             _ws_msg_qty, session_id)
-        # A message that names a product AND a quantity ("30 pcs Mantra L1") is
-        # about the NEW product; resolve it before deciding, or we price the old one.
-        #
-        # But NOT once a negotiation is running. resolve_product_semantic() is a
-        # similarity search: it always returns its closest match, so a bare haggle
-        # ("mujhe 2250 mai mil raha hai") re-resolved to a DIFFERENT product and the
-        # next quote came off that product's price book — which both confused the
-        # buyer and reset the ladder. Mid-negotiation, switching products takes an
-        # explicit signal: a quantity, exactly as entering the branch does.
+        # A message that names a product ("30 pcs Mantra L1", "Mantra L1 price ??")
+        # is about the NEW product; resolve it before deciding, or we price the old
+        # one. Mid-negotiation a bare haggle keeps the deal — see switches_product.
         _ws_negotiating = bool(wsa.get_state(db, session_id)["sku"])
-        if llm_product_query and (not _ws_negotiating or _ws_msg_qty):
+        if llm_product_query and wsa.switches_product(
+                _ws_negotiating, _ws_msg_qty, refers_current, _ws_pushback):
             from services.ai_service import resolve_product_semantic
             _resolved_ws = await resolve_product_semantic(llm_product_query)
             if _resolved_ws and _resolved_ws.get("sku"):
@@ -2829,7 +2827,8 @@ async def handle_inbound_message(
         try:
             from services import wholesale_agent as wsa
             _ws_block = wsa.build_context(db, session_id, _ws_sku, _ws_qty,
-                                          (current_product or {}).get("name", ""))
+                                          (current_product or {}).get("name", ""),
+                                          advance=_ws_pushback)
             if _ws_block:
                 # Order matters: how-to-negotiate is read immediately BEFORE the
                 # computed quote it governs, and anything the admin added to this

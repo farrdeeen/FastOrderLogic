@@ -54,6 +54,13 @@ STAGE_FIRST_CUT = 2      # first actual price concession
 
 _COLUMNS_READY = False
 
+# A negotiation untouched this long is over: the next enquiry starts at the
+# opening quote again. Without an end, one that ran on Sep 25 was still "in
+# progress" on Oct 4 (session 271): it pinned every message to that product and
+# quoted its floor as the price of a different one. Orders an operator places by
+# hand never call reset(), so this is the only thing that ends those.
+_NEGOTIATION_TTL_HOURS = 72
+
 # The two lines that frame the computed quote. They are Brain-Map blocks like every
 # other rule, but they are also structural: without them the model receives a bare
 # list of rupee figures and no instruction to hold them. Marked `required` in the
@@ -87,12 +94,14 @@ def ensure_columns(db: Session) -> None:
         "wholesale_qty": "INT NULL",
         "wholesale_stage": "INT NOT NULL DEFAULT 0",
         # The price actually QUOTED on the last turn, and whether delivery was
-        # thrown in with it. Recorded rather than re-derived: the stage stored
-        # alongside is the NEXT rung (build_context advances before returning), so
-        # reconstructing "what did we just say?" from it is an off-by-one waiting
-        # to happen — and this number is what the customer is agreeing to pay.
+        # thrown in with it. Recorded rather than re-derived: a qty change or a
+        # mis-entered slab clamp can move the price off the raw rung, and this
+        # number is what the customer is agreeing to pay.
         "wholesale_unit_price": "DECIMAL(12,2) NULL",
         "wholesale_free_delivery": "TINYINT(1) NOT NULL DEFAULT 0",
+        # Last time the ladder was touched. A negotiation idle longer than
+        # _NEGOTIATION_TTL_HOURS is over (see get_state); NULL counts as over.
+        "wholesale_at": "DATETIME NULL",
     }
     try:
         existing = {r[0] for r in db.execute(text("SHOW COLUMNS FROM chat_sessions")).fetchall()}
@@ -273,11 +282,12 @@ def evaluate_entry(db: Session, session_id: int, phone: str, sku: str,
     alerted. Both flags false = an ordinary retail turn.
 
     Four ways in, checked in this order:
-      1. the negotiation is already running for this product;
-      2. the message states a bulk quantity;
-      3. a bulk quantity arrives as the ANSWER to "kitne pieces chahiye?";
+      1. the message states a bulk quantity;
+      2. a bulk quantity arrives as the ANSWER to "kitne pieces chahiye?";
+      3. the negotiation is already running for this product;
       4. the customer is MARKED a wholesaler — then no quantity is needed at all
          and we quote from the entry slab.
+    A stated quantity under the threshold shuts all four: that turn is retail.
     """
     out = {"enter": False, "qty": 0, "reason": "", "handover": False}
     sku = (sku or "").strip()
@@ -297,6 +307,11 @@ def evaluate_entry(db: Session, session_id: int, phone: str, sku: str,
     if msg_qty and int(msg_qty) >= threshold:
         qty = int(msg_qty)
         reason = REASON_QTY_ANSWER if qty_is_field_answer else REASON_BULK_QTY
+    elif msg_qty:
+        # A quantity under the threshold is a retail order, even from a marked
+        # wholesaler or mid-negotiation. "2 pc antina bhej dijiye" used to enter
+        # at the entry slab and quote a 10-piece price for two pieces.
+        return out
     elif state["sku"] == sku and state["qty"]:
         qty, reason = state["qty"], REASON_IN_PROGRESS
     elif is_marked_wholesaler(db, phone):
@@ -317,6 +332,20 @@ def evaluate_entry(db: Session, session_id: int, phone: str, sku: str,
             return {"enter": False, "qty": qty, "reason": REASON_NO_PRICE_BOOK, "handover": True}
         return out
     return {"enter": True, "qty": qty, "reason": reason, "handover": False}
+
+
+def switches_product(negotiating: bool, msg_qty: Optional[int],
+                     refers_current: bool, pushback: bool) -> bool:
+    """May the product named in this message replace the one being negotiated?
+
+    resolve_product_semantic() is a similarity search that always returns its
+    closest match, so a bare haggle ("mujhe 2250 mai mil raha hai") re-resolved to
+    another product and quoted off its price book (session 38). That turn is a
+    push-back, so it keeps the deal. But pinning EVERY unquantified message did
+    the opposite damage: "Mantra L1 price ??" stayed on the antenna, and the next
+    "10 pc dealer price" quoted the antenna's ₹600 floor as Mantra's (session 271).
+    A message that names something new and is not haggling is about that thing."""
+    return not negotiating or bool(msg_qty) or not (refers_current or pushback)
 
 
 def has_wholesale_pricing(db: Session, sku: str) -> bool:
@@ -373,7 +402,9 @@ def get_state(db: Session, session_id: int) -> dict:
     try:
         row = db.execute(
             text("SELECT wholesale_sku, wholesale_qty, wholesale_stage, "
-                 "wholesale_unit_price, wholesale_free_delivery "
+                 "wholesale_unit_price, wholesale_free_delivery, "
+                 "(wholesale_at IS NOT NULL AND wholesale_at > "
+                 f"NOW() - INTERVAL {_NEGOTIATION_TTL_HOURS} HOUR) AS fresh "
                  "FROM chat_sessions WHERE id = :sid"),
             {"sid": session_id},
         ).mappings().first()
@@ -400,7 +431,7 @@ def get_state(db: Session, session_id: int) -> dict:
                 "sku": (row["wholesale_sku"] or "").strip(),
                 "qty": int(row["wholesale_qty"] or 0),
                 "stage": int(row["wholesale_stage"] or 0)}
-    if not row:
+    if not row or not row["fresh"]:
         return dict(_EMPTY_STATE)
     return {
         "sku": (row["wholesale_sku"] or "").strip(),
@@ -425,7 +456,7 @@ def set_state(db: Session, session_id: int, sku: str, qty: int, stage: int,
         result = db.execute(
             text("UPDATE chat_sessions SET wholesale_sku = :sku, wholesale_qty = :qty, "
                  "wholesale_stage = :stage, wholesale_unit_price = :unit, "
-                 "wholesale_free_delivery = :freedel WHERE id = :sid"),
+                 "wholesale_free_delivery = :freedel, wholesale_at = NOW() WHERE id = :sid"),
             {"sku": (sku or "")[:120], "qty": int(qty or 0), "stage": int(stage),
              "unit": round(float(unit_price or 0), 2), "freedel": 1 if free_delivery else 0,
              "sid": session_id},
@@ -503,16 +534,16 @@ def settled_price(db: Session, session_id: int, sku: str, qty: int) -> Optional[
 # ── The context block handed to the model ─────────────────────────────────────
 
 def build_context(db: Session, session_id: int, sku: str, qty: int,
-                  product_name: str = "") -> Optional[str]:
-    """The WHOLESALE NEGOTIATION block for generate_reply(extra_context=...), and
-    the rung advance that goes with it.
+                  product_name: str = "", advance: bool = False) -> Optional[str]:
+    """The WHOLESALE NEGOTIATION block for generate_reply(extra_context=...).
 
     Returns None when this product has no wholesale slab for that quantity, which
     is the caller's signal to stay on the retail flow.
 
-    Advancing here (rather than after the send) is deliberate: if the customer
-    pushes back and the reply fails, the next attempt still moves the price. A
-    repeated identical quote reads as a broken bot and kills the negotiation."""
+    `advance` is True only when the customer pushed back on price this turn. The
+    rung used to move on EVERY wholesale turn, so "Usi par", a GST answer and two
+    questions about other products walked session 271 to the floor without a
+    single haggle. Any other turn re-quotes the rung already on the table."""
     band = price_band(db, sku, qty)
     if not band:
         return None
@@ -525,6 +556,8 @@ def build_context(db: Session, session_id: int, sku: str, qty: int,
     # price for six turns that way, never touching the ₹63 the band allowed.
     same_product = state["sku"] == sku
     stage = state["stage"] if same_product else STAGE_OPENING
+    if advance and same_product and not offer_for_stage(band, stage)["is_final"]:
+        stage += 1
     offer = offer_for_stage(band, stage)
 
     # A bigger order should never carry a bigger per-piece price. With a sane price
@@ -548,10 +581,9 @@ def build_context(db: Session, session_id: int, sku: str, qty: int,
                 offer = {**offer, "unit_price": round(held, 2),
                          "is_final": held <= float(band["min_price"]) + 0.5}
 
-    # Next push-back gets the next rung; once at the floor we stay there. The
-    # price quoted RIGHT NOW is stored with it — that is the number the customer
-    # is being asked to agree to, and the one the order must be billed at.
-    set_state(db, session_id, sku, qty, stage if offer["is_final"] else stage + 1,
+    # Store the rung quoted RIGHT NOW and its price — the number the customer is
+    # being asked to agree to, and the one the order must be billed at.
+    set_state(db, session_id, sku, qty, stage,
               unit_price=offer["unit_price"], free_delivery=offer["free_delivery"])
 
     name = product_name or band["product_name"] or "this product"

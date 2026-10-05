@@ -187,7 +187,7 @@ def run():
     # With it gone the whole block is checkable, not just the half above it.
     leaks = []
     for _ in range(6):
-        ctx = m.build_context(None, 1, "SKU", 10, "X")
+        ctx = m.build_context(None, 1, "SKU", 10, "X", advance=True)
         facts = ctx
         at_floor = "FINAL price" in ctx
         for token in ("1590", "1,590", "minimum", "maximum", "price band", "price range", "floor"):
@@ -250,16 +250,18 @@ def run():
 
     # (message resolves to, quantity the understander found). Turn 2 is the killer:
     # a bare haggle naming no product, which semantic search answered with SKU_B.
+    # Every turn after the first is a push-back; refers_current is False on all of
+    # them (the worst case) so the push-back flag alone has to hold the deal.
     turns = [(SKU_A, 30), (SKU_B, None), (SKU_B, None), (SKU_A, 30), (SKU_A, 40), (SKU_B, None)]
     current, quotes = {"sku": ""}, []
-    for resolves_to, msg_qty in turns:
-        # The chat_service guard: mid-negotiation only a stated quantity may switch
-        # products, so a bare haggle keeps the deal it is haggling over.
-        sku = resolves_to if (not st["sku"] or msg_qty) else (current["sku"] or resolves_to)
+    for i, (resolves_to, msg_qty) in enumerate(turns):
+        pushback = i > 0
+        sku = (resolves_to if m.switches_product(bool(st["sku"]), msg_qty, False, pushback)
+               else (current["sku"] or resolves_to))
         dec = m.evaluate_entry(None, 38, "9312347643", sku, msg_qty=msg_qty)
         if not dec["enter"]:
             continue
-        ctx = m.build_context(None, 38, sku, dec["qty"], "")
+        ctx = m.build_context(None, 38, sku, dec["qty"], "", advance=pushback)
         current["sku"] = sku
         unit = float(next(l for l in ctx.splitlines() if l.startswith("- Price:"))
                      .split("₹")[1].split(" ")[0].replace(",", ""))
@@ -316,7 +318,7 @@ def run():
                               unit_price=unit_price, free_delivery=free_delivery))
     m.ensure_columns = lambda db: None
     for _ in range(5):                       # haggle down to the floor
-        m.build_context(None, 38, SKU_A, 40, "Mantra L1")
+        m.build_context(None, 38, SKU_A, 40, "Mantra L1", advance=True)
     agreed = row["unit_price"]
     settled = m.settled_price(None, 38, SKU_A, 40)
     fewer = m.settled_price(None, 38, SKU_A, 10)
@@ -524,7 +526,67 @@ def run():
           not e(sku=OTHER, msg_qty=None)["handover"])
     marked[0] = False
     check("no resolved product never hands over", not e(sku="", msg_qty=100)["handover"])
+
+    # ── Regression: live session 271 quoted the antenna's ₹600 floor as Mantra's ─
+    # The rung moved on EVERY wholesale turn, so "Usi par", a GST answer and two
+    # questions about other products walked the antenna (₹600–650) to its floor
+    # with no haggle at all. Then "Mantra L1 price ??" could not switch product
+    # mid-negotiation, so "10 pc dealer price ??" quoted ₹600 "final" for Mantra.
+    marked[0] = True
+    check("a stated sub-threshold qty is retail for a MARKED wholesaler",
+          not e(sku=MANTRA, msg_qty=2)["enter"])
+    st.update(sku=MANTRA, qty=30, stage=2)
+    check("a stated sub-threshold qty is retail mid-negotiation",
+          not e(sku=MANTRA, msg_qty=2)["enter"])
+    st.update(sku="", qty=0, stage=0)
+    marked[0] = False
     wsa.price_band, wsa.entry_moq, wsa.get_state, wsa.set_state, wsa.is_marked_wholesaler = real
+
+    check("naming another product mid-negotiation switches to it",
+          wsa.switches_product(True, None, refers_current=False, pushback=False))
+    check("a bare haggle never switches product",
+          not wsa.switches_product(True, None, refers_current=False, pushback=True))
+    check("a message about the current product never switches",
+          not wsa.switches_product(True, None, refers_current=True, pushback=False))
+
+    antenna = {"moq": 10, "min_price": 600.0, "max_price": 650.0, "delivery_cost": 90.0,
+               "product_name": "DaSh Antenna", "product_id": 112}
+    row271 = {"sku": "", "qty": 0, "stage": 0, "unit_price": 0.0, "free_delivery": False}
+    real4 = (wsa.price_band, wsa.get_state, wsa.set_state)
+    wsa.price_band = lambda db, sku, qty: antenna
+    wsa.get_state = lambda db, sid: dict(row271)
+    wsa.set_state = (lambda db, sid, sku, qty, stage, unit_price=0.0, free_delivery=False:
+                     row271.update(sku=sku, qty=qty, stage=stage, unit_price=unit_price,
+                                   free_delivery=free_delivery))
+    for _ in range(6):                       # six turns, none of them a haggle
+        wsa.build_context(None, 271, "ANT", 10, "DaSh Antenna")
+    held = dict(row271)
+    wsa.build_context(None, 271, "ANT", 10, "DaSh Antenna", advance=True)
+    pushed = dict(row271)
+    wsa.price_band, wsa.get_state, wsa.set_state = real4
+    check("turns that are not a push-back never move the price",
+          held["stage"] == 0 and held["unit_price"] == 650.0, str(held))
+    check("one push-back moves exactly one rung",
+          pushed["stage"] == 1 and pushed["unit_price"] == 650.0 and pushed["free_delivery"],
+          str(pushed))
+
+    # A negotiation idle past the TTL is over — the DB says so via `fresh`.
+    class _OneRow:
+        def __init__(s, row):
+            s.row = row
+        execute = lambda s, *a, **k: s
+        mappings = lambda s: s
+        first = lambda s: s.row
+    real_ec = wsa.ensure_columns
+    wsa.ensure_columns = lambda db: None
+    stale_row = {"wholesale_sku": "ANT", "wholesale_qty": 10, "wholesale_stage": 4,
+                 "wholesale_unit_price": 600, "wholesale_free_delivery": 1, "fresh": 0}
+    stale = wsa.get_state(_OneRow(stale_row), 271)
+    live = wsa.get_state(_OneRow({**stale_row, "fresh": 1}), 271)
+    wsa.ensure_columns = real_ec
+    check("an expired negotiation reads as no negotiation", stale["sku"] == "", str(stale))
+    check("a live negotiation keeps its rung and price",
+          live["sku"] == "ANT" and live["stage"] == 4 and live["unit_price"] == 600.0, str(live))
 
     # Quantity read WITHOUT the LLM — the floor under a failed understand_message.
     print("\n── Deterministic quantity fallback ──")
