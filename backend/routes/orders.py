@@ -1831,6 +1831,14 @@ async def update_awb_number(order_id: str, payload: AWBUpdate, db: Session = Dep
     order.updated_at = datetime.now()
     db.commit()
     db.refresh(order)
+    # A new AWB on an RTO'd order is its re-dispatch: clear the bulk RTO tag now,
+    # not at the next poll. The AWB itself is already saved either way.
+    try:
+        from services.shipment_tracker import sync_redispatch
+        sync_redispatch(db)
+    except Exception as exc:
+        db.rollback()
+        logger.warning("update-awb: RTO sync failed for %s: %s", order_id, exc)
     notify_order_change(order_id, "updated")
 
     # ── WhatsApp notification (non-blocking) ──────────────────────────────

@@ -512,6 +512,7 @@ function PendingPanel({ rows, onOpen }) {
 
   const totalPush = rows.reduce((sum, r) => sum + r.pending_push, 0);
   const totalInvoice = rows.reduce((sum, r) => sum + r.pending_invoice, 0);
+  const totalRto = rows.reduce((sum, r) => sum + (r.pending_rto || 0), 0);
 
   return (
     <div className="bw-card" style={{ marginBottom: 12 }}>
@@ -521,12 +522,13 @@ function PendingPanel({ rows, onOpen }) {
           <>
             <span className="bw-chip warn">🚚 {totalPush} to push</span>
             <span className="bw-chip info">🧾 {totalInvoice} to bill</span>
+            {totalRto > 0 && <span className="bw-chip bad">↩ {totalRto} RTO</span>}
           </>
         )}
       </div>
 
       {rows.length === 0 ? (
-        <div className="bw-hint ok">✓ Every batch is pushed and billed.</div>
+        <div className="bw-hint ok">✓ Every batch is pushed and billed, with nothing returned.</div>
       ) : (
         rows.map((row) => {
           const isOpen = open.has(row.bulk_po);
@@ -541,6 +543,7 @@ function PendingPanel({ rows, onOpen }) {
                 {row.pending_invoice > 0 && (
                   <span className="bw-chip info">🧾 {row.pending_invoice}</span>
                 )}
+                {row.pending_rto > 0 && <span className="bw-chip bad">↩ {row.pending_rto}</span>}
                 <button
                   className="f-btn f-btn-secondary f-btn-sm"
                   onClick={() => toggle(row.bulk_po)}
@@ -568,6 +571,11 @@ function PendingPanel({ rows, onOpen }) {
                         </span>
                         {o.pending_push && <span className="bw-chip warn">not pushed</span>}
                         {o.pending_invoice && <span className="bw-chip info">not billed</span>}
+                        {o.rto && (
+                          <span className="bw-chip bad" title="Returned — key the re-dispatch AWB to clear">
+                            RTO
+                          </span>
+                        )}
                         {o.bulk_remark ? (
                           <span className="bw-pend-note">“{o.bulk_remark}”</span>
                         ) : null}

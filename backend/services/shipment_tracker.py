@@ -117,6 +117,25 @@ DELAYED_SQL = (
     "AND s.edd + INTERVAL 1 DAY < NOW())"
 )
 
+# An order is in RTO only while the AWB that went back is still its AWB: keying
+# a new one is a re-dispatch, and the order leaves RTO that instant.
+RTO_SQL = (
+    "EXISTS (SELECT 1 FROM shipment_tracking s WHERE s.order_id = o.order_id "
+    "AND s.state = 'rto' AND s.awb = TRIM(o.awb_number))"
+)
+RTO_TAG = "[RTO]"
+
+# A row whose AWB the order no longer carries tracks a dead shipment (cancelled
+# and re-pushed, or re-dispatched after RTO). Dropping it lets _ENROL_SQL pick up
+# the new AWB — INSERT IGNORE on order_id would otherwise skip it forever.
+_STALE_SQL = """
+DELETE FROM shipment_tracking
+ WHERE EXISTS (SELECT 1 FROM orders o
+                WHERE o.order_id = shipment_tracking.order_id
+                  AND TRIM(o.awb_number) NOT IN ('', 'To be assigned')
+                  AND TRIM(o.awb_number) <> shipment_tracking.awb)
+"""
+
 _PATCH_COLUMNS = (
     "state", "status", "last_scan", "last_scan_at", "edd",
     "attempts", "ndr_reason", "delivered_at",
@@ -261,6 +280,43 @@ def apply_patch(db, row: dict, patch: dict) -> bool:
         ),
         {**{col: patch.get(col) for col in _PATCH_COLUMNS}, "now": datetime.now(), "order_id": row["order_id"]},
     )
+    db.commit()
+    return changed
+
+
+def rto_remark(remark: Optional[str], rto: bool) -> Optional[str]:
+    """The bulk remark with the RTO tag added or stripped; the desk's own note is kept."""
+    note = (remark or "").strip()
+    if note.startswith(RTO_TAG):
+        note = note[len(RTO_TAG):].strip()
+    return (f"{RTO_TAG} {note}".strip()[:255] if rto else note) or None
+
+
+def sync_redispatch(db) -> int:
+    """Drop tracking rows for replaced AWBs and keep bulk remarks' RTO tag in step.
+
+    Run by the poller and by the manual AWB edit, so a re-dispatch clears the
+    tag the moment staff key the new AWB. Returns how many remarks changed.
+    """
+    ensure_table(db)
+    db.execute(text(_STALE_SQL))
+    rows = db.execute(
+        text(
+            f"SELECT o.order_id, o.bulk_remark, {RTO_SQL} AS rto FROM orders o "
+            "WHERE o.bulk_po IS NOT NULL AND o.bulk_po <> '' "
+            f"AND ({RTO_SQL} OR o.bulk_remark LIKE :tag)"
+        ),
+        {"tag": RTO_TAG + "%"},
+    ).all()
+    changed = 0
+    for order_id, remark, rto in rows:
+        new = rto_remark(remark, bool(rto))
+        if new != remark:
+            db.execute(
+                text("UPDATE orders SET bulk_remark = :r WHERE order_id = :oid"),
+                {"r": new, "oid": order_id},
+            )
+            changed += 1
     db.commit()
     return changed
 
@@ -414,6 +470,8 @@ async def run_once(*, notify: bool = True) -> dict:
                 pushed += 1
             if is_delayed(patch["state"], patch["edd"]) and await _notify(db, row, patch, "delay"):
                 pushed += 1
+        # After the patches, so a parcel that turned RTO this cycle is tagged now.
+        changed += sync_redispatch(db)
 
         pruned = db.execute(
             text("DELETE FROM shipment_tracking WHERE shipped_at < :cutoff"),

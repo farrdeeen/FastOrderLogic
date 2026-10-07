@@ -1167,6 +1167,7 @@ export const FORM_CSS = `
   .bw-chip.warn  { background: var(--f-amber-lt); color: var(--f-amber); }
   .bw-chip.info  { background: var(--f-accent-lt); color: var(--f-accent); }
   .bw-chip.ok    { background: var(--f-green-lt);  color: var(--f-green); }
+  .bw-chip.bad   { background: var(--f-red-lt);    color: var(--f-red); }
   .bw-pend-detail {
     border-top: 1px dashed var(--f-border);
     padding: 6px 0 10px;

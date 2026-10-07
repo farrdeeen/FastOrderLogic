@@ -55,6 +55,7 @@ from services.bulk_order_service import (
 )
 from services.chat_media_service import save_media_bytes
 from services.courier_tracking import tracking_for
+from services.shipment_tracker import RTO_SQL, ensure_table as ensure_tracking_table
 from services.xlsx_reader import read_rows
 from services.xlsx_writer import write_sheet
 
@@ -128,6 +129,8 @@ def ensure_schema(db: Session) -> None:
     try:
         db.execute(text(_TEMPLATE_DDL))
         db.commit()
+        # The RTO columns below read it; the tracker makes it too, but later.
+        ensure_tracking_table(db)
 
         existing = _order_columns(db)
         for column, ddl in _BULK_COLUMNS.items():
@@ -661,7 +664,8 @@ _PENDING_ROW_LIMIT = 400
 
 @router.get("/pending-summary")
 def pending_summary(db: Session = Depends(get_db)):
-    """What is still owed across every batch: not pushed, and not invoiced.
+    """What is still owed across every batch: not pushed, not invoiced, or
+    returned (RTO) and waiting for a re-dispatch AWB.
 
     Counts come from their own GROUP BY so they stay right no matter how many
     detail rows the limit below allows through.
@@ -672,11 +676,12 @@ def pending_summary(db: Session = Depends(get_db)):
             f"""
             SELECT bulk_po, MAX(bulk_party) AS bulk_party, MAX(created_at) AS last_at,
                    SUM(CASE WHEN NOT {_PUSHED_SQL} THEN 1 ELSE 0 END) AS pending_push,
-                   SUM(CASE WHEN NOT {_INVOICED_SQL} THEN 1 ELSE 0 END) AS pending_invoice
-            FROM orders
+                   SUM(CASE WHEN NOT {_INVOICED_SQL} THEN 1 ELSE 0 END) AS pending_invoice,
+                   SUM(CASE WHEN {RTO_SQL} THEN 1 ELSE 0 END) AS pending_rto
+            FROM orders o
             WHERE bulk_po IS NOT NULL AND bulk_po <> ''
             GROUP BY bulk_po
-            HAVING pending_push > 0 OR pending_invoice > 0
+            HAVING pending_push > 0 OR pending_invoice > 0 OR pending_rto > 0
             ORDER BY last_at DESC
             LIMIT 100
             """
@@ -694,13 +699,15 @@ def pending_summary(db: Session = Depends(get_db)):
                         THEN a.name ELSE oc.name END AS customer_name,
                    a.city,
                    NOT {_PUSHED_SQL.replace("awb_number", "o.awb_number")} AS pending_push,
-                   NOT {_INVOICED_SQL.replace("invoice_number", "o.invoice_number")} AS pending_invoice
+                   NOT {_INVOICED_SQL.replace("invoice_number", "o.invoice_number")} AS pending_invoice,
+                   {RTO_SQL} AS rto
             FROM orders o
             LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
             LEFT JOIN address a ON a.address_id = o.address_id
             WHERE o.bulk_po IS NOT NULL AND o.bulk_po <> ''
               AND (NOT {_PUSHED_SQL.replace("awb_number", "o.awb_number")}
-                   OR NOT {_INVOICED_SQL.replace("invoice_number", "o.invoice_number")})
+                   OR NOT {_INVOICED_SQL.replace("invoice_number", "o.invoice_number")}
+                   OR {RTO_SQL})
             ORDER BY o.created_at DESC, o.order_id DESC
             LIMIT :lim
             """
@@ -720,6 +727,7 @@ def pending_summary(db: Session = Depends(get_db)):
                 "delivery_status": row["delivery_status"] or "",
                 "pending_push": bool(row["pending_push"]),
                 "pending_invoice": bool(row["pending_invoice"]),
+                "rto": bool(row["rto"]),
             }
         )
 
@@ -729,6 +737,7 @@ def pending_summary(db: Session = Depends(get_db)):
             "bulk_party": c["bulk_party"] or "",
             "pending_push": int(c["pending_push"] or 0),
             "pending_invoice": int(c["pending_invoice"] or 0),
+            "pending_rto": int(c["pending_rto"] or 0),
             "orders": by_po.get(c["bulk_po"], []),
         }
         for c in counts
