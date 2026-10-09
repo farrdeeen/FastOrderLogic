@@ -1116,6 +1116,8 @@ def _sanitize_customer_reply(text: str) -> str:
     text = text.strip().strip('"').strip()
     if not text or text.startswith("{"):
         return ""
+    # WhatsApp bolds *x*; markdown **x** shows up with stray asterisks around it.
+    text = re.sub(r"\*\*(.+?)\*\*", r"*\1*", text)
     return _MULTI_NL_RE.sub("\n\n", text)
 
 

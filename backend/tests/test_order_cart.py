@@ -80,6 +80,17 @@ assert out.rstrip().endswith("Sahi hai ya kuch change karna hai?"), out
 one_line = "Naam: X, Address: Y, Product: Z × 1. Sahi hai?"
 assert oc.rewrite_summary(one_line, "B") is None, "a one-line summary would lose the details"
 
+# A "summary" of placeholders (live replay) is a request for details, not a confirmation.
+fake = ("Aapka order isi details par bhej dun?\n\n**Naam:** [Aapka naam]\n**Mobile:** [Aapka mobile number]\n"
+        "**Email:** replay@example.com\n**Address:** …\n\nSahi hai?")
+assert oc.missing_fields(fake) == ["name", "mobile", "address"], oc.missing_fields(fake)
+assert oc.missing_fields(summary) == []
+assert "aapka naam" in oc.ask_missing(["name", "address"], "hi")
+assert oc.ask_missing(["email"], "en").startswith("To place your order")
+
+from services.ai_service import _sanitize_customer_reply  # noqa: E402
+assert _sanitize_customer_reply("**Naam:** Vijay") == "*Naam:* Vijay"
+
 # ── routing helpers ─────────────────────────────────────────────────────────────
 name = "Evolute Geosync-A1/B1 GNSS GPS Receiver"
 assert _is_exact_catalogue_name("Evolute Geosync-A1/B1 GNSS GPS Receiver", name)

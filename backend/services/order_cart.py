@@ -263,7 +263,9 @@ def prompt_block(cart: dict, db: Session, wholesale: Optional[dict] = None) -> s
         + "\nUse EXACTLY these items, quantities, prices and this total whenever you list the order or "
           "are asked the total — never add prices up yourself and never drop or swap an item. In the "
           "order JSON put the first line in sku/quantity, combo lines in add_ons and the other products "
-          "in items. If the customer changes the order, just acknowledge it — the system updates this cart."
+          "in items. If the customer changes the order, just acknowledge it — the system updates this cart. "
+          "Details they already gave (name, mobile, email, address) stay valid when the items change: never "
+          "ask for them again — show the updated summary with these items instead."
     )
 
 
@@ -277,6 +279,42 @@ _ITEM_LINE = re.compile(
 
 def looks_like_summary(reply: str) -> bool:
     return bool(_SUMMARY_NAME.search(reply or "") and _SUMMARY_ADDR.search(reply or ""))
+
+
+# A summary line whose value is a stand-in, not data: "Naam: [Aapka naam]",
+# "Email: …", "Address:" with nothing after it.
+_PLACEHOLDER_LINE = re.compile(
+    r"(?im)^[\W_]*(naam|name|mobile|phone|email|address|pata)[\W_]*?:[\s*_]*(\[[^\]]*\]|…|\.{3})?[\s*_.,]*$"
+)
+_FIELD = {"naam": "name", "name": "name", "mobile": "mobile", "phone": "mobile",
+          "email": "email", "address": "address", "pata": "address"}
+
+
+def missing_fields(reply: str) -> list[str]:
+    """Fields a summary shows as placeholders — the model asking for details by
+    dressing the question up as a confirmation. Live replay: "Naam: [Aapka
+    naam]" went out for the customer to "confirm" even with the prompt forbidding it."""
+    seen: list[str] = []
+    for m in _PLACEHOLDER_LINE.finditer(reply or ""):
+        f = _FIELD[m.group(1).lower()]
+        if f not in seen:
+            seen.append(f)
+    return seen
+
+
+_ASK = {
+    "hi": ("Order place karne ke liye bas ye bata dijiye: {} 🙏",
+           {"name": "aapka naam", "mobile": "mobile number", "email": "email",
+            "address": "poora address (pincode ke saath)"}),
+    "en": ("To place your order, please share your {} 🙏",
+           {"name": "name", "mobile": "mobile number", "email": "email",
+            "address": "full address with pincode"}),
+}
+
+
+def ask_missing(fields: list[str], language: str) -> str:
+    template, names = _ASK["en" if (language or "en").lower() == "en" else "hi"]
+    return template.format(", ".join(names[f] for f in fields))
 
 
 def rewrite_summary(reply: str, block: str) -> Optional[str]:

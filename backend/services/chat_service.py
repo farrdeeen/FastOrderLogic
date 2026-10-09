@@ -3364,7 +3364,15 @@ async def handle_inbound_message(
     # An order summary carries the CART's lines, not the model's own arithmetic —
     # and remembering exactly what was shown is what lets the order be built from
     # the cart when the customer agrees (order_cart.reconcile).
-    if not _ws_mode and _cart.get("sku") and order_cart.looks_like_summary(clean_reply):
+    _missing = order_cart.missing_fields(clean_reply) if order_cart.looks_like_summary(clean_reply) else []
+    if _missing:
+        # A "summary" full of placeholders is a question for details, not
+        # something to confirm — ask for exactly what's missing instead.
+        _priced = order_cart.priced(_cart, db) if (not _ws_mode and _cart.get("sku")) else None
+        clean_reply = ((order_cart.lines_text(_priced, _cart) + "\n\n") if _priced else "") \
+            + order_cart.ask_missing(_missing, language)
+        _reply_meta["summary_placeholders"] = _missing
+    elif not _ws_mode and _cart.get("sku") and order_cart.looks_like_summary(clean_reply):
         _priced = order_cart.priced(_cart, db)
         _rewritten = order_cart.rewrite_summary(clean_reply, order_cart.lines_text(_priced, _cart)) \
             if _priced else None
