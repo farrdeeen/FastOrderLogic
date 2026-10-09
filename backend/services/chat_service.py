@@ -2665,7 +2665,9 @@ async def handle_inbound_message(
     if (not _ws_mode and _cart.get("sku") and _cart.get("shown") == order_cart.fingerprint(_cart)
             and (is_affirmative or confirms_summary) and not (understanding or {}).get("is_negative")
             and not cancel_request and not (understanding or {}).get("cart_edit") and not wants_more_items
-            and not _variant_choice and field_answer in ("", "confirmation")):
+            and field_answer in ("", "confirmation")):
+        # (A variant that CHANGED the cart already broke `shown`; a "haan" that merely
+        # repeats the chosen option — seen in the replay — must still place.)
         _shown_text = _last_cart_summary(db, session_id)
         if _shown_text:
             logger.info("handle_inbound: yes to the cart summary — placing session %s now", session_id)
