@@ -213,32 +213,39 @@ def price_order(order_data: dict, db: Session, wholesale: Optional[dict] = None)
     # variants/combo_offers (the common case) leave everything below a no-op.
     addons = get_product_addons(sku, db)
 
-    variant_group  = str(order_data.get("variant_group") or "").strip()
-    variant_option = str(order_data.get("variant_option") or "").strip()
-    variant_delta  = Decimal("0")
-    variant_note   = ""
-    if variant_group and variant_option:
+    # Every chosen sub-option, one per variant group ("RD Service: 3 Year", "Bank: SBI").
+    # `variants` is the chat cart's list; the single variant_group/variant_option
+    # pair is the model JSON's legacy shape, used only when the cart chose none.
+    wanted = [v for v in (order_data.get("variants") or []) if isinstance(v, dict)]
+    legacy_group = str(order_data.get("variant_group") or "").strip()
+    legacy_option = str(order_data.get("variant_option") or "").strip()
+    if not wanted and legacy_group and legacy_option:
+        wanted = [{"group": legacy_group, "option": legacy_option}]
+    variant_delta = Decimal("0")
+    notes: List[str] = []
+    for want in wanted:
+        variant_group = str(want.get("group") or "").strip()
+        variant_option = str(want.get("option") or "").strip()
         group_match = next(
             (g for g in addons["variants"] if str(g.get("name") or "").strip().lower() == variant_group.lower()),
             None,
         )
-        if group_match:
-            options = [str(o) for o in (group_match.get("options") or [])]
-            option_match = next((o for o in options if o.lower() == variant_option.lower()), None)
-            if option_match:
-                prices = group_match.get("prices") or {}
-                delta_val = prices.get(option_match)
-                if delta_val is None:
-                    delta_val = next((val for k, val in prices.items() if k.lower() == option_match.lower()), 0)
-                variant_delta = Decimal(str(delta_val or 0))
-                variant_note = f"{group_match.get('name')}: {option_match}"
-            else:
-                logger.warning(
-                    "AI order: variant_option '%s' not valid for group '%s' sku=%s — ignoring",
-                    variant_option, variant_group, sku,
-                )
-        else:
+        if not group_match:
             logger.warning("AI order: variant_group '%s' not found for sku=%s — ignoring", variant_group, sku)
+            continue
+        options = [str(o) for o in (group_match.get("options") or [])]
+        option_match = next((o for o in options if o.lower() == variant_option.lower()), None)
+        if not option_match:
+            logger.warning("AI order: variant_option '%s' not valid for group '%s' sku=%s — ignoring",
+                           variant_option, variant_group, sku)
+            continue
+        prices = group_match.get("prices") or {}
+        delta_val = prices.get(option_match)
+        if delta_val is None:
+            delta_val = next((val for k, val in prices.items() if k.lower() == option_match.lower()), 0)
+        variant_delta += Decimal(str(delta_val or 0))
+        notes.append(f"{group_match.get('name')}: {option_match}")
+    variant_note = "; ".join(notes)
 
     unit_price = base_unit_price + variant_delta
     main_total = unit_price * quantity

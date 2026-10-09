@@ -37,7 +37,8 @@ _MAX_AGE = timedelta(days=3)   # an abandoned cart must not resurface next week
 
 
 def empty() -> dict:
-    return {"sku": "", "name": "", "quantity": 1, "add_ons": [], "items": [], "removed": [], "shown": ""}
+    return {"sku": "", "name": "", "quantity": 1, "variants": {}, "add_ons": [], "items": [],
+            "removed": [], "shown": "", "addons_offered": False}
 
 
 # ── persistence ───────────────────────────────────────────────────────────────
@@ -127,6 +128,32 @@ def add(cart: dict, sku: str, name: str, qty: Optional[int], combo_skus: set) ->
     return "item"
 
 
+def match_variant(variants: list, choice: str) -> Optional[tuple]:
+    """(group, option) the customer's words pick out of a product's variant
+    groups — exact option name first, else the one option whose words contain
+    all of theirs. None when nothing (or more than one option) fits."""
+    want = (choice or "").strip().lower()
+    if not want:
+        return None
+    for g in variants or []:
+        for o in g.get("options") or []:
+            if str(o).strip().lower() == want:
+                return g.get("name"), str(o)
+    tok = lambda v: set(re.findall(r"[0-9a-z]+", v.lower())) - _VARIANT_FILLER
+    w = tok(want)
+    hits = [(g.get("name"), str(o)) for g in variants or [] for o in g.get("options") or []
+            if w and w <= tok(str(o))]
+    return hits[0] if len(hits) == 1 else None
+
+
+_VARIANT_FILLER = {"wala", "wali", "vala", "vali", "chahiye", "chaiye", "ka", "ki", "ke", "option",
+                   "variant", "lena", "hai", "h", "le", "lo", "do", "dena"}
+
+
+def set_variant(cart: dict, group: str, option: str) -> None:
+    cart.setdefault("variants", {})[group] = option
+
+
 def set_quantity(cart: dict, qty: int, sku: str = "") -> bool:
     """Quantity for one line — the named one, else the main product."""
     if not qty or not cart.get("sku"):
@@ -163,11 +190,14 @@ def remove(cart: dict, sku: str) -> bool:
 def only(cart: dict, sku: str, name: str) -> None:
     """Keep only this product ("only extension cable i want")."""
     keep_qty = next((i["quantity"] for i in cart.get("items") or [] if i["sku"] == sku), None)
+    keep_variants = {}
     if sku == cart.get("sku"):
-        keep_qty = cart.get("quantity")
+        keep_qty, keep_variants = cart.get("quantity"), cart.get("variants") or {}
     gone = [s for s in skus(cart) if s != sku]
+    offered = cart.get("addons_offered", False)
     cart.clear()
-    cart.update(empty(), sku=sku, name=name or "", quantity=keep_qty or 1, removed=sorted(gone))
+    cart.update(empty(), sku=sku, name=name or "", quantity=keep_qty or 1, removed=sorted(gone),
+                variants=keep_variants, addons_offered=offered)
 
 
 def match_line(cart: dict, query: str) -> Optional[dict]:
@@ -200,6 +230,7 @@ def order_fields(cart: dict) -> dict:
         "sku": cart["sku"],
         "product_name": cart.get("name") or "",
         "quantity": int(cart.get("quantity") or 1),
+        "variants": [{"group": g, "option": o} for g, o in sorted((cart.get("variants") or {}).items())],
         "add_ons": [{"sku": a["sku"]} for a in cart.get("add_ons") or []],
         "items": [{"sku": i["sku"], "quantity": int(i.get("quantity") or 1)} for i in cart.get("items") or []],
     }
@@ -207,7 +238,7 @@ def order_fields(cart: dict) -> dict:
 
 def fingerprint(cart: dict) -> str:
     f = order_fields(cart)
-    return json.dumps([f["sku"], f["quantity"], sorted(a["sku"] for a in f["add_ons"]),
+    return json.dumps([f["sku"], f["quantity"], f["variants"], sorted(a["sku"] for a in f["add_ons"]),
                        sorted((i["sku"], i["quantity"]) for i in f["items"])])
 
 
@@ -244,8 +275,10 @@ def lines_text(p: dict, cart: dict) -> str:
     """The customer-facing item block — the same lines billing will create."""
     combos = {a["sku"] for a in cart.get("add_ons") or []}
     out = ["🛒 Order:"]
-    for li in p["line_items"]:
+    for n, li in enumerate(p["line_items"]):
         tag = " (combo)" if li.get("sku") in combos else ""
+        if n == 0 and p.get("variant_note"):
+            tag = f" ({p['variant_note']})"
         out.append(f"• {li['name']} × {li['quantity']} — ₹{float(li['total_price']):,.0f}{tag}")
     dc = float(p["delivery_charge"])
     out.append("🚚 Delivery: Free" if dc == 0 else f"🚚 Delivery: ₹{dc:,.0f}")
@@ -265,7 +298,9 @@ def prompt_block(cart: dict, db: Session, wholesale: Optional[dict] = None) -> s
           "order JSON put the first line in sku/quantity, combo lines in add_ons and the other products "
           "in items. If the customer changes the order, just acknowledge it — the system updates this cart. "
           "Details they already gave (name, mobile, email, address) stay valid when the items change: never "
-          "ask for them again — show the updated summary with these items instead."
+          "ask for them again — show the updated summary with these items instead. Settle add-ons and "
+          "variant options BEFORE the order summary: once the summary is shown, the customer's yes places "
+          "the order at once, so never ask anything else in or after it."
     )
 
 
@@ -332,3 +367,64 @@ def rewrite_summary(reply: str, block: str) -> Optional[str]:
     if ask is None or ask < last_detail:   # the only question is the opener → items go last
         return "\n".join(kept).strip() + "\n\n" + block
     return "\n".join(kept[:ask]).rstrip() + "\n\n" + block + "\n\n" + "\n".join(kept[ask:]).strip()
+
+
+# ── add-ons are settled BEFORE the summary ────────────────────────────────────
+
+def mentions_addons(reply: str, addons: dict) -> bool:
+    """The reply already put this product's add-ons / variant options to the customer."""
+    low = (reply or "").lower()
+    names = [c["name"] for c in addons.get("combos") or []] + \
+            [str(g.get("name") or "") for g in addons.get("variants") or []]
+    return any(n and n.lower() in low for n in names)
+
+
+def addon_question(addons: dict, language: str) -> str:
+    """Offer every add-on and variant option in one message, before the summary —
+    so a "haan" to the summary can place the order with nothing left open."""
+    hi = (language or "en").lower() != "en"
+    lines = ["Order confirm karne se pehle — isme ye options bhi hain:" if hi
+             else "Before I confirm your order — this product has these options:"]
+    for g in addons.get("variants") or []:
+        prices = g.get("prices") or {}
+        opts = ", ".join(f"{o} (+₹{prices[o]:,.0f})" if prices.get(o) else str(o) for o in g.get("options") or [])
+        lines.append(f"• {g.get('name')}: {opts}")
+    for c in addons.get("combos") or []:
+        lines.append(f"• {c['name']} — combo ₹{c['combo_price']:,.0f}")
+    lines.append("Inme se kuch chahiye? Nahi chahiye to 'nahi' likh dijiye 🙏" if hi
+                 else "Would you like any of these? Reply 'no' if not 🙏")
+    return "\n".join(lines)
+
+
+def strip_addon_lines(reply: str, addons: dict) -> str:
+    """Drop any line of a summary that brings an add-on up again (a question the
+    customer's "haan" would otherwise silently answer). Detail lines stay even if
+    they happen to contain an add-on word ("Address: near SBI Bank")."""
+    detail = re.compile(rf"(?i)^[\W_]*(?:{'|'.join(_DETAIL.values())})[\W_]*?:")
+    return "\n".join(l for l in reply.splitlines() if detail.match(l) or not mentions_addons(l, addons))
+
+
+# ── the confirmed summary → order details ─────────────────────────────────────
+
+_DETAIL = {
+    "name": r"(?:full\s+|customer\s+)?(?:naam|name)",
+    "mobile": r"(?:mobile|phone|contact)(?:\s*(?:no\.?|number))?|number",
+    "email": r"e-?mail(?:\s*id)?",
+    "address": r"(?:delivery\s+|shipping\s+)?(?:address|pata)",
+    "gst_number": r"(?:gstin|gst)(?:\s*(?:no\.?|number))?",
+    "business_name": r"(?:firm|business|company)(?:\s+name)?",
+}
+
+
+def details_from_summary(summary: str) -> dict:
+    """Name, mobile, email, address, pincode exactly as the summary the customer
+    just agreed to shows them — what they confirmed is what gets placed."""
+    out = {}
+    for field, labels in _DETAIL.items():
+        m = re.search(rf"(?im)^[\W_]*(?:{labels})[\W_]*?:[\s*_]*(.+?)[\s*_]*$", summary or "")
+        if m:
+            out[field] = m.group(1).strip().strip("*").strip()
+    pin = re.findall(r"\b(\d{6})\b", out.get("address") or "") or re.findall(r"\b(\d{6})\b", summary or "")
+    if pin:
+        out["pincode"] = pin[-1]
+    return out

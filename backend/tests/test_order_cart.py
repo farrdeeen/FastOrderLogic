@@ -41,7 +41,7 @@ assert oc.match_line(cart, "ok") is None
 
 oc.only(cart, CABLE, "USB Extension Cable 5 Meter")
 assert oc.order_fields(cart) == {"sku": CABLE, "product_name": "USB Extension Cable 5 Meter",
-                                 "quantity": 1, "add_ons": [], "items": []}
+                                 "quantity": 1, "variants": [], "add_ons": [], "items": []}
 assert set(cart["removed"]) == {GPS, MANTRA}
 
 cart = oc.empty()
@@ -94,6 +94,48 @@ assert oc.ask_missing(["email"], "en").startswith("To place your order")
 
 from services.ai_service import _sanitize_customer_reply  # noqa: E402
 assert _sanitize_customer_reply("**Naam:** Vijay") == "*Naam:* Vijay"
+
+# ── variants are billed; add-ons are settled before the summary ─────────────────
+RD = [{"name": "RD Service", "options": ["1 Year", "2 Year", "3 Year"],
+       "prices": {"1 Year": 0.0, "2 Year": 472.0, "3 Year": 708.0}},
+      {"name": "Bank", "options": ["SBI", "BOB"], "prices": None}]
+assert oc.match_variant(RD, "3 Year") == ("RD Service", "3 Year")
+assert oc.match_variant(RD, "3 year wala") == ("RD Service", "3 Year")
+assert oc.match_variant(RD, "sbi") == ("Bank", "SBI")
+assert oc.match_variant(RD, "year") is None, "ambiguous → nothing"
+cart = oc.empty(); oc.set_main(cart, MANTRA, "Mantra L1")
+before = oc.fingerprint(cart)
+oc.set_variant(cart, "RD Service", "3 Year")
+assert oc.order_fields(cart)["variants"] == [{"group": "RD Service", "option": "3 Year"}]
+assert oc.fingerprint(cart) != before, "a variant change must invalidate a shown summary"
+addons = {"variants": RD, "combos": [{"sku": CABLE, "name": "USB Extension Cable 5 Meter", "combo_price": 300.0}]}
+q = oc.addon_question(addons, "hi")
+assert "3 Year (+₹708)" in q and "SBI" in q and "combo ₹300" in q and "nahi" in q, q
+assert oc.mentions_addons("RD Service ka 3 saal wala chahiye?", addons)
+assert not oc.mentions_addons("Aapka naam kya hai?", addons)
+kept = oc.strip_addon_lines("*Address:* near SBI, Bank Road\nUSB Extension Cable 5 Meter bhi lenge?\nSahi hai?", addons)
+assert "Bank Road" in kept and "USB Extension" not in kept, kept
+
+import services.ai_order_service as aos  # noqa: E402
+_real = (aos._fetch_product_by_sku, aos.get_product_addons)
+aos._fetch_product_by_sku = lambda sku, db: {"product_id": 1, "name": "Mantra L1", "price": 2361,
+                                             "sale_price": 2361, "delivery_cost": 90}
+aos.get_product_addons = lambda sku, db: {"variants": RD, "combos": []}
+try:
+    p = aos.price_order({"sku": MANTRA, "variants": [{"group": "RD Service", "option": "3 Year"},
+                                                     {"group": "Bank", "option": "SBI"}]}, None)
+    assert float(p["total_amount"]) == 2361 + 708 + 90, p["total_amount"]
+    assert p["variant_note"] == "RD Service: 3 Year; Bank: SBI", p["variant_note"]
+    legacy = aos.price_order({"sku": MANTRA, "variant_group": "RD Service", "variant_option": "2 Year"}, None)
+    assert float(legacy["total_amount"]) == 2361 + 472 + 90
+finally:
+    aos._fetch_product_by_sku, aos.get_product_addons = _real
+
+# The confirmed summary is what gets placed.
+d = oc.details_from_summary("Aapka order isi details par bhej dun?\n*Name:* Vijay Kumar\n*Mobile Number:* same number\n"
+                            "*Email ID:* v@x.com\n*Delivery Address:* Jhilahi bazar, Gonda, UP 271302\n🛒 Order:\nSahi hai?")
+assert d == {"name": "Vijay Kumar", "mobile": "same number", "email": "v@x.com",
+             "address": "Jhilahi bazar, Gonda, UP 271302", "pincode": "271302"}, d
 
 # ── routing helpers ─────────────────────────────────────────────────────────────
 name = "Evolute Geosync-A1/B1 GNSS GPS Receiver"

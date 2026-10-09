@@ -1879,6 +1879,21 @@ async def _share_confirmed_product(
     return caption
 
 
+def _last_cart_summary(db: Session, session_id: int) -> str:
+    """Text of the last bot message IF it was the cart summary, else "" — a yes
+    only places the order when it answers that summary, not an older one."""
+    import json as _json
+    row = db.execute(
+        text("SELECT message, meta FROM chat_messages WHERE session_id = :s AND sender = 'ai' "
+             "ORDER BY id DESC LIMIT 1"),
+        {"s": session_id},
+    ).first()
+    if not row or not row[1]:
+        return ""
+    meta = _json.loads(row[1]) if isinstance(row[1], str) else row[1]
+    return (row[0] or "") if (meta or {}).get("cart_summary") else ""
+
+
 def _tokens(value: str) -> set:
     return set(re.sub(r"[^0-9a-z]+", " ", (value or "").lower()).split())
 
@@ -2073,6 +2088,246 @@ async def _handle_menu_choice(
         return text_msg
 
     return None
+
+
+async def _place_chat_order(
+    db: Session, session_id: int, phone: str, order_data: dict,
+    history_for_context: list[dict], text_body: str, _ws_mode: bool,
+) -> str:
+    """Place the order a chat agreed to and send the confirmation. ONE path for
+    both triggers: the model's order JSON, and the customer's yes to the cart
+    summary (which places it without waiting on the model)."""
+    logger.info("handle_inbound: AI order JSON detected for session=%s", session_id)
+    # Mobile sanitisation: customers often reply "same number" / "same" /
+    # "is number pe" instead of typing it, and the AI copies that text into the
+    # JSON. Any value that isn't a clean 10-digit number falls back to the
+    # customer's own WhatsApp number.
+    # CRITICAL: only trust a 10-digit number the customer ACTUALLY typed in chat.
+    # If the LLM put a number the customer never gave (hallucination), use the
+    # WhatsApp number — never place an order against an unconfirmed mobile.
+    wa_digits = re.sub(r"\D", "", phone)[-10:]
+    mob_digits = re.sub(r"\D", "", str(order_data.get("mobile") or ""))
+    if len(mob_digits) > 10:
+        mob_digits = mob_digits[-10:]
+    typed_digits = "".join(
+        re.sub(r"\D", "", (t.get("content") or ""))
+        for t in history_for_context if t.get("role") == "user"
+    ) + re.sub(r"\D", "", text_body or "")
+    customer_typed_it = len(mob_digits) == 10 and mob_digits in typed_digits
+    if len(mob_digits) == 10 and (mob_digits == wa_digits or customer_typed_it):
+        order_data["mobile"] = mob_digits
+    else:
+        if len(mob_digits) == 10 and not customer_typed_it:
+            logger.warning(
+                "AI order: JSON mobile %s not typed by customer — using WhatsApp number %s",
+                mob_digits, wa_digits,
+            )
+        order_data["mobile"] = wa_digits
+
+    # Carry forward anything a PREVIOUS failed attempt in this chat already
+    # collected. The LLM rebuilds the JSON from scratch each turn, so after one
+    # rejection it would silently drop fields it had gotten right — one live
+    # order went name+city+pincode → then no city, state OR pincode at all on
+    # the retry, and was rejected twice for fields the customer had answered.
+    _merge_order_draft(db, session_id, order_data)
+
+    # City/state are decided by the pincode — never bounce an order the
+    # customer already confirmed just because the model left one of them blank.
+    try:
+        _filled = await backfill_location(db, order_data)
+        if _filled:
+            logger.info("AI order: filled %s from pincode %s for session %s",
+                        ", ".join(_filled), order_data.get("pincode"), session_id)
+    except Exception as exc:
+        logger.warning("AI order: pincode backfill failed for session %s: %s", session_id, exc)
+
+    # The items come from the cart when the customer agreed to the cart's own
+    # summary; otherwise the model's JSON stands (see order_cart.reconcile).
+    # Never in a wholesale negotiation — its price is settled on the JSON's sku.
+    _order_source = "json"
+    if not _ws_mode:
+        try:
+            _json_skus = [order_data.get("sku")] + [x.get("sku") for x in (order_data.get("add_ons") or [])] \
+                + [x.get("sku") for x in (order_data.get("items") or [])]
+            _order_source = order_cart.reconcile(order_cart.load(db, session_id), order_data)
+            if _order_source == "cart":
+                logger.info("AI order: session %s items from the confirmed cart (model JSON had %s)",
+                            session_id, _json_skus)
+        except Exception as exc:
+            logger.warning("AI order: cart reconcile failed for session %s: %s", session_id, exc)
+
+    # Wrap the whole placement so a failure NEVER leaves the customer with no
+    # reply — they always get a confirmation or a graceful fallback message.
+    # The price this chat settled on, read from the session BEFORE the order is
+    # placed (placing it clears the negotiation). Server-side on purpose: the
+    # order JSON carries no price, so nothing the model can be talked into
+    # saying can become what the customer is billed.
+    _ws_settled = None
+    try:
+        from services import wholesale_agent as wsa
+        _ws_settled = wsa.settled_price(
+            db, session_id,
+            str(order_data.get("sku") or "").strip(),
+            int(order_data.get("quantity") or 1),
+        )
+        if _ws_settled:
+            logger.info("AI order: billing session %s at the negotiated ₹%s/pc (free delivery=%s)",
+                        session_id, _ws_settled["unit_price"], _ws_settled["free_delivery"])
+    except Exception:
+        logger.warning("wholesale settled-price lookup failed for session %s", session_id,
+                       exc_info=True)
+
+    try:
+        result        = place_ai_order(order_data, db, wholesale=_ws_settled, phone=phone)
+        customer_name = order_data.get("name", "Customer")
+        # A duplicate (order already exists) gets the dedup reminder, not a
+        # fresh "order confirmed" message.
+        confirm_msg   = (
+            result.get("message")
+            if result.get("duplicate") or result.get("out_of_stock")
+            else build_order_confirmation_message(result, customer_name)
+        )
+        order_id      = result.get("order_id")
+        raw_total     = result.get("total") or result.get("total_amount") or 0
+        amount_str    = f"₹{float(raw_total):,.0f}" if raw_total else "—"
+
+        if result.get("success") and order_id:
+            order_cart.clear(db, session_id)   # this order is done; the next starts empty
+            # Deal closed — clear the negotiation so a later enquiry starts
+            # again at the opening quote instead of the floor we ended on.
+            try:
+                from services import wholesale_agent as wsa
+                wsa.reset(db, session_id)
+            except Exception:
+                logger.debug("wholesale reset after order failed", exc_info=True)
+            try:
+                from routes.orders import notify_order_change
+                notify_order_change(order_id, "created")
+            except Exception:
+                logger.debug("Order websocket notify failed for AI order %s", order_id, exc_info=True)
+
+        # Store the raw order JSON as an INTERNAL system note (never as an "ai"
+        # bubble) so the JSON is never shown to / sent to the customer. The
+        # customer only ever sees the clean confirmation message below.
+        save_message(
+            db, session_id, "system",
+            f"[ai_order_json] {result.get('order_id') or 'order'}",
+            meta={
+                "flow":             "ai_order_json",
+                "order_data":       order_data,
+                "created_order_id": result.get("order_id"),
+                "order_success":    result.get("success"),
+                "order_source":     _order_source,
+            },
+        )
+        if result.get("success"):
+            confirm_meta = {"order_id": result.get("order_id"), "flow": "ai_order_placed"}
+        elif result.get("out_of_stock"):
+            # Not an AI failure — the item simply isn't there. The customer
+            # gets the stock message as-is; escalating this to a human would
+            # only have them repeat it.
+            confirm_meta = {"flow": "ai_order_out_of_stock", "order_data": order_data}
+        else:
+            # Failed placement — surface on the dashboard AI-failure log.
+            confirm_meta = {
+                "flow": "ai_failure",
+                "ai_failure": True,
+                "error_response": result.get("message") or "AI order placement failed",
+                "order_data": order_data,
+            }
+            # ASK FIRST, ESCALATE LAST. Anything the customer can answer in one
+            # line (a missing field, a bad pincode, which model they meant) is
+            # asked for and the chat stays with the AI — escalating a missing
+            # pincode left customers waiting on a message that never came.
+            # A human takes over only when the failure isn't theirs to fix, or
+            # when asking has already been tried _MAX_ORDER_ASKS times and the
+            # order still won't go through (an unanswerable loop is worse than
+            # a handover).
+            ask = _recoverable_order_ask(result.get("message") or "", order_data)
+            asks_so_far = _recent_order_asks(db, session_id) if ask else 0
+            if ask and asks_so_far < _MAX_ORDER_ASKS:
+                confirm_msg = ask
+                confirm_meta["recoverable"] = True
+                confirm_meta["order_ask_attempt"] = asks_so_far + 1
+            else:
+                if ask:
+                    logger.info("AI order: asked %s times without success for session %s — handing over",
+                                asks_so_far, session_id)
+                    confirm_msg = (
+                        "Aapki details mil gayi hain 🙏 Order place karne me ek choti si dikkat aa rahi hai — "
+                        "hamari team turant aapse yahin connect karegi."
+                    )
+                _mark_session_urgent_for_human(db, session_id)
+        confirm_wa_id = None
+        try:
+            confirm_wa_resp = await send_text_message(phone, confirm_msg)
+            confirm_wa_id = _wa_message_id(confirm_wa_resp)
+        except Exception as exc:
+            logger.error("Order confirm send failed %s: %s", phone, exc)
+            confirm_meta = {
+                **confirm_meta,
+                "wa_send_status": "failed",
+                "error": str(exc),
+            }
+        save_message(
+            db,
+            session_id,
+            "system",
+            confirm_msg,
+            wa_message_id=confirm_wa_id,
+            meta=confirm_meta,
+        )
+
+        if result.get("success") and order_id and not result.get("duplicate"):
+            # Email the customer + admin (sales@mtm-store.com) — off-thread so
+            # SMTP latency never blocks the chat reply. No-op if SMTP unset.
+            try:
+                asyncio.create_task(asyncio.to_thread(_email_order_bg, order_id))
+            except Exception as exc:
+                logger.warning("order email scheduling failed for %s: %s", order_id, exc)
+            try:
+                from services.order_notification_poller import notify_order_created_and_mark
+
+                await notify_order_created_and_mark(
+                    order_id=order_id,
+                    phone=phone,
+                    customer_name=customer_name,
+                    amount=amount_str,
+                    address_line=order_data.get("address", ""),
+                    payment_status=result.get("payment_status", "pending"),
+                    source="ai_order",
+                    # True → also send the payment link text + payment QR image
+                    # after the pending template (customer can pay immediately).
+                    send_followup_messages=True,
+                )
+            except Exception as exc:
+                logger.error("notify_order_created failed %s: %s", phone, exc)
+
+        return confirm_msg
+
+    except Exception as exc:
+        db.rollback()
+        logger.exception("handle_inbound: AI order placement crashed for session=%s: %s", session_id, exc)
+        _mark_session_urgent_for_human(db, session_id)
+        fallback = (
+            "Aapki details mil gayi hain 🙏 Order place karne me ek choti si dikkat aa gayi — "
+            "hamari team turant aapse yahin connect karegi."
+        )
+        # Tag with ai_failure markers so it shows on the dashboard AI-failure log.
+        await _send_text_and_save_ai(
+            db,
+            session_id,
+            phone,
+            fallback,
+            meta={
+                "flow": "ai_failure",
+                "ai_failure": True,
+                "error_response": f"AI order placement crashed: {exc}",
+                "order_data": order_data,
+            },
+            log_label="AI order fallback",
+        )
+        return fallback
 
 
 async def handle_inbound_message(
@@ -2388,6 +2643,36 @@ async def handle_inbound_message(
                     session_id, _ws_bulk_handover["sku"], _bulk_qty)
         return reply
 
+    # ── Order cart, read once. A picked variant is recorded on it; a yes to the
+    # cart summary places the order NOW — after the summary nothing may be asked
+    # (no add-on question, no re-confirm), or the order sits unplaced.
+    _cart = order_cart.load(db, session_id) if not _ws_mode else order_cart.empty()
+    _variant_choice = (understanding or {}).get("variant_choice") or ""
+    _vsku = _cart.get("sku") or (current_product or {}).get("sku") or ""
+    if not _ws_mode and _variant_choice and _vsku:
+        try:
+            from services.ai_order_service import get_product_addons
+            _picked = order_cart.match_variant(get_product_addons(_vsku, db)["variants"], _variant_choice)
+            if _picked:
+                if not _cart.get("sku"):
+                    order_cart.set_main(_cart, _vsku, (current_product or {}).get("name", ""))
+                order_cart.set_variant(_cart, *_picked)
+                order_cart.save(db, session_id, _cart)
+                logger.info("cart: session %s variant %s = %s", session_id, *_picked)
+        except Exception as exc:
+            logger.warning("cart variant capture failed for session %s: %s", session_id, exc)
+
+    if (not _ws_mode and _cart.get("sku") and _cart.get("shown") == order_cart.fingerprint(_cart)
+            and (is_affirmative or confirms_summary) and not (understanding or {}).get("is_negative")
+            and not cancel_request and not (understanding or {}).get("cart_edit") and not wants_more_items
+            and not _variant_choice and field_answer in ("", "confirmation")):
+        _shown_text = _last_cart_summary(db, session_id)
+        if _shown_text:
+            logger.info("handle_inbound: yes to the cart summary — placing session %s now", session_id)
+            order_data = {**order_cart.details_from_summary(_shown_text), **order_cart.order_fields(_cart)}
+            return await _place_chat_order(db, session_id, phone, order_data,
+                                           history_for_context, text_body, _ws_mode)
+
     # ── Greeting → personalised, language-aware welcome (recognises returning
     #    customers from the orders DB; mirrors Hinglish/Hindi/English style). The
     #    LLM itself decides "is_greeting" — no keyword list; a message that greets
@@ -2609,7 +2894,6 @@ async def handle_inbound_message(
     # "Do you mean …?" again; "only the cable" later restarted the details
     # collection. Add-ons, items being ADDED, variant options and remove/keep-only
     # edits are settled here; the AI then answers with the updated cart.
-    _cart = order_cart.load(db, session_id) if not _ws_mode else order_cart.empty()
     _cart_handled = False
     _cart_edit = (understanding or {}).get("cart_edit") or ""
     if (not _ws_mode and not awaiting_field and current_product and current_product.get("sku")
@@ -3094,237 +3378,8 @@ async def handle_inbound_message(
     # ── Check if AI produced a complete order JSON ─────────────────────────────
     order_data = extract_order_json(ai_reply)
     if order_data:
-        logger.info("handle_inbound: AI order JSON detected for session=%s", session_id)
-        # Mobile sanitisation: customers often reply "same number" / "same" /
-        # "is number pe" instead of typing it, and the AI copies that text into the
-        # JSON. Any value that isn't a clean 10-digit number falls back to the
-        # customer's own WhatsApp number.
-        # CRITICAL: only trust a 10-digit number the customer ACTUALLY typed in chat.
-        # If the LLM put a number the customer never gave (hallucination), use the
-        # WhatsApp number — never place an order against an unconfirmed mobile.
-        wa_digits = re.sub(r"\D", "", phone)[-10:]
-        mob_digits = re.sub(r"\D", "", str(order_data.get("mobile") or ""))
-        if len(mob_digits) > 10:
-            mob_digits = mob_digits[-10:]
-        typed_digits = "".join(
-            re.sub(r"\D", "", (t.get("content") or ""))
-            for t in history_for_context if t.get("role") == "user"
-        ) + re.sub(r"\D", "", text_body or "")
-        customer_typed_it = len(mob_digits) == 10 and mob_digits in typed_digits
-        if len(mob_digits) == 10 and (mob_digits == wa_digits or customer_typed_it):
-            order_data["mobile"] = mob_digits
-        else:
-            if len(mob_digits) == 10 and not customer_typed_it:
-                logger.warning(
-                    "AI order: JSON mobile %s not typed by customer — using WhatsApp number %s",
-                    mob_digits, wa_digits,
-                )
-            order_data["mobile"] = wa_digits
-
-        # Carry forward anything a PREVIOUS failed attempt in this chat already
-        # collected. The LLM rebuilds the JSON from scratch each turn, so after one
-        # rejection it would silently drop fields it had gotten right — one live
-        # order went name+city+pincode → then no city, state OR pincode at all on
-        # the retry, and was rejected twice for fields the customer had answered.
-        _merge_order_draft(db, session_id, order_data)
-
-        # City/state are decided by the pincode — never bounce an order the
-        # customer already confirmed just because the model left one of them blank.
-        try:
-            _filled = await backfill_location(db, order_data)
-            if _filled:
-                logger.info("AI order: filled %s from pincode %s for session %s",
-                            ", ".join(_filled), order_data.get("pincode"), session_id)
-        except Exception as exc:
-            logger.warning("AI order: pincode backfill failed for session %s: %s", session_id, exc)
-
-        # The items come from the cart when the customer agreed to the cart's own
-        # summary; otherwise the model's JSON stands (see order_cart.reconcile).
-        # Never in a wholesale negotiation — its price is settled on the JSON's sku.
-        _order_source = "json"
-        if not _ws_mode:
-            try:
-                _json_skus = [order_data.get("sku")] + [x.get("sku") for x in (order_data.get("add_ons") or [])] \
-                    + [x.get("sku") for x in (order_data.get("items") or [])]
-                _order_source = order_cart.reconcile(order_cart.load(db, session_id), order_data)
-                if _order_source == "cart":
-                    logger.info("AI order: session %s items from the confirmed cart (model JSON had %s)",
-                                session_id, _json_skus)
-            except Exception as exc:
-                logger.warning("AI order: cart reconcile failed for session %s: %s", session_id, exc)
-
-        # Wrap the whole placement so a failure NEVER leaves the customer with no
-        # reply — they always get a confirmation or a graceful fallback message.
-        # The price this chat settled on, read from the session BEFORE the order is
-        # placed (placing it clears the negotiation). Server-side on purpose: the
-        # order JSON carries no price, so nothing the model can be talked into
-        # saying can become what the customer is billed.
-        _ws_settled = None
-        try:
-            from services import wholesale_agent as wsa
-            _ws_settled = wsa.settled_price(
-                db, session_id,
-                str(order_data.get("sku") or "").strip(),
-                int(order_data.get("quantity") or 1),
-            )
-            if _ws_settled:
-                logger.info("AI order: billing session %s at the negotiated ₹%s/pc (free delivery=%s)",
-                            session_id, _ws_settled["unit_price"], _ws_settled["free_delivery"])
-        except Exception:
-            logger.warning("wholesale settled-price lookup failed for session %s", session_id,
-                           exc_info=True)
-
-        try:
-            result        = place_ai_order(order_data, db, wholesale=_ws_settled, phone=phone)
-            customer_name = order_data.get("name", "Customer")
-            # A duplicate (order already exists) gets the dedup reminder, not a
-            # fresh "order confirmed" message.
-            confirm_msg   = (
-                result.get("message")
-                if result.get("duplicate") or result.get("out_of_stock")
-                else build_order_confirmation_message(result, customer_name)
-            )
-            order_id      = result.get("order_id")
-            raw_total     = result.get("total") or result.get("total_amount") or 0
-            amount_str    = f"₹{float(raw_total):,.0f}" if raw_total else "—"
-
-            if result.get("success") and order_id:
-                order_cart.clear(db, session_id)   # this order is done; the next starts empty
-                # Deal closed — clear the negotiation so a later enquiry starts
-                # again at the opening quote instead of the floor we ended on.
-                try:
-                    from services import wholesale_agent as wsa
-                    wsa.reset(db, session_id)
-                except Exception:
-                    logger.debug("wholesale reset after order failed", exc_info=True)
-                try:
-                    from routes.orders import notify_order_change
-                    notify_order_change(order_id, "created")
-                except Exception:
-                    logger.debug("Order websocket notify failed for AI order %s", order_id, exc_info=True)
-
-            # Store the raw order JSON as an INTERNAL system note (never as an "ai"
-            # bubble) so the JSON is never shown to / sent to the customer. The
-            # customer only ever sees the clean confirmation message below.
-            save_message(
-                db, session_id, "system",
-                f"[ai_order_json] {result.get('order_id') or 'order'}",
-                meta={
-                    "flow":             "ai_order_json",
-                    "order_data":       order_data,
-                    "created_order_id": result.get("order_id"),
-                    "order_success":    result.get("success"),
-                    "order_source":     _order_source,
-                },
-            )
-            if result.get("success"):
-                confirm_meta = {"order_id": result.get("order_id"), "flow": "ai_order_placed"}
-            elif result.get("out_of_stock"):
-                # Not an AI failure — the item simply isn't there. The customer
-                # gets the stock message as-is; escalating this to a human would
-                # only have them repeat it.
-                confirm_meta = {"flow": "ai_order_out_of_stock", "order_data": order_data}
-            else:
-                # Failed placement — surface on the dashboard AI-failure log.
-                confirm_meta = {
-                    "flow": "ai_failure",
-                    "ai_failure": True,
-                    "error_response": result.get("message") or "AI order placement failed",
-                    "order_data": order_data,
-                }
-                # ASK FIRST, ESCALATE LAST. Anything the customer can answer in one
-                # line (a missing field, a bad pincode, which model they meant) is
-                # asked for and the chat stays with the AI — escalating a missing
-                # pincode left customers waiting on a message that never came.
-                # A human takes over only when the failure isn't theirs to fix, or
-                # when asking has already been tried _MAX_ORDER_ASKS times and the
-                # order still won't go through (an unanswerable loop is worse than
-                # a handover).
-                ask = _recoverable_order_ask(result.get("message") or "", order_data)
-                asks_so_far = _recent_order_asks(db, session_id) if ask else 0
-                if ask and asks_so_far < _MAX_ORDER_ASKS:
-                    confirm_msg = ask
-                    confirm_meta["recoverable"] = True
-                    confirm_meta["order_ask_attempt"] = asks_so_far + 1
-                else:
-                    if ask:
-                        logger.info("AI order: asked %s times without success for session %s — handing over",
-                                    asks_so_far, session_id)
-                        confirm_msg = (
-                            "Aapki details mil gayi hain 🙏 Order place karne me ek choti si dikkat aa rahi hai — "
-                            "hamari team turant aapse yahin connect karegi."
-                        )
-                    _mark_session_urgent_for_human(db, session_id)
-            confirm_wa_id = None
-            try:
-                confirm_wa_resp = await send_text_message(phone, confirm_msg)
-                confirm_wa_id = _wa_message_id(confirm_wa_resp)
-            except Exception as exc:
-                logger.error("Order confirm send failed %s: %s", phone, exc)
-                confirm_meta = {
-                    **confirm_meta,
-                    "wa_send_status": "failed",
-                    "error": str(exc),
-                }
-            save_message(
-                db,
-                session_id,
-                "system",
-                confirm_msg,
-                wa_message_id=confirm_wa_id,
-                meta=confirm_meta,
-            )
-
-            if result.get("success") and order_id and not result.get("duplicate"):
-                # Email the customer + admin (sales@mtm-store.com) — off-thread so
-                # SMTP latency never blocks the chat reply. No-op if SMTP unset.
-                try:
-                    asyncio.create_task(asyncio.to_thread(_email_order_bg, order_id))
-                except Exception as exc:
-                    logger.warning("order email scheduling failed for %s: %s", order_id, exc)
-                try:
-                    from services.order_notification_poller import notify_order_created_and_mark
-
-                    await notify_order_created_and_mark(
-                        order_id=order_id,
-                        phone=phone,
-                        customer_name=customer_name,
-                        amount=amount_str,
-                        address_line=order_data.get("address", ""),
-                        payment_status=result.get("payment_status", "pending"),
-                        source="ai_order",
-                        # True → also send the payment link text + payment QR image
-                        # after the pending template (customer can pay immediately).
-                        send_followup_messages=True,
-                    )
-                except Exception as exc:
-                    logger.error("notify_order_created failed %s: %s", phone, exc)
-
-            return confirm_msg
-
-        except Exception as exc:
-            db.rollback()
-            logger.exception("handle_inbound: AI order placement crashed for session=%s: %s", session_id, exc)
-            _mark_session_urgent_for_human(db, session_id)
-            fallback = (
-                "Aapki details mil gayi hain 🙏 Order place karne me ek choti si dikkat aa gayi — "
-                "hamari team turant aapse yahin connect karegi."
-            )
-            # Tag with ai_failure markers so it shows on the dashboard AI-failure log.
-            await _send_text_and_save_ai(
-                db,
-                session_id,
-                phone,
-                fallback,
-                meta={
-                    "flow": "ai_failure",
-                    "ai_failure": True,
-                    "error_response": f"AI order placement crashed: {exc}",
-                    "order_data": order_data,
-                },
-                log_label="AI order fallback",
-            )
-            return fallback
+        return await _place_chat_order(db, session_id, phone, order_data,
+                                       history_for_context, text_body, _ws_mode)
 
     # ── Normal AI reply ────────────────────────────────────────────────────────
     from services.ai_service import get_last_ai_usage
@@ -3364,7 +3419,24 @@ async def handle_inbound_message(
     # An order summary carries the CART's lines, not the model's own arithmetic —
     # and remembering exactly what was shown is what lets the order be built from
     # the cart when the customer agrees (order_cart.reconcile).
-    _missing = order_cart.missing_fields(clean_reply) if order_cart.looks_like_summary(clean_reply) else []
+    _is_summary = order_cart.looks_like_summary(clean_reply)
+    _cp = current_product or {}
+    if (_is_summary and not _ws_mode and not _cart.get("sku") and _cp.get("sku")
+            and set(re.findall(r"[0-9a-z]+", _cp.get("name", "").lower())[:3]) <= _tokens(clean_reply)):
+        # The summary is about the product in play but no step put it in the cart
+        # (e.g. picked conversationally) — it is the order.
+        order_cart.set_main(_cart, _cp["sku"], _cp.get("name", ""))
+    _main_addons, _has_addons = None, False
+    if not _ws_mode and _cart.get("sku"):
+        from services.ai_order_service import get_product_addons
+        _main_addons = get_product_addons(_cart["sku"], db)
+        _has_addons = bool(_main_addons["variants"] or _main_addons["combos"])
+        if _has_addons and not _cart.get("addons_offered") and (
+                _cart.get("variants") or _cart.get("add_ons")
+                or (not _is_summary and order_cart.mentions_addons(clean_reply, _main_addons))):
+            _cart["addons_offered"] = True
+            order_cart.save(db, session_id, _cart)
+    _missing = order_cart.missing_fields(clean_reply) if _is_summary else []
     if _missing:
         # A "summary" full of placeholders is a question for details, not
         # something to confirm — ask for exactly what's missing instead.
@@ -3372,9 +3444,17 @@ async def handle_inbound_message(
         clean_reply = ((order_cart.lines_text(_priced, _cart) + "\n\n") if _priced else "") \
             + order_cart.ask_missing(_missing, language)
         _reply_meta["summary_placeholders"] = _missing
-    elif not _ws_mode and _cart.get("sku") and order_cart.looks_like_summary(clean_reply):
+    elif _is_summary and not _ws_mode and _cart.get("sku") and _has_addons and not _cart.get("addons_offered"):
+        # Add-ons are settled BEFORE the summary: a "haan" to the summary places
+        # the order at once, so it must not leave an add-on question open.
+        clean_reply = order_cart.addon_question(_main_addons, language)
+        _cart["addons_offered"] = True
+        order_cart.save(db, session_id, _cart)
+        _reply_meta["addon_question"] = _cart["sku"]
+    elif _is_summary and not _ws_mode and _cart.get("sku"):
         _priced = order_cart.priced(_cart, db)
-        _rewritten = order_cart.rewrite_summary(clean_reply, order_cart.lines_text(_priced, _cart)) \
+        _body = order_cart.strip_addon_lines(clean_reply, _main_addons) if _main_addons else clean_reply
+        _rewritten = order_cart.rewrite_summary(_body, order_cart.lines_text(_priced, _cart)) \
             if _priced else None
         if _rewritten:
             clean_reply = _rewritten

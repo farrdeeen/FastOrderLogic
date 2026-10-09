@@ -646,6 +646,10 @@ _UNDERSTAND_SYSTEM = (
     '  "cart_edit": "only" if the customer wants to keep ONLY the named product in the order they are '
     "placing ('only extension cable i want', 'sirf GPS chahiye'), \"remove\" if they want the named product "
     "taken OUT of it ('cable hata do', 'hub nahi chahiye'), else \"\". Put that product in product_query.\n"
+    '  "variant_choice": the variant option the customer CHOOSES for the product being discussed, in the '
+    "words of the option the agent offered (e.g. \"3 Year\", \"SBI\", \"C-Type OTG Cable\") — only when they pick "
+    "one ('3 year wala', 'SBI chahiye', or a bare number picking from the agent's option list), NOT when they "
+    "ask about it ('3 year ka price?'). Else \"\".\n"
     '  "is_negative": true if it means NO/disagree/stop (no, nahi, nhi, mat, cancel), else false\n'
     '  "is_greeting": true if THIS message is JUST an opening greeting/salutation with no other ask yet '
     "(e.g. \"hi\", \"hello\", \"namaste\", \"good morning\") — false if it greets AND also asks for something "
@@ -731,7 +735,7 @@ async def understand_message(
                     ],
                     # Headroom for the full key set — a truncated JSON fails to parse
                     # and silently drops the caller back to the keyword heuristics.
-                    "max_tokens": 300,
+                    "max_tokens": 330,
                     "temperature": 0.0,
                     "response_format": {"type": "json_object"},
                 },
@@ -770,6 +774,7 @@ async def understand_message(
             "confirms_order_summary": bool(data.get("confirms_order_summary")),
             "wants_more_items": bool(data.get("wants_more_items")),
             "cart_edit": cart_edit if cart_edit in ("only", "remove") else "",
+            "variant_choice": str(data.get("variant_choice") or "").strip()[:80],
             "is_price_pushback": data.get("is_price_pushback") is True,
             "quantity": _as_qty(data.get("quantity")),
             "field_answer": field,
