@@ -1894,6 +1894,51 @@ def _last_cart_summary(db: Session, session_id: int) -> str:
     return (row[0] or "") if (meta or {}).get("cart_summary") else ""
 
 
+async def _summary_agreed(summary: str, reply: str, understanding: Optional[dict]) -> bool:
+    """The summary judge decides (any language, emoji or reaction — no word list).
+    Only if it is unreachable does the understanding layer's own LLM read stand in."""
+    from services.ai_service import judge_summary_confirmation
+    agreed = await judge_summary_confirmation(summary, reply)
+    if agreed is None and understanding:
+        agreed = (understanding.get("is_affirmative") or understanding.get("confirms_order_summary")) \
+            and not understanding.get("is_negative")
+    return bool(agreed)
+
+
+async def handle_inbound_reaction(
+    db: Session, phone: str, emoji: str, reacted_wa_id: str,
+    wa_message_id: Optional[str] = None, contact_name: str = "",
+) -> str:
+    """A WhatsApp reaction. One that lands on the cart summary is the customer's
+    answer to it — the judge reads it and an agreeing one places the order. A
+    reaction to anything else stays ignored, as before (it used to be dropped)."""
+    phone = normalize_phone(phone)
+    session = get_or_create_session(db, phone, contact_name)
+    if session.get("is_human") or not (emoji or "").strip() or not reacted_wa_id:
+        return ""
+    session_id = session["id"]
+    import json as _json
+    row = db.execute(
+        text("SELECT message, meta, wa_message_id FROM chat_messages WHERE session_id = :s AND sender = 'ai' "
+             "ORDER BY id DESC LIMIT 1"),
+        {"s": session_id},
+    ).first()
+    meta = (_json.loads(row[1]) if isinstance(row[1], str) else row[1]) if row and row[1] else {}
+    cart = order_cart.load(db, session_id)
+    if not (row and row[2] == reacted_wa_id and meta.get("cart_summary")
+            and cart.get("sku") and cart.get("shown") == order_cart.fingerprint(cart)):
+        return ""
+    turn = f"[reaction] {emoji}"
+    save_message(db, session_id, "user", turn, wa_message_id=wa_message_id,
+                 meta={"flow": "reaction", "reacted_to": reacted_wa_id})
+    if not await _summary_agreed(row[0] or "", f"(reacted to the summary message with {emoji})", None):
+        return ""
+    logger.info("handle_inbound_reaction: %s on the cart summary — placing session %s now", emoji, session_id)
+    order_data = {**order_cart.details_from_summary(row[0] or ""), **order_cart.order_fields(cart)}
+    return await _place_chat_order(db, session_id, phone, order_data,
+                                   get_conversation_history(db, session_id), turn, False)
+
+
 def _tokens(value: str) -> set:
     return set(re.sub(r"[^0-9a-z]+", " ", (value or "").lower()).split())
 
@@ -2663,13 +2708,12 @@ async def handle_inbound_message(
             logger.warning("cart variant capture failed for session %s: %s", session_id, exc)
 
     if (not _ws_mode and _cart.get("sku") and _cart.get("shown") == order_cart.fingerprint(_cart)
-            and (is_affirmative or confirms_summary) and not (understanding or {}).get("is_negative")
             and not cancel_request and not (understanding or {}).get("cart_edit") and not wants_more_items
             and field_answer in ("", "confirmation")):
         # (A variant that CHANGED the cart already broke `shown`; a "haan" that merely
         # repeats the chosen option — seen in the replay — must still place.)
         _shown_text = _last_cart_summary(db, session_id)
-        if _shown_text:
+        if _shown_text and await _summary_agreed(_shown_text, text_body, understanding):
             logger.info("handle_inbound: yes to the cart summary — placing session %s now", session_id)
             order_data = {**order_cart.details_from_summary(_shown_text), **order_cart.order_fields(_cart)}
             return await _place_chat_order(db, session_id, phone, order_data,

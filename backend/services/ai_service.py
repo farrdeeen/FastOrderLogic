@@ -1449,6 +1449,54 @@ _POLICY_CHECK_PROMPT = (
 )
 
 
+_SUMMARY_JUDGE_SYSTEM = (
+    "You judge one thing for a WhatsApp sales bot. The agent sent the customer an ORDER SUMMARY and asked "
+    "them to confirm it. Decide whether the customer's reply AGREES to place the order as summarised — in any "
+    "language, script, spelling or slang, or as an emoji (a thumbs-up, ok-hand, heart, folded hands, a tick) "
+    "or a reaction on the summary message. Answer NO if they disagree, want to change or add anything, ask a "
+    "question, or are talking about something else. Output exactly YES or NO."
+)
+
+
+async def judge_summary_confirmation(summary: str, reply: str) -> Optional[bool]:
+    """Did the customer agree to the order summary? The ONLY gate on placing an
+    order from a summary — an LLM judgement, never a word list, so "👍", a
+    reaction, "chalega", "ho jayega" or "ஆமாம்" all count. None if the judge is
+    unreachable (the caller then uses the understanding layer's read)."""
+    if not (_OPENROUTER_ENABLED and _OPENROUTER_KEY and (reply or "").strip()):
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            resp = await client.post(
+                _OPENROUTER_URL,
+                json={
+                    "model": _OPENROUTER_MODEL,
+                    "messages": [
+                        {"role": "system", "content": _SUMMARY_JUDGE_SYSTEM},
+                        {"role": "user", "content": f"ORDER SUMMARY:\n{(summary or '')[:1500]}\n\n"
+                                                    f"CUSTOMER REPLY:\n{reply[:300]}"},
+                    ],
+                    "max_tokens": 3,
+                    "temperature": 0.0,
+                },
+                headers={
+                    "Authorization": f"Bearer {_OPENROUTER_KEY}",
+                    "Content-Type": "application/json",
+                    "HTTP-Referer": "https://mtm-store.com",
+                    "X-Title": "DaSh Summary Judge",
+                },
+            )
+        if resp.status_code != 200:
+            logger.warning("judge_summary_confirmation: HTTP %s", resp.status_code)
+            return None
+        out = str((resp.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip().upper()
+        logger.info("judge_summary_confirmation: %r -> %s", reply[:60], out[:5])
+        return out.startswith("YES") if out[:2] in ("YE", "NO") else None
+    except Exception as exc:
+        logger.warning("judge_summary_confirmation failed: %s", exc)
+        return None
+
+
 async def check_policy_compliance(reply_text: str) -> dict:
     """Cheap post-check classifier (same pattern as detect_payment_screenshot): does an
     already-composed reply contradict core store policy? Used as a safety net once

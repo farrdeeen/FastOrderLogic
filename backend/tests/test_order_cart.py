@@ -158,3 +158,13 @@ assert parse_menu_choice("nahi", meta)["_key"] == "2"
 assert parse_menu_choice("Yes modal price kya hai", meta) is None
 
 print("ok")
+
+# ── a reaction on the summary reaches the judge (it used to be dropped: 48 in 30 days) ──
+import routes.webhook as _wh  # noqa: E402
+_r = {"entry": [{"changes": [{"value": {"contacts": [{"profile": {"name": "V"}}], "messages": [
+    {"from": "916392831290", "id": "wamid.R", "type": "reaction",
+     "reaction": {"message_id": "wamid.S", "emoji": "👍"}}]}}]}]}
+assert _wh.extract_incoming_reaction(_r) == {"phone": "916392831290", "emoji": "👍", "reacted_wa_id": "wamid.S",
+                                             "wa_message_id": "wamid.R", "contact_name": "V"}
+assert _wh.extract_incoming_message(_r) is None
+print("reactions ok")

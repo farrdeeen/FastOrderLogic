@@ -106,6 +106,11 @@ async def receive_webhook(
         background.add_task(_process_inbound_order, order)
         return {"status": "ok"}
 
+    reaction = extract_incoming_reaction(body)
+    if reaction:
+        background.add_task(_process_inbound_reaction, reaction)
+        return {"status": "ok"}
+
     statuses = extract_status_updates(body)
     if statuses:
         background.add_task(_process_status_updates, statuses)
@@ -158,6 +163,38 @@ async def _process_inbound(incoming: dict):
         logger.exception("Error processing inbound WA message from %s", incoming.get("phone"))
     finally:
         db.close()
+
+def extract_incoming_reaction(webhook_body: dict) -> Optional[dict]:
+    """A reaction ("👍" on one of our messages) — the customer's answer to the
+    order summary when it lands on it (chat_service.handle_inbound_reaction)."""
+    try:
+        value = webhook_body["entry"][0]["changes"][0]["value"]
+        msg = (value.get("messages") or [None])[0]
+        if not msg or msg.get("type") != "reaction":
+            return None
+        r = msg.get("reaction") or {}
+        contacts = value.get("contacts") or [{}]
+        return {
+            "phone": msg.get("from", ""),
+            "emoji": r.get("emoji") or "",
+            "reacted_wa_id": r.get("message_id") or "",
+            "wa_message_id": msg.get("id"),
+            "contact_name": ((contacts[0] or {}).get("profile") or {}).get("name", ""),
+        }
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+async def _process_inbound_reaction(reaction: dict):
+    from services.chat_service import handle_inbound_reaction
+    db = SessionLocal()
+    try:
+        await handle_inbound_reaction(db=db, **reaction)
+    except Exception:
+        logger.exception("Error processing reaction from %s", reaction.get("phone"))
+    finally:
+        db.close()
+
 
 async def _process_inbound_order(order: dict):
     from services.chat_service import handle_inbound_order
