@@ -147,6 +147,193 @@ def _msg(block_id: str, fallback: str, **subs) -> str:
 
 # ─── Public entry point ───────────────────────────────────────────────────────
 
+def price_order(order_data: dict, db: Session, wholesale: Optional[dict] = None) -> dict:
+    """Every line of an order and what it costs — the ONE pricing path.
+
+    Shared by place_ai_order (what the customer is billed) and the chat's order
+    cart (services/order_cart.py — what the customer is shown before confirming),
+    so the total quoted in chat and the total on the payment link cannot drift
+    apart. Reads only sku / product_name / quantity / variant_* / add_ons / items
+    from `order_data`; every price is re-read from the DB. Returns {"error": msg}
+    when the main product cannot be priced."""
+    sku = str(order_data.get("sku") or "").strip()
+    try:
+        quantity = max(1, int(order_data.get("quantity") or 1))
+    except (TypeError, ValueError):
+        quantity = 1
+    name_hint = str(order_data.get("product_name") or "").strip()
+
+    # ── 1. Product lookup (mirrors wix_sync: sku_id first, then name) ─────────
+    product = _fetch_product_by_sku(sku, db)
+    if not product and name_hint:
+        product = _fetch_product_by_name(name_hint, db)
+
+    if not product:
+        # Fallback to misc product if one is configured
+        misc_row = db.execute(
+            text(_PRODUCT_PRICE_SELECT + " WHERE p.sku_id = 'misc' LIMIT 1")
+        ).fetchone()
+        if misc_row:
+            product = {
+                "product_id": misc_row.product_id,
+                "name":       misc_row.name,
+                "price":      float(misc_row.price or 0),
+                "sale_price": float(misc_row.sale_price or 0),
+                "delivery_cost": float(getattr(misc_row,"delivery_cost",0) or 0),
+            }
+            logger.warning(
+                "AI order: SKU '%s' / name '%s' not found — assigned misc product (product_id=%s)",
+                sku, name_hint, product["product_id"],
+            )
+        else:
+            logger.warning("AI order: SKU '%s' / name '%s' not found in DB.", sku, name_hint)
+            return {"error": f"Product with SKU '{sku}' not found. Please verify the SKU."}
+
+    product_id   = product["product_id"]
+    product_name = product["name"]
+    base_unit_price = Decimal(str(product["sale_price"] or product["price"] or 0))
+
+    # A settled wholesale negotiation REPLACES the shelf price for the main line.
+    # Without this the bot spent a whole conversation agreeing a bulk rate and then
+    # billed the single-piece price anyway — the customer sees one number in chat
+    # and a different, higher one on the payment link.
+    ws_applied = bool(wholesale and wholesale.get("sku") == sku
+                      and Decimal(str(wholesale.get("unit_price") or 0)) > 0)
+    if ws_applied:
+        base_unit_price = Decimal(str(wholesale["unit_price"]))
+        logger.info("AI order: wholesale price ₹%s/pc applied to sku=%s (catalogue ₹%s)",
+                    base_unit_price, sku, product["sale_price"] or product["price"])
+
+    if base_unit_price <= 0:
+        logger.error("AI order: product '%s' has zero/invalid price.", sku)
+        return {"error": "Product price is not set correctly. Please contact support."}
+
+    # ── 1b. Variant sub-option + combo add-ons — resolved against THIS product's
+    # own catalogue data only, never from LLM-supplied numbers. Products with no
+    # variants/combo_offers (the common case) leave everything below a no-op.
+    addons = get_product_addons(sku, db)
+
+    variant_group  = str(order_data.get("variant_group") or "").strip()
+    variant_option = str(order_data.get("variant_option") or "").strip()
+    variant_delta  = Decimal("0")
+    variant_note   = ""
+    if variant_group and variant_option:
+        group_match = next(
+            (g for g in addons["variants"] if str(g.get("name") or "").strip().lower() == variant_group.lower()),
+            None,
+        )
+        if group_match:
+            options = [str(o) for o in (group_match.get("options") or [])]
+            option_match = next((o for o in options if o.lower() == variant_option.lower()), None)
+            if option_match:
+                prices = group_match.get("prices") or {}
+                delta_val = prices.get(option_match)
+                if delta_val is None:
+                    delta_val = next((val for k, val in prices.items() if k.lower() == option_match.lower()), 0)
+                variant_delta = Decimal(str(delta_val or 0))
+                variant_note = f"{group_match.get('name')}: {option_match}"
+            else:
+                logger.warning(
+                    "AI order: variant_option '%s' not valid for group '%s' sku=%s — ignoring",
+                    variant_option, variant_group, sku,
+                )
+        else:
+            logger.warning("AI order: variant_group '%s' not found for sku=%s — ignoring", variant_group, sku)
+
+    unit_price = base_unit_price + variant_delta
+    main_total = unit_price * quantity
+    line_items = [{
+        "sku":         sku,
+        "product_id":  product_id,
+        "name":        product_name,
+        "quantity":    quantity,
+        "unit_price":  unit_price,
+        "total_price": main_total,
+    }]
+
+    valid_combos = {c["sku"]: c for c in addons["combos"]}
+    seen_addon_skus: set[str] = set()
+    addon_names: List[str] = []
+    for entry in (order_data.get("add_ons") or []):
+        addon_sku = str((entry or {}).get("sku") or "").strip()
+        if not addon_sku or addon_sku in seen_addon_skus:
+            continue
+        combo = valid_combos.get(addon_sku)
+        if not combo:
+            logger.warning("AI order: add_on sku '%s' is not a valid combo for main sku=%s — dropping", addon_sku, sku)
+            continue
+        addon_product = _fetch_product_by_sku(addon_sku, db)
+        if not addon_product:
+            logger.warning("AI order: combo add_on sku '%s' not found in products — dropping", addon_sku)
+            continue
+        seen_addon_skus.add(addon_sku)
+        combo_price = Decimal(str(combo.get("combo_price") or 0))
+        addon_names.append(combo.get("name") or addon_product["name"])
+        line_items.append({
+            "sku":         addon_sku,
+            "product_id":  addon_product["product_id"],
+            "name":        combo.get("name") or addon_product["name"],
+            "quantity":    1,
+            "unit_price":  combo_price,
+            "total_price": combo_price,
+        })
+
+    # ── 1c. Extra catalogue products in the SAME order ("aur ek antenna bhi
+    # chahiye"). Unlike combo add-ons these are ordinary catalogue items at their
+    # own catalogue price and are not limited to this product's combo_offers, so
+    # the customer can order any mix of products in one go. The LLM supplies only
+    # sku + quantity; every price is re-read from the DB here.
+    extra_names: List[str] = []
+    seen_item_skus = {sku.strip().lower(), *(s.lower() for s in seen_addon_skus)}
+    for entry in (order_data.get("items") or []):
+        item_sku = str((entry or {}).get("sku") or "").strip()
+        if not item_sku or item_sku.lower() in seen_item_skus:
+            continue
+        item_product = _fetch_product_by_sku(item_sku, db)
+        if not item_product:
+            logger.warning("AI order: extra item sku '%s' not in catalogue — dropping", item_sku)
+            continue
+        item_price = Decimal(str(item_product["sale_price"] or item_product["price"] or 0))
+        if item_price <= 0:
+            logger.warning("AI order: extra item sku '%s' has no usable price — dropping", item_sku)
+            continue
+        try:
+            item_qty = max(1, int((entry or {}).get("quantity") or 1))
+        except (TypeError, ValueError):
+            item_qty = 1
+        seen_item_skus.add(item_sku.lower())
+        extra_names.append(item_product["name"])
+        line_items.append({
+            "sku":         item_sku,
+            "product_id":  item_product["product_id"],
+            "name":        item_product["name"],
+            "quantity":    item_qty,
+            "unit_price":  item_price,
+            "total_price": item_price * item_qty,
+        })
+
+    subtotal = sum((li["total_price"] for li in line_items), Decimal("0"))
+    total_items_count = sum(li["quantity"] for li in line_items)
+    # Single shipment for the whole order — delivery is charged once, from the
+    # main product only (combo add-ons ship together with it). Free delivery is
+    # the Wholesale Agent's FIRST concession, so it has to survive to the invoice:
+    # billing it after giving it away is the same broken promise as the price.
+    delivery_charge = Decimal(str(product.get("delivery_cost") or 0))
+    if ws_applied and wholesale.get("free_delivery"):
+        delivery_charge = Decimal("0")
+    total_amount = subtotal + delivery_charge
+    # GST shown the same way as the offline create-order flow: 18% of subtotal.
+    gst_amount = (subtotal * Decimal("0.18")).quantize(Decimal("0.01"))
+
+
+    return {
+        "product": product, "sku": sku, "quantity": quantity, "unit_price": unit_price,
+        "line_items": line_items, "addon_names": addon_names, "extra_names": extra_names,
+        "variant_note": variant_note, "subtotal": subtotal, "delivery_charge": delivery_charge,
+        "total_amount": total_amount, "total_items_count": total_items_count, "gst_amount": gst_amount,
+    }
+
+
 def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = None,
                    phone: Optional[str] = None) -> dict:
     """
@@ -204,161 +391,22 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
     # when present, which also carry a validated price delta.
     variant  = (order_data.get("variant") or "").strip()
 
-    # ── 1. Product lookup (mirrors wix_sync: sku_id first, then name) ─────────
-    product = _fetch_product_by_sku(sku, db)
-    if not product and v.get("product_name"):
-        product = _fetch_product_by_name(v["product_name"], db)
-
-    if not product:
-        # Fallback to misc product if one is configured
-        misc_row = db.execute(
-            text(_PRODUCT_PRICE_SELECT + " WHERE p.sku_id = 'misc' LIMIT 1")
-        ).fetchone()
-        if misc_row:
-            product = {
-                "product_id": misc_row.product_id,
-                "name":       misc_row.name,
-                "price":      float(misc_row.price or 0),
-                "sale_price": float(misc_row.sale_price or 0),
-                "delivery_cost": float(getattr(misc_row,"delivery_cost",0) or 0),
-            }
-            logger.warning(
-                "AI order: SKU '%s' / name '%s' not found — assigned misc product (product_id=%s)",
-                sku, v.get("product_name"), product["product_id"],
-            )
-        else:
-            logger.warning("AI order: SKU '%s' / name '%s' not found in DB.", sku, v.get("product_name"))
-            return {
-                "success":  False,
-                "order_id": None,
-                "message":  f"Product with SKU '{sku}' not found. Please verify the SKU.",
-                "total":    None,
-            }
-
-    product_id   = product["product_id"]
-    product_name = product["name"]
-    base_unit_price = Decimal(str(product["sale_price"] or product["price"] or 0))
-
-    # A settled wholesale negotiation REPLACES the shelf price for the main line.
-    # Without this the bot spent a whole conversation agreeing a bulk rate and then
-    # billed the single-piece price anyway — the customer sees one number in chat
-    # and a different, higher one on the payment link.
-    ws_applied = bool(wholesale and wholesale.get("sku") == sku
-                      and Decimal(str(wholesale.get("unit_price") or 0)) > 0)
-    if ws_applied:
-        base_unit_price = Decimal(str(wholesale["unit_price"]))
-        logger.info("AI order: wholesale price ₹%s/pc applied to sku=%s (catalogue ₹%s)",
-                    base_unit_price, sku, product["sale_price"] or product["price"])
-
-    if base_unit_price <= 0:
-        logger.error("AI order: product '%s' has zero/invalid price.", sku)
-        return {
-            "success":  False,
-            "order_id": None,
-            "message":  "Product price is not set correctly. Please contact support.",
-            "total":    None,
-        }
-
-    # ── 1b. Variant sub-option + combo add-ons — resolved against THIS product's
-    # own catalogue data only, never from LLM-supplied numbers. Products with no
-    # variants/combo_offers (the common case) leave everything below a no-op.
-    addons = get_product_addons(sku, db)
-
-    variant_group  = str(order_data.get("variant_group") or "").strip()
-    variant_option = str(order_data.get("variant_option") or "").strip()
-    variant_delta  = Decimal("0")
-    variant_note   = ""
-    if variant_group and variant_option:
-        group_match = next(
-            (g for g in addons["variants"] if str(g.get("name") or "").strip().lower() == variant_group.lower()),
-            None,
-        )
-        if group_match:
-            options = [str(o) for o in (group_match.get("options") or [])]
-            option_match = next((o for o in options if o.lower() == variant_option.lower()), None)
-            if option_match:
-                prices = group_match.get("prices") or {}
-                delta_val = prices.get(option_match)
-                if delta_val is None:
-                    delta_val = next((val for k, val in prices.items() if k.lower() == option_match.lower()), 0)
-                variant_delta = Decimal(str(delta_val or 0))
-                variant_note = f"{group_match.get('name')}: {option_match}"
-            else:
-                logger.warning(
-                    "AI order: variant_option '%s' not valid for group '%s' sku=%s — ignoring",
-                    variant_option, variant_group, sku,
-                )
-        else:
-            logger.warning("AI order: variant_group '%s' not found for sku=%s — ignoring", variant_group, sku)
-
-    unit_price = base_unit_price + variant_delta
-    main_total = unit_price * quantity
-    line_items = [{
-        "product_id":  product_id,
-        "name":        product_name,
-        "quantity":    quantity,
-        "unit_price":  unit_price,
-        "total_price": main_total,
-    }]
-
-    valid_combos = {c["sku"]: c for c in addons["combos"]}
-    seen_addon_skus: set[str] = set()
-    addon_names: List[str] = []
-    for entry in (order_data.get("add_ons") or []):
-        addon_sku = str((entry or {}).get("sku") or "").strip()
-        if not addon_sku or addon_sku in seen_addon_skus:
-            continue
-        combo = valid_combos.get(addon_sku)
-        if not combo:
-            logger.warning("AI order: add_on sku '%s' is not a valid combo for main sku=%s — dropping", addon_sku, sku)
-            continue
-        addon_product = _fetch_product_by_sku(addon_sku, db)
-        if not addon_product:
-            logger.warning("AI order: combo add_on sku '%s' not found in products — dropping", addon_sku)
-            continue
-        seen_addon_skus.add(addon_sku)
-        combo_price = Decimal(str(combo.get("combo_price") or 0))
-        addon_names.append(combo.get("name") or addon_product["name"])
-        line_items.append({
-            "product_id":  addon_product["product_id"],
-            "name":        combo.get("name") or addon_product["name"],
-            "quantity":    1,
-            "unit_price":  combo_price,
-            "total_price": combo_price,
-        })
-
-    # ── 1c. Extra catalogue products in the SAME order ("aur ek antenna bhi
-    # chahiye"). Unlike combo add-ons these are ordinary catalogue items at their
-    # own catalogue price and are not limited to this product's combo_offers, so
-    # the customer can order any mix of products in one go. The LLM supplies only
-    # sku + quantity; every price is re-read from the DB here.
-    extra_names: List[str] = []
-    seen_item_skus = {sku.strip().lower(), *(s.lower() for s in seen_addon_skus)}
-    for entry in (order_data.get("items") or []):
-        item_sku = str((entry or {}).get("sku") or "").strip()
-        if not item_sku or item_sku.lower() in seen_item_skus:
-            continue
-        item_product = _fetch_product_by_sku(item_sku, db)
-        if not item_product:
-            logger.warning("AI order: extra item sku '%s' not in catalogue — dropping", item_sku)
-            continue
-        item_price = Decimal(str(item_product["sale_price"] or item_product["price"] or 0))
-        if item_price <= 0:
-            logger.warning("AI order: extra item sku '%s' has no usable price — dropping", item_sku)
-            continue
-        try:
-            item_qty = max(1, int((entry or {}).get("quantity") or 1))
-        except (TypeError, ValueError):
-            item_qty = 1
-        seen_item_skus.add(item_sku.lower())
-        extra_names.append(item_product["name"])
-        line_items.append({
-            "product_id":  item_product["product_id"],
-            "name":        item_product["name"],
-            "quantity":    item_qty,
-            "unit_price":  item_price,
-            "total_price": item_price * item_qty,
-        })
+    priced = price_order({**order_data, "sku": sku, "quantity": quantity,
+                          "product_name": v.get("product_name")}, db, wholesale)
+    if priced.get("error"):
+        return {"success": False, "order_id": None, "message": priced["error"], "total": None}
+    product_id        = priced["product"]["product_id"]
+    product_name      = priced["product"]["name"]
+    unit_price        = priced["unit_price"]
+    line_items        = priced["line_items"]
+    addon_names       = priced["addon_names"]
+    extra_names       = priced["extra_names"]
+    variant_note      = priced["variant_note"]
+    subtotal          = priced["subtotal"]
+    delivery_charge   = priced["delivery_charge"]
+    total_amount      = priced["total_amount"]
+    total_items_count = priced["total_items_count"]
+    gst_amount        = priced["gst_amount"]
 
     # ── 1d. Stock check — every line this order would create ──────────────────
     # Runs over line_items, not just the main SKU, so a combo add-on or an extra
@@ -379,19 +427,6 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
                 "total":        None,
                 "message":      _msg("msg_out_of_stock", _OUT_OF_STOCK, product=li["name"]),
             }
-
-    subtotal = sum((li["total_price"] for li in line_items), Decimal("0"))
-    total_items_count = sum(li["quantity"] for li in line_items)
-    # Single shipment for the whole order — delivery is charged once, from the
-    # main product only (combo add-ons ship together with it). Free delivery is
-    # the Wholesale Agent's FIRST concession, so it has to survive to the invoice:
-    # billing it after giving it away is the same broken promise as the price.
-    delivery_charge = Decimal(str(product.get("delivery_cost") or 0))
-    if ws_applied and wholesale.get("free_delivery"):
-        delivery_charge = Decimal("0")
-    total_amount = subtotal + delivery_charge
-    # GST shown the same way as the offline create-order flow: 18% of subtotal.
-    gst_amount = (subtotal * Decimal("0.18")).quantize(Decimal("0.01"))
 
     remark_parts = []
     if variant_note:

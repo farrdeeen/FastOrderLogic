@@ -1,0 +1,103 @@
+"""
+tests/test_order_cart.py
+────────────────────────
+The order cart (services/order_cart.py) and the routing helpers around it, on the
+exact turns of live chat 916392831290 that went wrong:
+
+  - a combo add-on accepted by pasting its line must ADD to the order, not swap
+    the GPS receiver out for the cable;
+  - "only extension cable i want" must leave just the cable (at its own price);
+  - the summary the customer agrees to carries the cart's lines, and the order is
+    built from the cart ONLY when that exact cart was shown.
+
+No DB, no LLM. Run:  backend$ venv/bin/python tests/test_order_cart.py
+"""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from services import order_cart as oc  # noqa: E402
+from services.chat_service import _is_exact_catalogue_name, _names_variant_option  # noqa: E402
+from services.menu_service import build_confirm_menu, parse_menu_choice  # noqa: E402
+
+GPS, CABLE, HUB, MANTRA = "10-13-85269190-101", "12-51-8544-104", "12-56-84718000-135", "21-37-84716050-43"
+COMBOS = {CABLE, HUB}
+
+# ── cart edits ────────────────────────────────────────────────────────────────
+cart = oc.empty()
+assert oc.set_main(cart, GPS, "Evolute Geosync-A1/B1 GNSS GPS Receiver")
+assert oc.add(cart, CABLE, "USB Extension Cable 5 Meter", None, COMBOS) == "add_on"
+assert cart["sku"] == GPS, "accepting an add-on must never replace the main product"
+assert oc.add(cart, MANTRA, "Mantra L1", 2, COMBOS) == "item"
+assert oc.skus(cart) == [GPS, CABLE, MANTRA]
+assert not oc.set_main(cart, GPS, "Evolute"), "re-picking the main keeps its add-ons"
+assert oc.skus(cart) == [GPS, CABLE, MANTRA]
+
+line = oc.match_line(cart, "extension cable")
+assert line and line["sku"] == CABLE, line
+assert oc.match_line(cart, "ok") is None
+
+oc.only(cart, CABLE, "USB Extension Cable 5 Meter")
+assert oc.order_fields(cart) == {"sku": CABLE, "product_name": "USB Extension Cable 5 Meter",
+                                 "quantity": 1, "add_ons": [], "items": []}
+assert set(cart["removed"]) == {GPS, MANTRA}
+
+cart = oc.empty()
+oc.set_main(cart, GPS, "GPS")
+oc.add(cart, CABLE, "Cable", None, COMBOS)
+oc.add(cart, MANTRA, "Mantra", 3, COMBOS)
+oc.remove(cart, GPS)          # main goes → next line is promoted, add-on loses its combo price
+assert cart["sku"] == MANTRA and cart["quantity"] == 3 and cart["add_ons"] == [], cart
+assert [i["sku"] for i in cart["items"]] == [CABLE]
+assert oc.set_quantity(cart, 5) and cart["quantity"] == 5
+
+# ── reconcile: the order is what the customer confirmed ─────────────────────────
+cart = oc.empty()
+oc.set_main(cart, GPS, "GPS")
+oc.add(cart, CABLE, "Cable", None, COMBOS)
+model_json = {"name": "Vijay", "sku": CABLE, "quantity": 1, "add_ons": [], "items": [], "variant_group": "x"}
+assert oc.reconcile(cart, dict(model_json)) == "json", "a cart never shown must not override the model"
+cart["shown"] = oc.fingerprint(cart)
+order = dict(model_json)
+assert oc.reconcile(cart, order) == "cart"
+assert order["sku"] == GPS and order["add_ons"] == [{"sku": CABLE}] and order["name"] == "Vijay"
+assert order["variant_group"] == "x", "variant choices are the model's, never touched"
+oc.add(cart, HUB, "Hub", None, COMBOS)    # changed after the summary → the model's JSON stands again
+assert oc.reconcile(cart, dict(model_json)) == "json"
+
+# ── the summary the customer sees ───────────────────────────────────────────────
+summary = ("Aapka order isi details par bhej dun?\n\nNaam: Vijay Kumar Shukla\nMobile: 9453239121\n"
+           "Address: Jhilahi bazar, Mankapur, Gonda, Uttar Pradesh, 271302\n"
+           "Product: Evolute Geosync-A1/B1 GNSS GPS Receiver × 1\nUSB Extension Cable 5 Meter × 1\n"
+           "Total: ₹3,251\n\nSahi hai ya kuch change karna hai?")
+assert oc.looks_like_summary(summary)
+out = oc.rewrite_summary(summary, "🛒 Order:\n• CART LINE")
+assert "CART LINE" in out and "Product:" not in out and "₹3,251" not in out, out
+assert "Naam: Vijay Kumar Shukla" in out and "Address: Jhilahi" in out
+assert out.rstrip().endswith("Sahi hai ya kuch change karna hai?"), out
+one_line = "Naam: X, Address: Y, Product: Z × 1. Sahi hai?"
+assert oc.rewrite_summary(one_line, "B") is None, "a one-line summary would lose the details"
+
+# ── routing helpers ─────────────────────────────────────────────────────────────
+name = "Evolute Geosync-A1/B1 GNSS GPS Receiver"
+assert _is_exact_catalogue_name("Evolute Geosync-A1/B1 GNSS GPS Receiver", name)
+assert _is_exact_catalogue_name("*Evolute Geosync-A1/B1 GNSS GPS Receiver* chahiye", name)
+assert not _is_exact_catalogue_name("evolute gps", name)
+
+variants = [{"name": "Bank", "options": ["SBI", "BOB"]},
+            {"name": "RD Service", "options": ["1 Year", "2 Year", "3 Year"]}]
+assert _names_variant_option("SBI", "SBI wala chahiye", variants)
+assert _names_variant_option("", "3 year wala", variants)
+assert not _names_variant_option("Mantra L1", "Mantra L1 SBI ke liye", variants)
+assert not _names_variant_option("", "price kya hai", variants)
+
+# ── a typed "Yes" answers the Yes/No menu ───────────────────────────────────────
+_, meta = build_confirm_menu("Do you mean X?", "en", extra_meta={"sku": GPS})
+assert parse_menu_choice("Yes", meta)["_key"] == "1"
+assert parse_menu_choice("haan", meta)["_key"] == "1"
+assert parse_menu_choice("nahi", meta)["_key"] == "2"
+assert parse_menu_choice("Yes modal price kya hai", meta) is None
+
+print("ok")

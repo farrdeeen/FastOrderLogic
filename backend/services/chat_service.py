@@ -21,7 +21,7 @@ from sqlalchemy import text
 # now an editable block in the Brain Map — see services/core_rules.py. They are
 # appended AFTER the whole brain, so hardcoding them meant they quietly outranked
 # any rule an admin edited.
-from services import core_rules
+from services import core_rules, order_cart
 from services.ai_service import (
     classify_intent,
     is_order_management_intent,
@@ -304,6 +304,8 @@ def ensure_chat_session_columns(db: Session) -> None:
         # market default). style_score: negative → options, positive → text.
         "interaction_style": "VARCHAR(12) NULL",
         "style_score": "INT NOT NULL DEFAULT 0",
+        # The order being built in this chat — see services/order_cart.py.
+        "order_cart": "TEXT NULL",
     }
     for name, definition in columns.items():
         if name in existing:
@@ -1775,6 +1777,9 @@ async def _share_product_with_next_menu(
         return None
     name = share.get("product", "")
     _set_current_product(db, session_id, sku, name)
+    _cart = order_cart.load(db, session_id)
+    if order_cart.set_main(_cart, sku, name):
+        order_cart.save(db, session_id, _cart)
 
     caption_lines = [f"📦 *{name}*", ""]
     if share.get("price"):
@@ -1805,6 +1810,165 @@ async def _share_product_with_next_menu(
     await _send_text_and_save_ai(db, session_id, phone, menu_text, meta=menu_meta,
                                  log_label="product next menu")
     return caption
+
+
+async def _share_confirmed_product(
+    db: Session, session_id: int, phone: str, sku: str, language: str, history_for_context: list[dict],
+) -> Optional[str]:
+    """The product the customer accepted: ONE photo with price, delivery and a
+    style-matched order CTA. It becomes the product in play AND the main line of
+    the order cart. None if the SKU can't be resolved (caller falls through)."""
+    from services.ai_service import product_card_by_sku, generate_order_cta
+    share = await product_card_by_sku(sku)
+    if not share:
+        return None
+    _set_current_product(db, session_id, sku, share.get("product", ""))
+    _cart = order_cart.load(db, session_id)
+    if order_cart.set_main(_cart, sku, share.get("product", "")):
+        order_cart.save(db, session_id, _cart)
+    # ONE primary photo, with a caption carrying the price, the ₹delivery
+    # charge and a style-matched order-confirmation CTA.
+    primary = next(iter(share.get("images") or []), None)
+    name    = share.get("product", "")
+    price   = share.get("price", "")
+    try:
+        cta = await generate_order_cta(history_for_context, language=language, product_name=name)
+    except Exception as exc:
+        logger.warning("confirmed product cta failed (%s) — using fallback", exc)
+        cta = ""
+    if not cta:
+        cta = ("Aapke liye order place kar dun? Confirm karein 🙂"
+               if (language or "en").lower() != "en"
+               else "Shall I place your order? Please confirm 🙂")
+
+    caption_lines = [f"📦 *{name}*", ""]
+    if price:
+        caption_lines.append(f"💰 Price: {price}")
+    # Delivery charge comes ONLY from the catalogue (products.delivery_cost)
+    # — never a guessed flat figure. Omit the line if the DB has no value.
+    _dc = share.get("delivery_cost")
+    if _dc is not None:
+        caption_lines.append("🚚 Delivery: Free" if _dc == 0 else f"🚚 Delivery: ₹{_dc:,.0f}")
+    caption_lines += ["", cta]
+    caption = "\n".join(caption_lines)
+
+    if primary:
+        try:
+            wa_resp = await asyncio.wait_for(
+                send_image_message(phone, primary, caption=caption), timeout=12.0
+            )
+            save_message(
+                db, session_id, "ai", caption,
+                wa_message_id=_wa_message_id(wa_resp),
+                meta={"flow": "product_confirm_share", "sku": sku,
+                      "media_type": "image", "mime_type": "image/jpeg",
+                      "media_url": primary, "download_url": primary},
+            )
+            return caption
+        except Exception as exc:
+            logger.error("confirmed product image+caption send failed %s: %s", phone, exc)
+    # No image (or send failed) → still deliver the caption as text.
+    await _send_text_and_save_ai(
+        db,
+        session_id,
+        phone,
+        caption,
+        meta={"flow": "product_confirm_share", "sku": sku},
+        log_label="confirmed product caption",
+    )
+    return caption
+
+
+def _tokens(value: str) -> set:
+    return set(re.sub(r"[^0-9a-z]+", " ", (value or "").lower()).split())
+
+
+def _is_exact_catalogue_name(message: str, product_name: str) -> bool:
+    """The customer typed (or pasted) the product's full catalogue name. Asking
+    "Do you mean X?" then is pure friction — the confirm step exists for fuzzy
+    matches, not for a name copied off our own card."""
+    name = _tokens(product_name)
+    return len(name) >= 3 and name <= _tokens(message)
+
+
+_VARIANT_FILLER = {"wala", "wali", "vala", "vali", "chahiye", "chaiye", "ka", "ki", "ke", "option",
+                   "variant", "price", "rate", "with", "for", "liye", "lena", "hai", "h"}
+
+
+def _names_variant_option(query: str, message: str, variants: list) -> bool:
+    """The words point at a VARIANT OPTION of the product in play ("3 year",
+    "SBI wala") — a choice on it, not a new product. Product search reads "SBI"
+    as the SBI Tab, a different product; this is checked first so it can't."""
+    opts = [_tokens(o) for g in variants or [] for o in (g.get("options") or [])]
+    opts = [o for o in opts if o]
+    q = _tokens(query) - _VARIANT_FILLER
+    if q:
+        return any(q <= o for o in opts)
+    msg = _tokens(message)
+    return any(o <= msg for o in opts)
+
+
+async def _resolve_catalogue_product(query: str) -> Optional[dict]:
+    """Best catalogue product for a phrase — generate_product_reply's resolution
+    without the card and photo lookups."""
+    from services.ai_service import _extract_product_search_term, resolve_product_semantic
+    from services.product_catalogue import search_products
+    term = _extract_product_search_term(query)
+    if not term:
+        return None
+    hits = await search_products(term, limit=1)
+    return hits[0] if hits else await resolve_product_semantic(term)
+
+
+async def _apply_cart_event(
+    db: Session, session_id: int, cart: dict, current_product: dict, message: str,
+    product_query: str, cart_edit: str, wants_more_items: bool, qty: Optional[int],
+) -> bool:
+    """Record an item change on the order cart instead of treating the named
+    product as a NEW pick. True = handled (skip product discovery; the AI answers
+    with the updated cart in context).
+
+    Handles: a variant option of the product in play (no cart change — the AI
+    has the add-ons block), a combo add-on of it, an extra product the customer
+    is ADDING, and remove / keep-only edits."""
+    from services.ai_order_service import get_product_addons
+    main_sku = cart.get("sku") or current_product["sku"]
+    addons = get_product_addons(main_sku, db)
+    combos = {c["sku"]: c for c in addons["combos"]}
+
+    if not cart_edit and not wants_more_items and _names_variant_option(
+            product_query, message, addons["variants"]):
+        logger.info("cart: %r names a variant option of %s — no product switch", message[:60], main_sku)
+        return True
+
+    line = order_cart.match_line(cart, product_query or message) if cart_edit else None
+    if line:
+        sku, name = line["sku"], line["name"]
+    else:
+        if not product_query:
+            return False
+        product = await _resolve_catalogue_product(product_query)
+        if not product or not product.get("sku"):
+            return False
+        sku, name = product["sku"], product.get("name") or ""
+
+    if cart_edit and not cart.get("sku"):
+        return False                       # nothing in the order yet to edit
+    if cart_edit == "remove":
+        order_cart.remove(cart, sku)
+    elif cart_edit == "only":
+        order_cart.only(cart, sku, name)
+    elif sku in combos or (wants_more_items and sku != main_sku):
+        if not cart.get("sku"):
+            order_cart.set_main(cart, current_product["sku"], current_product.get("name", ""))
+        order_cart.add(cart, sku, combos[sku]["name"] if sku in combos else name, qty, set(combos))
+    else:
+        return False                       # the main again, or a different product = a switch
+    order_cart.save(db, session_id, cart)
+    if cart.get("sku") and cart["sku"] != current_product["sku"]:
+        _set_current_product(db, session_id, cart["sku"], cart.get("name", ""))
+    logger.info("cart: session %s %s → %s", session_id, cart_edit or "add", order_cart.skus(cart))
+    return True
 
 
 async def _handle_menu_choice(
@@ -2363,61 +2527,9 @@ async def handle_inbound_message(
     # that we're confirming a model, so an affirmative MUST trigger the photo share.
     pending = _pending_product_confirm(db, session_id)
     if pending and (is_affirmative or wants_photo or _asks_for_media(text_body)):
-        from services.ai_service import product_card_by_sku, generate_order_cta
-        share = await product_card_by_sku(pending.get("sku"))
-        if share:
-            _set_current_product(db, session_id, pending.get("sku"), share.get("product", ""))
-            # ONE primary photo, with a caption carrying the price, the ₹delivery
-            # charge and a style-matched order-confirmation CTA.
-            primary = next(iter(share.get("images") or []), None)
-            name    = share.get("product", "")
-            price   = share.get("price", "")
-            try:
-                cta = await generate_order_cta(history_for_context, language=language, product_name=name)
-            except Exception as exc:
-                logger.warning("confirmed product cta failed (%s) — using fallback", exc)
-                cta = ""
-            if not cta:
-                cta = ("Aapke liye order place kar dun? Confirm karein 🙂"
-                       if (language or "en").lower() != "en"
-                       else "Shall I place your order? Please confirm 🙂")
-
-            caption_lines = [f"📦 *{name}*", ""]
-            if price:
-                caption_lines.append(f"💰 Price: {price}")
-            # Delivery charge comes ONLY from the catalogue (products.delivery_cost)
-            # — never a guessed flat figure. Omit the line if the DB has no value.
-            _dc = share.get("delivery_cost")
-            if _dc is not None:
-                caption_lines.append("🚚 Delivery: Free" if _dc == 0 else f"🚚 Delivery: ₹{_dc:,.0f}")
-            caption_lines += ["", cta]
-            caption = "\n".join(caption_lines)
-
-            sku_meta = pending.get("sku")
-            if primary:
-                try:
-                    wa_resp = await asyncio.wait_for(
-                        send_image_message(phone, primary, caption=caption), timeout=12.0
-                    )
-                    save_message(
-                        db, session_id, "ai", caption,
-                        wa_message_id=_wa_message_id(wa_resp),
-                        meta={"flow": "product_confirm_share", "sku": sku_meta,
-                              "media_type": "image", "mime_type": "image/jpeg",
-                              "media_url": primary, "download_url": primary},
-                    )
-                    return caption
-                except Exception as exc:
-                    logger.error("confirmed product image+caption send failed %s: %s", phone, exc)
-            # No image (or send failed) → still deliver the caption as text.
-            await _send_text_and_save_ai(
-                db,
-                session_id,
-                phone,
-                caption,
-                meta={"flow": "product_confirm_share", "sku": sku_meta},
-                log_label="confirmed product caption",
-            )
+        caption = await _share_confirmed_product(db, session_id, phone, pending.get("sku"),
+                                                 language, history_for_context)
+        if caption:
             return caption
 
     # ── Route: reply to a sent template (order_confirmation / payment_pending) ──
@@ -2491,6 +2603,30 @@ async def handle_inbound_message(
     # whether to show a new product card — see "If the customer already has an
     # unpaid order" below.
 
+    # ── Order cart: an item CHANGE is recorded, never read as a new product pick ──
+    # (services/order_cart.py). Live chat 916392831290: accepting a combo add-on
+    # went through product discovery, swapped the GPS out for the cable and asked
+    # "Do you mean …?" again; "only the cable" later restarted the details
+    # collection. Add-ons, items being ADDED, variant options and remove/keep-only
+    # edits are settled here; the AI then answers with the updated cart.
+    _cart = order_cart.load(db, session_id) if not _ws_mode else order_cart.empty()
+    _cart_handled = False
+    _cart_edit = (understanding or {}).get("cart_edit") or ""
+    if (not _ws_mode and not awaiting_field and current_product and current_product.get("sku")
+            and (_cart_edit or wants_more_items or llm_product_query)):
+        try:
+            _cart_handled = await _apply_cart_event(
+                db, session_id, _cart, current_product, text_body, llm_product_query,
+                _cart_edit, wants_more_items, (understanding or {}).get("quantity"),
+            )
+            if _cart_handled:
+                current_product = _get_current_product(db, session_id) or current_product
+        except Exception as exc:
+            logger.warning("cart event failed for session %s: %s", session_id, exc)
+    if (not _ws_mode and field_answer == "quantity" and _cart.get("sku")
+            and order_cart.set_quantity(_cart, (understanding or {}).get("quantity"))):
+        order_cart.save(db, session_id, _cart)
+
     # ── Route: product recognised → share photo + link + order CTA ─────────────
     # Fires for both "product_browse" and "place_order" intents: as soon as the
     # customer names a specific catalogue product, we share it like the manual
@@ -2514,7 +2650,7 @@ async def handle_inbound_message(
     # which product the conversation is about (e.g. "Epson Eco Tank → Full details
     # or image"). In that case we use the LLM query to resolve and share the card.
     _reshare_sku = current_product.get("sku") if current_product else None
-    if (not awaiting_field and not non_product_query
+    if (not awaiting_field and not non_product_query and not _cart_handled
             and refers_current and not _reshare_sku and llm_product_query
             and (wants_photo or intent in ("product_browse", "place_order", "general"))):
         from services.ai_service import generate_product_reply as _gpr
@@ -2546,7 +2682,8 @@ async def handle_inbound_message(
         and not is_affirmative and not confirms_summary
         and intent in ("product_browse", "place_order")
     )
-    if not awaiting_field and not non_product_query and (_wants_current_photo or _wants_current_details):
+    if (not awaiting_field and not non_product_query and not _cart_handled
+            and (_wants_current_photo or _wants_current_details)):
         from services.ai_service import product_card_by_sku, generate_order_cta
         share = await product_card_by_sku(_reshare_sku)
         if share and not (share.get("images") or []) and wants_photo:
@@ -2597,7 +2734,7 @@ async def handle_inbound_message(
     # (e.g. a bare "Ek"/"5"/one-word reply), don't fire deterministic product
     # discovery — let the context-aware AI reply clarify instead of misrouting.
     _low_conf_ambiguous = (confidence == "low" and not llm_product_query)
-    if (not awaiting_field and not address_block and not support_query
+    if (not awaiting_field and not address_block and not support_query and not _cart_handled
             and not non_product_query and not _block_for_pending and not _skip_for_collection
             and not _low_conf_ambiguous and not _ws_mode
             and intent in ("product_browse", "place_order")):
@@ -2613,6 +2750,29 @@ async def handle_inbound_message(
                 product_result = None
             else:
                 product_result = await generate_product_reply(text_body, explicit_query=llm_product_query)
+            if (product_result and not wants_photo
+                    and product_result.get("sku")
+                    and product_result["sku"] == (current_product or {}).get("sku")):
+                # Naming the product already in play ("Morpho L1 ka 3 year price?") is a
+                # question about it, not a new pick. Re-asking "Do you mean X?" here was
+                # 45 redundant confirms in a month — let the AI answer it instead.
+                logger.info("handle_inbound: %r is already the current product — no re-confirm",
+                            product_result.get("product"))
+                product_result = None
+            if (product_result and product_result.get("sku")
+                    and _is_exact_catalogue_name(text_body, product_result.get("product", ""))):
+                # They typed / pasted the full catalogue name — that IS the pick.
+                # Share it straight away instead of asking "Do you mean …?".
+                logger.info("handle_inbound: exact catalogue name %r — sharing without confirm",
+                            product_result.get("product"))
+                _shared = (
+                    await _share_product_with_next_menu(db, session_id, phone, product_result["sku"], language)
+                    if interaction_style != "text" else
+                    await _share_confirmed_product(db, session_id, phone, product_result["sku"],
+                                                   language, history_for_context)
+                )
+                if _shared:
+                    return _shared
             if product_result and product_result.get("sku"):
                 # Specific model named → CONFIRM the model before sharing photo+card.
                 _set_current_product(db, session_id, product_result["sku"], product_result.get("product", ""))
@@ -2900,6 +3060,12 @@ async def handle_inbound_message(
             addon_block = "\n".join(line for line in addon_lines if line)
             rag_context = (rag_context + "\n\n" + addon_block).strip() if rag_context else addon_block
 
+    # The order as the system holds it, priced by the same function that bills it.
+    if not _ws_mode and _cart.get("sku"):
+        _cart_block = order_cart.prompt_block(_cart, db)
+        if _cart_block:
+            rag_context = (rag_context + "\n\n" + _cart_block).strip() if rag_context else _cart_block
+
     # Adaptive style directive — the "smart options" layer. For low-typing
     # customers every finite-answer question the AI asks becomes a short numbered
     # list they can answer with one digit.
@@ -2972,6 +3138,21 @@ async def handle_inbound_message(
         except Exception as exc:
             logger.warning("AI order: pincode backfill failed for session %s: %s", session_id, exc)
 
+        # The items come from the cart when the customer agreed to the cart's own
+        # summary; otherwise the model's JSON stands (see order_cart.reconcile).
+        # Never in a wholesale negotiation — its price is settled on the JSON's sku.
+        _order_source = "json"
+        if not _ws_mode:
+            try:
+                _json_skus = [order_data.get("sku")] + [x.get("sku") for x in (order_data.get("add_ons") or [])] \
+                    + [x.get("sku") for x in (order_data.get("items") or [])]
+                _order_source = order_cart.reconcile(order_cart.load(db, session_id), order_data)
+                if _order_source == "cart":
+                    logger.info("AI order: session %s items from the confirmed cart (model JSON had %s)",
+                                session_id, _json_skus)
+            except Exception as exc:
+                logger.warning("AI order: cart reconcile failed for session %s: %s", session_id, exc)
+
         # Wrap the whole placement so a failure NEVER leaves the customer with no
         # reply — they always get a confirmation or a graceful fallback message.
         # The price this chat settled on, read from the session BEFORE the order is
@@ -3008,6 +3189,7 @@ async def handle_inbound_message(
             amount_str    = f"₹{float(raw_total):,.0f}" if raw_total else "—"
 
             if result.get("success") and order_id:
+                order_cart.clear(db, session_id)   # this order is done; the next starts empty
                 # Deal closed — clear the negotiation so a later enquiry starts
                 # again at the opening quote instead of the floor we ended on.
                 try:
@@ -3032,6 +3214,7 @@ async def handle_inbound_message(
                     "order_data":       order_data,
                     "created_order_id": result.get("order_id"),
                     "order_success":    result.get("success"),
+                    "order_source":     _order_source,
                 },
             )
             if result.get("success"):
@@ -3177,6 +3360,19 @@ async def handle_inbound_message(
 
     if raw_intent in _POLICY_SENSITIVE_INTENTS:
         _run_policy_check_bg(session_id, clean_reply, reason=raw_intent)
+
+    # An order summary carries the CART's lines, not the model's own arithmetic —
+    # and remembering exactly what was shown is what lets the order be built from
+    # the cart when the customer agrees (order_cart.reconcile).
+    if not _ws_mode and _cart.get("sku") and order_cart.looks_like_summary(clean_reply):
+        _priced = order_cart.priced(_cart, db)
+        _rewritten = order_cart.rewrite_summary(clean_reply, order_cart.lines_text(_priced, _cart)) \
+            if _priced else None
+        if _rewritten:
+            clean_reply = _rewritten
+            _cart["shown"] = order_cart.fingerprint(_cart)
+            order_cart.save(db, session_id, _cart)
+            _reply_meta["cart_summary"] = order_cart.skus(_cart)
 
     await _send_text_and_save_ai(
         db,

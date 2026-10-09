@@ -259,8 +259,10 @@ def get_customer_context(db: Session, phone: str) -> str:
                 _rule("cm_latest_pending"),
             ))
     if pend:
+        _pay_url = _stored_payment_url(db, tail, pend["order_id"])
         lines.append(_join_fact(
-            f"- HAS A PENDING ORDER {pend['order_id']} (payment pending).",
+            f"- HAS A PENDING ORDER {pend['order_id']} (payment pending)."
+            + (f" Payment link for this order: {_pay_url}" if _pay_url else ""),
             _rule("cm_pending_order"),
         ))
         # …and WHAT is in it. Without the item list the model could not tell that
@@ -337,6 +339,32 @@ def unpaid_orders(db: Session, phone: str, limit: int = 3) -> list[dict]:
             "qty": int(r["qty"] or 0),
         })
     return list(by_order.values())
+
+
+def _stored_payment_url(db: Session, tail: str, order_id: str) -> str:
+    """The Razorpay link we already sent for this order (saved on the
+    payment_pending_template / payment_link message meta), or "".
+
+    Without it the model was told an order is unpaid but given no link, and wrote
+    one itself — `rzp.io/l/your_payment_link` reached 36 customers in a month.
+    A DB read, never a Razorpay call: this runs on every message."""
+    try:
+        row = db.execute(
+            text("""
+                SELECT JSON_UNQUOTE(JSON_EXTRACT(m.meta, '$.payment_url'))
+                FROM chat_messages m
+                JOIN chat_sessions s ON s.id = m.session_id
+                WHERE s.phone_number LIKE :t
+                  AND JSON_UNQUOTE(JSON_EXTRACT(m.meta, '$.order_id')) = :oid
+                  AND JSON_UNQUOTE(JSON_EXTRACT(m.meta, '$.payment_url')) LIKE 'http%'
+                ORDER BY m.id DESC LIMIT 1
+            """),
+            {"t": tail, "oid": order_id},
+        ).first()
+        return (row[0] or "").strip() if row else ""
+    except Exception as exc:
+        logger.debug("stored payment url lookup failed for %s: %s", order_id, exc)
+        return ""
 
 
 def _unpaid_order_lines(orders: list[dict]) -> list[str]:

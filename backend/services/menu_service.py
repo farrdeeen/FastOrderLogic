@@ -47,6 +47,12 @@ ACTION_NO = "no"
 _DIGIT_EMOJI = {1: "1️⃣", 2: "2️⃣", 3: "3️⃣", 4: "4️⃣", 5: "5️⃣", 6: "6️⃣", 7: "7️⃣", 8: "8️⃣", 9: "9️⃣"}
 
 # Spoken/typed number words a rural customer might send instead of a digit.
+_YES_NO_WORDS = {
+    **dict.fromkeys(("yes", "y", "yess", "yea", "yeah", "haan", "han", "ha", "haa", "hn", "ji", "jee",
+                     "ok", "okay", "sahi", "theek", "thik", "हाँ", "हां", "जी"), "1"),
+    **dict.fromkeys(("no", "nahi", "nhi", "nahin", "na", "नहीं"), "2"),
+}
+
 _NUMBER_WORDS = {
     "ek": 1, "एक": 1, "one": 1, "pehla": 1, "pahla": 1, "first": 1,
     "do": 2, "दो": 2, "two": 2, "dusra": 2, "doosra": 2, "second": 2,
@@ -213,6 +219,11 @@ def parse_menu_choice(message: str, menu_meta: Optional[dict]) -> Optional[dict]
     word = re.sub(r"[^\wऀ-ॿ]+", "", text_clean)
     if word in _NUMBER_WORDS:
         return _found(str(_NUMBER_WORDS[word]))
+    # A Yes/No menu answered in words. "Yes" is under the 4-char label floor
+    # below, so it used to fall through to free text and skip the confirmed
+    # share (live: the customer typed "Yes", got a text reply and no photo).
+    if menu_meta.get("menu_id") == CONFIRM and word in _YES_NO_WORDS:
+        return _found(_YES_NO_WORDS[word])
 
     # Option-label match: message words ⊆ one option's label words (e.g. customer
     # types "order status" or "support"). Require ≥1 word of ≥4 chars to avoid

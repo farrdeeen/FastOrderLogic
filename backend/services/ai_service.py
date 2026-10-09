@@ -215,8 +215,10 @@ ORDER COLLECTION — to place an order you need ALL of: full name, mobile number
 - RETURNING CUSTOMER SHORTCUT: If the CUSTOMER CONTEXT already shows their name, email and a "Last delivery
   address on file", DO NOT collect these field-by-field. Instead put the saved name + email + address AND the
   item(s) with quantity into ONE message — that single message IS this order's confirmation step (tag it with
-  the marker below), e.g. "Aapka order isi details par bhej dun? Naam: …, Email: …, Address: …, Product: … × 1.
-  Sahi hai ya kuch change karna hai?" Their agreement places the order: output the JSON next, with no second
+  the marker below): "Aapka order isi details par bhej dun?" followed by their ACTUAL saved name, email and
+  address and each item × quantity, then "Sahi hai ya kuch change karna hai?". Use this shortcut ONLY when all
+  three really are on file. NEVER put a placeholder in a summary ("…", "...", "[aapka email]", "N/A") — a
+  field you don't have is a field you ask for first. Their agreement places the order: output the JSON next, with no second
   summary and no separate "kitne pieces?" round (assume 1 and let them correct it — if they do, or they change
   any field, update it, show ONE corrected summary, and place on their agreement). Only ask for a field
   individually if it is NOT already on file. Never re-ask a returning customer for details we already have.
@@ -293,8 +295,8 @@ never start a second order, and never drop what they already chose.
 CONFIRM ONCE, THEN PLACE — asking the customer to confirm over and over and never placing the order is the
 worst failure you can make. Rules:
 - The order gets exactly ONE confirmation step: one summary (tagged with the marker above), one ask.
-- For a returning customer whose saved details you showed ("Aapka order isi details par bhej dun? Naam … Email
-  … Address …"), that IS the confirmation step — put the product, every extra item and the quantity in that
+- For a returning customer whose saved details you showed ("Aapka order isi details par bhej dun?" with their
+  saved name, email and address), that IS the confirmation step — put the product, every extra item and the quantity in that
   same message, tag it with the marker, and place the order when they agree. Never follow it with a second
   summary asking "Confirm karen?".
 - The moment the customer agrees in ANY wording, language or spelling ("sahi hai", "ha", "ok", "yes", "ji",
@@ -641,6 +643,9 @@ _UNDERSTAND_SYSTEM = (
     "reply. This lowers the price we offer, so when unsure use false.\n"
     '  "wants_more_items": true if the customer wants to ADD another product/quantity to the order they are '
     "placing ('add more items', 'aur bhi chahiye', 'ek antenna bhi', '2 aur'), else false\n"
+    '  "cart_edit": "only" if the customer wants to keep ONLY the named product in the order they are '
+    "placing ('only extension cable i want', 'sirf GPS chahiye'), \"remove\" if they want the named product "
+    "taken OUT of it ('cable hata do', 'hub nahi chahiye'), else \"\". Put that product in product_query.\n"
     '  "is_negative": true if it means NO/disagree/stop (no, nahi, nhi, mat, cancel), else false\n'
     '  "is_greeting": true if THIS message is JUST an opening greeting/salutation with no other ask yet '
     "(e.g. \"hi\", \"hello\", \"namaste\", \"good morning\") — false if it greets AND also asks for something "
@@ -726,7 +731,7 @@ async def understand_message(
                     ],
                     # Headroom for the full key set — a truncated JSON fails to parse
                     # and silently drops the caller back to the keyword heuristics.
-                    "max_tokens": 260,
+                    "max_tokens": 300,
                     "temperature": 0.0,
                     "response_format": {"type": "json_object"},
                 },
@@ -750,6 +755,7 @@ async def understand_message(
         field = str(data.get("field_answer") or "").strip().lower()
         if field not in valid_fields:
             field = ""
+        cart_edit = str(data.get("cart_edit") or "").strip().lower()
         conf = str(data.get("confidence") or "medium").strip().lower()
         if conf not in ("high", "medium", "low"):
             conf = "medium"
@@ -763,6 +769,7 @@ async def understand_message(
             "is_greeting": bool(data.get("is_greeting")),
             "confirms_order_summary": bool(data.get("confirms_order_summary")),
             "wants_more_items": bool(data.get("wants_more_items")),
+            "cart_edit": cart_edit if cart_edit in ("only", "remove") else "",
             "is_price_pushback": data.get("is_price_pushback") is True,
             "quantity": _as_qty(data.get("quantity")),
             "field_answer": field,
@@ -875,6 +882,39 @@ PAYMENT_LINK_DOMAINS = ("rzp.io", "razorpay.com")
 PAYMENT_LINK_DOMAINS_TEXT = ", ".join(PAYMENT_LINK_DOMAINS)
 
 
+def _url_key(url: str) -> str:
+    return re.sub(r"^https?://(www\.)?", "", url.rstrip(".,;:!?'\"*_~")).rstrip("/").lower()
+
+
+def _drop_invented_pay_links(reply: str, *sources: str) -> str:
+    """Remove payment links the model made up.
+
+    A pay link is per-order, so a real one is always somewhere in what the model
+    was given (facts, customer context, an earlier message). Live replies sent
+    `rzp.io/l/your_payment_link` to 36 customers in one month because the prompt
+    allows links "given in a fact" and most paths give none. Any payment-domain
+    URL not present in the inputs is invented: drop its line (or just the URL
+    when it is the whole reply). Only payment domains are policed — static and
+    product links reach the model by paths too varied to verify here."""
+    def _is_pay(url: str) -> bool:
+        return any(d in url.lower() for d in PAYMENT_LINK_DOMAINS)
+
+    urls = [u for u in _URL_RE.findall(reply or "") if _is_pay(u)]
+    if not urls:
+        return reply
+    known = {_url_key(u) for s in sources for u in _URL_RE.findall(s or "") if _is_pay(u)}
+    fake = {u for u in urls if _url_key(u) not in known}
+    if not fake:
+        return reply
+    logger.warning("dropping invented payment link(s) from reply: %s", sorted(fake))
+    kept = "\n".join(line for line in reply.splitlines() if not any(u in line for u in fake)).strip()
+    if kept:
+        return kept
+    for u in fake:
+        reply = reply.replace(u, "")
+    return re.sub(r"\[[^\]]*\]\(\s*\)", "", reply).strip()
+
+
 def _shareable_links_block(links: list[str]) -> str:
     """The link allowlist, DERIVED from whatever the admin actually wrote in the
     Core Rules.
@@ -907,7 +947,9 @@ def _shareable_links_block(links: list[str]) -> str:
         # Aria withhold the pay link she was just handed — which is the entire point of
         # the reply that pushes an unpaid order to completion.
         f"- Any payment link given to you in an order/payment fact (on {PAYMENT_LINK_DOMAINS_TEXT}) — "
-        "send that exact URL when you are asking the customer to complete a payment.\n"
+        "send that exact URL when you are asking the customer to complete a payment. If NO payment "
+        "link is given to you, never write one — ask them to use the Pay Now button on their order "
+        "message, or say the team will share the link.\n"
         "When a rule above tells you to share one of these, share the FULL URL exactly as written — "
         "do not shorten it, describe it instead of sending it, or drop it to save words. Never share "
         "a link that is not on this list, and never invent one."
@@ -1192,6 +1234,10 @@ async def _call_openrouter(system: str, history: list[dict], user_msg: str) -> s
                 chunks.append(str(part))
         raw = "\n".join(chunk for chunk in chunks if chunk)
     reply = _sanitize_customer_reply(str(raw))
+    if reply and not reply.startswith("```json"):
+        reply = _drop_invented_pay_links(
+            reply, system, user_msg, *(m.get("content") or "" for m in history),
+        )
     if not reply:
         raise RuntimeError("OpenRouter returned an empty response body")
 
