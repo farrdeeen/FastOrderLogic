@@ -328,6 +328,7 @@ def rewrite_summary(reply: str, block: str) -> Optional[str]:
     if not looks_like_summary("\n".join(kept)):
         return None
     ask = max((i for i, l in enumerate(kept) if "?" in l), default=None)
-    if ask is None:
-        return "\n".join(kept).rstrip() + "\n\n" + block
+    last_detail = max(i for i, l in enumerate(kept) if _SUMMARY_NAME.search(l) or _SUMMARY_ADDR.search(l))
+    if ask is None or ask < last_detail:   # the only question is the opener → items go last
+        return "\n".join(kept).strip() + "\n\n" + block
     return "\n".join(kept[:ask]).rstrip() + "\n\n" + block + "\n\n" + "\n".join(kept[ask:]).strip()

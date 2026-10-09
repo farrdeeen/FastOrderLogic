@@ -77,6 +77,10 @@ out = oc.rewrite_summary(summary, "🛒 Order:\n• CART LINE")
 assert "CART LINE" in out and "Product:" not in out and "₹3,251" not in out, out
 assert "Naam: Vijay Kumar Shukla" in out and "Address: Jhilahi" in out
 assert out.rstrip().endswith("Sahi hai ya kuch change karna hai?"), out
+# Replay: the only "?" was the opener → the cart lines go after the details, not above them.
+opener_only = "\nAapka order isi details par bhej dun?\n*Name:* A\n*Address:* B\nProduct: X × 1"
+out = oc.rewrite_summary(opener_only, "BLOCK")
+assert out.startswith("Aapka order") and out.endswith("BLOCK") and "*Address:* B" in out, out
 one_line = "Naam: X, Address: Y, Product: Z × 1. Sahi hai?"
 assert oc.rewrite_summary(one_line, "B") is None, "a one-line summary would lose the details"
 
