@@ -198,9 +198,21 @@ def get_customer_context(db: Session, phone: str) -> str:
     # Saved business category (1=Wholesaler 2=Retailer 3=Consumer) — set by the
     # AI on order placement or by the admin. Shapes the pitch: wholesalers get
     # bulk-pricing framing, consumers get simple single-unit guidance.
+    wholesaler = False
     try:
-        from services.customer_category import get_customer_record
+        from services.customer_category import WHOLESALER, get_customer_record
         _rec = get_customer_record(db, digits)
+        wholesaler = bool(_rec and int(_rec.get("category") or 0) == WHOLESALER)
+        if wholesaler:
+            # The wholesale rule says "collect the GST number" — without the one on
+            # file the model asked a repeat buyer for it on every order (Grace).
+            _gst = db.execute(text(
+                "SELECT gst_number, name FROM offline_customer WHERE mobile LIKE :t "
+                "AND COALESCE(gst_number,'') <> '' ORDER BY customer_id DESC LIMIT 1"),
+                {"t": tail}).first()
+            if _gst:
+                lines.append(f"- GST number on file: {_gst[0]} (firm: {_gst[1]}). Use it on the "
+                             "order — do NOT ask for the GST number or firm name again.")
         if _rec and _rec.get("category_label"):
             lines.append(_join_fact(
                 f"- Customer category: {_rec['category_label']}.",
@@ -258,7 +270,10 @@ def get_customer_context(db: Session, phone: str) -> str:
                 + ".",
                 _rule("cm_latest_pending"),
             ))
-    if pend:
+    # Wholesalers re-order daily with older orders still on credit — an unpaid
+    # order must never stop the next one (see place_ai_order's dedup). Without
+    # this line chat_service also never sees a pending order or an unpaid item.
+    if pend and not wholesaler:
         _pay_url = _stored_payment_url(db, tail, pend["order_id"])
         lines.append(_join_fact(
             f"- HAS A PENDING ORDER {pend['order_id']} (payment pending)."

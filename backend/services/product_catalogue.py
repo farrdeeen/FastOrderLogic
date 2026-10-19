@@ -15,6 +15,7 @@ Features:
 import os
 import re
 import asyncio
+import difflib
 import logging
 import httpx
 import mimetypes
@@ -70,6 +71,7 @@ _PRODUCTS_API = f"{_STORE_URL}/api/products"
 _catalogue: list[dict] = []           # list of normalised product dicts
 _last_fetched: Optional[datetime] = None
 _lock = asyncio.Lock()
+_bg_refresh: Optional[asyncio.Task] = None
 
 
 # ─── Public API ───────────────────────────────────────────────────────────────
@@ -88,6 +90,14 @@ async def get_catalogue(force_refresh: bool = False) -> list[dict]:
         or datetime.now() - _last_fetched > timedelta(minutes=_REFRESH_MINS)
     )
 
+    if needs_refresh and _catalogue and not force_refresh:
+        # Stale but usable: answer now, refresh behind it. Inline, the hourly
+        # refresh (94 product fetches + re-seed) added ~1s to a customer's reply.
+        global _bg_refresh
+        if _bg_refresh is None or _bg_refresh.done():
+            _bg_refresh = asyncio.create_task(get_catalogue(force_refresh=True))
+        return _catalogue
+
     if needs_refresh:
         async with _lock:
             # Double-check after acquiring lock
@@ -103,10 +113,14 @@ async def get_catalogue(force_refresh: bool = False) -> list[dict]:
     return _catalogue
 
 
-async def search_products(query: str, limit: int = 5) -> list[dict]:
+async def search_products(query: str, limit: int = 5, fuzzy: bool = False) -> list[dict]:
     """
     Search catalogue by name, SKU, or description.
     Returns up to `limit` matching products.
+
+    fuzzy=True also counts a misspelt word as a hit when it is close to a word
+    of the product NAME ("marfo" → Morpho; ph/f folded). Off by default so the
+    retail path keeps its exact behaviour; the wholesale branch turns it on.
     """
     catalogue = await get_catalogue()
     if not query:
@@ -133,6 +147,12 @@ async def search_products(query: str, limit: int = 5) -> list[dict]:
             score += 1
 
         token_hits = sum(1 for word in tokens if word in hay)
+        if fuzzy:
+            name_words = name.replace("ph", "f").split()
+            token_hits += sum(
+                1 for word in tokens
+                if len(word) >= 4 and word not in hay
+                and difflib.get_close_matches(word.replace("ph", "f"), name_words, 1, 0.75))
         score += token_hits * 2
         if tokens and all(word in hay for word in tokens):
             score += 5

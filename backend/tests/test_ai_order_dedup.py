@@ -153,7 +153,7 @@ def test_does_not_block_legitimate_orders():
 
 # ── 3: identity comes from the channel, never from the model's JSON ──────────
 
-def _capture(json_mobile, phone):
+def _capture(json_mobile, phone, wholesaler=False):
     """Run place_ai_order against a stub DB and report which number it used for
     identity (the customer lookup + the dedup) vs delivery contact."""
     seen = {}
@@ -167,6 +167,8 @@ def _capture(json_mobile, phone):
         def execute(s, stmt, params=None):
             if "FROM orders o" in str(stmt):
                 seen["dedup_tail"] = (params or {}).get("tail")
+            if "INSERT INTO orders" in str(stmt):
+                seen["channel"] = params["channel"]
             return _Row()
         def commit(s): pass
         def rollback(s): pass
@@ -190,6 +192,9 @@ def _capture(json_mobile, phone):
     aos._get_or_create_offline_customer = _cust
     aos._find_or_create_address = _addr
     aos._generate_order_id = lambda db, cid: "TEST#1"
+    import services.wholesale_agent as wsa
+    real_ws = wsa.is_marked_wholesaler
+    wsa.is_marked_wholesaler = lambda db, phone: wholesaler
     try:
         aos.place_ai_order(
             {"name": "Shankari Electronics", "mobile": json_mobile,
@@ -198,6 +203,7 @@ def _capture(json_mobile, phone):
              "sku": "25-45-84433220-142", "quantity": 1},
             _DB(), phone=phone)
     finally:
+        wsa.is_marked_wholesaler = real_ws
         (aos._fetch_product_by_sku, aos.get_product_addons,
          aos._get_or_create_offline_customer, aos._find_or_create_address,
          aos._generate_order_id) = real
@@ -220,6 +226,18 @@ def test_falls_back_to_json_mobile_without_a_phone():
     # A junk/short phone is not an identity either — fall back rather than
     # LIKE-matching '%123' against every mobile in the table.
     assert _capture(SIGNATURE_PHONE, "123")["identity"] == SIGNATURE_PHONE
+
+
+
+# ── 4: wholesalers are never deduped, and their chat orders book as offline ──
+
+def test_wholesaler_skips_dedup_and_books_offline():
+    """Grace Infoline / Necola (Oct 2026) re-order the same items daily with
+    older orders still on credit — the dedup refused every one of them."""
+    seen = _capture(SIGNATURE_PHONE, WA_PHONE, wholesaler=True)
+    assert "dedup_tail" not in seen, "a wholesaler's order must not run the dedup"
+    assert seen["channel"] == "offline"
+    assert _capture(SIGNATURE_PHONE, WA_PHONE)["channel"] == "AI_ASSISTANT"
 
 
 if __name__ == "__main__":

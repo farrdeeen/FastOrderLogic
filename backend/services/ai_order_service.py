@@ -469,8 +469,15 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
     # behind the Brain-Map rule "Customer record — Asking again for an UNPAID
     # item": the rule keeps the conversation from getting here, and this keeps the
     # duplicate out of the database when the model emits the JSON anyway.
+    #
+    # WHOLESALERS skip it entirely. They re-order the same items several times a
+    # day with older orders still on credit, so every guard above refused a real
+    # order (Grace Infoline and Necola, Oct 2026). Their chat orders are booked as
+    # offline orders, the same as when staff key them in.
+    from services.wholesale_agent import is_marked_wholesaler
+    wholesaler = is_marked_wholesaler(db, identity_mobile)
     _now = datetime.now()
-    existing = db.execute(
+    existing = None if wholesaler else db.execute(
         text(DEDUP_SQL),
         {"tail": f"%{identity_mobile}", "pid": product_id,
          "recent_cutoff": _now - timedelta(hours=24),
@@ -572,7 +579,7 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
                 "order_id":            order_id,
                 "offline_customer_id": offline_customer_id,
                 "address_id":          address_id,
-                "channel":             AI_CHANNEL,
+                "channel":             "offline" if wholesaler else AI_CHANNEL,
                 "total_items":         total_items_count,
                 "subtotal":            float(subtotal),
                 "delivery_charge":     float(delivery_charge),

@@ -1922,12 +1922,43 @@ async def generate_greeting(history: list[dict], language: str = "en", customer_
     return _with_catalogue(opener)
 
 
+_JSON_DECODER = json.JSONDecoder()
+
+
+def _find_order_json(text: str) -> Optional[tuple]:
+    """(order, start, end) of the first order object in a reply — fenced or not,
+    a bare object or a list of them. The model does not always fence it: one
+    live reply was a bare `[{...}]` that went to the customer as-is (Grace, 17
+    Oct). A list folds into one order; the extra entries become `items`."""
+    for m in re.finditer(r"[\[{]", text or ""):
+        try:
+            obj, end = _JSON_DECODER.raw_decode(text, m.start())
+        except ValueError:
+            continue
+        if isinstance(obj, list):
+            orders = [o for o in obj if isinstance(o, dict) and o.get("sku")]
+            if not orders:
+                continue
+            obj = dict(orders[0])
+            obj["items"] = list(obj.get("items") or []) + [
+                {"sku": o["sku"], "quantity": o.get("quantity") or 1} for o in orders[1:]]
+        if isinstance(obj, dict) and obj.get("sku"):
+            return obj, m.start(), end
+    return None
+
+
 def extract_order_json(ai_reply: str) -> Optional[dict]:
-    if "```json" not in ai_reply:
-        return None
-    try:
-        s = ai_reply.index("```json") + 7
-        e = ai_reply.index("```", s)
-        return json.loads(ai_reply[s:e].strip())
-    except (ValueError, json.JSONDecodeError):
-        return None
+    hit = _find_order_json(ai_reply)
+    return hit[0] if hit else None
+
+
+def strip_order_json(reply: str) -> str:
+    """The reply with any order JSON (and its ```json fence) cut out — the last
+    guard before WhatsApp, so no path can send the raw order to a customer."""
+    hit = _find_order_json(reply)
+    if not hit:
+        return reply
+    _, start, end = hit
+    head = re.sub(r"```(json)?\s*$", "", reply[:start])
+    tail = re.sub(r"^\s*```", "", reply[end:])
+    return (head.rstrip() + "\n" + tail.lstrip()).strip()

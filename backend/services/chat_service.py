@@ -31,6 +31,7 @@ from services.ai_service import (
     get_last_ai_failure_context,
     generate_product_reply,
     extract_order_json,
+    strip_order_json,
     analyze_media,
 )
 from services.whatsapp_service import (
@@ -218,6 +219,12 @@ async def _send_text_and_save_ai(
     """
     wa_id = None
     meta_payload = dict(meta or {})
+    _clean = strip_order_json(message)
+    if _clean != message:
+        logger.warning("%s: stripped raw order JSON before sending to %s", log_label, phone)
+        message = _clean
+    if not message:
+        return None
     try:
         wa_resp = await send_text_message(phone, message, preview_url=preview_url)
         wa_id = _wa_message_id(wa_resp)
@@ -2634,8 +2641,14 @@ async def handle_inbound_message(
         _ws_negotiating = bool(wsa.get_state(db, session_id)["sku"])
         if llm_product_query and wsa.switches_product(
                 _ws_negotiating, _ws_msg_qty, refers_current, _ws_pushback):
-            from services.ai_service import resolve_product_semantic
-            _resolved_ws = await resolve_product_semantic(llm_product_query)
+            # Keyword-first, like the retail path. Vectors alone sent a wholesaler's
+            # "marfo l1" to a Feitian POS and "mfs 110 l1" to a Dell laptop (Necola,
+            # 12 Oct) — and straight into a bulk handover for the wrong product.
+            from services.ai_service import _extract_product_search_term, resolve_product_semantic
+            from services.product_catalogue import search_products
+            _ws_term = _extract_product_search_term(llm_product_query) or llm_product_query
+            _ws_hits = await search_products(_ws_term, limit=1, fuzzy=True)
+            _resolved_ws = _ws_hits[0] if _ws_hits else await resolve_product_semantic(_ws_term)
             if _resolved_ws and _resolved_ws.get("sku"):
                 _ws_sku = _resolved_ws["sku"]
                 _ws_name = _resolved_ws.get("name") or _resolved_ws.get("product") or _ws_name
@@ -2792,12 +2805,18 @@ async def handle_inbound_message(
     # The escalation ACTION (silence the bot, flag urgent) stays deterministic —
     # only the acknowledgment TEXT is now AI-composed instead of a fixed string.
     if cancel_request:
-        _mark_session_urgent_for_human(db, session_id)
         reply = await generate_reply(
             history_for_context, text_body, language=language,
             extra_context=_assemble_rag_context(_early_cust_ctx, text_body,
                                                 extra=core_rules.text_for("dir_cancel_handoff")),
         )
+        # "nahi, theek hai sab" (= no changes) reads as a cancel, yet the model,
+        # seeing the whole chat, answered with the order — place it (Necola, 12 Oct).
+        _cancel_order = extract_order_json(reply) if _ws_mode else None
+        if _cancel_order:
+            return await _place_chat_order(db, session_id, phone, _cancel_order,
+                                           history_for_context, text_body, _ws_mode)
+        _mark_session_urgent_for_human(db, session_id)
         # Cancellations are a human handover too — same deterministic contact block.
         reply = f"{reply}\n\n{_support_footer(language)}"
         _run_policy_check_bg(session_id, reply, reason="cancel_request")
