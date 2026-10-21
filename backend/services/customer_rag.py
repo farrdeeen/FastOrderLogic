@@ -516,9 +516,10 @@ def _last_order_address(db: Session, tail: str) -> dict:
             text(f"""
                 SELECT a.name AS name, a.email AS email, a.mobile AS mobile,
                        a.address_line, a.locality, a.landmark, a.city, a.pincode,
-                       oc.email AS oc_email
+                       s.name AS state_name, oc.email AS oc_email
                 FROM orders o
                 LEFT JOIN address a ON a.address_id = o.address_id
+                LEFT JOIN state s   ON s.state_id = a.state_id
                 LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
                 LEFT JOIN customer c          ON c.customer_id  = o.customer_id
                 WHERE (oc.mobile LIKE :t OR c.mobile LIKE :t)
@@ -535,7 +536,8 @@ def _last_order_address(db: Session, tail: str) -> dict:
         return {}
     parts = [
         row.get("address_line"), row.get("locality"), row.get("landmark"),
-        row.get("city"), (str(row.get("pincode")) if row.get("pincode") else None),
+        row.get("city"), row.get("state_name"),
+        (str(row.get("pincode")) if row.get("pincode") else None),
     ]
     full = ", ".join(p.strip() for p in parts if p and str(p).strip())
     return {

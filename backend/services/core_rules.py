@@ -465,7 +465,9 @@ _LOOSE_SPECS: list[dict] = [
         "id": "cm_saved_address", "title": "Customer record — Reuse the saved address",
         "group": GROUP_CUSTOMER, "kind": KIND_DIRECTIVE,
         "where": "The customer has a delivery address on file from an earlier order.",
-        "default": "If they say 'same address'/'same as last order', USE this — do NOT re-ask.",
+        "default": ("When collecting order details, SHOW this address and offer to change it "
+                    "('isi address par bhej dun ya change karna hai?') — never ask for the address "
+                    "field-by-field. If they give a new address, use that one instead."),
     },
     {
         "id": "cm_priority", "title": "Customer record — High-value treatment",
