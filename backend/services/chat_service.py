@@ -740,7 +740,9 @@ def _pending_order_summary_confirm(db: Session, session_id: int) -> bool:
         meta = _json.loads(row[0]) if isinstance(row[0], str) else row[0]
     except Exception:
         return False
-    return isinstance(meta, dict) and meta.get("flow") == "order_summary_confirm"
+    # The cart summary is shown as a menu (flow="menu"), so it is recognised by its id.
+    return isinstance(meta, dict) and (meta.get("flow") == "order_summary_confirm"
+                                       or meta.get("menu_id") == "order_confirm")
 
 
 def _set_current_product(db: Session, session_id: int, sku: str, name: str) -> None:
@@ -2051,6 +2053,8 @@ async def _handle_menu_choice(
     action = choice.get("action") or ""
     kind = choice.get("kind") or ""
     _bump_style(db, session_id, -1)   # picking a menu option = prefers options
+    if choice.get("rewrite"):          # the option IS a sentence — let the pipeline read it
+        return {"rewrite": choice["rewrite"]}
 
     # ── Main menu ──────────────────────────────────────────────────────────────
     if action == ms.ACTION_PRODUCT_ENQUIRY:
@@ -3522,7 +3526,9 @@ async def handle_inbound_message(
         _rewritten = order_cart.rewrite_summary(_body, order_cart.lines_text(_priced, _cart)) \
             if _priced else None
         if _rewritten:
-            clean_reply = _rewritten
+            from services.menu_service import build_order_confirm_menu
+            clean_reply, _menu_meta = build_order_confirm_menu(_rewritten, language)
+            _reply_meta.update(_menu_meta)
             _cart["shown"] = order_cart.fingerprint(_cart)
             order_cart.save(db, session_id, _cart)
             _reply_meta["cart_summary"] = order_cart.skus(_cart)

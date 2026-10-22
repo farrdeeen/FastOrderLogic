@@ -33,6 +33,7 @@ CATEGORIES = "categories"
 MODELS = "models"
 PRODUCT_NEXT = "product_next"
 CONFIRM = "confirm"
+ORDER_CONFIRM = "order_confirm"
 
 # Actions the router understands
 ACTION_PRODUCT_ENQUIRY = "product_enquiry"
@@ -180,6 +181,33 @@ def build_confirm_menu(question: str, language: str = "en", extra_meta: Optional
     return _render(question, options), _menu_meta(CONFIRM, options, extra_meta)
 
 
+_OPTION_LINE = re.compile(r"^\s*(\d\ufe0f?\u20e3|\d[.)])")
+
+
+def build_order_confirm_menu(summary: str, language: str = "en") -> tuple[str, dict]:
+    """The cart summary's closing options, owned by code: 1 places the order, 2 means
+    the items are wrong, 3 means only the address changes. Each option carries the
+    customer's meaning as a rewrite, so "2" never gets read as "change address"
+    (live: a "Nhi" to the summary was asked for a new address). Any options the
+    model wrote at the end are dropped first — item lines carry a ₹, options don't."""
+    hi = _is_hinglish(language)
+    lines = (summary or "").rstrip().splitlines()
+    while lines and (not lines[-1].strip() or (_OPTION_LINE.match(lines[-1]) and "₹" not in lines[-1])):
+        lines.pop()
+    options = {
+        "1": {"label": "Haan ✅" if hi else "Yes ✅",
+              "rewrite": ("Haan, sab sahi hai — order place kar do" if hi
+                          else "Yes, everything is correct — place the order")},
+        "2": {"label": "Nahi ❌" if hi else "No ❌",
+              "rewrite": ("Nahi, order ke items galat hain — mujhe items change karne hain, address sahi hai" if hi
+                          else "No, the items in the order are wrong — I want to change the items; the address is fine")},
+        "3": {"label": "Address change karna hai 🏠" if hi else "Change address 🏠",
+              "rewrite": ("Items sahi hain, bas delivery address change karna hai" if hi
+                          else "The items are correct, I just want to change the delivery address")},
+    }
+    return _render("\n".join(lines), options), _menu_meta(ORDER_CONFIRM, options)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Parsing — decode the customer's reply against the last menu shown
 # ─────────────────────────────────────────────────────────────────────────────
@@ -222,7 +250,7 @@ def parse_menu_choice(message: str, menu_meta: Optional[dict]) -> Optional[dict]
     # A Yes/No menu answered in words. "Yes" is under the 4-char label floor
     # below, so it used to fall through to free text and skip the confirmed
     # share (live: the customer typed "Yes", got a text reply and no photo).
-    if menu_meta.get("menu_id") == CONFIRM and word in _YES_NO_WORDS:
+    if menu_meta.get("menu_id") in (CONFIRM, ORDER_CONFIRM) and word in _YES_NO_WORDS:
         return _found(_YES_NO_WORDS[word])
 
     # Option-label match: message words ⊆ one option's label words (e.g. customer
