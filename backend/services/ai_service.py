@@ -11,17 +11,28 @@ from typing import Optional, Literal
 from contextvars import ContextVar
 
 _OPENROUTER_KEY     = os.getenv("OPENROUTER_API_KEY", "")
-_OPENROUTER_MODEL   = os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini")
+_OPENROUTER_MODEL   = os.getenv("OPENROUTER_MODEL", "openai/gpt-5.6-luna")
 _OPENROUTER_ENABLED = os.getenv("OPENROUTER_ENABLED", "true").lower() == "true"
 _OPENROUTER_URL     = "https://openrouter.ai/api/v1/chat/completions"
+
+
+def reasoning_off(model: str) -> dict:
+    """GPT-5-family models think before answering, and that thinking is billed
+    inside max_tokens: on gpt-5-mini the 3-token summary judge and the 420-token
+    understanding call came back empty. Every call here wants the answer, not the
+    thinking — off is also ~1s faster. Empty for models without reasoning."""
+    return {"reasoning": {"effort": "none"}} if "gpt-5" in (model or "") else {}
+
+
+_REASONING = reasoning_off(_OPENROUTER_MODEL)
 
 logger = logging.getLogger(__name__)
 _LAST_AI_FAILURE: ContextVar[Optional[dict]] = ContextVar("last_ai_failure", default=None)
 _LAST_AI_USAGE: ContextVar[Optional[dict]] = ContextVar("last_ai_usage", default=None)
 
 # Per-million-token pricing (USD) for the configured model — override via env.
-_COST_IN_PER_M = float(os.getenv("AI_COST_INPUT_PER_M", "0.15"))
-_COST_OUT_PER_M = float(os.getenv("AI_COST_OUTPUT_PER_M", "0.60"))
+_COST_IN_PER_M = float(os.getenv("AI_COST_INPUT_PER_M", "0.20"))
+_COST_OUT_PER_M = float(os.getenv("AI_COST_OUTPUT_PER_M", "1.20"))
 
 
 def get_last_ai_usage() -> Optional[dict]:
@@ -556,6 +567,7 @@ async def classify_intent(message: str, recent_history: list[dict]) -> IntentLab
                     _OPENROUTER_URL,
                     json={
                         "model": _OPENROUTER_MODEL,
+                        **_REASONING,
                         "messages": [
                             {"role": "system", "content": _block("sys_classifier", _CLASSIFIER_SYSTEM)},
                             {"role": "user",   "content": user_content},
@@ -738,6 +750,7 @@ async def understand_message(
                 _OPENROUTER_URL,
                 json={
                     "model": _OPENROUTER_MODEL,
+                    **_REASONING,
                     "messages": [
                         {"role": "system", "content": _block("sys_understand", _UNDERSTAND_SYSTEM)},
                         {"role": "user", "content": user_content},
@@ -1188,6 +1201,7 @@ async def _call_openrouter(system: str, history: list[dict], user_msg: str) -> s
             _OPENROUTER_URL,
             json={
                 "model":       _OPENROUTER_MODEL,
+                **_REASONING,
                 "messages":    messages,
                 "max_tokens":  260,
                 "temperature": 0.25,
@@ -1485,6 +1499,7 @@ async def judge_summary_confirmation(summary: str, reply: str) -> Optional[bool]
                 _OPENROUTER_URL,
                 json={
                     "model": _OPENROUTER_MODEL,
+                    **_REASONING,
                     "messages": [
                         {"role": "system", "content": _SUMMARY_JUDGE_SYSTEM},
                         {"role": "user", "content": f"ORDER SUMMARY:\n{(summary or '')[:1500]}\n\n"
@@ -1526,6 +1541,7 @@ async def check_policy_compliance(reply_text: str) -> dict:
                 _OPENROUTER_URL,
                 json={
                     "model": _OPENROUTER_MODEL,
+                    **_REASONING,
                     "messages": [
                         {"role": "user", "content": _block("sys_policy_check", _POLICY_CHECK_PROMPT) + text_value[:1000]},
                     ],
@@ -1572,6 +1588,7 @@ async def analyze_media(file_url: str, file_type: str) -> str:
                         _OPENROUTER_URL,
                         json={
                             "model":       _OPENROUTER_MODEL,
+                            **_REASONING,
                             "messages":    [{"role": "user", "content": prompt}],
                             "max_tokens":  200,
                             "temperature": 0.25,

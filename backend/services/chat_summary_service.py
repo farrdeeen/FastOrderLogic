@@ -27,6 +27,7 @@ from services.ai_service import (
     _OPENROUTER_KEY as OPENROUTER_KEY,
     _OPENROUTER_MODEL as OPENROUTER_MODEL,
     _OPENROUTER_URL as OPENROUTER_URL,
+    reasoning_off,
     _COST_IN_PER_M as COST_IN_PER_M,
     _COST_OUT_PER_M as COST_OUT_PER_M,
 )
@@ -335,6 +336,7 @@ def _call_llm(digest: dict) -> tuple[dict, dict]:
 
     payload = {
         "model": OPENROUTER_MODEL,
+        **reasoning_off(OPENROUTER_MODEL),
         "messages": [
             {"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user", "content": json.dumps(digest, ensure_ascii=False)},

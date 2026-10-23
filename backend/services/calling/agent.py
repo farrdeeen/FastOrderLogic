@@ -36,6 +36,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from database import SessionLocal
+from services.ai_service import reasoning_off
 
 from . import store
 from .adapters import (
@@ -400,6 +401,7 @@ async def _chat(messages: List[dict], tools: Optional[List[dict]]) -> Tuple[dict
 
     body: Dict[str, Any] = {
         "model": cfg["model"],
+        **reasoning_off(cfg["model"]),
         "messages": messages,
         "max_tokens": 220,
         "temperature": 0.3,

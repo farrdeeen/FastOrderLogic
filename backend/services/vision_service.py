@@ -49,6 +49,8 @@ from typing import Optional
 
 import httpx
 
+from services.ai_service import reasoning_off
+
 logger = logging.getLogger(__name__)
 
 _OPENROUTER_KEY = os.getenv("OPENROUTER_API_KEY", "")
@@ -56,8 +58,8 @@ _OPENROUTER_ENABLED = os.getenv("OPENROUTER_ENABLED", "true").lower() == "true"
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # Vision runs on its own model setting so the store can move image reading to a
 # stronger model without touching the chat model (and vice versa). Defaults to
-# whatever the chat already uses — gpt-4o-mini reads images fine.
-_VISION_MODEL = os.getenv("OPENROUTER_VISION_MODEL") or os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini")
+# whatever the chat already uses — gpt-5.6-luna reads images fine.
+_VISION_MODEL = os.getenv("OPENROUTER_VISION_MODEL") or os.getenv("OPENROUTER_MODEL", "openai/gpt-5.6-luna")
 
 # Anything bigger than this is skipped rather than posted — a 20 MB photo would
 # stall the reply for the whole burst. WhatsApp images are ~100 KB–2 MB.
@@ -166,6 +168,7 @@ async def understand_image(
                 _OPENROUTER_URL,
                 json={
                     "model": _VISION_MODEL,
+                    **reasoning_off(_VISION_MODEL),
                     "messages": [
                         {"role": "system", "content": _block("sys_vision", _VISION_SYSTEM)},
                         {"role": "user", "content": user_content},
