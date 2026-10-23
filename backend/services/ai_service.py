@@ -638,6 +638,11 @@ _UNDERSTAND_SYSTEM = (
     '  "quantity": the number of PIECES this message asks for as an integer (understand words and '
     "Hinglish numerals too — \"das\", \"10 pcs\", \"ek dozen\" = 12), or null if no quantity is stated. "
     "This is what routes a bulk buyer to wholesale pricing, so read it carefully and never guess.\n"
+    '  "order_lines": every product THIS message orders, one entry per product, as a list of '
+    '{"product": short search string, "quantity": integer or null} — e.g. "Order / DaSh antenna / Qty=4" → '
+    '[{"product": "dash antenna", "quantity": 4}], "mfs 110 l1 qty 50, marfo 20, iris single 5" → three entries. '
+    "Only when the customer is placing an order for named products; [] otherwise (a question, a browse, an "
+    "answer to a detail the agent asked for). quantity is null when not stated for that product.\n"
     '  "is_price_pushback": true ONLY if the customer is pushing back on a price the AGENT already quoted — '
     "asks for less or a discount, calls it too high, or names a cheaper price/rate elsewhere ('kam karo', "
     "'last price?', 'best rate do', 'zyada hai', 'mujhe 2250 mai mil raha hai'). Asking for the dealer / "
@@ -739,7 +744,7 @@ async def understand_message(
                     ],
                     # Headroom for the full key set — a truncated JSON fails to parse
                     # and silently drops the caller back to the keyword heuristics.
-                    "max_tokens": 330,
+                    "max_tokens": 420,
                     "temperature": 0.0,
                     "response_format": {"type": "json_object"},
                 },
@@ -781,6 +786,11 @@ async def understand_message(
             "variant_choice": str(data.get("variant_choice") or "").strip()[:80],
             "is_price_pushback": data.get("is_price_pushback") is True,
             "quantity": _as_qty(data.get("quantity")),
+            "order_lines": [
+                {"product": str(li.get("product") or "").strip()[:80], "quantity": _as_qty(li.get("quantity"))}
+                for li in (data.get("order_lines") if isinstance(data.get("order_lines"), list) else [])[:10]
+                if isinstance(li, dict) and str(li.get("product") or "").strip()
+            ],
             "field_answer": field,
             "confidence": conf,
             "fluent_typing": bool(data.get("fluent_typing")),

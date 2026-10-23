@@ -168,3 +168,22 @@ assert _wh.extract_incoming_reaction(_r) == {"phone": "916392831290", "emoji": "
                                              "wa_message_id": "wamid.R", "contact_name": "V"}
 assert _wh.extract_incoming_message(_r) is None
 print("reactions ok")
+
+# ── a returning customer's one-message order becomes the cart (Necola, 23 Oct) ──
+import asyncio  # noqa: E402
+import services.chat_service as _cs  # noqa: E402
+_cat = {"dash antenna": {"sku": "ANT", "name": "DaSh Antenna"}, "marfo l1": {"sku": "MOR", "name": "Morpho L1"}}
+
+
+async def _fake_resolve(q, fuzzy=False):
+    assert fuzzy
+    return _cat.get(q)
+_cs._resolve_catalogue_product = _fake_resolve
+_c, _missing = asyncio.run(_cs._direct_order_cart([{"product": "dash antenna", "quantity": 4}]))
+assert (_c["sku"], _c["quantity"], _c["items"], _missing) == ("ANT", 4, [], [])
+_c, _missing = asyncio.run(_cs._direct_order_cart([{"product": "dash antenna", "quantity": 50},
+                                                   {"product": "marfo l1", "quantity": None}]))
+assert _c["quantity"] == 50 and _c["items"] == [{"sku": "MOR", "name": "Morpho L1", "quantity": 1}]
+assert _missing == ["Morpho L1"]
+assert asyncio.run(_cs._direct_order_cart([{"product": "unknown thing", "quantity": 2}])) is None
+print("direct order ok")

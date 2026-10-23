@@ -1977,16 +1977,34 @@ def _names_variant_option(query: str, message: str, variants: list) -> bool:
     return any(o <= msg for o in opts)
 
 
-async def _resolve_catalogue_product(query: str) -> Optional[dict]:
+async def _resolve_catalogue_product(query: str, fuzzy: bool = False) -> Optional[dict]:
     """Best catalogue product for a phrase — generate_product_reply's resolution
     without the card and photo lookups."""
     from services.ai_service import _extract_product_search_term, resolve_product_semantic
     from services.product_catalogue import search_products
-    term = _extract_product_search_term(query)
+    term = _extract_product_search_term(query) or (query if fuzzy else "")
     if not term:
         return None
-    hits = await search_products(term, limit=1)
+    hits = await search_products(term, limit=1, fuzzy=fuzzy)
     return hits[0] if hits else await resolve_product_semantic(term)
+
+
+async def _direct_order_cart(order_lines: list[dict]) -> Optional[tuple[dict, list[str]]]:
+    """A returning customer's one-message order ("DaSh antenna qty=4", or one line per
+    product) as (fresh cart, names with no quantity stated), or None if any product
+    doesn't resolve — a half-read order goes through the normal flow rather than
+    being summarised wrong. Fuzzy like the wholesale path: "marfo l1" = Morpho L1."""
+    cart, qty_missing = order_cart.empty(), []
+    for li in order_lines:
+        product = await _resolve_catalogue_product(li["product"], fuzzy=True)
+        if not product or not product.get("sku"):
+            logger.info("direct order: %r did not resolve — normal flow", li["product"])
+            return None
+        name = product.get("name") or product.get("product") or ""
+        order_cart.add(cart, product["sku"], name, li["quantity"], set())
+        if not li["quantity"]:
+            qty_missing.append(name)
+    return cart, qty_missing
 
 
 async def _apply_cart_event(
@@ -2607,6 +2625,26 @@ async def handle_inbound_message(
         awaiting_field = _awaiting_personal_field(history_for_context)
         raw_intent = intent
 
+    # ── Direct order: a returning customer names the product(s) and quantity in
+    # one message ("Order / DaSh antenna / Qty=4"). Live, Necola 23 Oct: that read
+    # as a quantity ANSWER, which switches the product and cart routes off, so the
+    # bot asked "kitne pieces?" again. The understanding layer lists the lines, the
+    # cart is built here, and the reply goes straight to the summary — saved
+    # address, the 1/2/3 menu, and the summary judge places it. Retail prices (the
+    # team edits a wholesale price on the order later), so no Wholesale Agent.
+    _direct = None
+    # (llm_product_query: THIS message names a product — a bare "4" answering
+    # "kitne pieces?" also comes back with order_lines, and must not rebuild the cart.)
+    if (understanding and u_intent == "place_order" and understanding.get("order_lines") and llm_product_query
+            and _early_cust_ctx and "New customer" not in _early_cust_ctx and not _unpaid_hit):
+        try:
+            _direct = await _direct_order_cart(understanding["order_lines"])
+        except Exception as exc:
+            logger.warning("direct order failed for session %s: %s", session_id, exc)
+    if _direct:
+        logger.info("direct order: session %s → %s (no qty: %s)",
+                    session_id, order_cart.skus(_direct[0]), _direct[1])
+
     # ── Wholesale Agent: decide the MODE before any product routing ────────────
     # This has to happen here, not later. The first live bulk enquiry ("30 pcs
     # Mantra L1 price ?") was answered with retail pricing because the decision
@@ -2625,59 +2663,60 @@ async def handle_inbound_message(
     # The ONLY thing that moves the ladder down a rung. No LLM read = no push-back:
     # a missed haggle re-quotes the same price, a false one gives away margin.
     _ws_pushback = bool((understanding or {}).get("is_price_pushback"))
-    try:
-        from services import wholesale_agent as wsa
-        _ws_sku = (current_product or {}).get("sku") or ""
-        _ws_msg_qty = (understanding or {}).get("quantity")
-        if not _ws_msg_qty:
-            # The LLM is the primary reader of quantity, but it is ONE call — a
-            # timeout or a 429 returned None and the bulk buyer dropped silently
-            # back to retail pricing. "20 pcs" is not a judgement call, so it does
-            # not need a model to survive. Only fills a gap; a number the LLM did
-            # extract always wins (it reads "ek dozen", this doesn't).
-            _ws_msg_qty = wsa.quantity_in_text(text_body)
-            if _ws_msg_qty:
-                logger.info("wholesale: quantity %s read from the text (LLM gave none), session=%s",
-                            _ws_msg_qty, session_id)
-        # A message that names a product ("30 pcs Mantra L1", "Mantra L1 price ??")
-        # is about the NEW product; resolve it before deciding, or we price the old
-        # one. Mid-negotiation a bare haggle keeps the deal — see switches_product.
-        _ws_negotiating = bool(wsa.get_state(db, session_id)["sku"])
-        if llm_product_query and wsa.switches_product(
-                _ws_negotiating, _ws_msg_qty, refers_current, _ws_pushback):
-            # Keyword-first, like the retail path. Vectors alone sent a wholesaler's
-            # "marfo l1" to a Feitian POS and "mfs 110 l1" to a Dell laptop (Necola,
-            # 12 Oct) — and straight into a bulk handover for the wrong product.
-            from services.ai_service import _extract_product_search_term, resolve_product_semantic
-            from services.product_catalogue import search_products
-            _ws_term = _extract_product_search_term(llm_product_query) or llm_product_query
-            _ws_hits = await search_products(_ws_term, limit=1, fuzzy=True)
-            _resolved_ws = _ws_hits[0] if _ws_hits else await resolve_product_semantic(_ws_term)
-            if _resolved_ws and _resolved_ws.get("sku"):
-                _ws_sku = _resolved_ws["sku"]
-                _ws_name = _resolved_ws.get("name") or _resolved_ws.get("product") or _ws_name
-        _ws_decision = wsa.evaluate_entry(
-            db, session_id, phone, _ws_sku,
-            msg_qty=_ws_msg_qty,
-            qty_is_field_answer=(field_answer == "quantity"),
-        )
-        if _ws_decision["enter"]:
-            _ws_mode = True
-            _ws_qty = _ws_decision["qty"]
-            from services.customer_category import WHOLESALER, update_customer_category
-            update_customer_category(db, phone, WHOLESALER)
-            _set_current_product(db, session_id, _ws_sku, _ws_name)
-            current_product = {"sku": _ws_sku, "name": _ws_name}
-            _wholesale_handover_notice(db, session_id, _ws_sku, _ws_qty, _ws_decision["reason"])
-            logger.info("wholesale mode ON: session=%s sku=%s qty=%s reason=%s",
-                        session_id, _ws_sku, _ws_qty, _ws_decision["reason"])
-        elif _ws_decision.get("handover"):
-            # Real bulk quantity, no price book for this product. The agent has no
-            # floor to enforce, so nobody quotes: the chat goes to the sales team.
-            _ws_bulk_handover = {"sku": _ws_sku, "qty": _ws_decision["qty"],
-                                 "name": _ws_name}
-    except Exception as _ws_exc:
-        logger.warning("wholesale mode evaluation failed: %s", _ws_exc)
+    if not _direct:
+        try:
+            from services import wholesale_agent as wsa
+            _ws_sku = (current_product or {}).get("sku") or ""
+            _ws_msg_qty = (understanding or {}).get("quantity")
+            if not _ws_msg_qty:
+                # The LLM is the primary reader of quantity, but it is ONE call — a
+                # timeout or a 429 returned None and the bulk buyer dropped silently
+                # back to retail pricing. "20 pcs" is not a judgement call, so it does
+                # not need a model to survive. Only fills a gap; a number the LLM did
+                # extract always wins (it reads "ek dozen", this doesn't).
+                _ws_msg_qty = wsa.quantity_in_text(text_body)
+                if _ws_msg_qty:
+                    logger.info("wholesale: quantity %s read from the text (LLM gave none), session=%s",
+                                _ws_msg_qty, session_id)
+            # A message that names a product ("30 pcs Mantra L1", "Mantra L1 price ??")
+            # is about the NEW product; resolve it before deciding, or we price the old
+            # one. Mid-negotiation a bare haggle keeps the deal — see switches_product.
+            _ws_negotiating = bool(wsa.get_state(db, session_id)["sku"])
+            if llm_product_query and wsa.switches_product(
+                    _ws_negotiating, _ws_msg_qty, refers_current, _ws_pushback):
+                # Keyword-first, like the retail path. Vectors alone sent a wholesaler's
+                # "marfo l1" to a Feitian POS and "mfs 110 l1" to a Dell laptop (Necola,
+                # 12 Oct) — and straight into a bulk handover for the wrong product.
+                from services.ai_service import _extract_product_search_term, resolve_product_semantic
+                from services.product_catalogue import search_products
+                _ws_term = _extract_product_search_term(llm_product_query) or llm_product_query
+                _ws_hits = await search_products(_ws_term, limit=1, fuzzy=True)
+                _resolved_ws = _ws_hits[0] if _ws_hits else await resolve_product_semantic(_ws_term)
+                if _resolved_ws and _resolved_ws.get("sku"):
+                    _ws_sku = _resolved_ws["sku"]
+                    _ws_name = _resolved_ws.get("name") or _resolved_ws.get("product") or _ws_name
+            _ws_decision = wsa.evaluate_entry(
+                db, session_id, phone, _ws_sku,
+                msg_qty=_ws_msg_qty,
+                qty_is_field_answer=(field_answer == "quantity"),
+            )
+            if _ws_decision["enter"]:
+                _ws_mode = True
+                _ws_qty = _ws_decision["qty"]
+                from services.customer_category import WHOLESALER, update_customer_category
+                update_customer_category(db, phone, WHOLESALER)
+                _set_current_product(db, session_id, _ws_sku, _ws_name)
+                current_product = {"sku": _ws_sku, "name": _ws_name}
+                _wholesale_handover_notice(db, session_id, _ws_sku, _ws_qty, _ws_decision["reason"])
+                logger.info("wholesale mode ON: session=%s sku=%s qty=%s reason=%s",
+                            session_id, _ws_sku, _ws_qty, _ws_decision["reason"])
+            elif _ws_decision.get("handover"):
+                # Real bulk quantity, no price book for this product. The agent has no
+                # floor to enforce, so nobody quotes: the chat goes to the sales team.
+                _ws_bulk_handover = {"sku": _ws_sku, "qty": _ws_decision["qty"],
+                                     "name": _ws_name}
+        except Exception as _ws_exc:
+            logger.warning("wholesale mode evaluation failed: %s", _ws_exc)
 
     # ── Route: bulk enquiry we have no wholesale price for → a human ───────────
     # Returns before any retail quote goes out. Letting the AI carry on would
@@ -2709,6 +2748,11 @@ async def handle_inbound_message(
     # cart summary places the order NOW — after the summary nothing may be asked
     # (no add-on question, no re-confirm), or the order sits unplaced.
     _cart = order_cart.load(db, session_id) if not _ws_mode else order_cart.empty()
+    if _direct:
+        _cart = _direct[0]
+        order_cart.save(db, session_id, _cart)
+        _set_current_product(db, session_id, _cart["sku"], _cart.get("name", ""))
+        current_product = {"sku": _cart["sku"], "name": _cart.get("name", "")}
     _variant_choice = (understanding or {}).get("variant_choice") or ""
     _vsku = _cart.get("sku") or (current_product or {}).get("sku") or ""
     if not _ws_mode and _variant_choice and _vsku:
@@ -2963,9 +3007,9 @@ async def handle_inbound_message(
     # "Do you mean …?" again; "only the cable" later restarted the details
     # collection. Add-ons, items being ADDED, variant options and remove/keep-only
     # edits are settled here; the AI then answers with the updated cart.
-    _cart_handled = False
+    _cart_handled = bool(_direct)
     _cart_edit = (understanding or {}).get("cart_edit") or ""
-    if (not _ws_mode and not awaiting_field and current_product and current_product.get("sku")
+    if (not _ws_mode and not _direct and not awaiting_field and current_product and current_product.get("sku")
             and (_cart_edit or wants_more_items or llm_product_query)):
         try:
             _cart_handled = await _apply_cart_event(
@@ -2976,7 +3020,7 @@ async def handle_inbound_message(
                 current_product = _get_current_product(db, session_id) or current_product
         except Exception as exc:
             logger.warning("cart event failed for session %s: %s", session_id, exc)
-    if (not _ws_mode and field_answer == "quantity" and _cart.get("sku")
+    if (not _ws_mode and not _direct and field_answer == "quantity" and _cart.get("sku")
             and order_cart.set_quantity(_cart, (understanding or {}).get("quantity"))):
         order_cart.save(db, session_id, _cart)
 
@@ -3312,6 +3356,10 @@ async def handle_inbound_message(
     _stage_directive = ""
     if _confirming_order_summary:
         _stage_directive = core_rules.text_for("dir_order_confirmed")
+    elif _direct:
+        _stage_directive = core_rules.text_for("dir_direct_order", missing=(
+            f"The customer did not say how many of: {', '.join(_direct[1])} — ask ONLY that quantity now. "
+            if _direct[1] else ""))
     elif wants_more_items:
         _stage_directive = core_rules.text_for("dir_order_more_items")
     if _stage_directive:

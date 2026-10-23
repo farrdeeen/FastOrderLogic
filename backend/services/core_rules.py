@@ -218,6 +218,19 @@ _LOOSE_SPECS: list[dict] = [
         ),
     },
     {
+        "id": "dir_direct_order", "title": "Order — Returning customer ordered in one message",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "A returning customer named the product(s) and quantities in one message "
+                 "(\"DaSh antenna qty 4\"). The items are already in the ORDER CART.",
+        "default": (
+            "ORDER STAGE — A RETURNING CUSTOMER HAS ORDERED DIRECTLY. The products and quantities are already in "
+            "the ORDER CART block — do NOT ask which product or how many again, and do not send a product card. "
+            "{missing}Otherwise send the order summary NOW: every cart line with its quantity and price, and "
+            "their saved name and address from the customer context, asking them to confirm. If a required "
+            "detail (name or address) is not on file, ask only for that one detail."
+        ),
+    },
+    {
         "id": "dir_product_lock", "title": "Order — Lock the current product",
         "group": "Situational directives", "kind": KIND_DIRECTIVE,
         "where": "Every reply once a product is in focus. Use {name} and {sku} where "
