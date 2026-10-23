@@ -2750,6 +2750,9 @@ async def handle_inbound_message(
     _cart = order_cart.load(db, session_id) if not _ws_mode else order_cart.empty()
     if _direct:
         _cart = _direct[0]
+        # In a hurry: no variant / option / add-on pitch for this whole order —
+        # `quick` rides on the cart, so later turns of it stay quiet too.
+        _cart.update(quick=True, addons_offered=True)
         order_cart.save(db, session_id, _cart)
         _set_current_product(db, session_id, _cart["sku"], _cart.get("name", ""))
         current_product = {"sku": _cart["sku"], "name": _cart.get("name", "")}
@@ -3434,7 +3437,7 @@ async def handle_inbound_message(
     # done so in this session; live chats have shown the model can't reliably
     # track "did I already ask this?" from history alone across many turns.
     _addon_suggest_sku = None
-    if current_product and current_product.get("sku"):
+    if current_product and current_product.get("sku") and not _cart.get("quick"):
         from services.ai_order_service import get_product_addons
         _addons = get_product_addons(current_product["sku"], db)
         if _addons["variants"] or _addons["combos"]:

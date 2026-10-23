@@ -225,6 +225,7 @@ _LOOSE_SPECS: list[dict] = [
         "default": (
             "ORDER STAGE — A RETURNING CUSTOMER HAS ORDERED DIRECTLY. The products and quantities are already in "
             "the ORDER CART block — do NOT ask which product or how many again, and do not send a product card. "
+            "They are in a hurry: never offer variants, options, add-ons, combos or other products. "
             "{missing}Otherwise send the order summary NOW: every cart line with its quantity and price, and "
             "their saved name and address from the customer context, asking them to confirm. If a required "
             "detail (name or address) is not on file, ask only for that one detail."
