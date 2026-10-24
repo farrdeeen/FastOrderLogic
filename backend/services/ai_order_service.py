@@ -342,7 +342,8 @@ def price_order(order_data: dict, db: Session, wholesale: Optional[dict] = None)
 
 
 def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = None,
-                   phone: Optional[str] = None) -> dict:
+                   phone: Optional[str] = None, payment_type: str = "online",
+                   staff_order: bool = False) -> dict:
     """
     Create an order in the database from AI-collected customer details.
 
@@ -444,6 +445,8 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
         remark_parts.append(f"Add-ons: {', '.join(addon_names)}")
     if extra_names:
         remark_parts.append(f"Extra items: {', '.join(extra_names)}")
+    if staff_order:
+        remark_parts.append(f"Placed by admin on WhatsApp ({payment_type})")
     remarks = " | ".join(remark_parts) or None
 
     # ── Dedup: don't re-place an order the customer already has ─────────────────
@@ -477,7 +480,8 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
     from services.wholesale_agent import is_marked_wholesaler
     wholesaler = is_marked_wholesaler(db, identity_mobile)
     _now = datetime.now()
-    existing = None if wholesaler else db.execute(
+    # A staff order (admin WhatsApp) is a human decision — never second-guessed.
+    existing = None if (wholesaler or staff_order) else db.execute(
         text(DEDUP_SQL),
         {"tail": f"%{identity_mobile}", "pid": product_id,
          "recent_cutoff": _now - timedelta(hours=24),
@@ -567,7 +571,7 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
                     0.00,
                     :delivery_charge,
                     :total_amount,
-                    'online',
+                    :payment_type,
                     :gst,
                     :order_index,
                     :remarks,
@@ -579,7 +583,8 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
                 "order_id":            order_id,
                 "offline_customer_id": offline_customer_id,
                 "address_id":          address_id,
-                "channel":             "offline" if wholesaler else AI_CHANNEL,
+                "channel":             "offline" if (wholesaler or staff_order) else AI_CHANNEL,
+                "payment_type":        payment_type,
                 "total_items":         total_items_count,
                 "subtotal":            float(subtotal),
                 "delivery_charge":     float(delivery_charge),

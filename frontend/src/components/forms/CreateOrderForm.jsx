@@ -1866,6 +1866,7 @@ const CreateOrderForm = forwardRef(function CreateOrderForm(
               <option value="">Select…</option>
               <option value="cod">Cash on Delivery</option>
               <option value="prepaid">Prepaid</option>
+              <option value="credit">Credit</option>
               <option value="upi">UPI</option>
               <option value="pending">Pending</option>
             </select>

@@ -2449,6 +2449,11 @@ async def handle_inbound_message(
     # payments by quote-replying "received", so it never reaches the AI.
     from services.payment_receipt_service import ACCOUNTS_PHONE, handle_accounts_reply
     if phone == ACCOUNTS_PHONE:
+        from services.admin_order_service import is_admin_order, place_admin_order
+        if is_admin_order(text_body):
+            from services.payment_receipt_service import _reply_to_accounts
+            await _reply_to_accounts(db, session_id, phone, await place_admin_order(db, text_body))
+            return ""
         await handle_accounts_reply(db, session_id, phone, text_body, quoted)
         return ""
 

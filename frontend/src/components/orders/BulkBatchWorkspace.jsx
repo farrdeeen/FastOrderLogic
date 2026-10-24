@@ -410,6 +410,7 @@ function AddOrderForm({ poNumber, products, states, onCreated, onClose }) {
         >
           <option value="cod">COD</option>
           <option value="prepaid">Prepaid</option>
+          <option value="credit">Credit</option>
           <option value="upi">UPI</option>
           <option value="pending">Pending</option>
         </select>
