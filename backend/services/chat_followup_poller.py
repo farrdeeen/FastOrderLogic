@@ -66,6 +66,7 @@ def _revert_stale_human_chats(db: Session) -> int:
 # ── 1. 24h follow-up ──────────────────────────────────────────────────────────
 
 def _followup_candidates(db: Session, limit: int) -> list[dict]:
+    from services.payment_receipt_service import ACCOUNTS_PHONE
     silence_min = _env_int("CHAT_FOLLOWUP_SILENCE_MIN", 180)   # quiet for 3h
     window_hours = _env_int("CHAT_FOLLOWUP_WINDOW_HOURS", 24)  # still inside free window
     rows = db.execute(
@@ -78,6 +79,7 @@ def _followup_candidates(db: Session, limit: int) -> list[dict]:
                 GROUP BY session_id
             ) lu ON lu.session_id = cs.id
             WHERE COALESCE(cs.is_human, 0) = 0
+              AND cs.phone_number <> :staff
               AND (cs.status IS NULL OR cs.status <> 'resolved')
               AND lu.last_user_at >= NOW() - INTERVAL {window_hours} HOUR
               AND cs.last_message_at <= NOW() - INTERVAL {silence_min} MINUTE
@@ -85,7 +87,8 @@ def _followup_candidates(db: Session, limit: int) -> list[dict]:
             ORDER BY cs.last_message_at ASC
             LIMIT :lim
         """),
-        {"lim": limit},
+        # The accounts/admin number is staff placing orders, not a customer to chase.
+        {"lim": limit, "staff": ACCOUNTS_PHONE},
     ).mappings().all()
     return [dict(r) for r in rows]
 
