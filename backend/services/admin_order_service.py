@@ -56,7 +56,32 @@ def _catalogue(db) -> dict:
 def find_customer(db, query: str) -> dict:
     """{"customer": {...}} for exactly one buyer, else {"error": msg}. Searches
     both identity tables; rows sharing the same 10-digit mobile are one person."""
-    q = query.strip()
+    # "00112# Grace Infoline" — the customer ID as order ids show it, optionally
+    # followed by the name. With both, they must agree.
+    m = re.match(r"^\s*(\d{1,6})\s*#\s*(.*)$", query)
+    if m:
+        row = db.execute(text("SELECT customer_id, name, mobile FROM offline_customer WHERE customer_id = :id"),
+                         {"id": int(m.group(1))}).fetchone()
+        if not row:
+            hint = _find_customer(db, m.group(2).strip()) if m.group(2).strip() else {}
+            extra = (f" ({hint['customer']['name']} is customer ID "
+                     f"{', '.join(str(i).zfill(5) for i in hint['customer']['offline_ids'])})") if hint.get("customer") else ""
+            return {"error": f"Customer ID {m.group(1)} not found{extra}."}
+        name = m.group(2).strip()
+        if name and name.lower() not in (row.name or "").lower():
+            return {"error": f"Customer ID {m.group(1)} is {row.name}, not {name}. Check the ID or the name."}
+        mobile = re.sub(r"\D", "", row.mobile or "")[-10:]
+        return _find_customer(db, mobile) if len(mobile) == 10 else {"error": f"Customer ID {m.group(1)} has no mobile on record."}
+    found = _find_customer(db, query.strip())
+    # A leading label ("0012# Grace", "Customer: Grace") is retried without it only
+    # if the whole line finds nobody, so a name like "Jain-Traders" stays intact.
+    unlabelled = re.sub(r"^[^#:\-–]{0,20}[#:\-–]\s*", "", query.strip())
+    if found.get("error", "").startswith("No customer") and unlabelled and unlabelled != query.strip():
+        found = _find_customer(db, unlabelled)
+    return found
+
+
+def _find_customer(db, q: str) -> dict:
     digits = re.sub(r"\D", "", q)
     # The two tables differ in collation, which a UNION refuses without COLLATE.
     cols = "customer_id AS id, name COLLATE utf8mb4_general_ci AS name, mobile COLLATE utf8mb4_general_ci AS mobile"
