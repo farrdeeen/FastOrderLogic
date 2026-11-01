@@ -2454,6 +2454,11 @@ async def handle_inbound_message(
             from services.payment_receipt_service import _reply_to_accounts
             await _reply_to_accounts(db, session_id, phone, await place_admin_order(db, text_body))
             return ""
+        from services.admin_serial_service import is_serial_entry, place_serial_entry
+        if is_serial_entry(text_body):
+            from services.payment_receipt_service import _reply_to_accounts
+            await _reply_to_accounts(db, session_id, phone, place_serial_entry(db, text_body))
+            return ""
         await handle_accounts_reply(db, session_id, phone, text_body, quoted)
         return ""
 
