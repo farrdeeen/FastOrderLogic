@@ -103,7 +103,7 @@ def place_serial_entry(db, text_body: str) -> str:
         model = last[p["serials"][0]].in_model  # the serial's own stock-in spelling
     for s in p["serials"]:
         db.execute(INSERT_SQL, {"device_srno": s, "model_name": model, "sku_id": None, "order_id": None,
-                                "in_out": p["in_out"], "price": p["price"], "remarks": "WhatsApp admin",
+                                "in_out": p["in_out"], "price": p["price"], "remarks": p["vendor"],
                                 "create_date": date.today(), "vendor": p["vendor"]})
     db.commit()
     price = f" @ ₹{p['price']:,.0f}" if p["price"] is not None else ""
