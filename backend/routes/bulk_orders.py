@@ -1072,10 +1072,23 @@ def set_order_remark(po_number: str, payload: RemarkPayload, db: Session = Depen
 # ── Concise cross-batch report ───────────────────────────────────────────────
 _REPORT_HEADERS = [
     "PO Number", "PO Date", "Party", "Order ID", "Consignee", "Mobile",
-    "City", "State", "Pincode", "Items", "Amount", "Courier", "AWB",
+    "City", "State", "Pincode", "Items", "Srno", "Amount", "Courier", "AWB",
     "Invoice No.", "Remark", "Payment", "Delivery Status",
 ]
-_REPORT_WIDTHS = [11, 12, 22, 16, 26, 14, 16, 16, 10, 30, 12, 13, 20, 14, 30, 11, 14]
+_REPORT_WIDTHS = [11, 12, 22, 16, 26, 14, 16, 16, 10, 40, 20, 12, 13, 20, 14, 30, 11, 14]
+
+
+def _report_item_lines(items: list) -> list:
+    """(Items, Srno) cells for one order: a line per serial, "Name * 1" each,
+    then whatever quantity is still unserialled as one "Name * n" line."""
+    lines = []
+    for item in items:
+        for srno in item["serials"][: item["quantity"]]:
+            lines.append((f"{item['name']} * 1", srno))
+        left = item["quantity"] - len(item["serials"])
+        if left > 0:
+            lines.append((f"{item['name']} * {left}", ""))
+    return lines or [("", "")]
 
 
 @router.get("/report")
@@ -1099,15 +1112,7 @@ def batch_report(party: Optional[str] = None, db: Session = Depends(get_db)):
                         THEN a.name ELSE oc.name END AS customer_name,
                    CASE WHEN o.bulk_master_customer_id IS NOT NULL
                         THEN a.mobile ELSE oc.mobile END AS customer_mobile,
-                   a.city, a.pincode, s.name AS state_name,
-                   -- Correlated on purpose: joining order_items and grouping
-                   -- would drag every other column into a GROUP BY that
-                   -- ONLY_FULL_GROUP_BY may or may not accept. Capped at 5000
-                   -- rows, and this is a download, not a screen.
-                   (SELECT GROUP_CONCAT(CONCAT(p.name, ' * ', oi.quantity) SEPARATOR ', ')
-                      FROM order_items oi
-                      LEFT JOIN products p ON p.product_id = oi.product_id
-                     WHERE oi.order_id = o.order_id) AS items
+                   a.city, a.pincode, s.name AS state_name
             FROM orders o
             LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
             LEFT JOIN address a ON a.address_id = o.address_id
@@ -1120,11 +1125,39 @@ def batch_report(party: Optional[str] = None, db: Session = Depends(get_db)):
         {"party": party} if party else {},
     ).mappings().all()
 
+    # Items and their dispatched serials, same join as _batch_orders().
+    item_rows = db.execute(
+        text(
+            f"""
+            SELECT oi.order_id, oi.item_id, oi.quantity, p.name, dt.device_srno
+            FROM orders o
+            JOIN order_items oi ON oi.order_id = o.order_id
+            LEFT JOIN products p ON p.product_id = oi.product_id
+            LEFT JOIN device_transaction dt
+                ON dt.order_id = oi.order_id AND dt.sku_id = p.sku_id AND dt.in_out = 2
+            WHERE {clause}
+            ORDER BY oi.order_id, oi.item_id, dt.auto_id
+            """
+        ),
+        {"party": party} if party else {},
+    ).mappings().all()
+    items_by_order: dict = {}
+    seen_items: dict = {}
+    for r in item_rows:
+        item = seen_items.get(r["item_id"])
+        if item is None:
+            item = {"name": r["name"] or "", "quantity": int(r["quantity"] or 0), "serials": []}
+            seen_items[r["item_id"]] = item
+            items_by_order.setdefault(r["order_id"], []).append(item)
+        if r["device_srno"]:
+            item["serials"].append(r["device_srno"])
+
     sheet_rows = []
     for row in rows:
         meta = _split_remarks(row["remarks"])
         tracking = tracking_for(row)
         pushed = bool(row["awb_number"] and row["awb_number"] != "To be assigned")
+        lines = _report_item_lines(items_by_order.get(row["order_id"], []))
         sheet_rows.append([
             row["bulk_po"] or "",
             meta["date"],
@@ -1135,7 +1168,7 @@ def batch_report(party: Optional[str] = None, db: Session = Depends(get_db)):
             row["city"] or "",
             row["state_name"] or "",
             row["pincode"] or "",
-            row["items"] or "",
+            *lines[0],
             float(row["total_amount"] or 0),
             tracking["label"] if pushed else "",
             tracking["awb"] if pushed else "",
@@ -1144,6 +1177,9 @@ def batch_report(party: Optional[str] = None, db: Session = Depends(get_db)):
             row["payment_status"] or "",
             row["delivery_status"] or "",
         ])
+        # Further items/serials sit under the order on their own rows, order cells blank.
+        for name, srno in lines[1:]:
+            sheet_rows.append([None] * 9 + [name, srno] + [None] * 7)
 
     label = re.sub(r"[^A-Za-z0-9._-]+", "-", party or "all-parties").strip("-") or "all"
     blob = write_sheet(
