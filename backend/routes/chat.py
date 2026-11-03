@@ -1601,6 +1601,7 @@ async def send_invoice(
     """Zoho invoice PDF → the open chat, as the invoice_document template."""
     from services import invoice_whatsapp as iw
     from services import whatsapp_templates as wt
+    from services.payment_receipt_service import whatsapp_window_open
     from services.whatsapp_service import extract_error_detail
 
     match = iw.INVOICE_NO_RE.search(payload.invoice_number or "")
@@ -1621,6 +1622,29 @@ async def send_invoice(
             folder=f"chat/{payload.session_id}",
             content_type="application/pdf",
         ), request)
+        if whatsapp_window_open(db, payload.session_id):
+            # Customer wrote in the last 24h: a plain PDF + caption is deliverable.
+            filename = inv["invoice_number"].replace("/", "") + ".pdf"
+            cap = iw.caption(inv)
+            wa_resp = await send_document_message(
+                session["phone_number"], saved["public_url"], filename, caption=cap
+            )
+            message_id = save_message(
+                db, payload.session_id, "ai", cap,
+                wa_message_id=_wa_message_id(wa_resp),
+                meta={
+                    "flow": "operator_media",
+                    "media_type": "document",
+                    "mime_type": "application/pdf",
+                    "media_url": saved["public_url"],
+                    "download_url": saved["download_url"],
+                    "file_name": filename,
+                    "file_size": saved["size"],
+                    "wa_send_status": "sent",
+                },
+            )
+            return {"success": True, "invoice_number": inv["invoice_number"],
+                    "via": "message", "message_id": message_id}
         template = await wt.get_template(iw.TEMPLATE_NAME)
         if not template:
             spec = {**iw.TEMPLATE_SPEC, "header": {"format": "document", "sample_url": saved["public_url"]}}
@@ -1642,7 +1666,7 @@ async def send_invoice(
         logger.warning("invoice %s send failed for session %s: %s", match.group(), payload.session_id, detail)
         raise HTTPException(status_code=502, detail=f"Invoice send failed: {detail}")
 
-    return {"success": True, "invoice_number": inv["invoice_number"], **result}
+    return {"success": True, "invoice_number": inv["invoice_number"], "via": "template", **result}
 
 
 # ─── Operator payment request ────────────────────────────────────────────────

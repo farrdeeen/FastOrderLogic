@@ -103,6 +103,14 @@ def send_values(inv: Dict[str, Any], pdf_url: str, download_url: str) -> Dict[st
     }
 
 
+def caption(inv: Dict[str, Any]) -> str:
+    """The template's wording as a plain PDF caption, for an open 24h window."""
+    body = TEMPLATE_SPEC["body"]
+    for i, v in enumerate(send_values(inv, "", "")["body"], 1):
+        body = body.replace("{{%d}}" % i, v)
+    return f"{body}\n\n📞 Call us: {CALL_NUMBER}\n{TEMPLATE_SPEC['footer']}"
+
+
 if __name__ == "__main__":
     assert inr(217710) == "2,17,710.00"
     assert inr(999) == "999.00"
@@ -119,4 +127,7 @@ if __name__ == "__main__":
         "https://x/a.pdf", "https://x/a.pdf?dl=1"))
     assert sent[0]["parameters"][0]["document"] == {"link": "https://x/a.pdf", "filename": "mTm2026-272199.pdf"}
     assert [p["text"] for p in sent[1]["parameters"]] == ["NECOLA", "2,17,710.00", "mTm/2026-27/2199"]
+    cap = caption({"invoice_number": "mTm/2026-27/2199", "customer_name": "NECOLA", "total": 217710})
+    assert "Hello 👋, NECOLA," in cap and "₹2,17,710.00 for the invoice - mTm/2026-27/2199" in cap
+    assert "{{" not in cap and cap.endswith("Reply with Okay.")
     print("ok")
