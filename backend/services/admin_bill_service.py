@@ -15,7 +15,7 @@ editable card back:
 
 and answers by quote-replying it: "ok" creates the bill, another attachment is
 added to it and also creates it, or the card is pasted back edited (no LLM, the
-paste is parsed). Quote-replying the ✅ message with an attachment adds it to the
+paste is parsed) and comes back as a fresh card to confirm the same way. Quote-replying the ✅ message with an attachment adds it to the
 bill already created. Every created bill teaches its wording → item to the
 alias table, so a corrected paste fixes the mapping for next time.
 """
@@ -522,8 +522,14 @@ async def handle_text(db, session_id: int, phone: str, text_body: str, quoted_wa
             l["wording"] = old["lines"][n].get("wording", "")
             l["gst_rate"] = old["lines"][n].get("gst_rate", 18)
     p["total"] = old.get("total")
-    if not row:
-        db.execute(text("INSERT INTO admin_bill_drafts (payload, files) VALUES (:p, '[]')"), {"p": json.dumps(p)})
-        row = db.execute(text("SELECT id, files FROM admin_bill_drafts ORDER BY id DESC LIMIT 1")).first()
-    await _create(db, session_id, phone, row.id, p, json.loads(row.files))
+    # Echo the corrected card back; OK or an attachment on it creates the bill.
+    errors, warnings = await asyncio.to_thread(check, p)
+    wa_id = await _reply(db, session_id, phone, format_card(p, errors + warnings))
+    if row:
+        db.execute(text("UPDATE admin_bill_drafts SET card_wa_id = :w, payload = :p WHERE id = :id"),
+                   {"w": wa_id, "p": json.dumps(p), "id": row.id})
+    else:
+        db.execute(text("INSERT INTO admin_bill_drafts (card_wa_id, payload, files) VALUES (:w, :p, '[]')"),
+                   {"w": wa_id, "p": json.dumps(p)})
+    db.commit()
     return True

@@ -75,4 +75,19 @@ assert b.lookup_aliases(db, "06AABCF9386L1Z2", ["Morpho_FID L1"]) == {}   # alia
 lines = [{"wording": "Idemia MSO1300E3RD-L1", "qty": 1, "rate": 1}]        # printed as our own item name
 asyncio.run(b.map_lines(db, G, lines))
 assert lines[0]["item_id"] == "I2" and lines[0]["via"] == "name" and len(calls) == 1
+# a corrected paste comes back as a fresh card; only OK on that card creates the bill
+db.execute(text("CREATE TABLE admin_bill_drafts (id INTEGER PRIMARY KEY, card_wa_id TEXT, done_wa_id TEXT, "
+                "status TEXT DEFAULT 'draft', payload TEXT, files TEXT, zoho_bill_id TEXT, created_at TEXT)"))
+db.execute(text("INSERT INTO admin_bill_drafts (card_wa_id, payload, files) VALUES ('card1', :p, '[]')"),
+           {"p": __import__("json").dumps(p)})
+sent, made = [], []
+async def fake_reply(db, sid, phone, msg):
+    sent.append(msg)
+    return f"wa{len(sent)}"
+b._reply, b._ensure_tables = fake_reply, lambda db: None
+b.create_in_zoho = lambda q: made.append(q) or {"bill_id": "B1", "bill_number": q["bill_number"], "total": 1}
+assert asyncio.run(b.handle_text(db, 1, "x", card.replace("| 300 |", "| 299 |"), "card1"))
+assert not made and b.is_card(sent[-1]) and "| 299 |" in sent[-1], sent
+assert not asyncio.run(b.handle_text(db, 1, "x", "ok", "card1")) and not made   # the replaced card is stale
+assert asyncio.run(b.handle_text(db, 1, "x", "ok", "wa1")) and made[0]["lines"][0]["qty"] == 299.0
 print("ok")
