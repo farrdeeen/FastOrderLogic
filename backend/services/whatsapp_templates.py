@@ -208,13 +208,13 @@ def build_create_components(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
         elif _var_count(htext) > 1:
             raise TemplateError("A text header can hold one variable at most.")
         comps.append(comp)
-    elif fmt in ("image", "video"):
+    elif fmt in ("image", "video", "document"):
         if not header.get("handle"):
             raise TemplateError(f"A {fmt} header needs a sample {fmt}.")
         comps.append({"type": "HEADER", "format": fmt.upper(),
                       "example": {"header_handle": [str(header["handle"])]}})
     elif fmt != "none":
-        raise TemplateError("Header must be none, text, image or video.")
+        raise TemplateError("Header must be none, text, image, video or document.")
 
     body = str(spec.get("body") or "").strip()
     if not body or len(body) > 1024:
@@ -244,6 +244,12 @@ def build_create_components(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
         if btype == "quick_reply":
             out_buttons.append({"type": "QUICK_REPLY", "text": label})
             continue
+        if btype == "phone_number":
+            phone = str(b.get("phone_number") or "").strip()
+            if not re.fullmatch(r"\+\d{10,15}", phone):
+                raise TemplateError(f"Button '{label}' needs a phone number like +919311886444.")
+            out_buttons.append({"type": "PHONE_NUMBER", "text": label, "phone_number": phone})
+            continue
         url = str(b.get("url") or "").strip()
         if not url.startswith("https://"):
             raise TemplateError(f"Button '{label}' needs an https:// URL.")
@@ -263,7 +269,7 @@ async def create_template(spec: Dict[str, Any]) -> Dict[str, Any]:
     """Create on the WABA. Meta puts it straight into review."""
     header = dict(spec.get("header") or {})
     fmt = str(header.get("format") or "none").lower()
-    if fmt in ("image", "video") and not header.get("handle"):
+    if fmt in ("image", "video", "document") and not header.get("handle"):
         sample = str(header.get("sample_url") or "").strip()
         if not sample:
             raise TemplateError(f"A {fmt} header needs a sample {fmt} URL.")
@@ -343,12 +349,15 @@ def build_send_components(template: Dict[str, Any], values: Dict[str, Any]) -> L
         ctype = str(comp.get("type") or "").upper()
         if ctype == "HEADER":
             fmt = str(comp.get("format") or "TEXT").upper()
-            if fmt in ("IMAGE", "VIDEO"):
+            if fmt in ("IMAGE", "VIDEO", "DOCUMENT"):
                 link = str(values.get("header_media_url") or "").strip()
                 if not link.startswith("http"):
                     raise TemplateError(f"This template needs a {fmt.lower()} for its header.")
                 key = fmt.lower()
-                comps.append({"type": "header", "parameters": [{"type": key, key: {"link": link}}]})
+                media: Dict[str, Any] = {"link": link}
+                if key == "document":
+                    media["filename"] = str(values.get("header_filename") or "document.pdf")
+                comps.append({"type": "header", "parameters": [{"type": key, key: media}]})
             elif fmt == "TEXT" and VAR_RE.search(comp.get("text") or ""):
                 htext = _clean_param(values.get("header_text"))
                 if not htext:
@@ -466,13 +475,15 @@ async def send_to_number(
         "template_name": name,
         "wa_send_status": "sent",
     }
-    if media and header_fmt in ("image", "video"):
+    if media and header_fmt in ("image", "video", "document"):
         meta.update({
             "media_type": header_fmt,
-            "mime_type": "video/mp4" if header_fmt == "video" else "image/*",
+            "mime_type": {"video": "video/mp4", "document": "application/pdf"}.get(header_fmt, "image/*"),
             "media_url": media,
-            "download_url": media,
+            "download_url": str(values.get("header_download_url") or media),
         })
+        if header_fmt == "document":
+            meta["file_name"] = str(values.get("header_filename") or "document.pdf")
     if link:
         meta.update({"product_link": link, "product_name": label or name})
     summary = " / ".join(x for x in [label, *(values.get("body") or [])] if x)[:120]

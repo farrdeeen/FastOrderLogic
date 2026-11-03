@@ -1586,6 +1586,65 @@ async def send_template_to_one(
     return {"success": True, "phone": phone, **result}
 
 
+class InvoiceSendPayload(BaseModel):
+    session_id: int
+    invoice_number: str
+
+
+@router.post("/send-invoice")
+async def send_invoice(
+    payload: InvoiceSendPayload,
+    request: Request,
+    _=Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    """Zoho invoice PDF → the open chat, as the invoice_document template."""
+    from services import invoice_whatsapp as iw
+    from services import whatsapp_templates as wt
+    from services.whatsapp_service import extract_error_detail
+
+    match = iw.INVOICE_NO_RE.search(payload.invoice_number or "")
+    if not match:
+        raise HTTPException(status_code=400, detail="Not an invoice number like mTm/2026-27/2227")
+    session = db.execute(
+        text("SELECT id, phone_number, wa_contact_name FROM chat_sessions WHERE id = :sid"),
+        {"sid": payload.session_id},
+    ).mappings().first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    try:
+        inv = await asyncio.to_thread(iw.find_invoice, match.group())
+        saved = _attach_request_urls(save_media_bytes(
+            inv["pdf"],
+            filename=inv["invoice_number"].replace("/", "") + ".pdf",
+            folder=f"chat/{payload.session_id}",
+            content_type="application/pdf",
+        ), request)
+        template = await wt.get_template(iw.TEMPLATE_NAME)
+        if not template:
+            spec = {**iw.TEMPLATE_SPEC, "header": {"format": "document", "sample_url": saved["public_url"]}}
+            created = await wt.create_template(spec)
+            return {"success": False, "template_status": created.get("status"),
+                    "detail": "Invoice template submitted to Meta for approval. Try again once it is approved."}
+        status = str(template.get("status") or "").upper()
+        if status != "APPROVED":
+            raise wt.TemplateError(f"Invoice template is {status.lower()} at Meta, not approved yet.")
+        result = await wt.send_to_number(
+            db, session["phone_number"], template,
+            iw.send_values(inv, saved["public_url"], saved["download_url"]),
+            contact_name=session["wa_contact_name"] or "",
+        )
+    except wt.TemplateError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        detail = extract_error_detail(exc)
+        logger.warning("invoice %s send failed for session %s: %s", match.group(), payload.session_id, detail)
+        raise HTTPException(status_code=502, detail=f"Invoice send failed: {detail}")
+
+    return {"success": True, "invoice_number": inv["invoice_number"], **result}
+
+
 # ─── Operator payment request ────────────────────────────────────────────────
 
 @router.post("/payment-request")

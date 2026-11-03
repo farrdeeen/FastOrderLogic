@@ -35,6 +35,7 @@ import {
   fetchChatPosts,
   searchChatProducts,
   sendChatMessage,
+  sendChatInvoice,
   sendChatPaymentRequest,
   sendChatPost,
   sendChatProduct,
@@ -44,6 +45,9 @@ import {
 import { useUser } from "@clerk/clerk-react";
 import { chatStyles, avatarColor, WA } from "./styles";
 import { rankPosts } from "./postSearch";
+
+// mTm/2026-27/2227 — the FY in the middle rolls over every April.
+const INVOICE_NO_RE = /\bmTm\/\d{4}-\d{2}\/\d+\b/i;
 
 const OPERATOR_FLOWS = [
   "operator",
@@ -2698,6 +2702,7 @@ export default function ChatWindow({
   const [paymentPanelOpen, setPaymentPanelOpen] = useState(false);
   const [paymentAmount, setPaymentAmount] = useState("");
   const [sendingPayment, setSendingPayment] = useState(false);
+  const [sendingInvoice, setSendingInvoice] = useState(false);
   const [refiningInput, setRefiningInput] = useState(false);
   const [pendingFile, setPendingFile] = useState(null); // { file, url } awaiting confirm
   const [pendingCaption, setPendingCaption] = useState("");
@@ -3265,6 +3270,30 @@ export default function ChatWindow({
     }
   };
 
+  const invoiceInInput = input.match(INVOICE_NO_RE)?.[0] || "";
+
+  const handleSendInvoice = async () => {
+    if (!chat?.id || !invoiceInInput || sendingInvoice) return;
+    setSendingInvoice(true);
+    setError(null);
+    try {
+      const result = await sendChatInvoice(chat.id, invoiceInInput);
+      if (result?.success) {
+        setInput((text) => text.replace(invoiceInInput, "").trim());
+        await loadMessages(chat.id, false);
+        showToast(`Invoice ${result.invoice_number} sent.`);
+      } else {
+        showToast(result?.detail || "Invoice not sent.", "error");
+      }
+    } catch (err) {
+      const detail = err?.response?.data?.detail || "Failed to send invoice.";
+      setError(detail);
+      showToast(detail, "error");
+    } finally {
+      setSendingInvoice(false);
+    }
+  };
+
   const handleRefineInput = async () => {
     const draft = input.trim();
     if (!draft || refiningInput) return;
@@ -3618,6 +3647,35 @@ export default function ChatWindow({
             }}
           >
             ✕
+          </Box>
+        </Box>
+      )}
+
+      {invoiceInInput && (
+        <Box sx={{ display: "flex", justifyContent: "flex-end", px: "14px", py: "6px", background: WA.bgHeader }}>
+          <Box
+            component="button"
+            type="button"
+            onClick={handleSendInvoice}
+            disabled={sendingInvoice}
+            sx={{
+              display: "flex",
+              alignItems: "center",
+              gap: "6px",
+              border: "none",
+              borderRadius: "16px",
+              px: "12px",
+              py: "6px",
+              background: WA.greenDark,
+              color: "#fff",
+              fontSize: 13,
+              fontWeight: 600,
+              cursor: sendingInvoice ? "wait" : "pointer",
+              opacity: sendingInvoice ? 0.6 : 1,
+            }}
+          >
+            <FileText size={15} />
+            {sendingInvoice ? "Sending…" : `Send invoice ${invoiceInInput}`}
           </Box>
         </Box>
       )}

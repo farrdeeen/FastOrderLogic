@@ -218,6 +218,16 @@ export async function sendShopNowTemplate({ phone, name = "", sku = "", productI
   return res.data;
 }
 
+// POST /chat/send-invoice — Zoho invoice PDF to the open chat as a template.
+export async function sendChatInvoice(sessionId, invoiceNumber) {
+  const res = await api.post(
+    "/chat/send-invoice",
+    { session_id: sessionId, invoice_number: invoiceNumber },
+    { timeout: SEND_TIMEOUT_MS },
+  );
+  return res.data;
+}
+
 // POST /chat/payment-request
 export async function sendChatPaymentRequest(sessionId, amount) {
   const res = await api.post("/chat/payment-request", {
