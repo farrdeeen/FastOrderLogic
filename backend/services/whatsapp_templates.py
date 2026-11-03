@@ -384,6 +384,28 @@ def build_send_components(template: Dict[str, Any], values: Dict[str, Any]) -> L
     return comps
 
 
+def render_text(template: Dict[str, Any], values: Dict[str, Any]) -> str:
+    """What the customer actually reads: body with its values, footer, button labels."""
+    body_vals = [_clean_param(v) for v in (values or {}).get("body") or []]
+    parts: List[str] = []
+    for comp in template.get("components") or []:
+        ctype = str(comp.get("type") or "").upper()
+        if ctype == "HEADER" and str(comp.get("format") or "").upper() == "TEXT":
+            parts.append(VAR_RE.sub(lambda m: _clean_param((values or {}).get("header_text")), comp.get("text") or ""))
+        elif ctype == "BODY":
+            parts.append(VAR_RE.sub(
+                lambda m: body_vals[int(m.group(1)) - 1] if int(m.group(1)) <= len(body_vals) else m.group(0),
+                comp.get("text") or "",
+            ))
+        elif ctype == "FOOTER" and comp.get("text"):
+            parts.append(comp["text"])
+        elif ctype == "BUTTONS":
+            labels = [f"[{b.get('text')}]" for b in comp.get("buttons") or [] if b.get("text")]
+            if labels:
+                parts.append("  ".join(labels))
+    return "\n\n".join(p for p in parts if p)
+
+
 def _first_button_link(template: Dict[str, Any], values: Dict[str, Any]) -> tuple[str, str]:
     """The first URL button, resolved, for the chat bubble's link card."""
     for comp in template.get("components") or []:
@@ -486,10 +508,9 @@ async def send_to_number(
             meta["file_name"] = str(values.get("header_filename") or "document.pdf")
     if link:
         meta.update({"product_link": link, "product_name": label or name})
-    summary = " / ".join(x for x in [label, *(values.get("body") or [])] if x)[:120]
     message_id = save_message(
         db, session["id"], "system",
-        f"[template:{name}] {summary or name} (sent by staff)",
+        f"[template:{name}] {render_text(template, values) or name}",
         wa_message_id=wa_id, meta=meta,
     )
     return {"session_id": session["id"], "message_id": message_id, "wa_message_id": wa_id}

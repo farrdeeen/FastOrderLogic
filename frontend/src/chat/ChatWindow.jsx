@@ -50,6 +50,7 @@ import { rankPosts } from "./postSearch";
 const INVOICE_NO_RE = /\bmTm\/\d{4}-\d{2}\/\d+\b/i;
 
 const OPERATOR_FLOWS = [
+  "operator_template",
   "operator",
   "saved_reply",
   "operator_product_share",
@@ -2359,9 +2360,18 @@ function QuotedReply({ replyTo, onJump }) {
   );
 }
 
-function MessageBubble({ msg, onPreview, operatorImage, onReply, onJump }) {
+function MessageBubble({ msg: rawMsg, onPreview, operatorImage, onReply, onJump }) {
+  const meta = parseMeta(rawMsg.meta);
+  // A staff-sent template is a real outgoing message: show it as one, in full.
+  const msg =
+    rawMsg.sender === "system" && meta.flow === "operator_template"
+      ? {
+          ...rawMsg,
+          sender: "ai",
+          message: (rawMsg.message || "").replace(/^\[template:[^\]]*\]\s*/, ""),
+        }
+      : rawMsg;
   const { sender } = msg;
-  const meta = parseMeta(msg.meta);
   const replyTo = meta.reply_to || null;
   const canReply = sender !== "system" && msg.wa_message_id && onReply;
   const isOperator =

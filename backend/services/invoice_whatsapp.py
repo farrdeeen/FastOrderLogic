@@ -127,6 +127,10 @@ if __name__ == "__main__":
         "https://x/a.pdf", "https://x/a.pdf?dl=1"))
     assert sent[0]["parameters"][0]["document"] == {"link": "https://x/a.pdf", "filename": "mTm2026-272199.pdf"}
     assert [p["text"] for p in sent[1]["parameters"]] == ["NECOLA", "2,17,710.00", "mTm/2026-27/2199"]
+    shown = wt.render_text(tpl, send_values(
+        {"invoice_number": "mTm/2026-27/2199", "customer_name": "NECOLA", "total": 217710}, "", ""))
+    assert shown.startswith("Hello 👋, NECOLA,") and "₹2,17,710.00" in shown
+    assert shown.endswith("Reply with Okay.\n\n[Call]"), shown[-60:]
     cap = caption({"invoice_number": "mTm/2026-27/2199", "customer_name": "NECOLA", "total": 217710})
     assert "Hello 👋, NECOLA," in cap and "₹2,17,710.00 for the invoice - mTm/2026-27/2199" in cap
     assert "{{" not in cap and cap.endswith("Reply with Okay.")
