@@ -37,7 +37,7 @@ TEMPLATE_SPEC: Dict[str, Any] = {
         "- The Maseehum Task Manager Private Limited Team mTm"
     ),
     "body_samples": ["NECOLA TECHNOLOGIES", "2,17,710.00", "mTm/2026-27/2199"],
-    "footer": "Please confirm receiving. Reply with Okey.",
+    "footer": "Please confirm receiving. Reply with Okay.",
     "buttons": [{"type": "phone_number", "text": "Call", "phone_number": CALL_NUMBER}],
 }
 
