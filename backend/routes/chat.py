@@ -1587,8 +1587,10 @@ async def send_template_to_one(
 
 
 class InvoiceSendPayload(BaseModel):
-    session_id: int
     invoice_number: str
+    session_id: Optional[int] = None
+    phone: Optional[str] = None  # from an order: the chat is found/created by number
+    name: Optional[str] = None
 
 
 @router.post("/send-invoice")
@@ -1607,9 +1609,17 @@ async def send_invoice(
     match = iw.INVOICE_NO_RE.search(payload.invoice_number or "")
     if not match:
         raise HTTPException(status_code=400, detail="Not an invoice number like mTm/2026-27/2227")
+    sid = payload.session_id
+    if not sid and payload.phone:
+        from services.chat_service import normalize_phone
+
+        phone = normalize_phone(payload.phone)
+        if len(phone) != 12:
+            raise HTTPException(status_code=400, detail="Customer mobile is not a valid 10-digit number")
+        sid = get_or_create_session(db, phone, (payload.name or "").strip())["id"]
     session = db.execute(
         text("SELECT id, phone_number, wa_contact_name FROM chat_sessions WHERE id = :sid"),
-        {"sid": payload.session_id},
+        {"sid": sid},
     ).mappings().first()
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -1619,10 +1629,10 @@ async def send_invoice(
         saved = _attach_request_urls(save_media_bytes(
             inv["pdf"],
             filename=inv["invoice_number"].replace("/", "") + ".pdf",
-            folder=f"chat/{payload.session_id}",
+            folder=f"chat/{sid}",
             content_type="application/pdf",
         ), request)
-        if whatsapp_window_open(db, payload.session_id):
+        if whatsapp_window_open(db, sid):
             # Customer wrote in the last 24h: a plain PDF + caption is deliverable.
             filename = inv["invoice_number"].replace("/", "") + ".pdf"
             cap = iw.caption(inv)
@@ -1630,7 +1640,7 @@ async def send_invoice(
                 session["phone_number"], saved["public_url"], filename, caption=cap
             )
             message_id = save_message(
-                db, payload.session_id, "ai", cap,
+                db, sid, "ai", cap,
                 wa_message_id=_wa_message_id(wa_resp),
                 meta={
                     "flow": "operator_media",
@@ -1663,7 +1673,7 @@ async def send_invoice(
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         detail = extract_error_detail(exc)
-        logger.warning("invoice %s send failed for session %s: %s", match.group(), payload.session_id, detail)
+        logger.warning("invoice %s send failed for session %s: %s", match.group(), sid, detail)
         raise HTTPException(status_code=502, detail=f"Invoice send failed: {detail}")
 
     return {"success": True, "invoice_number": inv["invoice_number"], "via": "template", **result}

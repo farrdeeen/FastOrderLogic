@@ -150,6 +150,9 @@ const STATUS_BADGE = {
   PENDING: { label: "Pending", cls: "badge-gray" },
 };
 
+// mTm/2026-27/2227 — same rule as the chat's Send invoice button.
+const INVOICE_NO_RE = /\bmTm\/\d{4}-\d{2}\/\d+\b/i;
+
 const serialInputKey = (itemId, index) => `${itemId}-${index}`;
 
 const normalizeSerialSlots = (item) => {
@@ -198,6 +201,8 @@ export default function OrderLightbox({
     details?.invoice_number ?? order.invoice_number ?? "",
   );
   const [invoiceFieldEditing, setInvoiceFieldEditing] = useState(false);
+  // Saving with this ticked also sends the Zoho PDF to the customer on WhatsApp.
+  const [invoiceSendWa, setInvoiceSendWa] = useState(false);
 
   const [localPayStatus, setLocalPayStatus] = useState(order.payment_status);
   const [localOrderStatus, setLocalOrderStatus] = useState(
@@ -767,6 +772,22 @@ export default function OrderLightbox({
       onAction && onAction(order.order_id, "refresh");
     } catch {
       toast.error("Failed to update invoice number");
+      return;
+    }
+    const invoiceNo = invoiceFieldVal.match(INVOICE_NO_RE)?.[0];
+    if (!invoiceSendWa || !invoiceNo) return;
+    setInvoiceSendWa(false);
+    const c = details?.customer || order.customer;
+    try {
+      const res = await api.post(
+        "/chat/send-invoice",
+        { invoice_number: invoiceNo, phone: c?.mobile || "", name: c?.name || "" },
+        { timeout: 60000 },
+      );
+      if (res.data?.success) toast.success(`Invoice ${invoiceNo} sent on WhatsApp`);
+      else toast.warn(res.data?.detail || "Invoice not sent on WhatsApp");
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Invoice saved, but WhatsApp send failed");
     }
   };
 
@@ -1739,10 +1760,40 @@ export default function OrderLightbox({
                     editing={invoiceFieldEditing}
                     onEdit={() => setInvoiceFieldEditing(true)}
                     onSave={saveInvoiceField}
-                    onCancel={() => setInvoiceFieldEditing(false)}
+                    onCancel={() => {
+                      setInvoiceFieldEditing(false);
+                      setInvoiceSendWa(false);
+                    }}
                     onChange={setInvoiceFieldVal}
                     mono
                     placeholder="e.g. INV-20240101-001…"
+                    extra={
+                      INVOICE_NO_RE.test(invoiceFieldVal) && (
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "flex-start",
+                            gap: 7,
+                            marginTop: 7,
+                            fontSize: 12,
+                            lineHeight: 1.45,
+                            color: "var(--text2)",
+                            cursor: "pointer",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={invoiceSendWa}
+                            onChange={(e) => setInvoiceSendWa(e.target.checked)}
+                            style={{ marginTop: 2 }}
+                          />
+                          <span>
+                            Also send the invoice PDF to{" "}
+                            <strong>{cust?.mobile || "the customer"}</strong> on WhatsApp.
+                          </span>
+                        </label>
+                      )
+                    }
                   />
                 </div>
               </div>
