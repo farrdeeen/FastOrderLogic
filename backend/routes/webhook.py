@@ -230,6 +230,7 @@ async def _process_inbound_media(media: dict):
             contact_name=media.get("contact_name", ""),
             wa_message_id=media["wa_message_id"],
             reply_to_wa_id=media.get("reply_to_wa_id", ""),
+            caption=media.get("caption", ""),
         )
     except Exception:
         logger.exception("Error processing media from %s", media.get("phone"))
@@ -392,6 +393,7 @@ def extract_incoming_media(webhook_body: dict) -> Optional[dict]:
             "contact_name": contacts[0].get("profile", {}).get("name", ""),
             "timestamp":    int(msg.get("timestamp", 0)),
             "reply_to_wa_id": (msg.get("context") or {}).get("id") or "",
+            "caption":      media_obj.get("caption") or "",
         }
     except (KeyError, IndexError, TypeError):
         return None

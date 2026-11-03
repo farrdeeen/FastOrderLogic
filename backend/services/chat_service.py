@@ -1525,6 +1525,7 @@ async def handle_inbound_media(
     contact_name: str = "",
     wa_message_id: Optional[str] = None,
     reply_to_wa_id: str = "",
+    caption: str = "",
 ) -> str:
     phone      = normalize_phone(phone)
     session    = get_or_create_session(db, phone, contact_name)
@@ -1544,6 +1545,7 @@ async def handle_inbound_media(
     local_file_name = filename or f"whatsapp-{local_mime_type.split('/')[0]}"
     local_file_size = None
     media_bytes = b""
+    local_path = ""
 
     if media_id:
         try:
@@ -1561,9 +1563,24 @@ async def handle_inbound_media(
                 local_mime_type = saved["content_type"]
                 local_file_name = saved["filename"]
                 local_file_size = saved["size"]
+                local_path = saved["path"]
         except Exception as exc:
             logger.warning("Could not store inbound WA media %s: %s", media_id, exc)
     media_kind = "image" if str(local_mime_type).startswith("image/") else "document"
+
+    # The admin number's vendor bills: captioned "Bill", or a reply on a bill card.
+    from services.payment_receipt_service import ACCOUNTS_PHONE
+    if phone == ACCOUNTS_PHONE and local_path:
+        from services import admin_bill_service
+        bill_file = {"path": local_path, "mime": local_mime_type, "name": local_file_name}
+        if admin_bill_service.is_bill_caption(caption) or admin_bill_service.is_bill_reply(db, reply_to_wa_id):
+            save_message(db, session_id, "user", f"[media:{media_kind}] {caption or local_file_name}",
+                         wa_message_id=wa_message_id,
+                         meta={"flow": "admin_bill", "media_type": media_kind, "mime_type": local_mime_type,
+                               "media_url": local_media_url, "download_url": local_download_url,
+                               "file_name": local_file_name, "file_size": local_file_size, "wa_media_id": media_id})
+            await admin_bill_service.handle_media(db, session_id, phone, bill_file, caption, reply_to_wa_id)
+            return ""
 
     # ── Look at the picture ───────────────────────────────────────────────────
     # One vision call answers everything we need to know about it: what it is, what
@@ -2453,6 +2470,9 @@ async def handle_inbound_message(
         if is_admin_order(text_body):
             from services.payment_receipt_service import _reply_to_accounts
             await _reply_to_accounts(db, session_id, phone, await place_admin_order(db, text_body))
+            return ""
+        from services import admin_bill_service
+        if await admin_bill_service.handle_text(db, session_id, phone, text_body, reply_to_wa_id):
             return ""
         from services.admin_serial_service import is_serial_entry, place_serial_entry
         if is_serial_entry(text_body):

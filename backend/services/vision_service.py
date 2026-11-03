@@ -250,3 +250,69 @@ async def detect_payment_screenshot(
     that only care about payment proofs don't have to change."""
     reading = await understand_image(image_url=image_url, image_bytes=image_bytes, mime=mime)
     return reading.get("kind") == KIND_PAYMENT
+
+
+# ── Vendor bills (admin number) ──────────────────────────────────────────────
+_BILL_SYSTEM = (
+    "You read a purchase invoice (tax invoice) that a VENDOR issued to us. The pages may be "
+    "photos or scans. Answer with ONLY a JSON object:\n"
+    '  "vendor_name": the SELLER who issued the invoice (letterhead / "For <name>" signature) — '
+    "never the Bill To / Ship To / buyer party.\n"
+    '  "vendor_gstin": the SELLER\'s 15-character GSTIN, exactly as printed. Never the buyer\'s.\n'
+    '  "bill_number": the invoice number, exactly as printed.\n'
+    '  "bill_date": invoice date as DD-MM-YYYY.\n'
+    '  "lines": one entry per item row, in order: {"wording": the item name/description exactly as '
+    'printed (first line only), "qty": number, "rate": price per unit BEFORE GST, "gst_rate": the '
+    "total GST % for that row (CGST+SGST, or IGST; 18 if not printed)}.\n"
+    '  "total": the grand total including tax, as a number.\n'
+    "Copy numbers exactly; Indian grouping like 5,47,800.00 means 547800. If something is "
+    "unreadable use null — never invent a number, GSTIN or item."
+)
+
+
+def pdf_text(pdf_bytes: bytes, max_pages: int = 4) -> str:
+    """The PDF's own text layer — exact on software-made bills, junk on scans."""
+    import pypdfium2 as pdfium
+    pdf = pdfium.PdfDocument(pdf_bytes)
+    return "\n".join(pdf[i].get_textpage().get_text_range() for i in range(min(len(pdf), max_pages)))[:6000]
+
+
+def pdf_pages_as_png(pdf_bytes: bytes, max_pages: int = 4) -> list[bytes]:
+    """Scanned PDFs carry a junk text layer, so bills are always read as page images too."""
+    import io
+    import pypdfium2 as pdfium
+    pdf = pdfium.PdfDocument(pdf_bytes)
+    pages = []
+    for i in range(min(len(pdf), max_pages)):
+        buf = io.BytesIO()
+        pdf[i].render(scale=2).to_pil().convert("RGB").save(buf, "JPEG", quality=85)
+        pages.append(buf.getvalue())
+    return pages
+
+
+async def read_bill(images: list[bytes], text_layer: str = "") -> dict:
+    """One vision call over every page of a vendor bill. {} on failure."""
+    if not (_OPENROUTER_ENABLED and _OPENROUTER_KEY and images):
+        return {}
+    hint = (f"\nThe PDF's text layer, exact when it is readable (it is garbage on scans — then trust "
+            f"the images):\n{text_layer}" if text_layer.strip() else "")
+    content = [{"type": "text", "text": f"The bill, {len(images)} page(s).{hint}"}] + [
+        {"type": "image_url", "image_url": {"url": _image_payload("", b, "image/jpeg")}} for b in images]
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            resp = await client.post(
+                _OPENROUTER_URL,
+                json={"model": _VISION_MODEL, **reasoning_off(_VISION_MODEL),
+                      "messages": [{"role": "system", "content": _BILL_SYSTEM},
+                                   {"role": "user", "content": content}],
+                      "max_tokens": 1500, "temperature": 0.0,
+                      "response_format": {"type": "json_object"}},
+                headers={"Authorization": f"Bearer {_OPENROUTER_KEY}", "Content-Type": "application/json",
+                         "HTTP-Referer": "https://mtm-store.com", "X-Title": "DaSh Bill Reading"},
+            )
+        resp.raise_for_status()
+        data = json.loads(resp.json()["choices"][0]["message"]["content"] or "{}")
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        logger.warning("read_bill failed: %s", exc)
+        return {}

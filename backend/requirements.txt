@@ -20,6 +20,7 @@ ecdsa==0.19.1
 
 # --- Requests / HTTP ---
 requests==2.32.5
+pypdfium2==5.7.1
 # NOTE: httpx is used in production code (services/ai_service.py,
 # whatsapp_service.py) but is deliberately NOT pinned here. Pinning it to an
 # exact version forced pip to uninstall/reinstall the copy already on the VM,
