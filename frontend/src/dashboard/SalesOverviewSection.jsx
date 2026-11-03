@@ -256,8 +256,21 @@ function KpiCard({
 /* Items Ordered — compact top-5 leaderboard on the card; "View all" opens the
    lightbox with the full list. Deliberately mirrors the KpiCard footprint (same
    surface, padding, label + row styling) so it slots into the KPI grid without
-   growing taller or wider than its siblings. */
-function ItemsOrderedCard({ items = [], periodLabel = "", big = false }) {
+   growing taller or wider than its siblings. `labels` lets the Orders by State
+   card reuse it: there each row is a state and qty/qty_paid are order counts. */
+const ITEM_LABELS = {
+  title: "Items Ordered Online", name: "Item", qty: "Units", unit: "units",
+  noun: "items", nounPl: "products", empty: "No items ordered",
+  paidTip: "Units on completed orders — paid and shipped (not rejected)",
+  rateTip: "Paid units ÷ ordered units for this item",
+};
+const STATE_LABELS = {
+  title: "Orders by State", name: "State", qty: "Orders", unit: "orders",
+  noun: "states", nounPl: "states", empty: "No orders",
+  paidTip: "Completed orders — paid and shipped (not rejected)",
+  rateTip: "Paid orders ÷ total orders for this state",
+};
+function ItemsOrderedCard({ items = [], periodLabel = "", big = false, labels = ITEM_LABELS }) {
   const ct = chartTheme(useDashDark());
   const [open, setOpen] = useState(false);
   const list = items || [];
@@ -323,7 +336,7 @@ function ItemsOrderedCard({ items = [], periodLabel = "", big = false }) {
         }}
       >
         <span style={{ ...themedLab(ct), fontSize: big ? 13 : 11 }}>
-          Items Ordered Online
+          {labels.title}
         </span>
         {units > 0 && (
           <span
@@ -334,13 +347,13 @@ function ItemsOrderedCard({ items = [], periodLabel = "", big = false }) {
               whiteSpace: "nowrap",
             }}
           >
-            {num(units)} units
+            {num(units)} {labels.unit}
           </span>
         )}
       </div>
       {top.length === 0 ? (
         <span style={{ fontSize: big ? 14 : 12.5, color: ct.labMuted }}>
-          No items ordered.
+          {labels.empty}.
         </span>
       ) : (
         top.map(Row)
@@ -362,7 +375,7 @@ function ItemsOrderedCard({ items = [], periodLabel = "", big = false }) {
             fontFamily: "inherit",
           }}
         >
-          View all {list.length} items →
+          View all {list.length} {labels.noun} →
         </button>
       )}
       {open && (
@@ -374,6 +387,7 @@ function ItemsOrderedCard({ items = [], periodLabel = "", big = false }) {
           onClose={() => setOpen(false)}
           ct={ct}
           big={big}
+          labels={labels}
         />
       )}
     </div>
@@ -390,6 +404,7 @@ function ItemsLightbox({
   onClose,
   ct,
   big = false,
+  labels = ITEM_LABELS,
 }) {
   useEffect(() => {
     const onKey = (e) => e.key === "Escape" && onClose();
@@ -447,7 +462,7 @@ function ItemsLightbox({
                 color: ct.heading,
               }}
             >
-              Items Ordered Online
+              {labels.title}
             </div>
             <div
               style={{
@@ -457,7 +472,7 @@ function ItemsLightbox({
               }}
             >
               {periodLabel ? `${periodLabel} · ` : ""}
-              {num(items.length)} products · {num(units)} ordered ·{" "}
+              {num(items.length)} {labels.nounPl} · {num(units)} ordered ·{" "}
               <b style={{ color: "#10b981", fontWeight: 800 }}>
                 {num(paidUnits)} paid
               </b>
@@ -512,7 +527,7 @@ function ItemsLightbox({
                 fontSize: 13,
               }}
             >
-              No items ordered in this period.
+              {labels.empty} in this period.
             </div>
           ) : (
             <>
@@ -538,7 +553,7 @@ function ItemsLightbox({
                 }}
               >
                 <span style={{ flexShrink: 0, width: 24 }} />
-                <span style={{ flex: 1, minWidth: 0 }}>Item</span>
+                <span style={{ flex: 1, minWidth: 0 }}>{labels.name}</span>
                 <span
                   style={{
                     flexShrink: 0,
@@ -546,7 +561,7 @@ function ItemsLightbox({
                     textAlign: "right",
                   }}
                 >
-                  Units
+                  {labels.qty}
                 </span>
                 <span
                   style={{
@@ -555,7 +570,7 @@ function ItemsLightbox({
                     textAlign: "right",
                     color: "#10b981",
                   }}
-                  title="Units on completed orders — paid and shipped (not rejected)"
+                  title={labels.paidTip}
                 >
                   Paid
                 </span>
@@ -565,7 +580,7 @@ function ItemsLightbox({
                     minWidth: big ? 56 : 44,
                     textAlign: "right",
                   }}
-                  title="Paid units ÷ ordered units for this item"
+                  title={labels.rateTip}
                 >
                   Success
                 </span>
@@ -603,6 +618,7 @@ function ItemsLightbox({
                     >
                       {r.name}
                     </div>
+                    {r.orders != null && (
                     <div
                       style={{
                         fontSize: big ? 12 : 11,
@@ -615,6 +631,7 @@ function ItemsLightbox({
                       {" · "}
                       {num(r.orders_paid)} paid
                     </div>
+                    )}
                   </div>
                   <span
                     style={{
@@ -2653,6 +2670,14 @@ export default function SalesOverviewSection() {
         <ItemsOrderedCard
           big={big}
           items={d?.items_ordered || []}
+          periodLabel={PERIODS.find((p) => p.id === period)?.label || ""}
+        />
+        <ItemsOrderedCard
+          big={big}
+          labels={STATE_LABELS}
+          items={(d?.orders_by_state || []).map((r) => ({
+            name: r.state, qty: r.orders, qty_paid: r.paid,
+          }))}
           periodLabel={PERIODS.find((p) => p.id === period)?.label || ""}
         />
       </div>
