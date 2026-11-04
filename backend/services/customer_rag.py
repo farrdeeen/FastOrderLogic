@@ -24,6 +24,7 @@ import hashlib
 import logging
 import os
 import re
+from datetime import datetime, timedelta
 from typing import Optional
 
 from sqlalchemy import text
@@ -119,6 +120,20 @@ def _phone_tail(phone: str) -> str:
     return re.sub(r"\D", "", str(phone or ""))[-10:]
 
 
+_FRESH_PAID_DAYS = 3
+_SHIPPED_STATES = {"shipped", "intransit", "delivered", "completed"}
+
+
+def _is_fresh_paid_order(order, now=None) -> bool:
+    """A paid order is still 'just bought' only while it is recent and not shipped."""
+    if str(order.get("delivery_status") or "").strip().lower() in _SHIPPED_STATES:
+        return False
+    created = order.get("created_at")
+    if not created:
+        return False
+    return (now or datetime.now()) - created <= timedelta(days=_FRESH_PAID_DAYS)
+
+
 def get_customer_context(db: Session, phone: str) -> str:
     digits = _phone_tail(phone)
     if len(digits) < 7:
@@ -161,7 +176,8 @@ def get_customer_context(db: Session, phone: str) -> str:
         # Rejected orders are skipped: their pending payment must never be nudged.
         latest = db.execute(
             text(f"""
-                SELECT o.order_id, o.total_amount, o.payment_status, o.utr_number
+                SELECT o.order_id, o.total_amount, o.payment_status, o.utr_number,
+                       o.created_at, o.delivery_status
                 FROM orders o
                 LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
                 LEFT JOIN customer c          ON c.customer_id  = o.customer_id
@@ -258,11 +274,15 @@ def get_customer_context(db: Session, phone: str) -> str:
         lutr = (latest.get("utr_number") or "").strip()
         loid = latest.get("order_id")
         if lpay in ("paid", "success", "accepted"):
-            lines.append(_join_fact(
-                f"- Latest order {loid} is ALREADY PAID and CONFIRMED"
-                + (f" (UTR/Ref: {lutr})" if lutr else "") + ".",
-                _rule("cm_latest_paid"),
-            ))
+            # Only a fresh, unshipped order gets the "just bought — don't re-sell"
+            # rule. Live 4 Nov: a Sept order that had long shipped kept telling the
+            # model "do NOT place a new order", and a 10-piece re-order died on it.
+            if _is_fresh_paid_order(latest):
+                lines.append(_join_fact(
+                    f"- Latest order {loid} is ALREADY PAID and CONFIRMED"
+                    + (f" (UTR/Ref: {lutr})" if lutr else "") + ".",
+                    _rule("cm_latest_paid"),
+                ))
         else:
             lines.append(_join_fact(
                 f"- Latest order {loid} payment is PENDING"
