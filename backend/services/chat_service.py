@@ -2236,7 +2236,11 @@ async def _place_chat_order(
     # summary; otherwise the model's JSON stands (see order_cart.reconcile).
     # Never in a wholesale negotiation — its price is settled on the JSON's sku.
     _order_source = "json"
-    if not _ws_mode:
+    # Only when the yes answers the cart's OWN summary. Live 4 Nov (TASPA): the
+    # cart (L1 ×3) had been summarised, the customer restated "L1 ×1, Iris ×2",
+    # the model summarised that, and the cart — still marked shown — overrode the
+    # correct JSON on "1". The last summary they saw is the one they agreed to.
+    if not _ws_mode and _last_cart_summary(db, session_id):
         try:
             _json_skus = [order_data.get("sku")] + [x.get("sku") for x in (order_data.get("add_ons") or [])] \
                 + [x.get("sku") for x in (order_data.get("items") or [])]

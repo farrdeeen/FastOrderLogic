@@ -187,3 +187,21 @@ assert _c["quantity"] == 50 and _c["items"] == [{"sku": "MOR", "name": "Morpho L
 assert _missing == ["Morpho L1"]
 assert asyncio.run(_cs._direct_order_cart([{"product": "unknown thing", "quantity": 2}])) is None
 print("direct order ok")
+
+# ── the cart overrides the JSON only when the LAST bot message was its summary ──
+# Live 4 Nov (TASPA): the cart (L1 ×3) was summarised, the customer restated
+# "L1 ×1, Iris ×2", the model's own summary followed — and "1" placed L1 ×3.
+class _Row:
+    def __init__(self, row): self._row = row
+    def first(self): return self._row
+
+
+class _DB:
+    def __init__(self, row): self._row = row
+    def execute(self, *_a, **_k): return _Row(self._row)
+
+
+assert _cs._last_cart_summary(_DB(("🛒 L1 ×3", '{"cart_summary": ["21-37-84716050-43"]}')), 1) == "🛒 L1 ×3"
+assert _cs._last_cart_summary(_DB(("L1 ×1, Iris ×2  1️⃣ Haan", '{"ai_cost": 0.003}')), 1) == ""
+assert _cs._last_cart_summary(_DB(None), 1) == ""
+print("cart override gate ok")
