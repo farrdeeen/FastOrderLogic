@@ -23,6 +23,8 @@ alias table, so a corrected paste fixes the mapping for next time.
 import asyncio
 import json
 import logging
+import mimetypes
+import os
 import re
 import time
 from datetime import datetime
@@ -374,10 +376,16 @@ def attach(bill_id: str, f: dict) -> Optional[str]:
     """None on success, else Zoho's message."""
     base, h = _zoho()
     h = {k: v for k, v in h.items() if k.lower() != "content-type"}
+    mime = (f.get("mime") or "application/octet-stream").split(";")[0].strip()
+    name = f.get("name") or "bill"
+    # WhatsApp photos arrive unnamed ("whatsapp-image"); Zoho reads the whole
+    # name as the extension and refuses it, so give it a real one.
+    if not os.path.splitext(name)[1]:
+        name += {"image/jpeg": ".jpg"}.get(mime) or mimetypes.guess_extension(mime) or ".jpg"
     try:
         with open(f["path"], "rb") as fh:
             j = requests.post(f"{base}/bills/{bill_id}/attachment", headers=h, timeout=60,
-                              files={"attachment": (f.get("name") or "bill", fh, f.get("mime") or "application/octet-stream")}).json()
+                              files={"attachment": (name, fh, mime)}).json()
         return None if j.get("code") == 0 else (j.get("message") or "upload failed")
     except Exception as exc:
         return str(exc)

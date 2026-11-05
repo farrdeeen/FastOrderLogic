@@ -90,4 +90,15 @@ assert asyncio.run(b.handle_text(db, 1, "x", card.replace("| 300 |", "| 299 |"),
 assert not made and b.is_card(sent[-1]) and "| 299 |" in sent[-1], sent
 assert not asyncio.run(b.handle_text(db, 1, "x", "ok", "card1")) and not made   # the replaced card is stale
 assert asyncio.run(b.handle_text(db, 1, "x", "ok", "wa1")) and made[0]["lines"][0]["qty"] == 299.0
+# an unnamed WhatsApp photo goes to Zoho with a real extension
+import tempfile
+posted = []
+class _R:
+    def json(self): return {"code": 0}
+b._zoho = lambda: ("https://z", {"Authorization": "x", "Content-Type": "application/json"})
+b.requests.post = lambda url, headers, timeout, files: posted.append(files["attachment"]) or _R()
+with tempfile.NamedTemporaryFile() as tmp:
+    assert b.attach("B1", {"path": tmp.name, "mime": "image/jpeg", "name": "whatsapp-image"}) is None
+    assert b.attach("B1", {"path": tmp.name, "mime": "application/pdf", "name": "inv.pdf"}) is None
+assert posted[0][0] == "whatsapp-image.jpg" and posted[0][2] == "image/jpeg" and posted[1][0] == "inv.pdf"
 print("ok")
