@@ -11,7 +11,7 @@ from typing import Optional, Literal
 from contextvars import ContextVar
 
 _OPENROUTER_KEY     = os.getenv("OPENROUTER_API_KEY", "")
-_OPENROUTER_MODEL   = os.getenv("OPENROUTER_MODEL", "openai/gpt-5.6-luna")
+_OPENROUTER_MODEL   = os.getenv("OPENROUTER_MODEL", "openai/gpt-6-luna")
 _OPENROUTER_ENABLED = os.getenv("OPENROUTER_ENABLED", "true").lower() == "true"
 _OPENROUTER_URL     = "https://openrouter.ai/api/v1/chat/completions"
 
@@ -21,7 +21,7 @@ def reasoning_off(model: str) -> dict:
     inside max_tokens: on gpt-5-mini the 3-token summary judge and the 420-token
     understanding call came back empty. Every call here wants the answer, not the
     thinking — off is also ~1s faster. Empty for models without reasoning."""
-    return {"reasoning": {"effort": "none"}} if "gpt-5" in (model or "") else {}
+    return {"reasoning": {"effort": "none"}} if any(f in (model or "") for f in ("gpt-5", "gpt-6")) else {}
 
 
 _REASONING = reasoning_off(_OPENROUTER_MODEL)

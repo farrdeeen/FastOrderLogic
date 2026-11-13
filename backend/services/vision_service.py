@@ -58,8 +58,8 @@ _OPENROUTER_ENABLED = os.getenv("OPENROUTER_ENABLED", "true").lower() == "true"
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # Vision runs on its own model setting so the store can move image reading to a
 # stronger model without touching the chat model (and vice versa). Defaults to
-# whatever the chat already uses — gpt-5.6-luna reads images fine.
-_VISION_MODEL = os.getenv("OPENROUTER_VISION_MODEL") or os.getenv("OPENROUTER_MODEL", "openai/gpt-5.6-luna")
+# whatever the chat already uses — gpt-6-luna reads images (checked).
+_VISION_MODEL = os.getenv("OPENROUTER_VISION_MODEL") or os.getenv("OPENROUTER_MODEL", "openai/gpt-6-luna")
 
 # Anything bigger than this is skipped rather than posted — a 20 MB photo would
 # stall the reply for the whole burst. WhatsApp images are ~100 KB–2 MB.
