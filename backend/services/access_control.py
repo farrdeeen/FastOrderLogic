@@ -56,11 +56,13 @@ ALL_FEATURE_IDS = [
     # Retail is a separate grant, deliberately: a wholesale slab is a number a
     # staffer quotes, while this one is what the storefront charges at checkout.
     "retail-pricing:edit",
+    # Raw SELECT/UPDATE on the live DB from the dashboard — super admin by default.
+    "sql-query",
 ]
 
 # The only features a demo account loses. Everything else matches super admin.
 # Twin of DEMO_DENIED_FEATURES in frontend/src/auth/accessControl.js.
-DEMO_DENIED_FEATURES = {"stock-recon", "invoice-pending"}
+DEMO_DENIED_FEATURES = {"stock-recon", "invoice-pending", "sql-query"}
 
 FEATURE_ALIASES = {
     "dashboard:history": {"dashboard:history", "dashboard_history", "history", "reports"},
@@ -89,6 +91,7 @@ FEATURE_ALIASES = {
         "retailpricing",
         "retail",
     },
+    "sql-query": {"sql-query", "sql_query", "sqlquery", "sql"},
 }
 
 ALIAS_TO_FEATURE = {

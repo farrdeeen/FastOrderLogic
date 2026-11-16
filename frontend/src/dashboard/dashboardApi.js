@@ -176,3 +176,32 @@ export async function completeStockRecon(runId, counts) {
   return res.data;
 }
 
+
+// SQL Query tab — super admin only (`sql-query`). UPDATE is two calls: the first
+// previews the row count, the second sends confirm + that count to apply.
+export async function runSql(sql, { confirm = false, expectedRows = null } = {}) {
+  const res = await api.post("/sql/run", { sql, confirm, expected_rows: expectedRows });
+  return res.data;
+}
+
+export async function fetchSavedSql() {
+  const res = await api.get("/sql/saved");
+  return res.data || [];
+}
+
+// `id` present overwrites that saved query; returns the fresh list.
+export async function saveSql({ id = null, name, sql }) {
+  const res = await api.post("/sql/saved", { id, name, sql });
+  return res.data || [];
+}
+
+export async function deleteSavedSql(id) {
+  const res = await api.delete(`/sql/saved/${id}`);
+  return res.data || [];
+}
+
+// The result on screen as .xlsx — posts the rows back rather than re-running the query.
+export async function exportSqlXlsx({ columns, rows, name }) {
+  const res = await api.post("/sql/export", { columns, rows, name }, { responseType: "blob" });
+  return res.data;
+}

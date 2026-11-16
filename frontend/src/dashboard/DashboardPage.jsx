@@ -36,6 +36,8 @@ const STOCK_RECON_STORAGE_KEY = "fol_stock_recon_in_progress";
 // for — it downloads when someone actually opens the tab. MUI itself is already
 // in the main chunk (App, chat, NavDrawer), so the split costs nothing extra.
 const IndiaMartSection = lazy(() => import("./IndiaMartSection"));
+// Super-admin only and rarely opened — keep it out of the landing bundle too.
+const SqlQuerySection = lazy(() => import("./SqlQuerySection"));
 
 // ─── Tiny sparkline SVG ───────────────────────────────────────────────────────
 function Sparkline({ data, color = "#6ee7b7", height = 36 }) {
@@ -631,6 +633,7 @@ export default function DashboardPage({ onOpenNav }) {
   // DEMO_DENIED_FEATURES in auth/accessControl.js.
   const canSeeStockRecon = useFeature("stock-recon");
   const canSeePaymentRecon = useFeature("payment-recon");
+  const canSeeSqlQuery = useFeature("sql-query");
   const { isAdmin } = useAccess();
   const { mode, setMode, dark } = useThemeController();
   const isMobile = useIsMobile();
@@ -998,6 +1001,7 @@ export default function DashboardPage({ onOpenNav }) {
           label: "Payment Recon",
           show: canSeePaymentRecon,
         },
+        { id: "sql_query", label: "SQL Query", show: canSeeSqlQuery },
       ].filter((tab) => tab.show),
     [
       failures.length,
@@ -1007,6 +1011,7 @@ export default function DashboardPage({ onOpenNav }) {
       canSeeInvoicePending,
       canSeeStockRecon,
       canSeePaymentRecon,
+      canSeeSqlQuery,
       isAdmin,
     ],
   );
@@ -1392,6 +1397,13 @@ export default function DashboardPage({ onOpenNav }) {
           <RazorpaySettlementsSection isMobile={isMobile} />
           <DraftInvoicesSection isMobile={isMobile} />
         </>
+      )}
+
+      {/* ══════════ SQL QUERY TAB ══════════ */}
+      {activeTab === "sql_query" && canSeeSqlQuery && (
+        <Suspense fallback={<div style={styles.emptyState}>Loading SQL console…</div>}>
+          <SqlQuerySection isMobile={isMobile} />
+        </Suspense>
       )}
 
         </div>

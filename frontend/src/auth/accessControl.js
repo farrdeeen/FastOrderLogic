@@ -22,10 +22,11 @@ export const ALL_FEATURE_IDS = [
   "wholesale-pricing:edit", // viewing the price book is open to admins; editing is not
   // Separate grant from wholesale: this one moves the price a customer pays.
   "retail-pricing:edit",
+  "sql-query", // raw SELECT/UPDATE on the live DB — super admin by default
 ];
 
 // The only features a demo account loses. Everything else matches super admin.
-export const DEMO_DENIED_FEATURES = ["stock-recon", "invoice-pending"];
+export const DEMO_DENIED_FEATURES = ["stock-recon", "invoice-pending", "sql-query"];
 
 const FEATURE_ALIASES = {
   "dashboard:history": [
@@ -70,6 +71,7 @@ const FEATURE_ALIASES = {
     "retailPricing",
     "retail",
   ],
+  "sql-query": ["sql-query", "sql_query", "sqlQuery", "sql"],
 };
 
 const ALIAS_TO_FEATURE = Object.entries(FEATURE_ALIASES).reduce(

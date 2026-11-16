@@ -117,6 +117,8 @@ app.include_router(leads_router)
 app.include_router(indiamart_push_router)
 app.include_router(indiamart_router)
 app.include_router(bulk_orders_router)
+from routes.sql_console import router as sql_console_router
+app.include_router(sql_console_router)
 # Calling module. Entirely additive: remove these two lines and drop its four
 # tables and the chat/WhatsApp product is untouched.
 app.include_router(calling_router)
