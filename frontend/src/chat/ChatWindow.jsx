@@ -900,20 +900,92 @@ function ImagePreview({ media, onClose }) {
         <Download size={20} />
       </Box>
 
-      <Box
-        component="img"
-        src={media.url}
-        alt={media.fileName || "Preview"}
-        onClick={(e) => e.stopPropagation()}
-        sx={{
-          maxWidth: "100%",
-          maxHeight: "90vh",
-          objectFit: "contain",
-          borderRadius: "8px",
-          boxShadow: "0 20px 80px rgba(0,0,0,0.4)",
-        }}
-      />
+      <ZoomableImage key={media.url} src={media.url} alt={media.fileName || "Preview"} />
     </Box>
+  );
+}
+
+// Pinch (touch), wheel/trackpad pinch, double-click/tap and drag-to-pan.
+// The image is flex-centred in the overlay, so its untransformed centre is the
+// viewport centre — zoom math anchors around that.
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 6;
+function ZoomableImage({ src, alt }) {
+  const [view, setView] = useState({ s: 1, x: 0, y: 0 });
+  const pointers = useRef(new Map());
+  const pinch = useRef(null); // { d, mx, my } from the previous two-finger move
+
+  // Scale by `factor` keeping client point (px, py) fixed on screen.
+  const zoomAt = useCallback((factor, px, py) => {
+    setView((v) => {
+      const s = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, v.s * factor));
+      if (s === MIN_ZOOM) return { s, x: 0, y: 0 };
+      const cx = window.innerWidth / 2;
+      const cy = window.innerHeight / 2;
+      const k = s / v.s;
+      return { s, x: px - cx - k * (px - cx - v.x), y: py - cy - k * (py - cy - v.y) };
+    });
+  }, []);
+
+  const onPointerDown = (e) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    pinch.current = null;
+  };
+
+  const onPointerMove = (e) => {
+    const prev = pointers.current.get(e.pointerId);
+    if (!prev) return;
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const pts = [...pointers.current.values()];
+    if (pts.length >= 2) {
+      const [a, b] = pts;
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      const mx = (a.x + b.x) / 2;
+      const my = (a.y + b.y) / 2;
+      const last = pinch.current;
+      pinch.current = { d, mx, my };
+      if (!last || !last.d) return;
+      setView((v) => ({ ...v, x: v.x + mx - last.mx, y: v.y + my - last.my }));
+      zoomAt(d / last.d, mx, my);
+    } else {
+      setView((v) =>
+        v.s > 1 ? { ...v, x: v.x + e.clientX - prev.x, y: v.y + e.clientY - prev.y } : v,
+      );
+    }
+  };
+
+  const onPointerUp = (e) => {
+    pointers.current.delete(e.pointerId);
+    pinch.current = null;
+  };
+
+  return (
+    <Box
+      component="img"
+      src={src}
+      alt={alt}
+      draggable={false}
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => (view.s > 1 ? setView({ s: 1, x: 0, y: 0 }) : zoomAt(2.5, e.clientX, e.clientY))}
+      onWheel={(e) => zoomAt(Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY)}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
+      sx={{
+        maxWidth: "100%",
+        maxHeight: "90vh",
+        objectFit: "contain",
+        borderRadius: "8px",
+        boxShadow: "0 20px 80px rgba(0,0,0,0.4)",
+        touchAction: "none",
+        userSelect: "none",
+        cursor: view.s > 1 ? "grab" : "zoom-in",
+        transform: `translate(${view.x}px, ${view.y}px) scale(${view.s})`,
+        transition: pointers.current.size ? "none" : "transform 0.12s ease-out",
+      }}
+    />
   );
 }
 
