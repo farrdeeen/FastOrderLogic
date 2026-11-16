@@ -10,7 +10,7 @@
 //
 // Phone first: 16px editor text (iOS zooms anything smaller), big tap targets,
 // result rows as cards instead of a table you'd have to scroll sideways.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { runSql, fetchSavedSql, saveSql, deleteSavedSql, exportSqlXlsx } from "./dashboardApi";
 import { saveBlob } from "../components/orders/helpers";
 
@@ -307,7 +307,9 @@ export default function SqlQuerySection({ isMobile = false }) {
     const file = new File([image], `${safeName(result.name)}.jpg`, { type: "image/jpeg" });
     if (navigator.canShare?.({ files: [file] })) {
       try {
-        await navigator.share({ files: [file], title: result.name || "Query result" });
+        // Files only: macOS adds a title/text as a second item, so "Copy"
+        // in the share sheet put the image on the clipboard twice.
+        await navigator.share({ files: [file] });
       } catch (err) {
         if (err?.name !== "AbortError") setToast("Could not share — try again.");
       }
@@ -329,6 +331,16 @@ export default function SqlQuerySection({ isMobile = false }) {
       setExporting(false);
     }
   };
+
+  const resultRef = useRef(null);
+  useEffect(() => {
+    const el = resultRef.current;
+    if (!el) return;
+    // Only when the result doesn't already fit on screen — then bring its top
+    // up, so the table box (and its scrollbars) are all in view.
+    const { top, bottom } = el.getBoundingClientRect();
+    if (bottom > window.innerHeight && top > 16) el.scrollIntoView({ block: "start" });
+  }, [result]);
 
   const card = isMobile ? { ...st.card, ...st.cardMobile } : st.card;
   const btn = isMobile ? { ...st.btn, ...st.btnMobile } : st.btn;
@@ -436,7 +448,7 @@ export default function SqlQuerySection({ isMobile = false }) {
 
       {/* ── Results ── */}
       {result && (
-        <div style={card}>
+        <div style={card} ref={resultRef}>
           <div style={st.head}>
             <span style={st.title}>
               {result.rows.length} row{result.rows.length === 1 ? "" : "s"}
@@ -495,7 +507,7 @@ export default function SqlQuerySection({ isMobile = false }) {
               <table style={st.table}>
                 <thead>
                   <tr>
-                    <th style={{ ...st.th, ...st.thNum }}>#</th>
+                    <th style={{ ...st.th, ...st.thNum, ...st.stickyCorner }}>#</th>
                     {result.columns.map((c, j) => (
                       <th key={c + j} style={st.th}>{c}</th>
                     ))}
@@ -504,7 +516,7 @@ export default function SqlQuerySection({ isMobile = false }) {
                 <tbody>
                   {result.rows.map((row, i) => (
                     <tr key={i}>
-                      <td style={{ ...st.td, ...st.thNum }}>{i + 1}</td>
+                      <td style={{ ...st.td, ...st.thNum, ...st.stickyLeft }}>{i + 1}</td>
                       {row.map((v, j) => (
                         <td key={j} style={st.td} title={show(v) ?? "NULL"}>
                           {show(v) ?? <em style={st.null}>NULL</em>}
@@ -762,13 +774,19 @@ const st = {
     padding: "9px 12px",
     marginBottom: 12,
   },
+  // Shrinks to the table when the columns don't need the full width, and is
+  // sized to the window so both scrollbars are on screen together.
   tableWrap: {
     overflow: "auto",
-    maxHeight: "65vh",
+    width: "fit-content",
+    maxWidth: "100%",
+    maxHeight: "calc(100vh - 170px)",
     border: "1px solid var(--dt-border2)",
     borderRadius: 10,
   },
-  table: { borderCollapse: "collapse", width: "100%", fontSize: 12.5 },
+  // `separate` + zero spacing: with `collapse`, a sticky header's bottom
+  // border scrolls away with the body.
+  table: { borderCollapse: "separate", borderSpacing: 0, fontSize: 12.5 },
   th: {
     position: "sticky",
     top: 0,
@@ -779,9 +797,18 @@ const st = {
     padding: "9px 12px",
     borderBottom: "1px solid var(--dt-border2)",
     whiteSpace: "nowrap",
-    zIndex: 1,
+    zIndex: 2,
   },
   thNum: { color: "var(--dt-text5)", fontFamily: mono, width: 1 },
+  // Row number stays put while scrolling sideways through wide results.
+  stickyLeft: {
+    position: "sticky",
+    left: 0,
+    zIndex: 1,
+    background: "var(--dt-surface)",
+    borderRight: "1px solid var(--dt-border)",
+  },
+  stickyCorner: { left: 0, zIndex: 3, borderRight: "1px solid var(--dt-border)" },
   td: {
     padding: "8px 12px",
     borderBottom: "1px solid var(--dt-border)",
