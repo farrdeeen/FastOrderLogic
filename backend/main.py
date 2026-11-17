@@ -119,6 +119,8 @@ app.include_router(indiamart_router)
 app.include_router(bulk_orders_router)
 from routes.sql_console import router as sql_console_router
 app.include_router(sql_console_router)
+from routes.review_moderation import router as review_moderation_router
+app.include_router(review_moderation_router)
 # Calling module. Entirely additive: remove these two lines and drop its four
 # tables and the chat/WhatsApp product is untouched.
 app.include_router(calling_router)
@@ -208,6 +210,16 @@ async def on_startup():
     # per environment rather than switched on by a deploy. Safe in every gunicorn
     # worker: the cart_reminders composite primary key makes the claim atomic.
     start_abandoned_cart_poller()
+
+    # Post-delivery product review requests (mtm-store queues, FOL sends). Off by
+    # default (REVIEW_REQUESTS_ENABLED); claim-by-UPDATE makes it safe per worker.
+    try:
+        from services.review_requests import start_review_request_poller
+
+        start_review_request_poller()
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Review request poller failed to start: %s", exc)
 
     # Scheduled WhatsApp template batches (Marketing → WhatsApp Templates). Safe
     # in every gunicorn worker: a conditional UPDATE claims each batch exactly once.

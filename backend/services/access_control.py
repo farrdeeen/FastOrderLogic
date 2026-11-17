@@ -58,6 +58,8 @@ ALL_FEATURE_IDS = [
     "retail-pricing:edit",
     # Raw SELECT/UPDATE on the live DB from the dashboard — super admin by default.
     "sql-query",
+    # Approve / reject buyer reviews before mtm-store shows them.
+    "review-moderation",
 ]
 
 # The only features a demo account loses. Everything else matches super admin.
@@ -92,6 +94,7 @@ FEATURE_ALIASES = {
         "retail",
     },
     "sql-query": {"sql-query", "sql_query", "sqlquery", "sql"},
+    "review-moderation": {"review-moderation", "review_moderation", "reviewmoderation", "reviews"},
 }
 
 ALIAS_TO_FEATURE = {

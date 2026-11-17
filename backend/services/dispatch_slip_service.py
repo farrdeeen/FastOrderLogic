@@ -321,6 +321,19 @@ async def send_order_dispatch_update(db, order_id: str, session_id: Optional[int
 
     result = {"success": True, "order_id": order_id, "tracking_link": tracking_link,
               "courier": tracking["courier"], "courier_label": tracking["label"], "errors": []}
+
+    # Free-form text only reaches a customer who wrote to us in the last 24h. On
+    # live, 58 of 60 failed dispatch messages in 90 days were outside it (131047),
+    # so a shut window goes out as the order_dispatched template instead. Until
+    # Meta approves it, fall through to the old path (which then fails as before).
+    from services.payment_receipt_service import whatsapp_window_open
+    if not whatsapp_window_open(db, session_id):
+        slip = build_dispatch_slip_pdf(db, order_id)
+        sent = await _send_dispatch_template(db, phone, {**order, "order_id": order_id}, tracking, awb, slip)
+        if sent:
+            result.update({"template": DISPATCH_TEMPLATE, "slip_url": (slip or {}).get("public_url")})
+            return result
+
     try:
         wa_resp = await send_text_message(phone, msg, preview_url=True)
         save_message(
@@ -392,12 +405,84 @@ async def send_order_dispatch_update(db, order_id: str, session_id: Optional[int
 
     result["slip_url"] = slip["public_url"]
     # The parcel is on its way, so this is the moment the customer will next need
-    # help installing it — the review message carries Solvo's WhatsApp line.
-    review_result = await _send_saved_reply_by_title(
-        db, session_id, phone, "review", suffix=support_wa_line(),
-    )
-    result["review_reply"] = review_result
+    # help installing it. No review ask here any more: the product review is asked
+    # after delivery (services/review_requests.py). Wording is edited in
+    # Dashboard → Reviews → Message flow.
+    result["support_reply"] = await _send_dispatch_support(db, session_id, phone)
     return result
+
+
+DISPATCH_TEMPLATE = "order_dispatched"
+
+# UTILITY, en. The slip PDF is the header, so one template carries everything the
+# three free-form messages did. Created by scripts/create_review_templates.py.
+DISPATCH_TEMPLATE_SPEC = {
+    "name": DISPATCH_TEMPLATE,
+    "language": "en",
+    "category": "UTILITY",
+    "header": {"format": "document"},
+    "body": (
+        "Hello {{1}}, your order {{2}} has been dispatched via {{3}}.\n"
+        "AWB number: {{4}}\n"
+        "Track your parcel: {{5}}\n\n"
+        "Your dispatch slip is attached above."
+    ),
+    "body_samples": ["Ramesh Kumar", "MTM12345", "Delhivery", "1234567890123",
+                     "https://www.delhivery.com/track/package/1234567890123"],
+    # Meta refuses wa.me links on buttons (code 100), so support is a call button.
+    "buttons": [{"type": "phone_number", "text": "Call Support", "phone_number": "+919355754722"}],
+}
+
+
+async def _send_dispatch_template(db, phone: str, order: dict, tracking: dict, awb: str,
+                                  slip: Optional[dict]) -> bool:
+    """The approved order_dispatched template, or False when it can't be used yet."""
+    from services import whatsapp_templates as wt
+    from services.abandoned_cart_poller import build_greeting_name
+
+    if not slip or not is_public_http_url(slip.get("public_url") or ""):
+        return False
+    try:
+        template = next(
+            (t for t in await wt.list_templates(approved_only=True) if t.get("name") == DISPATCH_TEMPLATE),
+            None,
+        )
+        if not template:
+            return False
+        order_id = order.get("order_id") or ""
+        await wt.send_to_number(
+            db, phone, template,
+            {
+                "header_media_url": slip["public_url"],
+                "header_download_url": slip.get("download_url") or slip["public_url"],
+                "header_filename": slip["filename"],
+                "body": [build_greeting_name(order.get("customer_name") or ""), order_id,
+                         tracking["label"], awb, tracking["link"]],
+            },
+            contact_name=order.get("customer_name") or "",
+            meta_extra={"flow": "dispatch_tracking_template", "order_id": order_id, "awb": awb,
+                        "tracking_link": tracking["link"]},
+            lead_source="dispatch",
+        )
+        return True
+    except Exception as exc:
+        logger.warning("order_dispatched template failed for %s: %s", order.get("order_id"), exc)
+        return False
+
+
+async def _send_dispatch_support(db, session_id: int, phone: str) -> dict:
+    """Installation help + RD recharge, in the customer's language. No review ask."""
+    from services.review_requests import pick_language, settings
+
+    message = settings(db)["support_hi" if pick_language(db, session_id) == "hi" else "support_en"]
+    try:
+        wa_resp = await send_text_message(phone, message)
+        save_message(db, session_id, "system", message, wa_message_id=_wa_message_id(wa_resp),
+                     meta={"flow": "dispatch_support"})
+        return {"sent": True}
+    except Exception as exc:
+        logger.warning("Dispatch support message failed for session %s: %s", session_id, exc)
+        return {"sent": False, "reason": str(exc)}
 
 
 async def _send_saved_reply_by_title(

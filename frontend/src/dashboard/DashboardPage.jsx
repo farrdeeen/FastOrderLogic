@@ -38,6 +38,7 @@ const STOCK_RECON_STORAGE_KEY = "fol_stock_recon_in_progress";
 const IndiaMartSection = lazy(() => import("./IndiaMartSection"));
 // Super-admin only and rarely opened — keep it out of the landing bundle too.
 const SqlQuerySection = lazy(() => import("./SqlQuerySection"));
+const ReviewsSection = lazy(() => import("./ReviewsSection"));
 
 // ─── Tiny sparkline SVG ───────────────────────────────────────────────────────
 function Sparkline({ data, color = "#6ee7b7", height = 36 }) {
@@ -634,6 +635,7 @@ export default function DashboardPage({ onOpenNav }) {
   const canSeeStockRecon = useFeature("stock-recon");
   const canSeePaymentRecon = useFeature("payment-recon");
   const canSeeSqlQuery = useFeature("sql-query");
+  const canSeeReviews = useFeature("review-moderation");
   const { isAdmin } = useAccess();
   const { mode, setMode, dark } = useThemeController();
   const isMobile = useIsMobile();
@@ -1001,6 +1003,7 @@ export default function DashboardPage({ onOpenNav }) {
           label: "Payment Recon",
           show: canSeePaymentRecon,
         },
+        { id: "reviews", label: "Reviews", show: canSeeReviews },
         { id: "sql_query", label: "SQL Query", show: canSeeSqlQuery },
       ].filter((tab) => tab.show),
     [
@@ -1012,6 +1015,7 @@ export default function DashboardPage({ onOpenNav }) {
       canSeeStockRecon,
       canSeePaymentRecon,
       canSeeSqlQuery,
+      canSeeReviews,
       isAdmin,
     ],
   );
@@ -1397,6 +1401,13 @@ export default function DashboardPage({ onOpenNav }) {
           <RazorpaySettlementsSection isMobile={isMobile} />
           <DraftInvoicesSection isMobile={isMobile} />
         </>
+      )}
+
+      {/* ══════════ REVIEWS TAB ══════════ */}
+      {activeTab === "reviews" && canSeeReviews && (
+        <Suspense fallback={<div style={styles.emptyState}>Loading reviews…</div>}>
+          <ReviewsSection isMobile={isMobile} />
+        </Suspense>
       )}
 
       {/* ══════════ SQL QUERY TAB ══════════ */}

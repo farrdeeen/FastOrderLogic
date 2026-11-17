@@ -23,6 +23,7 @@ export const ALL_FEATURE_IDS = [
   // Separate grant from wholesale: this one moves the price a customer pays.
   "retail-pricing:edit",
   "sql-query", // raw SELECT/UPDATE on the live DB — super admin by default
+  "review-moderation", // approve / reject buyer reviews before mtm-store shows them
 ];
 
 // The only features a demo account loses. Everything else matches super admin.
@@ -72,6 +73,7 @@ const FEATURE_ALIASES = {
     "retail",
   ],
   "sql-query": ["sql-query", "sql_query", "sqlQuery", "sql"],
+  "review-moderation": ["review-moderation", "review_moderation", "reviewModeration", "reviews"],
 };
 
 const ALIAS_TO_FEATURE = Object.entries(FEATURE_ALIASES).reduce(

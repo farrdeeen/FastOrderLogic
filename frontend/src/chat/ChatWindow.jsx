@@ -60,6 +60,11 @@ const OPERATOR_FLOWS = [
   "dispatch_saved_reply",
   "dispatch_tracking",
   "dispatch_slip",
+  "dispatch_support",
+  "dispatch_tracking_template",
+  "review_request",
+  "review_reminder",
+  "review_opt_out",
 ];
 
 // ── 24h WhatsApp service-window countdown ──────────────────────────────────────

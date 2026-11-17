@@ -442,6 +442,8 @@ async def send_to_number(
     values: Dict[str, Any],
     contact_name: str = "",
     row: Optional[Dict[str, Any]] = None,
+    meta_extra: Optional[Dict[str, Any]] = None,
+    lead_source: str = "admin",
 ) -> Dict[str, Any]:
     """The one per-recipient path: chat session, dedupe, send, log into the chat.
 
@@ -473,10 +475,10 @@ async def send_to_number(
     # affiliate/IndiaMART source — commission is attributed off that column.
     db.execute(
         text(
-            "UPDATE chat_sessions SET lead_source = 'admin', updated_at = :now "
+            "UPDATE chat_sessions SET lead_source = :src, updated_at = :now "
             "WHERE id = :sid AND (lead_source IS NULL OR lead_source = '')"
         ),
-        {"now": datetime.now(), "sid": session["id"]},
+        {"src": lead_source, "now": datetime.now(), "sid": session["id"]},
     )
     db.commit()
 
@@ -508,6 +510,7 @@ async def send_to_number(
             meta["file_name"] = str(values.get("header_filename") or "document.pdf")
     if link:
         meta.update({"product_link": link, "product_name": label or name})
+    meta.update(meta_extra or {})
     message_id = save_message(
         db, session["id"], "system",
         f"[template:{name}] {render_text(template, values) or name}",

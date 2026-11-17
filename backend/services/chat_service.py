@@ -2486,6 +2486,20 @@ async def handle_inbound_message(
         await handle_accounts_reply(db, session_id, phone, text_body, quoted)
         return ""
 
+    # STOP to a review request: record the opt-out and acknowledge, even in human
+    # mode. Order notices are untouched (orders.send_whatsapp is not changed).
+    from services.review_requests import handle_opt_out, opt_out_ack
+    if handle_opt_out(db, session_id, phone, text_body):
+        ack = opt_out_ack(db, text_body)
+        try:
+            wa_resp = await send_text_message(phone, ack)
+            save_message(db, session_id, "system", ack,
+                         wa_message_id=((wa_resp or {}).get("messages") or [{}])[0].get("id"),
+                         meta={"flow": "review_opt_out"})
+        except Exception:
+            logger.warning("Review opt-out ack failed for session %s", session_id, exc_info=True)
+        return ""
+
     if session.get("is_human"):
         logger.info("Human mode ON for session %s — skipping AI", session_id)
         return ""

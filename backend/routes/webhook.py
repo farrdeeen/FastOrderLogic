@@ -331,6 +331,10 @@ async def _process_status_updates(statuses: list[dict]):
                             msg_meta = _json.loads(row.meta) if row.meta else {}
                         except Exception:
                             msg_meta = {}
+                        if msg_meta.get("flow") == "review_request" and msg_meta.get("order_id"):
+                            from services.review_requests import mark_async_failure
+                            mark_async_failure(db, msg_meta["order_id"], "review_request",
+                                               f"code={first_error.get('code')} {error_text}")
                         lead_id = msg_meta.get("affiliate_lead_id") if msg_meta.get("flow") == "affiliate_shop_now" else None
                         if lead_id:
                             error_code = first_error.get("code")

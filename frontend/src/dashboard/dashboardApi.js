@@ -205,3 +205,29 @@ export async function exportSqlXlsx({ columns, rows, name }) {
   const res = await api.post("/sql/export", { columns, rows, name }, { responseType: "blob" });
   return res.data;
 }
+
+// Reviews tab (`review-moderation`) — approve / reject before mtm-store shows them.
+export async function fetchReviews(status = "pending") {
+  const res = await api.get("/reviews/moderation", { params: { status } });
+  return res.data;
+}
+
+export async function decideReview(reviewId, status) {
+  const res = await api.post(`/reviews/moderation/${reviewId}`, { status });
+  return res.data;
+}
+
+export async function fetchReviewFlow() {
+  const res = await api.get("/reviews/flow");
+  return res.data;
+}
+
+export async function saveReviewFlow(values) {
+  const res = await api.put("/reviews/flow/settings", { values });
+  return res.data;
+}
+
+export async function editReviewTemplate(language, body) {
+  const res = await api.post("/reviews/flow/template", { language, body });
+  return res.data;
+}
