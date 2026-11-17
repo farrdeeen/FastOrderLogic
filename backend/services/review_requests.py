@@ -303,7 +303,9 @@ async def _send(db, row: Dict[str, Any], templates: Dict[tuple, Dict[str, Any]],
         text("SELECT id FROM chat_sessions WHERE phone_number = :ph"), {"ph": phone}
     ).scalar()
     lang = pick_language(db, session_id)
-    template = templates.get((TEMPLATE_NAME, lang)) or templates.get((TEMPLATE_NAME, "en"))
+    # The other language when this one is still in Meta review (en was pending
+    # when hi was approved) — a Hindi ask beats burning the request as failed.
+    template = templates.get((TEMPLATE_NAME, lang)) or next(iter(templates.values()), None)
     if not template:
         raise wt.TemplateError("review_request template is not approved yet")
     values = {
@@ -344,6 +346,9 @@ async def run_once(worker: str = "") -> Dict[str, int]:
             return counts
         templates = {(t["name"], t.get("language")): t
                      for t in await wt.list_templates(approved_only=True) if t.get("name") == TEMPLATE_NAME}
+        if not templates:
+            # Nothing approved yet: claim nothing, so the rows wait instead of failing.
+            return counts
         start = _start()
 
         for order_id in due:

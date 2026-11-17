@@ -182,6 +182,26 @@ def test_flow_settings_drive_the_sender():
     assert [s[3] for s in sends] == ["review_request", "review_reminder"], sends
 
 
+def test_language_fallback_and_no_template():
+    Session, sends = make_db(), []
+    wire(Session, sends)
+    from services import whatsapp_templates as wt
+
+    async def none_approved(approved_only=False):
+        return []
+
+    async def only_hi(approved_only=False):
+        return [{"name": "review_request", "language": "hi"}]
+
+    queue(Session, "L1")
+    wt.list_templates = none_approved
+    asyncio.run(rr.run_once("w1"))
+    assert sends == [] and status(Session, "L1")["status"] == "queued", "must wait, not fail"
+    wt.list_templates = only_hi
+    asyncio.run(rr.run_once("w1"))
+    assert [s[1] for s in sends] == ["hi"] and status(Session, "L1")["status"] == "sent"
+
+
 def test_outside_hours_does_nothing():
     Session, sends = make_db(), []
     wire(Session, sends)
