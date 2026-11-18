@@ -747,8 +747,8 @@ def pending_summary(db: Session = Depends(get_db)):
 
 @router.get("/estimate-rates")
 def estimate_rates(number: str, db: Session = Depends(get_db)):
-    """Item rates from a Zoho Books estimate, to fill the review grid's unit
-    prices. Read-only on Zoho; the grid stays hand-editable afterwards."""
+    """GST-exclusive item rates from a Zoho Books estimate, to fill the batch
+    workspace's invoice-rate overrides. Read-only on Zoho; still hand-editable."""
     import requests
     from routes.zoho import ZOHO_API_BASE, zoho_headers
 

@@ -74,9 +74,6 @@ function draftIssues(draft) {
     .filter((i) => !i.product_id)
     .forEach((i) => issues.push(`No product for “${i.raw_name}”`));
   if (!draft.items.some((i) => i.product_id)) issues.push("No items on this row");
-  draft.items
-    .filter((i) => i.product_id && (i.unit_price === "" || i.unit_price == null))
-    .forEach((i) => issues.push(`No rate for “${i.product_name || i.raw_name}”`));
   return issues;
 }
 
@@ -286,16 +283,13 @@ function ReviewRow({
               title="Quantity"
             />
             <input
+              className="f-input mono right"
               style={{ width: 78 }}
               type="number"
               min={0}
               step="0.01"
               value={item.unit_price}
-              onChange={(e) =>
-                setItem(i, { unit_price: e.target.value === "" ? "" : Number(e.target.value) || 0 })
-              }
-              className={`f-input mono right ${item.unit_price === "" ? "error" : ""}`}
-              placeholder="rate"
+              onChange={(e) => setItem(i, { unit_price: Number(e.target.value) || 0 })}
               title="Unit price"
             />
             <button
@@ -588,8 +582,6 @@ export default function BulkOrdersPage({ onBack, onOrdersCreated }) {
   const [parsing, setParsing] = useState(false);
   const [committing, setCommitting] = useState(false);
   const [result, setResult] = useState(null);
-  const [estimateNo, setEstimateNo] = useState("");
-  const [estimateBusy, setEstimateBusy] = useState(false);
   const fileRef = useRef(null);
 
   // Batch tab — the workspace owns its own state; the page only picks the batch.
@@ -677,40 +669,6 @@ export default function BulkOrdersPage({ onBack, onOrdersCreated }) {
       URL.revokeObjectURL(url);
     } catch (err) {
       toast.error(errText(err, "Could not build the format sheet"));
-    }
-  };
-
-  /* Unit prices from a Zoho estimate, for every line whose product it quotes.
-     Only overwrites those lines — the rest, and any later hand edit, stay. */
-  const applyEstimateRates = async () => {
-    if (!estimateNo.trim()) return toast.error("Enter a Zoho estimate number");
-    setEstimateBusy(true);
-    try {
-      const res = await api.get("/bulk-orders/estimate-rates", {
-        params: { number: estimateNo.trim() },
-      });
-      const rates = res.data.rates || {};
-      const hits = drafts.flatMap((d) => d.items).filter((it) => rates[String(it.product_id)] != null).length;
-      setDrafts((prev) =>
-        prev.map((d) => ({
-          ...d,
-          // A line the estimate does not quote is left blank, not at the sheet's
-          // price, so it reads as "needs a rate" and blocks its row until typed.
-          items: d.items.map((it) => ({ ...it, unit_price: rates[String(it.product_id)] ?? "" })),
-        })),
-      );
-      const total = drafts.flatMap((d) => d.items).length;
-      toast.success(
-        `${res.data.estimate_number}: rates applied to ${hits} line${hits === 1 ? "" : "s"}`,
-      );
-      if (hits < total)
-        toast.warn(`${total - hits} line${total - hits === 1 ? "" : "s"} not on the estimate — rate left blank, type it in`);
-      if (res.data.unmatched?.length)
-        toast.warn(`Not in our catalogue: ${res.data.unmatched.join(", ")}`);
-    } catch (err) {
-      toast.error(errText(err, "Could not read that estimate"));
-    } finally {
-      setEstimateBusy(false);
     }
   };
 
@@ -1068,28 +1026,6 @@ export default function BulkOrdersPage({ onBack, onOrdersCreated }) {
 
           {drafts.length > 0 && (
             <>
-              <div
-                style={{ display: "flex", gap: 6, alignItems: "flex-end", marginBottom: 10, flexWrap: "wrap" }}
-              >
-                <div className="f-field" style={{ flex: "0 1 260px" }}>
-                  <label className="f-label">Unit rates from Zoho estimate</label>
-                  <input
-                    className="f-input mono"
-                    value={estimateNo}
-                    onChange={(e) => setEstimateNo(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && applyEstimateRates()}
-                    placeholder="e.g. EST NO-000767 or 767"
-                  />
-                </div>
-                <button
-                  className="f-btn f-btn-secondary f-btn-sm"
-                  onClick={applyEstimateRates}
-                  disabled={estimateBusy}
-                  title="Fill each line's unit price (incl. GST) from the estimate; edit any of them by hand after"
-                >
-                  {estimateBusy ? <span className="f-spinner" /> : "Apply rates"}
-                </button>
-              </div>
               <div style={{ overflowX: "auto" }}>
                 <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
                   <thead>

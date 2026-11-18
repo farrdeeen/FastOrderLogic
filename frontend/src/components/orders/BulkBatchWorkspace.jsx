@@ -692,6 +692,7 @@ export default function BulkBatchWorkspace({
     setZohoEmail("");
     setZohoContact(null);
     setItemPrices({});
+    setEstimateNo("");
     setZohoProgress(null);
     setZohoRef(poNumber || "");
     setSalespersonId("");
@@ -851,6 +852,39 @@ export default function BulkBatchWorkspace({
       toast.error(errText(err, "Could not set the invoice number"));
     } finally {
       setSavingInvoice(false);
+    }
+  };
+
+  /* Invoice rates from a Zoho estimate (GST-exclusive, like the inputs). An
+     item the estimate does not quote is left blank, i.e. bills the order's own
+     price; any rate can still be typed over afterwards. */
+  const [estimateNo, setEstimateNo] = useState("");
+  const [estimateBusy, setEstimateBusy] = useState(false);
+  const applyEstimateRates = async () => {
+    if (!estimateNo.trim()) return toast.error("Enter a Zoho estimate number");
+    setEstimateBusy(true);
+    try {
+      const res = await api.get("/bulk-orders/estimate-rates", {
+        params: { number: estimateNo.trim() },
+      });
+      const rates = res.data.rates || {};
+      const items = batch?.summary || [];
+      const next = {};
+      items.forEach((s) => {
+        const r = rates[String(s.product_id)];
+        next[s.product_id] = r == null ? "" : String(r);
+      });
+      setItemPrices(next);
+      const hits = items.filter((s) => rates[String(s.product_id)] != null).length;
+      toast.success(`${res.data.estimate_number}: rates set for ${hits} of ${items.length} items`);
+      if (hits < items.length)
+        toast.warn(
+          `${items.length - hits} item${items.length - hits === 1 ? "" : "s"} not on the estimate — left blank (bills the order price)`,
+        );
+    } catch (err) {
+      toast.error(errText(err, "Could not read that estimate"));
+    } finally {
+      setEstimateBusy(false);
     }
   };
 
@@ -1159,6 +1193,23 @@ export default function BulkBatchWorkspace({
             <div className="bw-card">
               <div className="bw-card-title">
                 Items in this batch · Invoice ₹/unit (excl. GST)
+              </div>
+              <div className="bw-row" style={{ marginBottom: 8 }}>
+                <input
+                  className="f-input mono"
+                  value={estimateNo}
+                  onChange={(e) => setEstimateNo(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && applyEstimateRates()}
+                  placeholder="Zoho estimate no. — e.g. EST NO-000767 or 767"
+                />
+                <button
+                  className="f-btn f-btn-secondary f-btn-sm"
+                  onClick={applyEstimateRates}
+                  disabled={estimateBusy}
+                  title="Fill each item's invoice rate from the estimate; edit any of them by hand after"
+                >
+                  {estimateBusy ? "…" : "Apply rates"}
+                </button>
               </div>
               <div className="bw-items">
                 {batch.summary.map((s) => (
