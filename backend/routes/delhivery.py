@@ -471,7 +471,13 @@ async def push_order_to_delhivery(
     }
 
     if payload.e_waybill:
-        delhivery_order["e_waybill_id"] = payload.e_waybill
+        # ponytail: Delhivery's public docs don't name the create-API key, and
+        # e_waybill_id alone got >₹50k pushes rejected; "ewbn" is the key their
+        # e-waybill APIs use. Unknown keys are ignored, so send both until the
+        # logged reply below shows which one sticks, then drop the other.
+        ewb = payload.e_waybill.strip()
+        delhivery_order["ewbn"] = ewb
+        delhivery_order["e_waybill_id"] = ewb
 
     body_data = {
         "shipments": [delhivery_order],
@@ -489,6 +495,10 @@ async def push_order_to_delhivery(
 
     url = f"{BASE_URL}/api/cmu/create.json"
     r = await _post(url, body_data)
+    # Delhivery rejects with HTTP 200 + a reason only in the body; without this
+    # line the reason reaches the browser and nowhere else.
+    logger.info("Delhivery create %s (ewb=%s) -> %s %s",
+                payload.order_id, payload.e_waybill or "-", r.status_code, r.text[:1000])
 
     if r.status_code not in (200, 201):
         try:
