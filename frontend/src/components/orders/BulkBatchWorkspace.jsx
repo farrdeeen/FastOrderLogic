@@ -28,7 +28,7 @@ import api from "../../api/axiosInstance";
 import { toast } from "./ToastSystem";
 import { fmtCurrency } from "./helpers";
 import { COURIERS, courierTheme } from "./courierTheme";
-import { downloadBulkSlips, printBulkSlips } from "./bulkSlipHtml";
+import { printBulkSlips } from "./bulkSlipHtml";
 
 function errText(err, fallback) {
   const detail = err?.response?.data?.detail;
@@ -1053,15 +1053,38 @@ export default function BulkBatchWorkspace({
     }
   };
 
-  const downloadSlips = async () => {
+  const [slipBusy, setSlipBusy] = useState(false);
+  // Vector PDFs from the server, one per order. Separate = one request per
+  // order (spaced, since Chrome drops back-to-back downloads); zip = one request.
+  const downloadSlips = async (asZip) => {
     const ids = orders.filter((o) => selected.has(o.order_id)).map((o) => o.order_id);
     if (!ids.length) return toast.error("Select at least one order");
+    const fetchPdf = async (orderIds) => {
+      const res = await api.post(
+        "/bulk-orders/slips/pdf",
+        { order_ids: orderIds, template_id: templateId ? Number(templateId) : null, size: slipSize, zip: asZip },
+        { responseType: "blob" },
+      );
+      const cd = res.headers["content-disposition"] || "";
+      const star = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+      const plain = /filename="([^"]+)"/i.exec(cd);
+      const name = star ? decodeURIComponent(star[1]) : plain ? plain[1] : "slips.pdf";
+      saveBlob(res.data, name);
+    };
+    setSlipBusy(true);
     try {
-      const res = await api.post("/bulk-orders/slips", { order_ids: ids });
-      const template = templates.find((t) => String(t.template_id) === String(templateId));
-      await downloadBulkSlips({ slips: res.data, template, size: slipSize });
+      if (asZip) {
+        await fetchPdf(ids);
+      } else {
+        for (const id of ids) {
+          await fetchPdf([id]);
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
     } catch (err) {
-      toast.error(errText(err, "Could not build the slips"));
+      toast.error(errText(err, "Could not build the slip PDFs"));
+    } finally {
+      setSlipBusy(false);
     }
   };
 
@@ -1450,10 +1473,19 @@ export default function BulkBatchWorkspace({
             </button>
             <button
               className="f-btn f-btn-secondary f-btn-sm"
-              onClick={downloadSlips}
-              title="Saves each selected slip as its own file, named by order id and ship-to name"
+              onClick={() => downloadSlips(false)}
+              disabled={slipBusy}
+              title="Saves each selected slip as its own PDF, named by order id and ship-to name"
             >
-              ⬇️ Save {selected.size || ""} slips separately
+              ⬇️ Save {selected.size || ""} slip PDFs
+            </button>
+            <button
+              className="f-btn f-btn-secondary f-btn-sm"
+              onClick={() => downloadSlips(true)}
+              disabled={slipBusy}
+              title="The same per-order PDFs, packed into one zip"
+            >
+              {slipBusy ? "⏳ Building PDFs…" : `🗜️ Zip ${selected.size || ""} slip PDFs`}
             </button>
           </div>
 

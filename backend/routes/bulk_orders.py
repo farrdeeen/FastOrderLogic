@@ -22,9 +22,11 @@ operation and no second version to keep in step.
 
 import logging
 import re
+import zipfile
 from datetime import datetime
 from io import BytesIO
 from typing import List, Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import Response
@@ -54,6 +56,7 @@ from services.bulk_order_service import (
     remarks_for,
     template_row,
 )
+from services.bulk_slip_pdf import load_logo, slip_pdf
 from services.chat_media_service import save_media_bytes
 from services.courier_tracking import tracking_for
 from services.shipment_tracker import RTO_SQL, ensure_table as ensure_tracking_table
@@ -200,6 +203,12 @@ class TemplatePayload(BaseModel):
 
 class SlipRequest(BaseModel):
     order_ids: List[str]
+
+
+class SlipPdfRequest(SlipRequest):
+    template_id: Optional[int] = None
+    size: str = "A5"
+    zip: bool = False
 
 
 class SerialEntry(BaseModel):
@@ -1310,6 +1319,52 @@ def slip_data(payload: SlipRequest, db: Session = Depends(get_db)):
     if not slips:
         raise HTTPException(404, "None of those orders were found")
     return slips
+
+
+def _slip_filename(slip: dict) -> str:
+    """"06209#08793" + "Ravi K/Sons" → "06209-08793 - Ravi K-Sons.pdf"."""
+    def clean(v):
+        return re.sub(r"\s+", " ", re.sub(r'[#/\\:*?"<>|]+', "-", str(v or ""))).strip()
+    name = clean((slip.get("address") or {}).get("name"))
+    return f"{clean(slip['order_id'])}{' - ' + name if name else ''}.pdf"
+
+
+@router.post("/slips/pdf")
+def slip_pdfs(payload: SlipPdfRequest, db: Session = Depends(get_db)):
+    """Vector PDF slips, one file per order: a lone PDF for one order without
+    zip, otherwise a zip of them. The print-together job stays HTML (/slips)."""
+    slips = slip_data(payload, db)
+    template = None
+    if payload.template_id:
+        row = db.execute(
+            text("SELECT name, logo_url, warehouse_address FROM dispatch_templates WHERE template_id = :t"),
+            {"t": payload.template_id},
+        ).mappings().first()
+        template = dict(row) if row else None
+    logo = load_logo(template.get("logo_url")) if template else None
+    files = [(_slip_filename(s), slip_pdf(s, template, payload.size, logo)) for s in slips]
+
+    if len(files) == 1 and not payload.zip:
+        name, blob = files[0]
+        media_type = "application/pdf"
+    else:
+        buf = BytesIO()
+        # PDFs are already compressed; order ids lead every name, so none collide.
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
+            for fname, pdf in files:
+                zf.writestr(fname, pdf)
+        blob = buf.getvalue()
+        name = f"slips-{datetime.now():%Y%m%d-%H%M}.zip"
+        media_type = "application/zip"
+    # filename* carries non-ASCII names; the plain one is the ASCII fallback.
+    ascii_name = name.encode("ascii", "replace").decode().replace("?", "_")
+    return Response(
+        content=blob,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(name)}',
+        },
+    )
 
 
 # ── Templates ────────────────────────────────────────────────────────────────
