@@ -287,6 +287,12 @@ function applyFilters(orders, filters) {
   // a payment nor an invoice and must stay out of the "pending" filters.
   const isCancelled = (o) =>
     isRejected(o) || (o.payment_status || "").toLowerCase() === "cancelled";
+  // An invoiced order is settled as far as payment chasing goes: once it has a
+  // real invoice number it never shows as payment pending. "NA" is not one.
+  const hasInvoice = (o) => {
+    const inv = (o.invoice_number || "").trim().toUpperCase();
+    return inv !== "" && inv !== "NA";
+  };
 
   return orders.filter((o) => {
     const cust = o.customer || {};
@@ -312,7 +318,7 @@ function applyFilters(orders, filters) {
     if (quick_status) {
       switch (quick_status) {
         case "payment_pending":
-          if (isCancelled(o)) return false;
+          if (isCancelled(o) || hasInvoice(o)) return false;
           if (o.payment_status?.toLowerCase() === "paid") return false;
           break;
         case "shipping_pending":
@@ -355,6 +361,8 @@ function applyFilters(orders, filters) {
       payment_status &&
       o.payment_status?.toLowerCase() !== payment_status.toLowerCase()
     )
+      return false;
+    if (payment_status.toLowerCase() === "pending" && (isCancelled(o) || hasInvoice(o)))
       return false;
     if (
       delivery_status &&
