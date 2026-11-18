@@ -28,7 +28,7 @@ import api from "../../api/axiosInstance";
 import { toast } from "./ToastSystem";
 import { fmtCurrency } from "./helpers";
 import { COURIERS, courierTheme } from "./courierTheme";
-import { printBulkSlips } from "./bulkSlipHtml";
+import { downloadBulkSlips, printBulkSlips } from "./bulkSlipHtml";
 
 function errText(err, fallback) {
   const detail = err?.response?.data?.detail;
@@ -1053,6 +1053,18 @@ export default function BulkBatchWorkspace({
     }
   };
 
+  const downloadSlips = async () => {
+    const ids = orders.filter((o) => selected.has(o.order_id)).map((o) => o.order_id);
+    if (!ids.length) return toast.error("Select at least one order");
+    try {
+      const res = await api.post("/bulk-orders/slips", { order_ids: ids });
+      const template = templates.find((t) => String(t.template_id) === String(templateId));
+      await downloadBulkSlips({ slips: res.data, template, size: slipSize });
+    } catch (err) {
+      toast.error(errText(err, "Could not build the slips"));
+    }
+  };
+
   const allSelected = orders.length > 0 && selected.size === orders.length;
 
   const parties = useMemo(
@@ -1435,6 +1447,13 @@ export default function BulkBatchWorkspace({
             </div>
             <button className="f-btn f-btn-secondary f-btn-sm" onClick={printSlips}>
               🖨️ Print {selected.size || ""} slips
+            </button>
+            <button
+              className="f-btn f-btn-secondary f-btn-sm"
+              onClick={downloadSlips}
+              title="Saves each selected slip as its own file, named by order id and ship-to name"
+            >
+              ⬇️ Save {selected.size || ""} slips separately
             </button>
           </div>
 

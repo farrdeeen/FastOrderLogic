@@ -233,3 +233,29 @@ export function printBulkSlips({ slips, template, size }) {
   );
   return true;
 }
+
+/** "06209#08793" + "Ravi K/Sons" → "06209-08793 - Ravi K-Sons". */
+export function slipFileName(slip) {
+  const clean = (s) =>
+    String(s ?? "").replace(/[#/\\:*?"<>|]+/g, "-").replace(/\s+/g, " ").trim();
+  const name = clean(slip.address?.name);
+  return `${clean(slip.order_id)}${name ? ` - ${name}` : ""}.html`;
+}
+
+/* One file per slip, same renderer as the print job. Downloads are spaced out
+   because Chrome drops back-to-back programmatic clicks; it asks once to allow
+   multiple downloads for the site. */
+export async function downloadBulkSlips({ slips, template, size }) {
+  for (const slip of slips) {
+    const html = buildBulkSlipHtml({ slips: [slip], template, size });
+    const url = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = slipFileName(slip);
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    await new Promise((r) => setTimeout(r, 300));
+  }
+}

@@ -1109,9 +1109,9 @@ def set_order_remark(po_number: str, payload: RemarkPayload, db: Session = Depen
 _REPORT_HEADERS = [
     "PO Number", "PO Date", "Party", "Order ID", "Consignee", "Mobile",
     "City", "State", "Pincode", "Items", "Srno", "Amount", "Courier", "AWB",
-    "Invoice No.", "Remark", "Payment", "Delivery Status",
+    "Tracking Link", "Invoice No.", "Remark", "Payment", "Delivery Status",
 ]
-_REPORT_WIDTHS = [11, 12, 22, 16, 26, 14, 16, 16, 10, 40, 20, 12, 13, 20, 14, 30, 11, 14]
+_REPORT_WIDTHS = [11, 12, 22, 16, 26, 14, 16, 16, 10, 40, 20, 12, 13, 20, 48, 14, 30, 11, 14]
 
 
 def _report_item_lines(items: list) -> list:
@@ -1208,6 +1208,7 @@ def batch_report(party: Optional[str] = None, db: Session = Depends(get_db)):
             float(row["total_amount"] or 0),
             tracking["label"] if pushed else "",
             tracking["awb"] if pushed else "",
+            tracking["link"],
             row["invoice_number"] or "",
             row["bulk_remark"] or "",
             row["payment_status"] or "",
@@ -1215,7 +1216,7 @@ def batch_report(party: Optional[str] = None, db: Session = Depends(get_db)):
         ])
         # Further items/serials sit under the order on their own rows, order cells blank.
         for name, srno in lines[1:]:
-            sheet_rows.append([None] * 9 + [name, srno] + [None] * 7)
+            sheet_rows.append([None] * 9 + [name, srno] + [None] * (len(_REPORT_HEADERS) - 11))
 
     label = re.sub(r"[^A-Za-z0-9._-]+", "-", party or "all-parties").strip("-") or "all"
     blob = write_sheet(
