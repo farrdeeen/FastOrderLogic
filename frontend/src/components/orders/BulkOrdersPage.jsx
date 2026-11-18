@@ -74,6 +74,9 @@ function draftIssues(draft) {
     .filter((i) => !i.product_id)
     .forEach((i) => issues.push(`No product for “${i.raw_name}”`));
   if (!draft.items.some((i) => i.product_id)) issues.push("No items on this row");
+  draft.items
+    .filter((i) => i.product_id && (i.unit_price === "" || i.unit_price == null))
+    .forEach((i) => issues.push(`No rate for “${i.product_name || i.raw_name}”`));
   return issues;
 }
 
@@ -283,13 +286,16 @@ function ReviewRow({
               title="Quantity"
             />
             <input
-              className="f-input mono right"
               style={{ width: 78 }}
               type="number"
               min={0}
               step="0.01"
               value={item.unit_price}
-              onChange={(e) => setItem(i, { unit_price: Number(e.target.value) || 0 })}
+              onChange={(e) =>
+                setItem(i, { unit_price: e.target.value === "" ? "" : Number(e.target.value) || 0 })
+              }
+              className={`f-input mono right ${item.unit_price === "" ? "error" : ""}`}
+              placeholder="rate"
               title="Unit price"
             />
             <button
@@ -688,14 +694,17 @@ export default function BulkOrdersPage({ onBack, onOrdersCreated }) {
       setDrafts((prev) =>
         prev.map((d) => ({
           ...d,
-          items: d.items.map((it) =>
-            rates[String(it.product_id)] == null ? it : { ...it, unit_price: rates[String(it.product_id)] },
-          ),
+          // A line the estimate does not quote is left blank, not at the sheet's
+          // price, so it reads as "needs a rate" and blocks its row until typed.
+          items: d.items.map((it) => ({ ...it, unit_price: rates[String(it.product_id)] ?? "" })),
         })),
       );
+      const total = drafts.flatMap((d) => d.items).length;
       toast.success(
         `${res.data.estimate_number}: rates applied to ${hits} line${hits === 1 ? "" : "s"}`,
       );
+      if (hits < total)
+        toast.warn(`${total - hits} line${total - hits === 1 ? "" : "s"} not on the estimate — rate left blank, type it in`);
       if (res.data.unmatched?.length)
         toast.warn(`Not in our catalogue: ${res.data.unmatched.join(", ")}`);
     } catch (err) {

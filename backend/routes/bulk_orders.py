@@ -951,12 +951,14 @@ def get_batch(po_number: str, db: Session = Depends(get_db)):
     invoices = {o["invoice_number"] for o in orders if o["invoice_number"]}
 
     master_id = orders[0].get("bulk_master_customer_id")
-    master_name = ""
+    master_name = master_email = ""
     if master_id:
-        master_name = db.execute(
-            text("SELECT name FROM offline_customer WHERE customer_id = :cid"),
+        row = db.execute(
+            text("SELECT name, email FROM offline_customer WHERE customer_id = :cid"),
             {"cid": master_id},
-        ).scalar() or ""
+        ).fetchone()
+        if row:
+            master_name, master_email = row.name or "", (row.email or "").strip()
 
     return {
         "po_number": po_number,
@@ -965,6 +967,8 @@ def get_batch(po_number: str, db: Session = Depends(get_db)):
         # to say so, and to explain why the consignee column reads off addresses.
         "master_customer_id": master_id,
         "master_customer_name": master_name,
+        # Pre-fills the workspace's Zoho-customer email; the operator can change it.
+        "master_customer_email": master_email,
         "po_date": meta["date"],
         "order_count": len(orders),
         "total_amount": sum(float(o["total_amount"] or 0) for o in orders),

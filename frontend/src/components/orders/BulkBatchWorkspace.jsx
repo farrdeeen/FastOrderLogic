@@ -697,6 +697,14 @@ export default function BulkBatchWorkspace({
     setSalespersonId("");
   }, [poNumber]);
 
+  // Default the Zoho email to the master customer's, once per batch. Only
+  // fills a blank field, so an email the operator typed is never replaced.
+  const masterEmail =
+    batch?.po_number === poNumber ? batch?.master_customer_email || "" : "";
+  useEffect(() => {
+    if (masterEmail) setZohoEmail((cur) => cur || masterEmail);
+  }, [masterEmail]);
+
   // Default to the first template once the page has loaded them, but never
   // stomp a choice the operator has already made.
   useEffect(() => {
@@ -1227,7 +1235,9 @@ export default function BulkBatchWorkspace({
                 <div className={`bw-hint${zohoContact ? " ok" : ""}`}>
                   {zohoContact
                     ? `✓ ${zohoContact.contact_name} — each selected order gets its own invoice against this customer, shipped to its own address.`
-                    : "Matched by email to an existing Zoho contact."}
+                    : masterEmail && zohoEmail.trim() === masterEmail
+                      ? "Master customer's email — change it if Zoho has them under another, then Match."
+                      : "Matched by email to an existing Zoho contact."}
                 </div>
               </div>
 
