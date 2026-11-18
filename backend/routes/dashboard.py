@@ -144,9 +144,9 @@ _REPLACEMENT = "INSTR(LOWER(o.invoice_number),'replace')>0"
 #
 #     paid  +  an AWB (it shipped)  +  not rejected
 #
-# "self collect" and "porter" are real AWB values (the customer collected, or a
-# local rider took it), so only a missing/blank AWB or the "To be assigned"
-# placeholder fails the shipped test.
+# Business rule: ANYTHING in the AWB cell means dispatched ("self collect",
+# "porter", a transporter name, even a placeholder). Only an empty cell
+# (NULL or blank) means not dispatched.
 #
 # There is deliberately NO serial-number leg. It was measured against live data
 # and did almost nothing — requiring full serials changed the 12-month count by
@@ -156,10 +156,7 @@ _REPLACEMENT = "INSTR(LOWER(o.invoice_number),'replace')>0"
 # back, the serials are in device_transaction WHERE in_out = 2 — not
 # order_details.sr_no (legacy, nothing written since 2026-04-27) and not the
 # serial_numbers table (exists, holds 0 rows).
-_AWB_PRESENT = (
-    "{a}.awb_number IS NOT NULL AND TRIM({a}.awb_number) <> '' "
-    "AND LOWER(TRIM({a}.awb_number)) <> 'to be assigned'"
-)
+_AWB_PRESENT = "{a}.awb_number IS NOT NULL AND TRIM({a}.awb_number) <> ''"
 
 
 def _converted(alias: str = "o") -> str:
@@ -1277,7 +1274,9 @@ def get_invoice_pending(
                 o.invoice_number IS NULL
                 OR TRIM(o.invoice_number) = ''
             )
-              AND UPPER(COALESCE(o.order_status, '')) <> 'REJECTED'
+              -- Cancelled (rejected, payment cancelled) orders owe no invoice.
+              AND LEFT(UPPER(COALESCE(o.order_status, '')), 3) <> 'REJ'
+              AND LOWER(COALESCE(o.payment_status, '')) <> 'cancelled'
             ORDER BY customer_name ASC, o.created_at ASC, o.order_id ASC, oi.item_id ASC
         """),
     ).fetchall()

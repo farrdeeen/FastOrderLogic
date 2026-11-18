@@ -283,6 +283,10 @@ function applyFilters(orders, filters) {
     ["REJECTED", "REJ", "CANCELLED", "CANCELED"].includes(
       (o.order_status || "").toUpperCase(),
     );
+  // Cancelled = rejected; its payment is cancelled too, so it is owed neither
+  // a payment nor an invoice and must stay out of the "pending" filters.
+  const isCancelled = (o) =>
+    isRejected(o) || (o.payment_status || "").toLowerCase() === "cancelled";
 
   return orders.filter((o) => {
     const cust = o.customer || {};
@@ -308,6 +312,7 @@ function applyFilters(orders, filters) {
     if (quick_status) {
       switch (quick_status) {
         case "payment_pending":
+          if (isCancelled(o)) return false;
           if (o.payment_status?.toLowerCase() === "paid") return false;
           break;
         case "shipping_pending":
@@ -321,6 +326,7 @@ function applyFilters(orders, filters) {
           if (o.serial_status === "complete") return false;
           break;
         case "invoice_pending": {
+          if (isCancelled(o)) return false;
           const inv = (o.invoice_number || "").trim();
           if (inv && inv !== "") return false;
           break;
@@ -356,6 +362,7 @@ function applyFilters(orders, filters) {
     )
       return false;
     if (pending_invoice) {
+      if (isCancelled(o)) return false;
       const inv = (o.invoice_number || "").trim();
       if (inv && inv !== "") return false;
     }

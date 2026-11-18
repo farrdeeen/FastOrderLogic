@@ -690,6 +690,7 @@ def pending_summary(db: Session = Depends(get_db)):
                    SUM(CASE WHEN {RTO_SQL} THEN 1 ELSE 0 END) AS pending_rto
             FROM orders o
             WHERE bulk_po IS NOT NULL AND bulk_po <> ''
+              AND LEFT(UPPER(COALESCE(order_status,'')),3) <> 'REJ'
             GROUP BY bulk_po
             HAVING pending_push > 0 OR pending_invoice > 0 OR pending_rto > 0
             ORDER BY last_at DESC
@@ -715,6 +716,7 @@ def pending_summary(db: Session = Depends(get_db)):
             LEFT JOIN offline_customer oc ON oc.customer_id = o.offline_customer_id
             LEFT JOIN address a ON a.address_id = o.address_id
             WHERE o.bulk_po IS NOT NULL AND o.bulk_po <> ''
+              AND LEFT(UPPER(COALESCE(o.order_status,'')),3) <> 'REJ'
               AND (NOT {_PUSHED_SQL.replace("awb_number", "o.awb_number")}
                    OR NOT {_INVOICED_SQL.replace("invoice_number", "o.invoice_number")}
                    OR {RTO_SQL})

@@ -567,7 +567,7 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
                     :offline_customer_id,
                     :address_id,
                     :channel,
-                    'pending',
+                    :payment_status,
                     'NOT_SHIPPED',
                     :total_items,
                     :subtotal,
@@ -588,6 +588,10 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
                 "address_id":          address_id,
                 "channel":             "offline" if (wholesaler or staff_order) else AI_CHANNEL,
                 "payment_type":        payment_type,
+                # Staff (admin WhatsApp) orders are done deals, like the order
+                # form's offline orders. Wholesaler orders stay pending: they
+                # really are unpaid until Razorpay confirms.
+                "payment_status":      "paid" if staff_order else "pending",
                 "total_items":         total_items_count,
                 "subtotal":            float(subtotal),
                 "delivery_charge":     float(delivery_charge),

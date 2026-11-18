@@ -487,6 +487,16 @@ def _get_order_summary(db: Session, order_id: str):
     return _row_to_dict(row) if row else None
 
 
+def initial_payment_status(channel: str, payment_type: str) -> str:
+    """Status a staff-created order starts with. Offline orders are counter/B2B
+    sales staff enter after the deal is done — paid whatever the type (UPI,
+    online, credit…). Only prepaid used to count, which left every UPI/credit
+    offline order 'pending' forever and sank the dashboard's offline conversion."""
+    if (channel or "").strip().lower() == "offline":
+        return "paid"
+    return "paid" if (payment_type or "").strip().lower() == "prepaid" else "pending"
+
+
 # ================================
 # CREATE ORDER
 # ================================
@@ -510,8 +520,7 @@ async def create_order(data: OrderCreate, db: Session = Depends(get_db)):
     if data.delivery_charge and total_qty > 0:
         delivery_per_unit = round(data.delivery_charge / total_qty, 2)
 
-    payment_type_normalized = (data.payment_type or "").strip().lower()
-    payment_status = "paid" if payment_type_normalized == "prepaid" else "pending"
+    payment_status = initial_payment_status(data.channel, data.payment_type)
 
     # Both order_id and order_index are read-then-write, so a losing race shows
     # up as a duplicate-key error rather than bad data. Re-derive and retry.
@@ -1758,6 +1767,7 @@ def reject_order(order_id: str, db: Session = Depends(get_db)):
     is_offline = str(order.channel or "").strip().lower() == "offline"
     try:
         order.order_status = "REJECTED"
+        order.payment_status = "cancelled"  # a rejected order's payment is cancelled too
         order.invoice_number = "NA"
         if is_offline:
             order.total_amount = 0
@@ -1794,6 +1804,8 @@ def unreject_order(order_id: str, db: Session = Depends(get_db)):
     if order.order_status != "REJECTED":
         raise HTTPException(status_code=400, detail="Order is not rejected")
     try:
+        if order.payment_status == "cancelled":
+            order.payment_status = "pending"  # reject cancelled it; restore as owed
         order.order_status = "APPR" if order.payment_status == "paid" else "PEND"
         # Only rebuild a total that was actually zeroed — an order left at its
         # real value (any non-offline channel) must not be recomputed, or a
@@ -1849,7 +1861,8 @@ def clone_order(order_id: str, user=Depends(require_user), db: Session = Depends
             offline_customer_id=src.offline_customer_id, address_id=src.address_id,
             total_items=src.total_items, subtotal=src.subtotal, gst=src.gst,
             delivery_charge=src.delivery_charge, total_amount=total,
-            channel=src.channel, payment_status="pending", payment_type=src.payment_type,
+            channel=src.channel, payment_status=initial_payment_status(src.channel, src.payment_type),
+            payment_type=src.payment_type,
             delivery_status="NOT_SHIPPED", created_at=now, updated_at=now,
             order_index=order_index, remarks=f"Cloned from {order_id}",
         )

@@ -129,7 +129,7 @@ def test_converted_is_paid_shipped_and_not_rejected():
     joins on every order query."""
     clause = dash._converted("o")
     assert "payment_status" in clause
-    assert "awb_number" in clause and "to be assigned" in clause
+    assert "awb_number IS NOT NULL" in clause and "to be assigned" not in clause
     assert "'REJ'" in clause
     assert "total_serials" not in clause and "device_transaction" not in clause
 
