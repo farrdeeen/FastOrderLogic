@@ -944,6 +944,28 @@ export default function OrderLightbox({
     }
   };
 
+  const [cloning, setCloning] = useState(false);
+  const handleClone = async () => {
+    if (
+      !window.confirm(
+        `Place ${order.order_id} again for ${cust?.name || "this customer"}, dated today?`,
+      )
+    )
+      return;
+    setCloning(true);
+    try {
+      const res = await api.post(
+        `/orders/${encodeURIComponent(order.order_id)}/clone`,
+      );
+      toast.success(`Order ${res.data.order_id} created`);
+      onAction && onAction(order.order_id, "refresh");
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Failed to clone order");
+    } finally {
+      setCloning(false);
+    }
+  };
+
   const handlePrintOfflinePOD = async () => {
     try {
       const res = await api.get(
@@ -2417,6 +2439,15 @@ export default function OrderLightbox({
                 </span>
               </button>
             )}
+
+            <button
+              className="lb-btn lb-btn-secondary"
+              onClick={handleClone}
+              disabled={cloning}
+              title="Place this same order again, dated today"
+            >
+              {cloning ? "…" : "📋 Clone Order"}
+            </button>
 
             <div style={{ flex: 1 }} />
 

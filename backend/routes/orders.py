@@ -1817,6 +1817,71 @@ def unreject_order(order_id: str, db: Session = Depends(get_db)):
 
 
 # ================================
+# CLONE ORDER — same customer, address, lines and prices, dated now
+# ================================
+@router.post("/{order_id}/clone")
+def clone_order(order_id: str, user=Depends(require_user), db: Session = Depends(get_db)):
+    """A repeat order for the same buyer. Only what defines the order is copied:
+    customer, address, channel, payment type and every line at its price.
+    Payment, shipment, serials, invoice and remarks start fresh. The WhatsApp
+    setting follows the source order, so its notifications behave the same."""
+    src = db.query(Order).filter(Order.order_id == order_id).first()
+    if not src:
+        raise HTTPException(status_code=404, detail="Order not found")
+    items = db.execute(
+        text("SELECT product_id, quantity, unit_price, total_price FROM order_items WHERE order_id = :oid"),
+        {"oid": order_id},
+    ).fetchall()
+    if not items:
+        raise HTTPException(status_code=400, detail="Order has no items to clone")
+    cust_id = src.offline_customer_id or src.customer_id
+    if not cust_id:
+        raise HTTPException(status_code=400, detail="Order has no customer")
+
+    # A rejected offline order had its total zeroed; the lines still hold it.
+    total = float(src.total_amount or 0) or float(sum(float(i.total_price or 0) for i in items))
+    now = datetime.now()
+    order = None
+    for attempt in range(ORDER_KEY_RETRIES):
+        new_id, order_index = next_order_keys(db, f"{cust_id:05d}")
+        candidate = Order(
+            order_id=new_id, customer_id=src.customer_id,
+            offline_customer_id=src.offline_customer_id, address_id=src.address_id,
+            total_items=src.total_items, subtotal=src.subtotal, gst=src.gst,
+            delivery_charge=src.delivery_charge, total_amount=total,
+            channel=src.channel, payment_status="pending", payment_type=src.payment_type,
+            delivery_status="NOT_SHIPPED", created_at=now, updated_at=now,
+            order_index=order_index, remarks=f"Cloned from {order_id}",
+        )
+        db.add(candidate)
+        try:
+            db.commit()
+            order = candidate
+            break
+        except IntegrityError:
+            db.rollback()
+    if order is None:
+        raise HTTPException(status_code=409, detail="Could not allocate a unique order id — please retry")
+
+    for it in items:
+        item_id = db.execute(text("""
+            INSERT INTO order_items (order_id, product_id, quantity, unit_price, total_price)
+            VALUES (:oid, :pid, :qty, :unit, :line_total)
+        """), {"oid": new_id, "pid": it.product_id, "qty": it.quantity,
+               "unit": it.unit_price, "line_total": it.total_price}).lastrowid
+        db.execute(text("""
+            INSERT INTO order_details (item_id, order_id, product_id, sr_no)
+            VALUES (:item_id, :order_id, :product_id, NULL)
+        """), {"item_id": item_id, "order_id": new_id, "product_id": it.product_id})
+    if ensure_order_preference_columns(db):
+        db.execute(text("UPDATE orders SET send_whatsapp = :w WHERE order_id = :oid"),
+                   {"w": 1 if order_allows_whatsapp(db, order_id) else 0, "oid": new_id})
+    db.commit()
+    notify_order_change(new_id, "created")
+    return {"success": True, "order_id": new_id}
+
+
+# ================================
 # UPDATE AWB NUMBER MANUALLY
 # ================================
 @router.put("/{order_id}/update-awb")

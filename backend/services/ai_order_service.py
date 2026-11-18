@@ -343,7 +343,8 @@ def price_order(order_data: dict, db: Session, wholesale: Optional[dict] = None)
 
 def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = None,
                    phone: Optional[str] = None, payment_type: str = "online",
-                   staff_order: bool = False) -> dict:
+                   staff_order: bool = False, remark: Optional[str] = None,
+                   placed_by: str = "admin") -> dict:
     """
     Create an order in the database from AI-collected customer details.
 
@@ -446,8 +447,10 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
     if extra_names:
         remark_parts.append(f"Extra items: {', '.join(extra_names)}")
     if staff_order:
-        remark_parts.append(f"Placed by admin on WhatsApp ({payment_type})")
-    remarks = " | ".join(remark_parts) or None
+        remark_parts.append(f"Placed by {placed_by} on WhatsApp ({payment_type})")
+    if remark:
+        remark_parts.append(remark)
+    remarks = " | ".join(remark_parts)[:255] or None
 
     # ── Dedup: don't re-place an order the customer already has ─────────────────
     # Any-channel dedup: if this customer already ordered the SAME product recently

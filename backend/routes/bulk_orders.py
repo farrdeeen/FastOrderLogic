@@ -48,6 +48,7 @@ from services.bulk_order_service import (
     TEMPLATE_HEADERS,
     TEMPLATE_WIDTHS,
     customer_name_for,
+    estimate_unit_rates,
     one_line,
     parse_sheet,
     remarks_for,
@@ -742,6 +743,37 @@ def pending_summary(db: Session = Depends(get_db)):
         }
         for c in counts
     ]
+
+
+@router.get("/estimate-rates")
+def estimate_rates(number: str, db: Session = Depends(get_db)):
+    """Item rates from a Zoho Books estimate, to fill the review grid's unit
+    prices. Read-only on Zoho; the grid stays hand-editable afterwards."""
+    import requests
+    from routes.zoho import ZOHO_API_BASE, zoho_headers
+
+    number = number.strip()
+    if not number:
+        raise HTTPException(400, "Enter an estimate number")
+    found = requests.get(f"{ZOHO_API_BASE}/estimates", headers=zoho_headers(),
+                         params={"estimate_number_contains": number}, timeout=20).json()
+    if found.get("code") != 0:
+        raise HTTPException(502, f"Zoho: {found.get('message') or 'lookup failed'}")
+    # "EST NO-000767" or just "767": the full number, else the same trailing digits.
+    digits = lambda v: str(int(re.sub(r"\D", "", v) or 0))
+    ests = found.get("estimates") or []
+    match = next((e for e in ests if str(e.get("estimate_number", "")).lower() == number.lower()), None) \
+        or next((e for e in ests if digits(str(e.get("estimate_number", ""))) == digits(number)), None)
+    if not match:
+        raise HTTPException(404, f"Estimate {number} not found in Zoho")
+    detail = requests.get(f"{ZOHO_API_BASE}/estimates/{match['estimate_id']}",
+                          headers=zoho_headers(), timeout=20).json()
+    if detail.get("code") != 0:
+        raise HTTPException(502, f"Zoho: {detail.get('message') or 'could not read estimate'}")
+    products = db.execute(text("SELECT product_id, name, zoho_sku FROM products")).mappings().all()
+    rates, unmatched = estimate_unit_rates(detail.get("estimate") or {}, products)
+    return {"estimate_number": match.get("estimate_number"), "customer_name": match.get("customer_name"),
+            "rates": {str(k): v for k, v in rates.items()}, "unmatched": unmatched}
 
 
 @router.get("/parties")

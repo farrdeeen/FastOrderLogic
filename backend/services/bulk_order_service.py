@@ -495,3 +495,24 @@ def _build_draft(record, products, catalogue, states, prices) -> dict:
         "amount": amount,
         "issues": issues,
     }
+
+
+def estimate_unit_rates(est: dict, products: list) -> tuple:
+    """({product_id: GST-inclusive unit rate}, [unmatched line names]) for one
+    Zoho estimate. Lines match on Zoho SKU (products.zoho_sku), else exact name.
+    Draft unit prices are GST-inclusive, so an ex-GST estimate gets its tax added."""
+    by_sku = {str(p["zoho_sku"]).strip().lower(): p["product_id"] for p in products if p.get("zoho_sku")}
+    by_name = {str(p["name"]).strip().lower(): p["product_id"] for p in products if p.get("name")}
+    inclusive = bool(est.get("is_inclusive_tax"))
+    rates, unmatched = {}, []
+    for li in est.get("line_items") or []:
+        pid = by_sku.get(str(li.get("sku") or "").strip().lower()) \
+            or by_name.get(str(li.get("name") or "").strip().lower())
+        if not pid:
+            unmatched.append(li.get("name") or li.get("sku") or "?")
+            continue
+        rate = float(li.get("rate") or 0)
+        if not inclusive:
+            rate *= 1 + float(li.get("tax_percentage") or 0) / 100
+        rates[pid] = round(rate, 2)
+    return rates, unmatched

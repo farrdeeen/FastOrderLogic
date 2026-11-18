@@ -17,6 +17,7 @@ the retail price, through the same place_ai_order path as chat orders.
 
 import json
 import logging
+import os
 import re
 from typing import Optional
 
@@ -29,12 +30,19 @@ logger = logging.getLogger(__name__)
 
 PAYMENT_TYPES = {"credit", "cod", "prepaid", "upi", "bank_transfer", "pending"}
 _TRIGGER = re.compile(r"^\s*order\s*$", re.I)
+_REMARKS = re.compile(r"^\s*remarks?\s*[-:#]?\s*(.*)$", re.I)
+
+# Regular customers allowed to order in the same format. They can only order
+# for themselves: line 2 must resolve to the sender's own mobile.
+FORMAT_ORDER_PHONES = {re.sub(r"\D", "", p)[-10:] for p in
+                       os.getenv("FORMAT_ORDER_PHONES", "9711815991").split(",") if p.strip()}
 _QTY = re.compile(r"(\d+)\s*(?:pcs|pc|pieces?|nos?|units?|qty)\b|\b(?:qty|x)\s*[:\-]?\s*(\d+)", re.I)
 
 _SYSTEM = """You map an admin's order lines to catalogue products.
 Reply with ONLY JSON: {"items": [{"line": <line number>, "sku": "<sku>" or null, "quantity": <int>}], "payment_type": "<one of: credit, cod, prepaid, upi, bank_transfer, pending>" or null}
 - One entry per item line, in order, same line numbers as given.
 - sku MUST be copied exactly from the CATALOGUE. Use null if no product clearly matches or two match equally well.
+- A short line is the product itself, not an accessory: "DaSh Antenna" is the DaSh antenna, not a cable or booster "for antenna". Brand words (DaSh, Raivens, Mantra, Morpho) must match.
 - quantity is the number written on that line (e.g. "50pcs" -> 50). Never invent one; 1 only if the line has no number.
 - payment_type from the payment line ("Credit" -> credit, "COD"/"cash on delivery" -> cod, "online"/"paid" -> prepaid, "bank"/"NEFT"/"RTGS" -> bank_transfer)."""
 
@@ -171,17 +179,31 @@ def check_items(parsed: dict, item_lines: list, catalogue: dict) -> tuple:
     return items, errors
 
 
-async def place_admin_order(db, text_body: str) -> str:
-    """Parse + place. Returns the reply for the admin."""
+def split_lines(text_body: str) -> tuple:
+    """(customer_line, item_lines, payment_line, remarks). A "Remarks - ..." line
+    anywhere after the customer goes to the order's remarks, not the items."""
+    lines = [l.strip() for l in text_body.splitlines() if l.strip()]
+    body = lines[2:-1]
+    remarks = [m.group(1).strip() for l in body if (m := _REMARKS.match(l))]
+    items = [l for l in body if not _REMARKS.match(l)]
+    return lines[1], items, lines[-1], " ".join(r for r in remarks if r)
+
+
+async def place_admin_order(db, text_body: str, sender_mobile: Optional[str] = None) -> str:
+    """Parse + place. Returns the reply for the sender. sender_mobile is set for
+    a regular customer (FORMAT_ORDER_PHONES) and locks the order to them."""
     from services.ai_order_service import place_ai_order
 
-    lines = [l.strip() for l in text_body.splitlines() if l.strip()]
-    customer_line, item_lines, payment_line = lines[1], lines[2:-1], lines[-1]
+    customer_line, item_lines, payment_line, remarks = split_lines(text_body)
+    if not item_lines:
+        return "❌ Order NOT placed: no item lines."
 
     found = find_customer(db, customer_line)
     if found.get("error"):
         return "❌ " + found["error"]
     cust = found["customer"]
+    if sender_mobile and cust["mobile"] != re.sub(r"\D", "", sender_mobile)[-10:]:
+        return "❌ Order NOT placed: line 2 must be your own customer ID or name."
     addr = latest_address(db, cust)
     if not addr or not str(addr.get("pincode") or "").strip():
         return f"❌ {cust['name']} ({cust['mobile']}) has no saved address. Place this one from the dashboard."
@@ -205,7 +227,9 @@ async def place_admin_order(db, text_body: str) -> str:
         "address": address_line, "city": addr.get("city") or "", "state": addr.get("state") or "",
         "pincode": addr.get("pincode"), "sku": items[0]["sku"], "quantity": items[0]["quantity"],
         "items": [{"sku": i["sku"], "quantity": i["quantity"]} for i in items[1:]],
-    }, db, phone=cust["mobile"], payment_type=payment_type, staff_order=True)
+    }, db, phone=cust["mobile"], payment_type=payment_type, staff_order=True,
+        remark=f"Remarks: {remarks}" if remarks else None,
+        placed_by="customer" if sender_mobile else "admin")
     if not result.get("success"):
         return f"❌ Order NOT placed: {result.get('message')}"
 
@@ -218,4 +242,5 @@ async def place_admin_order(db, text_body: str) -> str:
     body = "\n".join(f"• {li['name']} × {li['quantity']} @ ₹{li['unit_price']:,.0f}" for li in result["line_items"])
     return (f"✅ Order {result['order_id']} placed for {cust['name']} ({cust['mobile']})\n{body}\n"
             f"Total ₹{result['total']:,.0f} · {payment_type.replace('_', ' ').title()}\n"
-            f"Ship to: {address_line}, {addr.get('city')}, {addr.get('state')} {addr.get('pincode')}")
+            f"Ship to: {address_line}, {addr.get('city')}, {addr.get('state')} {addr.get('pincode')}"
+            + (f"\nRemarks: {remarks}" if remarks else ""))
