@@ -5,6 +5,7 @@ export function PaymentBadge({ status }) {
   const map = {
     paid: ["badge-green", "Paid"],
     pending: ["badge-amber", "Pending"],
+    cancelled: ["badge-red", "Cancelled"],
   };
   const [cls, label] = map[status?.toLowerCase()] || [
     "badge-gray",

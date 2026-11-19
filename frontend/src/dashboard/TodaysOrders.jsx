@@ -26,8 +26,9 @@ function useIsMobile(bp = 720) {
 const card = { background: "var(--dt-surface)", border: "1px solid var(--dt-border2)", borderRadius: 16, minWidth: 0, boxShadow: "0 1px 3px rgba(16,24,40,0.04)" };
 
 function payChip(o) {
-  const paid = PAID.includes((o.payment_status || "").toLowerCase());
-  const c = paid ? { bg: "var(--dt-okBg)", fg: "var(--dt-successFg)", t: "Paid" } : { bg: "var(--dt-warnBg)", fg: "var(--dt-warnFg)", t: "Pending" };
+  const status = (o.payment_status || "").toLowerCase();
+  const paid = PAID.includes(status);
+  const c = status === "cancelled" ? { bg: "var(--dt-dangerBg)", fg: "var(--dt-dangerFg)", t: "Cancelled" } : paid ?{ bg: "var(--dt-okBg)", fg: "var(--dt-successFg)", t: "Paid" } : { bg: "var(--dt-warnBg)", fg: "var(--dt-warnFg)", t: "Pending" };
   return <span style={{ fontSize: 10.5, fontWeight: 800, padding: "2px 8px", borderRadius: 99, background: c.bg, color: c.fg }}>{c.t}</span>;
 }
 const itemsText = (o) => (o.items || []).map((i) => `${i.name} ×${i.qty}`).join(", ") || "—";

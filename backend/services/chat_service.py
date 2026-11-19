@@ -664,6 +664,72 @@ def _is_cancel_request(message: str) -> bool:
     return any(h in (message or "").lower() for h in _CANCEL_HINTS)
 
 
+def _not_cancellable_reason(db: Session, order_id: str) -> str:
+    """"" when the bot may cancel this order itself, else why not. Only unpaid,
+    unshipped, uninvoiced, live orders — a paid one needs a refund and a shipped
+    one needs the courier stopped, so those stay with a human."""
+    row = db.execute(
+        text("SELECT order_status, payment_status, awb_number, invoice_number "
+             "FROM orders WHERE order_id = :o"),
+        {"o": order_id},
+    ).mappings().first()
+    if not row:
+        return "not found"
+    if (row["order_status"] or "").upper() in ("REJECTED", "REJ", "CANCELLED", "CANCELED"):
+        return "already cancelled"
+    if (row["payment_status"] or "").lower() in ("paid", "cancelled"):
+        return "paid"
+    if (row["awb_number"] or "").strip() not in ("", "To be assigned"):
+        return "shipped"
+    if (row["invoice_number"] or "").strip().upper() not in ("", "NA"):
+        return "invoiced"
+    return ""
+
+
+def _cancellable_orders(db: Session, phone: str) -> list[dict]:
+    from services.customer_rag import unpaid_orders
+    return [o for o in unpaid_orders(db, phone) if not _not_cancellable_reason(db, o["order_id"])]
+
+
+def _last_ai_meta(db: Session, session_id: int) -> dict:
+    import json as _json
+    row = db.execute(
+        text("SELECT meta FROM chat_messages WHERE session_id = :s AND sender = 'ai' "
+             "ORDER BY id DESC LIMIT 1"),
+        {"s": session_id},
+    ).first()
+    try:
+        meta = _json.loads(row[0]) if row and isinstance(row[0], str) else (row[0] if row else None)
+    except Exception:
+        meta = None
+    return meta if isinstance(meta, dict) else {}
+
+
+def _cancel_order_from_chat(db: Session, order_id: str, customer_text: str) -> bool:
+    """Cancel exactly like the lightbox Reject button (routes/orders.reject_order:
+    REJECTED, payment cancelled, invoice NA, WhatsApp muted, offline value zeroed)
+    and note on the order that the customer cancelled it in chat. Re-checks the
+    order first — the ask and the yes are two messages apart."""
+    if _not_cancellable_reason(db, order_id):
+        return False
+    from routes.orders import reject_order, notify_order_change  # lazy: routes.orders imports this module
+    try:
+        reject_order(order_id, db)
+    except Exception as exc:
+        logger.error("chat cancel of %s failed: %s", order_id, exc)
+        return False
+    note = (f"Cancelled by customer on WhatsApp {datetime.now():%d %b %Y %H:%M}: "
+            f"\"{(customer_text or '').strip()[:80]}\"")
+    db.execute(
+        text("UPDATE orders SET remarks = LEFT(TRIM(CONCAT_WS(' | ', NULLIF(remarks, ''), :n)), 255) "
+             "WHERE order_id = :o"),
+        {"n": note, "o": order_id},
+    )
+    db.commit()
+    notify_order_change(order_id, "updated")
+    return True
+
+
 _MEDIA_UNREADABLE_EN = (
     "Thanks for sharing! 🙏 I couldn't make that out clearly. "
     "Please TYPE your question or concern in a message and I'll help you right away."
@@ -2603,7 +2669,8 @@ async def handle_inbound_message(
     #    the actual reply from real ORDER FACTS, found or not — never a canned string,
     #    so it can't dead-end even when it already has the right data.
     order_id = _extract_order_id_candidate(text_body, history_for_context)
-    if order_id:
+    # "cancel 00042#00007" is a cancel, not a status lookup — let the cancel route have it.
+    if order_id and not _is_cancel_request(text_body):
         facts = await build_order_facts_for_id(db, order_id)
         facts_ctx = _assemble_rag_context(_early_cust_ctx, text_body, extra=facts)
         status_reply = await generate_reply(history_for_context, text_body, language=language, extra_context=facts_ctx)
@@ -2912,6 +2979,46 @@ async def handle_inbound_message(
     # ── Route: order cancellation — hand over to a human urgently ──────────────
     # The escalation ACTION (silence the bot, flag urgent) stays deterministic —
     # only the acknowledgment TEXT is now AI-composed instead of a fixed string.
+    # Step 2: our last message asked "cancel order X?" and they said yes (or asked
+    # to cancel again — "haan cancel karo" can read as negative because of "cancel").
+    _pending_cancel = _last_ai_meta(db, session_id)
+    if _pending_cancel.get("flow") == "cancel_confirm" and (is_affirmative or cancel_request):
+        _oid = _pending_cancel.get("order_id") or ""
+        if _cancel_order_from_chat(db, _oid, text_body):
+            reply = await generate_reply(
+                history_for_context, text_body, language=language,
+                extra_context=core_rules.text_for("dir_cancel_done", order_id=_oid),
+            )
+            await _send_text_and_save_ai(
+                db, session_id, phone, reply,
+                meta={"flow": "cancel_done", "order_id": _oid},
+                log_label="Cancel done reply",
+            )
+            return reply
+        cancel_request = True  # could not cancel (paid/shipped meanwhile) → human handoff below
+
+    # Step 1: a cancel request for an order the bot may cancel itself → ask first.
+    if cancel_request and _pending_cancel.get("flow") != "cancel_confirm" \
+            and not _last_cart_summary(db, session_id):
+        _targets = _cancellable_orders(db, phone)
+        _named = [o for o in _targets if o["order_id"].lower() in text_body.lower()]
+        _target = _named[0] if _named else (_targets[0] if len(_targets) == 1 else None)
+        if _target:
+            _desc = (f"order {_target['order_id']} — "
+                     + ", ".join(f"{i['qty']} x {i['name']}" for i in _target["items"])
+                     + f", total Rs {_target['total']:.0f}")
+            reply = await generate_reply(
+                history_for_context, text_body, language=language,
+                extra_context=_assemble_rag_context(_early_cust_ctx, text_body, extra=core_rules.text_for(
+                    "dir_cancel_confirm", order_id=_target["order_id"], order=_desc)),
+            )
+            await _send_text_and_save_ai(
+                db, session_id, phone, reply,
+                meta={"flow": "cancel_confirm", "order_id": _target["order_id"]},
+                log_label="Cancel confirm ask",
+            )
+            return reply
+
     if cancel_request:
         reply = await generate_reply(
             history_for_context, text_body, language=language,

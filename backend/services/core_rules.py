@@ -147,6 +147,27 @@ _LOOSE_SPECS: list[dict] = [
         ),
     },
     {
+        "id": "dir_cancel_confirm", "title": "Cancellation — Ask to confirm",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The customer asks to cancel an unpaid, unshipped order of theirs.",
+        "default": (
+            "The customer wants to cancel this order of theirs: {order}. Ask them, in their own language "
+            "and style, to confirm they want order {order_id} cancelled — one short question they can "
+            "answer yes or no. Do NOT say it is cancelled yet, do NOT try to talk them out of it, and do "
+            "NOT continue selling."
+        ),
+    },
+    {
+        "id": "dir_cancel_done", "title": "Cancellation — Done",
+        "group": "Situational directives", "kind": KIND_DIRECTIVE,
+        "where": "The customer confirmed and the order has just been cancelled.",
+        "default": (
+            "The customer confirmed, and order {order_id} HAS NOW BEEN CANCELLED in our system. Tell them "
+            "so warmly, in their own language and style, in one or two lines. No payment is due for it. "
+            "Do NOT continue selling and do NOT mention office hours, phone numbers, or links."
+        ),
+    },
+    {
         "id": "dir_service_handoff", "title": "Handoff — Service / complaint",
         "group": "Situational directives", "kind": KIND_DIRECTIVE,
         "where": "A device fault, repair, replacement or after-sales complaint.",
