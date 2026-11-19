@@ -23,6 +23,7 @@ import {
   ShoppingCart,
   Sparkles,
   Clock,
+  TextSelect,
   Trash2,
   X,
 } from "lucide-react";
@@ -917,6 +918,7 @@ const MIN_ZOOM = 1;
 const MAX_ZOOM = 6;
 function ZoomableImage({ src, alt }) {
   const [view, setView] = useState({ s: 1, x: 0, y: 0 });
+  const [selecting, setSelecting] = useState(false);
   const pointers = useRef(new Map());
   const pinch = useRef(null); // { d, mx, my } from the previous two-finger move
 
@@ -965,32 +967,93 @@ function ZoomableImage({ src, alt }) {
     pinch.current = null;
   };
 
+  // Select-text mode hands the image back to the OS so iOS/macOS Live Text,
+  // Android/Chrome Lens can pick out the UTR. Zoom gestures pause meanwhile
+  // (they'd swallow the long-press/drag), but the current zoom level stays.
+  const gestures = selecting
+    ? {}
+    : {
+        draggable: false,
+        onDoubleClick: (e) =>
+          view.s > 1 ? setView({ s: 1, x: 0, y: 0 }) : zoomAt(2.5, e.clientX, e.clientY),
+        onWheel: (e) => zoomAt(Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY),
+        onPointerDown,
+        onPointerMove,
+        onPointerUp,
+        onPointerCancel: onPointerUp,
+      };
+
   return (
+    <>
+    <Box
+      component="button"
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        pointers.current.clear();
+        setSelecting((v) => !v);
+      }}
+      aria-pressed={selecting}
+      sx={{
+        position: "absolute",
+        top: 16,
+        left: 16,
+        height: 40,
+        px: "14px",
+        borderRadius: "20px",
+        border: "none",
+        background: selecting ? "#25d366" : "rgba(255,255,255,0.12)",
+        color: selecting ? "#0b141a" : "#fff",
+        display: "flex",
+        alignItems: "center",
+        gap: "6px",
+        fontSize: 14,
+        fontWeight: 600,
+        cursor: "pointer",
+        zIndex: 1,
+      }}
+    >
+      <TextSelect size={18} />
+      {selecting ? "Done" : "Select text"}
+    </Box>
+    {selecting && (
+      <Typography
+        sx={{
+          position: "absolute",
+          bottom: 16,
+          left: 16,
+          right: 16,
+          textAlign: "center",
+          color: "rgba(255,255,255,0.85)",
+          fontSize: 13,
+          pointerEvents: "none",
+          zIndex: 1,
+        }}
+      >
+        Long-press (phone) or right-click / drag over the text (computer) to copy it
+      </Typography>
+    )}
     <Box
       component="img"
       src={src}
       alt={alt}
-      draggable={false}
       onClick={(e) => e.stopPropagation()}
-      onDoubleClick={(e) => (view.s > 1 ? setView({ s: 1, x: 0, y: 0 }) : zoomAt(2.5, e.clientX, e.clientY))}
-      onWheel={(e) => zoomAt(Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY)}
-      onPointerDown={onPointerDown}
-      onPointerMove={onPointerMove}
-      onPointerUp={onPointerUp}
-      onPointerCancel={onPointerUp}
+      {...gestures}
       sx={{
         maxWidth: "100%",
         maxHeight: "90vh",
         objectFit: "contain",
         borderRadius: "8px",
         boxShadow: "0 20px 80px rgba(0,0,0,0.4)",
-        touchAction: "none",
-        userSelect: "none",
-        cursor: view.s > 1 ? "grab" : "zoom-in",
+        touchAction: selecting ? "auto" : "none",
+        userSelect: selecting ? "auto" : "none",
+        WebkitTouchCallout: selecting ? "default" : "none",
+        cursor: selecting ? "text" : view.s > 1 ? "grab" : "zoom-in",
         transform: `translate(${view.x}px, ${view.y}px) scale(${view.s})`,
         transition: pointers.current.size ? "none" : "transform 0.12s ease-out",
       }}
     />
+    </>
   );
 }
 
