@@ -683,19 +683,36 @@ def list_saved_replies(
     return [_saved_reply_to_dict(row, request) for row in rows]
 
 
+def _image_mime(data: bytes) -> str:
+    """Image type from magic bytes, "" when it isn't a format the model reads."""
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return ""
+
+
 @router.post("/read-image-text")
 async def read_image_text(file: UploadFile = File(...), _=Depends(require_user)):
     """Transcribe an image's text for the preview's Select text mode. Staff copy
     from it and verify against the image, so nothing here is trusted or stored."""
     from services.vision_service import read_text
 
-    if not (file.content_type or "").startswith("image/"):
-        raise HTTPException(status_code=400, detail="Only images can be read")
     data = await file.read(8 * 1024 * 1024 + 1)
     if len(data) > 8 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Image is too large to read")
+    # Sniff the bytes: /media labels extension-less WhatsApp files (and .webp on
+    # the VM's Python 3.9) as application/octet-stream, so the browser's
+    # content-type can't be trusted here.
+    mime = _image_mime(data)
+    if not mime:
+        raise HTTPException(status_code=400, detail="Only images can be read")
     try:
-        return {"text": await read_text(data, file.content_type)}
+        return {"text": await read_text(data, mime)}
     except Exception as exc:
         logger.warning("read-image-text failed: %s", exc)
         raise HTTPException(status_code=502, detail="Could not read the text in this image")
