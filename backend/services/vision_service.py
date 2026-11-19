@@ -316,3 +316,42 @@ async def read_bill(images: list[bytes], text_layer: str = "") -> dict:
     except Exception as exc:
         logger.warning("read_bill failed: %s", exc)
         return {}
+
+
+# ── Staff "Select text" in the chat image preview ─────────────────────────────
+_READ_TEXT_SYSTEM = (
+    "Transcribe every piece of text visible in this image, top to bottom, one line per "
+    "visual line, exactly as printed. Copy numbers, IDs, UPI IDs and reference numbers "
+    "character for character — never correct, complete or invent anything. If a value "
+    "is cut off or unreadable, write [?] in its place. Output ONLY the transcription."
+)
+
+
+async def read_text(image_bytes: bytes, mime: str = "image/jpeg") -> str:
+    """Plain-text transcription of an image so staff can copy a UTR out of a
+    screenshot. Raises RuntimeError with a short reason on failure."""
+    if not (_OPENROUTER_ENABLED and _OPENROUTER_KEY):
+        raise RuntimeError("Image reading is turned off")
+    content_type = (mime or "").split(";")[0].strip()
+    if not content_type.startswith("image/"):
+        content_type = "image/jpeg"
+    data_url = f"data:{content_type};base64,{base64.b64encode(image_bytes).decode('ascii')}"
+    async with httpx.AsyncClient(timeout=45) as client:
+        resp = await client.post(
+            _OPENROUTER_URL,
+            json={"model": _VISION_MODEL, **reasoning_off(_VISION_MODEL),
+                  "messages": [{"role": "system", "content": _READ_TEXT_SYSTEM},
+                               {"role": "user", "content": [
+                                   {"type": "image_url", "image_url": {"url": data_url}}]}],
+                  "max_tokens": 1200, "temperature": 0.0},
+            headers={"Authorization": f"Bearer {_OPENROUTER_KEY}", "Content-Type": "application/json",
+                     "HTTP-Referer": "https://mtm-store.com", "X-Title": "DaSh Read Text"},
+        )
+    if resp.status_code != 200:
+        logger.warning("read_text: HTTP %s — %s", resp.status_code, resp.text[:300])
+        raise RuntimeError("Could not read the image")
+    text = ((resp.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+    # Models sometimes wrap the answer in a code fence.
+    if text.startswith("```"):
+        text = text.strip("`").split("\n", 1)[-1].strip()
+    return text

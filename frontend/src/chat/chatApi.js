@@ -358,3 +358,16 @@ export async function fetchTotalAiCost() {
   const res = await api.get("/chat/ai-cost/total");
   return res.data;
 }
+
+// POST /chat/read-image-text — the preview's Select text mode. The image is
+// already loaded in the browser, so we send its bytes rather than a URL.
+export async function readImageText(imageUrl) {
+  const blob = await fetch(imageUrl).then((r) => {
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return r.blob();
+  });
+  const form = new FormData();
+  form.append("file", blob, "image");
+  const res = await api.post("/chat/read-image-text", form, { timeout: 60000 });
+  return res.data?.text || "";
+}

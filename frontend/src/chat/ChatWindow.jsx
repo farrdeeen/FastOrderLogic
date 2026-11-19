@@ -22,7 +22,9 @@ import {
   Send,
   ShoppingCart,
   Sparkles,
+  Check,
   Clock,
+  Copy,
   TextSelect,
   Trash2,
   X,
@@ -41,6 +43,7 @@ import {
   sendChatPost,
   sendChatProduct,
   sendSavedReply,
+  readImageText,
   uploadChatMedia,
 } from "./chatApi";
 import { useUser } from "@clerk/clerk-react";
@@ -967,20 +970,41 @@ function ZoomableImage({ src, alt }) {
     pinch.current = null;
   };
 
-  // Select-text mode hands the image back to the OS so iOS/macOS Live Text,
-  // Android/Chrome Lens can pick out the UTR. Zoom gestures pause meanwhile
-  // (they'd swallow the long-press/drag), but the current zoom level stays.
-  const gestures = selecting
-    ? {}
-    : {
-        onDoubleClick: (e) =>
-          view.s > 1 ? setView({ s: 1, x: 0, y: 0 }) : zoomAt(2.5, e.clientX, e.clientY),
-        onWheel: (e) => zoomAt(Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY),
-        onPointerDown,
-        onPointerMove,
-        onPointerUp,
-        onPointerCancel: onPointerUp,
-      };
+  // Select text: the vision model transcribes the image once and staff copy a
+  // line from the panel. Native Live Text/Lens only exists on some devices
+  // (never on Windows Chrome), so we don't rely on it.
+  const [ocr, setOcr] = useState({ status: "idle", lines: [], error: "" });
+  const [copied, setCopied] = useState(-1);
+  const toggleSelect = () => {
+    setSelecting((v) => !v);
+    if (ocr.status === "idle" || ocr.status === "error") {
+      setOcr({ status: "loading", lines: [], error: "" });
+      readImageText(src)
+        .then((text) =>
+          setOcr({
+            status: "done",
+            lines: text.split("\n").map((l) => l.trim()).filter(Boolean),
+            error: "",
+          }),
+        )
+        .catch((err) =>
+          setOcr({
+            status: "error",
+            lines: [],
+            error: err?.response?.data?.detail || "Could not read the text in this image",
+          }),
+        );
+    }
+  };
+  const copyLine = async (line, i) => {
+    try {
+      await navigator.clipboard.writeText(line);
+      setCopied(i);
+      setTimeout(() => setCopied((c) => (c === i ? -1 : c)), 1500);
+    } catch {
+      // Clipboard blocked (non-https / old browser): the text is still selectable.
+    }
+  };
 
   return (
     <>
@@ -989,8 +1013,7 @@ function ZoomableImage({ src, alt }) {
       type="button"
       onClick={(e) => {
         e.stopPropagation();
-        pointers.current.clear();
-        setSelecting((v) => !v);
+        toggleSelect();
       }}
       aria-pressed={selecting}
       sx={{
@@ -1016,44 +1039,101 @@ function ZoomableImage({ src, alt }) {
       {selecting ? "Done" : "Select text"}
     </Box>
     {selecting && (
-      <Typography
+      <Box
+        onClick={(e) => e.stopPropagation()}
         sx={{
           position: "absolute",
-          bottom: 16,
-          left: 16,
-          right: 16,
-          textAlign: "center",
-          color: "rgba(255,255,255,0.85)",
-          fontSize: 13,
-          pointerEvents: "none",
-          zIndex: 1,
+          zIndex: 2,
+          background: "#1f2c34",
+          color: "#e9edef",
+          boxShadow: "0 -8px 30px rgba(0,0,0,0.4)",
+          display: "flex",
+          flexDirection: "column",
+          // Phone: bottom sheet. Desktop: right-hand column beside the image.
+          left: { xs: 0, md: "auto" },
+          right: 0,
+          bottom: 0,
+          top: { xs: "auto", md: 0 },
+          width: { xs: "100%", md: 340 },
+          maxHeight: { xs: "45vh", md: "100%" },
+          borderRadius: { xs: "16px 16px 0 0", md: 0 },
         }}
       >
-        Long-press (phone) or right-click / drag over the text (computer) to copy it
-      </Typography>
+        <Typography sx={{ px: 2, pt: 1.5, pb: 1, fontSize: 13, color: "#8696a0" }}>
+          Tap a line to copy it. Check it against the image.
+        </Typography>
+        <Box sx={{ overflowY: "auto", px: 1, pb: 2, userSelect: "text" }}>
+          {ocr.status === "loading" && (
+            <Typography sx={{ px: 1, py: 2, fontSize: 14 }}>Reading the text…</Typography>
+          )}
+          {ocr.status === "error" && (
+            <Typography sx={{ px: 1, py: 2, fontSize: 14, color: "#f15c6d" }}>
+              {ocr.error} — tap Done and Select text to retry.
+            </Typography>
+          )}
+          {ocr.status === "done" && !ocr.lines.length && (
+            <Typography sx={{ px: 1, py: 2, fontSize: 14 }}>No text found in this image.</Typography>
+          )}
+          {ocr.lines.map((line, i) => (
+            <Box
+              key={i}
+              component="button"
+              type="button"
+              onClick={() => copyLine(line, i)}
+              sx={{
+                width: "100%",
+                display: "flex",
+                alignItems: "center",
+                gap: 1,
+                textAlign: "left",
+                border: "none",
+                borderRadius: "8px",
+                background: copied === i ? "rgba(37,211,102,0.18)" : "transparent",
+                color: "inherit",
+                px: 1,
+                py: 1,
+                fontSize: 15,
+                fontFamily: "inherit",
+                userSelect: "text",
+                cursor: "pointer",
+                "&:hover": { background: "rgba(255,255,255,0.06)" },
+              }}
+            >
+              <Box component="span" sx={{ flex: 1, wordBreak: "break-all" }}>{line}</Box>
+              {copied === i ? <Check size={16} color="#25d366" /> : <Copy size={15} color="#8696a0" />}
+            </Box>
+          ))}
+        </Box>
+      </Box>
     )}
     <Box
       component="img"
       src={src}
       alt={alt}
-      // Never draggable, in either mode: Chrome tags an <img> drag as "Files",
+      // Never draggable: Chrome tags an <img> drag as "Files",
       // so dragging it trips the chat's drop-to-send zone and would queue the
       // screenshot back to the customer. Text drag-select still works.
       draggable={false}
       onDragStart={(e) => e.preventDefault()}
       onClick={(e) => e.stopPropagation()}
-      {...gestures}
+      onDoubleClick={(e) =>
+        view.s > 1 ? setView({ s: 1, x: 0, y: 0 }) : zoomAt(2.5, e.clientX, e.clientY)
+      }
+      onWheel={(e) => zoomAt(Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY)}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
       sx={{
         maxWidth: "100%",
         maxHeight: "90vh",
         objectFit: "contain",
         borderRadius: "8px",
         boxShadow: "0 20px 80px rgba(0,0,0,0.4)",
-        touchAction: selecting ? "auto" : "none",
-        userSelect: selecting ? "auto" : "none",
-        WebkitTouchCallout: selecting ? "default" : "none",
+        touchAction: "none",
+        userSelect: "none",
         WebkitUserDrag: "none",
-        cursor: selecting ? "text" : view.s > 1 ? "grab" : "zoom-in",
+        cursor: view.s > 1 ? "grab" : "zoom-in",
         transform: `translate(${view.x}px, ${view.y}px) scale(${view.s})`,
         transition: pointers.current.size ? "none" : "transform 0.12s ease-out",
       }}

@@ -683,6 +683,24 @@ def list_saved_replies(
     return [_saved_reply_to_dict(row, request) for row in rows]
 
 
+@router.post("/read-image-text")
+async def read_image_text(file: UploadFile = File(...), _=Depends(require_user)):
+    """Transcribe an image's text for the preview's Select text mode. Staff copy
+    from it and verify against the image, so nothing here is trusted or stored."""
+    from services.vision_service import read_text
+
+    if not (file.content_type or "").startswith("image/"):
+        raise HTTPException(status_code=400, detail="Only images can be read")
+    data = await file.read(8 * 1024 * 1024 + 1)
+    if len(data) > 8 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Image is too large to read")
+    try:
+        return {"text": await read_text(data, file.content_type)}
+    except Exception as exc:
+        logger.warning("read-image-text failed: %s", exc)
+        raise HTTPException(status_code=502, detail="Could not read the text in this image")
+
+
 @router.post("/saved-replies")
 async def create_saved_reply(
     request: Request,
