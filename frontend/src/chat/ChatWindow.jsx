@@ -973,7 +973,6 @@ function ZoomableImage({ src, alt }) {
   const gestures = selecting
     ? {}
     : {
-        draggable: false,
         onDoubleClick: (e) =>
           view.s > 1 ? setView({ s: 1, x: 0, y: 0 }) : zoomAt(2.5, e.clientX, e.clientY),
         onWheel: (e) => zoomAt(Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY),
@@ -1037,6 +1036,11 @@ function ZoomableImage({ src, alt }) {
       component="img"
       src={src}
       alt={alt}
+      // Never draggable, in either mode: Chrome tags an <img> drag as "Files",
+      // so dragging it trips the chat's drop-to-send zone and would queue the
+      // screenshot back to the customer. Text drag-select still works.
+      draggable={false}
+      onDragStart={(e) => e.preventDefault()}
       onClick={(e) => e.stopPropagation()}
       {...gestures}
       sx={{
@@ -1048,6 +1052,7 @@ function ZoomableImage({ src, alt }) {
         touchAction: selecting ? "auto" : "none",
         userSelect: selecting ? "auto" : "none",
         WebkitTouchCallout: selecting ? "default" : "none",
+        WebkitUserDrag: "none",
         cursor: selecting ? "text" : view.s > 1 ? "grab" : "zoom-in",
         transform: `translate(${view.x}px, ${view.y}px) scale(${view.s})`,
         transition: pointers.current.size ? "none" : "transform 0.12s ease-out",
