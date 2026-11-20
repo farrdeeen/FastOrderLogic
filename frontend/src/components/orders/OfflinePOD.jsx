@@ -21,7 +21,11 @@ function buildPrintHtml({ data, cfg }) {
   const addr = data.address || {};
   const seller = data.seller || {};
   const items = data.items || [];
-  const total = items.reduce((s, i) => s + parseFloat(i.total_price || 0), 0);
+  // The order's own total, not the line sum: total_amount also carries the
+  // delivery charge (AI orders add one), which is not an item line.
+  const lineSum = items.reduce((s, i) => s + parseFloat(i.total_price || 0), 0);
+  const total = parseFloat(data.total_amount ?? 0) || lineSum;
+  const delivery = total - lineSum;
   const hasAwb = data.awb_number && data.awb_number !== "To be assigned";
 
   // Courier identity drives the whole slip's colour so packing staff can sort
@@ -46,7 +50,12 @@ function buildPrintHtml({ data, cfg }) {
     )
     .join("");
 
-  const totalRow = `
+  const totalRow = `${delivery > 0.5 ? `
+    <tr>
+      <td colspan="4"></td>
+      <td>Delivery</td>
+      <td>${fmtCurrency(delivery)}</td>
+    </tr>` : ""}
     <tr style="border-top:2px solid #000;font-weight:700">
       <td colspan="4"></td>
       <td><strong>Total</strong></td>
@@ -232,7 +241,11 @@ export default function OfflinePOD({ data, onClose }) {
   const sellerEmail = DISPATCH_EMAIL;
   const sellerWebsite = DISPATCH_WEBSITE;
   const items = data.items || [];
-  const total = items.reduce((s, i) => s + parseFloat(i.total_price || 0), 0);
+  // The order's own total, not the line sum: total_amount also carries the
+  // delivery charge (AI orders add one), which is not an item line.
+  const lineSum = items.reduce((s, i) => s + parseFloat(i.total_price || 0), 0);
+  const total = parseFloat(data.total_amount ?? 0) || lineSum;
+  const delivery = total - lineSum;
   const hasAwb = data.awb_number && data.awb_number !== "To be assigned";
   const cfg = SIZE_CONFIG[paperSize];
 
@@ -480,6 +493,13 @@ export default function OfflinePOD({ data, onClose }) {
                         <td>{fmtCurrency(it.total_price)}</td>
                       </tr>
                     ))}
+                    {delivery > 0.5 && (
+                      <tr>
+                        <td colSpan={4}></td>
+                        <td>Delivery</td>
+                        <td>{fmtCurrency(delivery)}</td>
+                      </tr>
+                    )}
                     <tr className="pod-total-row">
                       <td colSpan={4}></td>
                       <td>

@@ -9,6 +9,11 @@
 import { useMemo, useState } from "react";
 import api from "../api/axiosInstance";
 import InvoiceEditLightbox from "./InvoiceEditLightbox";
+import OrderLightbox from "../components/orders/OrderLightbox";
+import { injectStyles } from "../components/orders/styles";
+import { ToastContainer } from "../components/orders/ToastSystem";
+
+const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 
 const BLOCK_LABEL = {
   draft: "Invoice is a draft",
@@ -30,6 +35,32 @@ export default function PaymentReconSection({ isMobile }) {
   const [showUnmatched, setShowUnmatched] = useState(false);
   // { invoiceId, paymentAmount } while the invoice editor is open.
   const [editing, setEditing] = useState(null);
+  // { order, details } while the order lightbox is open. /details carries the
+  // row fields too, so it is the only fetch needed.
+  const [openOrder, setOpenOrder] = useState(null);
+
+  const loadOrder = async (orderId) => {
+    const res = await api.get(`/orders/${encodeURIComponent(orderId)}/details`);
+    setOpenOrder({ order: { order_id: orderId, ...res.data }, details: res.data });
+  };
+
+  const showOrder = (orderId) => {
+    injectStyles();
+    loadOrder(orderId).catch(() => setError(`Could not open order ${orderId}.`));
+  };
+
+  // Recon orders are already invoiced, so the lightbox is mostly read-only;
+  // these are the actions it can still raise.
+  const handleOrderAction = async (orderId, action, payload) => {
+    if (action === "download-invoice") {
+      window.open(`${API_URL}/zoho/orders/${encodeURIComponent(orderId)}/invoice/print`);
+      return;
+    }
+    if (action === "update-remarks") {
+      await api.put(`/orders/${encodeURIComponent(orderId)}/remarks`, { remarks: payload });
+    }
+    await loadOrder(orderId).catch(() => {});
+  };
 
   // A draft invoice is only selectable once the operator opts into marking it
   // sent, because Zoho will not apply a payment to a draft at all.
@@ -331,7 +362,9 @@ export default function PaymentReconSection({ isMobile }) {
                   <div style={S.cardSplit}>
                     <div>
                       <div style={S.cardLabel}>Order / Invoice</div>
-                      <div style={S.mono}>{p.order_id}</div>
+                      <button style={S.orderLink} onClick={() => showOrder(p.order_id)}>
+                        {p.order_id}
+                      </button>
                       <div style={S.subtle}>{p.invoice_number}</div>
                       {(p.invoice_items || []).map((li, i) => (
                         <div key={i} style={S.lineItem}>
@@ -437,7 +470,9 @@ export default function PaymentReconSection({ isMobile }) {
                       <div>{p.matched_key}</div>
                     </td>
                     <td style={S.td}>
-                      <div style={S.mono}>{p.order_id}</div>
+                      <button style={S.orderLink} onClick={() => showOrder(p.order_id)}>
+                        {p.order_id}
+                      </button>
                       <div style={S.subtle}>{p.invoice_number}</div>
                       {/* The invoice's own lines, so "is this the right invoice
                           and are the items right?" is answerable from the list
@@ -541,6 +576,19 @@ export default function PaymentReconSection({ isMobile }) {
               </table>
             </div>
           )}
+        </div>
+      )}
+
+      {openOrder && (
+        <div className="ot-wrap">
+          <ToastContainer />
+          <OrderLightbox
+            order={openOrder.order}
+            details={openOrder.details}
+            loading={false}
+            onClose={() => setOpenOrder(null)}
+            onAction={handleOrderAction}
+          />
         </div>
       )}
 
@@ -770,6 +818,17 @@ const S = {
   },
   blockedRow: { opacity: 0.55 },
   mono: { fontFamily: "'DM Mono', monospace", fontSize: 11.5, wordBreak: "break-word" },
+  orderLink: {
+    background: "none",
+    border: "none",
+    padding: 0,
+    cursor: "pointer",
+    color: "var(--dt-accent)",
+    textDecoration: "underline",
+    fontFamily: "'DM Mono', monospace",
+    fontSize: 11.5,
+    textAlign: "left",
+  },
   subtle: { fontSize: 11, color: "var(--dt-text4)", marginTop: 2 },
   lineItem: {
     fontSize: 10.5, color: "var(--dt-text3)", marginTop: 3, maxWidth: 260,

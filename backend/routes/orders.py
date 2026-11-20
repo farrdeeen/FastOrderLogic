@@ -1421,6 +1421,14 @@ def get_order_details(order_id: str, db: Session = Depends(get_db)):
         "affiliate_name": affiliate_name,
         "awb_number": order.awb_number,
         "courier_partner": order.courier_partner,
+        # Row fields, so a page without the orders list (Payment Recon) can open
+        # the lightbox from this payload alone.
+        "order_id": order.order_id,
+        "channel": order.channel,
+        "created_at": str(order.created_at) if order.created_at else None,
+        "customer_id": order.customer_id,
+        "offline_customer_id": order.offline_customer_id,
+        "address_id": order.address_id,
     }
 
 
