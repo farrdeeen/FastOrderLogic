@@ -23,6 +23,7 @@ alias table, so a corrected paste fixes the mapping for next time.
 import asyncio
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -160,9 +161,65 @@ def find_vendor(gstin: str, name: str) -> Optional[dict]:
     return None
 
 
+def products(force=False) -> list:
+    """Our catalogue rows: name, sku_id, zoho_sku (the bridge to a Zoho item)."""
+    def fetch():
+        from database import SessionLocal
+        db = SessionLocal()
+        try:
+            return [dict(r._mapping) for r in db.execute(text(
+                "SELECT product_id, name, sku_id, zoho_sku FROM products"))]
+        finally:
+            db.close()
+    return _cached("products", fetch, force)
+
+
+def _tokens(s: str) -> frozenset:
+    return frozenset(re.findall(r"[a-z0-9]+", (s or "").lower()))
+
+
+def _one(hits: list) -> Optional[dict]:
+    hits = list({h["item_id"]: h for h in hits}.values())
+    return hits[0] if len(hits) == 1 else None
+
+
+def resolve_item(name: str, item_list: list, product_list: list, loose: bool = True) -> Optional[dict]:
+    """A typed name / SKU → one Zoho item, or None when unknown or ambiguous.
+    1. Zoho item name or SKU, exactly (case/punctuation ignored).
+    2. Our product's name, sku_id or zoho_sku → that product's zoho_sku → the
+       Zoho item. A zoho_sku shared by two products is wrong data on at least
+       one of them, so it is never followed.
+    3. Same words in any order ("Mantra MFS110 L1" = "Mantra L1 MFS110").
+    4. (loose only — what the admin typed, not vendor wording) the only item
+       whose name holds every typed word (2+ words), else the only product
+       whose name does ("Morpho L1" → our Morpho product → Zoho's Idemia)."""
+    n, t = _norm(name), _tokens(name)
+    if not n:
+        return None
+    hit = _one([i for i in item_list if n in (_norm(i.get("name")), _norm(i.get("sku")))])
+    if hit:
+        return hit
+    by_sku = {_norm(i.get("sku")): i for i in item_list if i.get("sku")}
+    shared = {}
+    for p in product_list:
+        k = _norm(p.get("zoho_sku"))
+        shared[k] = shared.get(k, 0) + 1
+    bridged = [p for p in product_list
+               if shared.get(_norm(p.get("zoho_sku"))) == 1 and _norm(p.get("zoho_sku")) in by_sku]
+    via = lambda ps: _one([by_sku[_norm(p["zoho_sku"])] for p in ps])
+    hit = via([p for p in bridged if n in (_norm(p.get("name")), _norm(p.get("sku_id")), _norm(p.get("zoho_sku")))])
+    if hit:
+        return hit
+    hit = _one([i for i in item_list if _tokens(i.get("name")) == t])
+    if hit or not loose or len(t) < 2:
+        return hit
+    return (_one([i for i in item_list if t <= _tokens(i.get("name"))])
+            or via([p for p in bridged if t <= _tokens(p.get("name"))]))
+
+
 def item_by_name(name: str) -> Optional[dict]:
     for force in (False, True):
-        hit = next((i for i in items(force) if _norm(i.get("name")) == _norm(name)), None)
+        hit = resolve_item(name, items(force), products(force))
         if hit:
             return hit
     return None
@@ -187,7 +244,15 @@ def find_duplicate(vendor_id: str, bill_number: str, bill_date: str = "", total:
                      params={"vendor_id": vendor_id, "per_page": 100, "sort_column": "date", "sort_order": "D"}).json()
     day = _iso_date(bill_date)
     return next((b for b in j.get("bills", []) if _norm(b.get("bill_number")) == _norm(bill_number)
-                 or (day and total and b.get("date") == day and abs((_num(b.get("total")) or 0) - total) < 1)), None)
+                 or (day and total and b.get("date") == day and abs((_num(b.get("total")) or 0) - total) < 1
+                     and _dropped_char(b.get("bill_number"), bill_number))), None)
+
+
+def _dropped_char(a: str, b: str) -> bool:
+    """True when one bill number is the other with one character missing — the
+    vision misread. FIAHW26270573 vs …574 (same day, same total) are two bills."""
+    a, b = sorted((_norm(a), _norm(b)), key=len)
+    return len(b) == len(a) + 1 and any(b[:i] + b[i + 1:] == a for i in range(len(b)))
 
 
 # ── Wording → item ───────────────────────────────────────────────────────────
@@ -243,7 +308,7 @@ async def map_lines(db, gstin: str, lines: list) -> None:
     misses = []
     for n, l in enumerate(lines):
         it = item_by_id(known.get(_norm(l["wording"]), "")) if known.get(_norm(l["wording"])) else None
-        exact = None if it else next((i for i in items() if _norm(l["wording"]) in (_norm(i.get("name")), _norm(i.get("sku")))), None)
+        exact = None if it else resolve_item(l["wording"], items(), products(), loose=False)
         if it or exact:
             l.update(item_id=(it or exact)["item_id"], item_name=(it or exact)["name"], via="alias" if it else "name")
         else:
@@ -267,8 +332,10 @@ def format_card(p: dict, warnings: list) -> str:
            f"Vendor: {p.get('vendor_name') or '?'} | {p.get('vendor_gstin') or '?'}",
            f"Bill No: {p.get('bill_number') or '?'}",
            f"Date: {p.get('bill_date') or '?'}"]
-    out += [f"{l.get('item_name') or '?? ' + l.get('wording', '')} | {_money(l['qty'])} | {_money(l['rate'])}"
-            for l in p["lines"]]
+    for l in p["lines"]:
+        sku = (item_by_id(l["item_id"]) or {}).get("sku") if l.get("item_id") else None
+        name = (l.get("item_name") + (f" · {sku}" if sku else "")) if l.get("item_name") else "?? " + l.get("wording", "")
+        out.append(f"{name} | {_money(l['qty'])} | {_money(l['rate'])}")
     if p.get("total") is not None:
         out.append(f"Total: {_money(p['total'])}")
     out += [f"⚠️ {w}" for w in warnings]
@@ -306,7 +373,9 @@ def parse_card(text_body: str) -> dict:
             q, r = _num(qty), _num(rate)
             if q is None or r is None:
                 return {"error": f"Line '{line}' needs: item | qty | rate"}
-            p["lines"].append({"item_name": name.lstrip("? ").strip(), "qty": q, "rate": r})
+            name, _, sku = name.partition("·")   # "Mantra L1 MFS110 · 21-37-84716050-43"
+            p["lines"].append({"item_name": name.lstrip("? ").strip(), "qty": q, "rate": r,
+                               **({"item_sku": sku.strip()} if sku.strip() else {})})
         else:
             return {"error": f"Didn't understand the line '{line}'."}
     if not p["lines"]:
@@ -330,11 +399,16 @@ def check(p: dict) -> tuple:
                       "add it there, then paste the card again.")
     for l in p["lines"]:
         if not l.get("item_id"):
-            it = item_by_name(l.get("item_name") or "")
+            # the typed name wins; the SKU printed after "·" is the fallback
+            typed = l.get("item_name") or ""
+            it = item_by_name(typed) or item_by_name(l.get("item_sku") or "")
+            if it and _norm(typed) not in (_norm(it["name"]), _norm(it.get("sku"))):
+                warnings.append(f"'{typed}' read as {it['name']}" + (f" · {it['sku']}" if it.get("sku") else "")
+                                + " — check it")
             if it:
                 l.update(item_id=it["item_id"], item_name=it["name"])
         if not l.get("item_id"):
-            errors.append(f"No Zoho item for '{l.get('item_name') or l.get('wording')}' — type the exact Zoho item name.")
+            errors.append(f"No Zoho item for '{l.get('item_name') or l.get('wording')}' — type the Zoho item name or its SKU.")
             continue
         it = item_by_id(l["item_id"]) or {}
         buy = _num(it.get("purchase_rate"))
@@ -363,13 +437,53 @@ def create_in_zoho(p: dict) -> dict:
         if not tax:
             raise ValueError(f"No Zoho tax for {l.get('gst_rate') or 18}% ({'inter' if p['vendor_gstin'][:2] != ORG_STATE else 'intra'}-state)")
         line_items.append({"item_id": l["item_id"], "quantity": l["qty"], "rate": l["rate"], "tax_id": tax["tax_id"]})
-    r = requests.post(f"{base}/bills", headers=h, timeout=60, json={
-        "vendor_id": p["vendor_id"], "bill_number": p["bill_number"],
-        "date": _iso_date(p["bill_date"]), "line_items": line_items, "is_inclusive_tax": False})
+    body = {"vendor_id": p["vendor_id"], "bill_number": p["bill_number"], "date": _iso_date(p["bill_date"]),
+            "line_items": line_items, "is_inclusive_tax": False,
+            "adjustment": round_off(p["lines"], p["vendor_gstin"][:2] == ORG_STATE, _num(p.get("total"))),
+            "adjustment_description": "Roundoff"}
+    r = requests.post(f"{base}/bills", headers=h, timeout=60, json=body)
     j = r.json()
     if j.get("code") != 0:
         raise ValueError(j.get("message") or f"HTTP {r.status_code}")
-    return j["bill"]
+    bill = j["bill"]
+    # Zoho rounds tax its own way; if our estimate missed by a paisa, correct it once.
+    total = _num(bill.get("total")) or 0
+    target = _target(total, _num(p.get("total")))
+    if abs(total - target) >= 0.005:
+        body["adjustment"] = round(body["adjustment"] + target - total, 2)
+        j2 = requests.put(f"{base}/bills/{bill['bill_id']}", headers=h, timeout=60, json=body).json()
+        if j2.get("code") == 0:
+            bill = j2["bill"]
+        else:
+            logger.warning("bill %s round-off fix refused: %s", bill.get("bill_number"), j2.get("message"))
+    return bill
+
+
+def _target(total: float, printed: Optional[float]) -> float:
+    """The vendor's printed whole-rupee total when it is within ₹1 (vendors
+    truncate as often as they round: TATVIK 1,095,830.60 printed 1,095,830),
+    else the nearest rupee."""
+    if printed is not None and printed == int(printed) and abs(printed - total) < 1:
+        return printed
+    return _rupee(total)
+
+
+def round_off(lines: list, intra_state: bool, printed: Optional[float] = None) -> float:
+    """Adjustment that brings the bill total to a whole rupee (see _target).
+    Tax per line, and per CGST/SGST half for a Delhi vendor."""
+    total = 0.0
+    for l in lines:
+        amt = round(l["qty"] * l["rate"], 2)
+        pct = l.get("gst_rate") or 18
+        tax = 2 * round(amt * pct / 200, 2) if intra_state else round(amt * pct / 100, 2)
+        total += amt + tax
+    total = round(total, 2)
+    return round(_target(total, printed) - total, 2)
+
+
+def _rupee(v: float) -> int:
+    """Half up (₹0.50 → ₹1). Python's round() goes to even: round(0.5) == 0."""
+    return math.floor(v + 0.5)
 
 
 def attach(bill_id: str, f: dict) -> Optional[str]:
