@@ -139,6 +139,7 @@ def get_current_user(request: Request):
         payload["fol_features"] = access["features"]
         payload["fol_is_admin"] = access["is_admin"]
         payload["fol_is_super_admin"] = access["is_super_admin"]
+        payload["fol_is_manager"] = access["is_manager"]
         payload["fol_is_demo"] = access["is_demo"]
         return payload
 

@@ -19,6 +19,7 @@ import DeviceTransactionForm from "./components/DeviceTransactionForm";
 import DashboardPage from "./dashboard/DashboardPage";
 import SerialSearchPage from "./components/SerialSearchPage";
 import ShipmentsPage from "./components/orders/ShipmentsPage";
+import InvoiceDialog from "./components/orders/InvoiceDialog";
 // Lazy on purpose — these two are the heaviest pages in the app and neither is
 // on the landing path. Knowledge pulls in d3-force for the Brain Map, Marketing
 // pulls in three.js for the agent constellation; statically imported they rode
@@ -52,9 +53,6 @@ import CreateOrderForm from "./components/forms/CreateOrderForm";
 const BulkOrdersPage = lazy(() => import("./components/orders/BulkOrdersPage"));
 
 import {
-  Dialog,
-  DialogTitle,
-  DialogContent,
   Box,
   Typography,
   Button,
@@ -675,12 +673,12 @@ function AppInner() {
     }
   };
 
-  const createZohoInvoice = async (orderId) => {
+  const createZohoInvoice = async (orderId, body = {}) => {
     if (!orderId) return;
     setInvoiceConfirmOrderId(null);
     setInvoiceLoading((prev) => ({ ...prev, [orderId]: true }));
     try {
-      const res = await api.post(`/zoho/invoice/${encodeURIComponent(orderId)}`);
+      const res = await api.post(`/zoho/invoice/${encodeURIComponent(orderId)}`, body);
       showAppToast("Invoice created successfully.");
       if (res.data?.invoice_number) {
         handleOrdersUpdate([
@@ -789,54 +787,12 @@ function AppInner() {
       {isSignedIn && (
         <>
         <AppToast toast={appToast} onClose={() => setAppToast(null)} />
-        <Dialog
-          open={Boolean(invoiceConfirmOrderId)}
+        <InvoiceDialog
+          orderId={invoiceConfirmOrderId}
+          loading={invoiceLoading[invoiceConfirmOrderId]}
           onClose={() => setInvoiceConfirmOrderId(null)}
-          fullWidth
-          maxWidth="xs"
-          PaperProps={{
-            sx: {
-              borderRadius: 3,
-              boxShadow: "0 22px 60px rgba(15,23,42,0.24)",
-            },
-          }}
-        >
-          <DialogTitle sx={{ fontSize: 18, fontWeight: 800, pb: 1 }}>
-            Create Zoho invoice?
-          </DialogTitle>
-          <DialogContent sx={{ color: "#475569", fontSize: 14, pt: 0 }}>
-            This will create an invoice for order{" "}
-            <strong>{invoiceConfirmOrderId}</strong> in Zoho. Please confirm
-            before continuing.
-          </DialogContent>
-          <Box
-            sx={{
-              display: "flex",
-              justifyContent: "flex-end",
-              gap: 1,
-              p: 2,
-              pt: 1,
-            }}
-          >
-            <Button
-              variant="outlined"
-              onClick={() => setInvoiceConfirmOrderId(null)}
-              sx={{ borderRadius: 2 }}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="contained"
-              onClick={() => createZohoInvoice(invoiceConfirmOrderId)}
-              disabled={Boolean(invoiceLoading[invoiceConfirmOrderId])}
-              sx={{ borderRadius: 2 }}
-            >
-              {invoiceLoading[invoiceConfirmOrderId]
-                ? "Creating..."
-                : "Create invoice"}
-            </Button>
-          </Box>
-        </Dialog>
+          onCreate={createZohoInvoice}
+        />
         {canAccess("chat") && <ChatNotificationListener />}
         {canAccess("chat") && <ChatPeekHost />}
         {/* A ringing call is answerable from any page, not only from Calling. */}

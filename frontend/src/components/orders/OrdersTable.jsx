@@ -12,6 +12,7 @@ import { courierOf, courierTheme } from "./courierTheme";
 import { openChatPeek } from "../../chat/chatPeekBus";
 import { useAccess } from "../../auth/AccessContext";
 import { demoVisibleOrders } from "../../auth/accessControl";
+import { invalidateSalespersons } from "./InvoiceDialog";
 
 /* ─── Auto lifecycle badge ──────────────────────────────────────────────────
    Priority: invoice_number → awb_number → utr_number → Pending
@@ -523,6 +524,10 @@ export default function OrdersTable({
         // Tracking-only changes (services/shipment_tracker) touch nothing this
         // table shows; the Shipments page listens for them on the same socket.
         if (payload.action === "shipment") return;
+        if (payload.action === "salespersons") {
+          invalidateSalespersons();
+          return;
+        }
 
         if (payload.action === "deleted" && payload.order_id) {
           onOrdersDelete && onOrdersDelete(payload.order_id);

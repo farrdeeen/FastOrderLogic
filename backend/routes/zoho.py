@@ -8,6 +8,7 @@ import os
 import time
 import json
 import logging
+from datetime import datetime
 from sqlalchemy.orm import Session
 from sqlalchemy import bindparam, text
 from dotenv import load_dotenv
@@ -17,6 +18,7 @@ from database import get_db
 from models import Order
 from routes.orders import notify_order_change
 from services import razorpay_settlements, zoho_reconciliation
+from services.courier_tracking import ZOHO_DISPATCH_FIELD_ID, dispatched_via
 
 load_dotenv()
 
@@ -262,53 +264,77 @@ def split_address(address_line: str) -> tuple[str, str]:
 
 
 # --------------------------------------------------
-# SALESPERSONS LIST
+# SALESPERSONS — mirrored in MySQL
+#
+# Every invoice dialog needs this list, so it is served from a local copy and
+# Zoho is asked only to seed it and when an admin presses Sync. When the
+# copy actually changes, an order-change event with action "salespersons" goes
+# out on the orders socket so open browsers drop their cached list.
+# Zoho answers /salespersons under "data", not "salespersons" — reading the
+# wrong key is why this endpoint used to look empty and fell back to scraping
+# recent invoices.
 # --------------------------------------------------
-@router.get("/salespersons")
-def get_salespersons():
-    """
-    Salespersons for the invoice dropdown.
-    Response shape: {"salespersons": [{"salesperson_id": "...", "name": "..."}]}
+def _admin_or_super(user: dict) -> bool:
+    """Admin or super admin — not manager, although managers carry fol_is_admin."""
+    return bool(user.get("fol_is_super_admin")
+                or (user.get("fol_is_admin") and not user.get("fol_is_manager")))
 
-    Not /users: a salesperson is its own entity in Zoho and its id is NOT a
-    user_id — the four ids actually carried on our invoices all 404 against
-    /users/{id}, and this endpoint used to filter /users on an "is_active" key
-    Zoho never returns, so it always answered with an empty list.
+_SALESPERSON_DDL = """
+CREATE TABLE IF NOT EXISTS zoho_salespersons (
+    salesperson_id VARCHAR(32) NOT NULL PRIMARY KEY,
+    name VARCHAR(255) NOT NULL DEFAULT '',
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    synced_at DATETIME NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+"""
 
-    /salespersons is the right endpoint but answers empty for this org, so the
-    fallback reads the ids off recent invoices. Those are by construction ids
-    Zoho accepts on an invoice, which is the only property that matters here.
-    """
-    headers = zoho_headers()
 
-    listed = requests.get(f"{ZOHO_API_BASE}/salespersons", headers=headers).json()
-    if listed.get("code") == 0 and listed.get("salespersons"):
-        return {
-            "salespersons": [
-                {"salesperson_id": s["salesperson_id"], "name": s.get("salesperson_name") or ""}
-                for s in listed["salespersons"]
-            ]
-        }
-
-    r = requests.get(
-        f"{ZOHO_API_BASE}/invoices",
-        headers=headers,
-        params={"per_page": 200},
-    ).json()
-    if r.get("code") != 0:
-        raise HTTPException(400, r)
-
-    seen: dict = {}
-    for inv in r.get("invoices", []):
-        sid = inv.get("salesperson_id")
-        if sid and sid not in seen:
-            seen[sid] = inv.get("salesperson_name") or ""
-
-    return {
-        "salespersons": [
-            {"salesperson_id": sid, "name": name} for sid, name in seen.items()
-        ]
+def _sync_salespersons(db: Session) -> None:
+    listed = requests.get(f"{ZOHO_API_BASE}/salespersons", headers=zoho_headers()).json()
+    if listed.get("code") != 0:
+        raise HTTPException(400, listed)
+    fresh = {
+        (s["salesperson_id"], s.get("salesperson_name") or "", 1 if s.get("is_active", True) else 0)
+        for s in listed.get("data") or listed.get("salespersons") or []
     }
+    old = {
+        (r.salesperson_id, r.name, int(r.is_active))
+        for r in db.execute(text("SELECT salesperson_id, name, is_active FROM zoho_salespersons"))
+    }
+    now = datetime.utcnow()
+    db.execute(text("DELETE FROM zoho_salespersons"))
+    for sid, name, active in fresh:
+        db.execute(
+            text("INSERT INTO zoho_salespersons VALUES (:sid, :name, :active, :now)"),
+            {"sid": sid, "name": name, "active": active, "now": now},
+        )
+    db.commit()
+    if fresh != old:
+        notify_order_change(None, "salespersons")
+
+
+@router.get("/salespersons")
+def get_salespersons(
+    refresh: bool = False,
+    db: Session = Depends(get_db),
+    user=Depends(require_user),
+):
+    """Response shape: {"salespersons": [{"salesperson_id": "...", "name": "..."}]}"""
+    db.execute(text(_SALESPERSON_DDL))
+    last = db.execute(text("SELECT MAX(synced_at) FROM zoho_salespersons")).scalar()
+    # Zoho is read once to seed the copy, then only when an admin presses Sync.
+    if not last or (refresh and _admin_or_super(user)):
+        try:
+            _sync_salespersons(db)
+        except Exception as exc:
+            db.rollback()
+            if not last:
+                raise
+            logger.warning("Salesperson sync failed, serving cached list: %s", exc)
+    rows = db.execute(
+        text("SELECT salesperson_id, name FROM zoho_salespersons WHERE is_active = 1 ORDER BY name")
+    ).fetchall()
+    return {"salespersons": [{"salesperson_id": r.salesperson_id, "name": r.name} for r in rows]}
 
 
 # --------------------------------------------------
@@ -319,6 +345,9 @@ from typing import Dict, Optional
 
 class InvoiceRequest(BaseModel):
     salesperson_id: Optional[str] = None
+    # product_id -> GST-exclusive rate. Admin / super admin only (create_invoice enforces it);
+    # changes what Zoho bills, never order_items or orders.total_amount.
+    item_prices: Dict[int, float] = {}
 
 DEFAULT_SALESPERSON_ID = "657895000001889087"
 
@@ -340,6 +369,40 @@ def _load_order(order_id: str, db: Session) -> Order:
         raise HTTPException(404, "Order not found")
 
     return order_row
+
+
+def _delivery_per_unit(order_row: Order, items: list) -> float:
+    # DELIVERY
+    # Wix (routes/wix_sync.py) already bakes delivery_per_unit into each
+    # order_item's unit_price at ingestion time, so delivery_charge must be
+    # zeroed here or it gets double-counted on the invoice. mtm-store.com's own
+    # checkout does the same (its item prices are already delivery-inclusive —
+    # same reason the affiliate shop_now price is product price + delivery_cost),
+    # so it needs the same treatment; 'online'/'website' are the other raw
+    # channel values mtm-store orders can carry (see routes/dashboard.py's
+    # ch_case mapping to the "mTm Store" bucket).
+    delivery_charge = float(order_row.delivery_charge or 0)
+    if (order_row.channel or "").lower() in ("wix", "mtm-store", "online", "website"):
+        delivery_charge = 0
+
+    # AI_ASSISTANT orders are not consistent about this: some store
+    # total_amount = items + delivery, others fold delivery into unit_price and
+    # leave total_amount equal to the line total, while delivery_charge stays
+    # populated either way. Adding it blindly billed those second ones ~₹90 over.
+    # So trust the order's own arithmetic rather than its channel: if the lines
+    # already add up to total_amount, delivery is inside them and adding it again
+    # is double-billing. This subsumes the channel list above for every channel
+    # whose prices are delivery-inclusive.
+    items_sum = round(
+        sum(float(i["unit_price"]) * int(i["quantity"]) for i in items), 2
+    )
+    order_total = round(float(order_row.total_amount or 0), 2)
+    if delivery_charge and order_total and abs(items_sum - order_total) < 0.01:
+        delivery_charge = 0
+
+    total_qty = sum(int(i["quantity"]) for i in items)
+    return round(delivery_charge / total_qty, 2) if total_qty else 0
+
 
 
 def _line_rate_ex_gst(unit_price: float, delivery_per_unit: float, override: Optional[float]) -> float:
@@ -450,39 +513,7 @@ def _order_address_and_items(
     for r in serial_rows:
         serial_map.setdefault(r.sku_id, []).append(r.device_srno)
 
-    # DELIVERY
-    # Wix (routes/wix_sync.py) already bakes delivery_per_unit into each
-    # order_item's unit_price at ingestion time, so delivery_charge must be
-    # zeroed here or it gets double-counted on the invoice. mtm-store.com's own
-    # checkout does the same (its item prices are already delivery-inclusive —
-    # same reason the affiliate shop_now price is product price + delivery_cost),
-    # so it needs the same treatment; 'online'/'website' are the other raw
-    # channel values mtm-store orders can carry (see routes/dashboard.py's
-    # ch_case mapping to the "mTm Store" bucket).
-    delivery_charge = float(order_row.delivery_charge or 0)
-    if (order_row.channel or "").lower() in ("wix", "mtm-store", "online", "website"):
-        delivery_charge = 0
-
-    # AI_ASSISTANT orders are not consistent about this: some store
-    # total_amount = items + delivery, others fold delivery into unit_price and
-    # leave total_amount equal to the line total, while delivery_charge stays
-    # populated either way. Adding it blindly billed those second ones ~₹90 over.
-    # So trust the order's own arithmetic rather than its channel: if the lines
-    # already add up to total_amount, delivery is inside them and adding it again
-    # is double-billing. This subsumes the channel list above for every channel
-    # whose prices are delivery-inclusive.
-    items_sum = round(
-        sum(float(i["unit_price"]) * int(i["quantity"]) for i in items), 2
-    )
-    order_total = round(float(order_row.total_amount or 0), 2)
-    if delivery_charge and order_total and abs(items_sum - order_total) < 0.01:
-        delivery_charge = 0
-
-    total_qty = sum(int(i["quantity"]) for i in items)
-    delivery_per_unit = (
-        round(delivery_charge / total_qty, 2)
-        if total_qty else 0
-    )
+    delivery_per_unit = _delivery_per_unit(order_row, items)
 
     line_items = []
     for item in items:
@@ -533,9 +564,11 @@ def _order_address_and_items(
     return addr, line_items
 
 
-def _build_document_payload(order_id: str, order_row: Order, db: Session) -> dict:
+def _build_document_payload(
+    order_id: str, order_row: Order, db: Session, item_prices: Optional[Dict[int, float]] = None,
+) -> dict:
     cust = _order_customer_row(order_row, db)
-    addr, line_items = _order_address_and_items(order_id, order_row, db)
+    addr, line_items = _order_address_and_items(order_id, order_row, db, item_prices=item_prices)
 
     # --------------------------------------------------
     # CONTACT PAYLOAD
@@ -678,8 +711,65 @@ def _build_document_payload(order_id: str, order_row: Order, db: Session) -> dic
 # --------------------------------------------------
 # CREATE INVOICE
 # --------------------------------------------------
+def _post_invoice(payload: dict) -> dict:
+    """POST an invoice. A rejected Dispatched Through value (an option that is
+    not in the Zoho dropdown yet) must not cost the invoice, so one retry
+    goes out without the custom field."""
+    res = requests.post(f"{ZOHO_API_BASE}/invoices", headers=zoho_headers(), json=payload).json()
+    if "invoice" not in res and payload.get("custom_fields"):
+        logger.warning("Zoho rejected invoice with custom_fields %s: %s — retrying without",
+                       payload["custom_fields"], res.get("message"))
+        payload = {k: v for k, v in payload.items() if k != "custom_fields"}
+        res = requests.post(f"{ZOHO_API_BASE}/invoices", headers=zoho_headers(), json=payload).json()
+    return res
+
+
+def _dispatch_custom_fields(order_row: Order) -> list:
+    via = dispatched_via(getattr(order_row, "awb_number", None), getattr(order_row, "courier_partner", None))
+    return [{"customfield_id": ZOHO_DISPATCH_FIELD_ID, "value": via}] if via else []
+
+
+@router.get("/invoice/{order_id}/preview")
+def invoice_preview(order_id: str, db: Session = Depends(get_db), _=Depends(require_user)):
+    """What the invoice dialog shows before anything reaches Zoho: each line's
+    GST-exclusive rate, computed exactly as create_invoice will. DB only."""
+    order_row = _load_order(order_id, db)
+    items = [dict(r._mapping) for r in db.execute(
+        text("""
+            SELECT oi.product_id, oi.quantity, oi.unit_price, p.name AS product_name
+            FROM order_items oi LEFT JOIN products p ON p.product_id = oi.product_id
+            WHERE oi.order_id = :oid
+        """),
+        {"oid": order_id},
+    )]
+    dpu = _delivery_per_unit(order_row, items)
+    return {
+        "order_id": order_id,
+        "dispatched_via": dispatched_via(order_row.awb_number, getattr(order_row, "courier_partner", None)),
+        "default_salesperson_id": DEFAULT_SALESPERSON_ID,
+        "lines": [
+            {
+                "product_id": i["product_id"],
+                "product_name": i["product_name"],
+                "quantity": int(i["quantity"]),
+                "unit_price": float(i["unit_price"]),
+                "rate_ex_gst": _line_rate_ex_gst(i["unit_price"], dpu, None),
+            }
+            for i in items
+        ],
+    }
+
+
 @router.post("/invoice/{order_id}")
-def create_invoice(order_id: str, db: Session = Depends(get_db)):
+def create_invoice(
+    order_id: str,
+    body: Optional[InvoiceRequest] = None,
+    db: Session = Depends(get_db),
+    user=Depends(require_user),
+):
+    body = body or InvoiceRequest()
+    if body.item_prices and not _admin_or_super(user):
+        raise HTTPException(403, "Only an admin can change invoice prices")
     order_row = _load_order(order_id, db)
 
     if order_row.invoice_id:
@@ -693,13 +783,13 @@ def create_invoice(order_id: str, db: Session = Depends(get_db)):
             "invoice_number": order_row.invoice_number,
         }
 
-    invoice_payload = _build_document_payload(order_id, order_row, db)
+    invoice_payload = _build_document_payload(
+        order_id, order_row, db, item_prices=body.item_prices,
+    )
+    invoice_payload["salesperson_id"] = body.salesperson_id or DEFAULT_SALESPERSON_ID
+    invoice_payload["custom_fields"] = _dispatch_custom_fields(order_row)
 
-    res = requests.post(
-        f"{ZOHO_API_BASE}/invoices",
-        headers=zoho_headers(),
-        json=invoice_payload,
-    ).json()
+    res = _post_invoice(invoice_payload)
 
     if "invoice" not in res:
         # Log it — the HTTPException body reaches the browser but nothing else,
@@ -913,12 +1003,9 @@ def create_bulk_batch_invoice(
     # to the contact. The id sends nothing for Zoho to validate.
     if body.billing_address_id:
         invoice_payload["billing_address_id"] = body.billing_address_id
+    invoice_payload["custom_fields"] = _dispatch_custom_fields(order_row)
 
-    res = requests.post(
-        f"{ZOHO_API_BASE}/invoices",
-        headers=zoho_headers(),
-        json=invoice_payload,
-    ).json()
+    res = _post_invoice(invoice_payload)
 
     if "invoice" not in res:
         logger.error(

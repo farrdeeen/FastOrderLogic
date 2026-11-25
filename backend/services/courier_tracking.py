@@ -62,3 +62,45 @@ def tracking_for(order) -> dict:
         "awb": awb,
         "link": spec["track"].format(awb=awb) if usable else "",
     }
+
+
+# ── Zoho invoice "Dispatched Through" ────────────────────────────────────────
+# cf_dispatched_through is a DROPDOWN in Zoho, so free text is rejected — the
+# value must be one of its option names. Real waybills are recognised by shape
+# (same rule as services/shipment_tracker._COURIER_FROM_AWB_SQL): courier_partner
+# can't be trusted on its own, live rows carry 'delhivery' under "Self Collect".
+# Anything else is a staffer's typed note ("Self Collect", "PORTER", "slf") and
+# is mapped by keyword. "Porter" is not an option in Zoho yet; until it is added
+# there, create_invoice drops the field rather than fail the invoice.
+ZOHO_DISPATCH_FIELD_ID = "657895000017900788"
+
+_DISPATCH_KEYWORDS = (
+    (("self", "slf", "salf", "slef", "pick"), "Self Pickup"),
+    (("porter",), "Porter"),
+    (("dtdc",), "DTDC"),
+    (("anjani",), "Anjani"),
+    (("kia",), "Kia Logistics"),
+    (("trackon",), "TrackOn"),
+    (("delhivery",), "Delhivery"),
+    (("ekart",), "Ekart"),
+)
+
+
+def dispatched_via(awb_number, courier_partner=None):
+    """Zoho dropdown option for an order's dispatch, or None when nothing maps."""
+    import re
+
+    awb = str(awb_number or "").strip()
+    if not awb or awb.lower() in ("to be assigned", "na"):
+        return None
+    if re.fullmatch(r"[A-Za-z]{4}[0-9]{10}", awb) or (
+        str(courier_partner or "").lower() == "ekart" and re.fullmatch(r"[A-Za-z0-9]{8,}", awb)
+    ):
+        return "Ekart"
+    if re.fullmatch(r"[0-9]{11,14}", awb):
+        return "Delhivery"
+    low = awb.lower()
+    for keys, option in _DISPATCH_KEYWORDS:
+        if any(k in low for k in keys):
+            return option
+    return None
