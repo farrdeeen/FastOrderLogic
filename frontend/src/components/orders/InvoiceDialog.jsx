@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Dialog,
   DialogTitle,
@@ -12,10 +12,27 @@ import {
   TableCell,
   TableHead,
   TableRow,
+  ThemeProvider,
+  createTheme,
 } from "@mui/material";
 import api from "../../api/axiosInstance";
 import { useAccess } from "../../auth/AccessContext";
 import { fmtCurrency } from "./helpers";
+import { useThemeController } from "../../dashboard/theme";
+
+/* Same palette as the Orders page CSS variables (orders/styles.js), so the
+   dialog matches the lightbox in both themes. */
+const dialogTheme = (dark) =>
+  createTheme({
+    palette: dark
+      ? { mode: "dark", primary: { main: "#6ea8ff" }, error: { main: "#fb7185" },
+          background: { paper: "#141b2a", default: "#0c111c" }, divider: "#2a3346",
+          text: { primary: "#e9eef8", secondary: "#aab6cf" } }
+      : { mode: "light", primary: { main: "#1570ef" }, error: { main: "#f04438" },
+          background: { paper: "#ffffff", default: "#f4f5f7" }, divider: "#e4e7ec",
+          text: { primary: "#101828", secondary: "#475467" } },
+    components: { MuiPaper: { styleOverrides: { root: { backgroundImage: "none" } } } },
+  });
 
 /* Salespersons are served from the backend's MySQL mirror of Zoho, and kept
    here for the life of the tab. The orders socket clears this when the mirror
@@ -32,6 +49,8 @@ const HIDE_ON_PHONE = { display: { xs: "none", sm: "table-cell" } };
 
 export default function InvoiceDialog({ orderId, loading, onClose, onCreate }) {
   const { isAdmin: adminTier, isManager, isSuperAdmin } = useAccess();
+  const { dark } = useThemeController();
+  const theme = useMemo(() => dialogTheme(dark), [dark]);
   // Admin or super admin only — managers carry isAdmin but don't edit prices.
   const isAdmin = isSuperAdmin || (adminTier && !isManager);
   const [preview, setPreview] = useState(null);
@@ -89,18 +108,19 @@ export default function InvoiceDialog({ orderId, loading, onClose, onCreate }) {
   const pickValid = salespersons.some((s) => s.salesperson_id === salespersonId);
 
   return (
+    <ThemeProvider theme={theme}>
     <Dialog
       open={Boolean(orderId)}
       onClose={onClose}
       fullWidth
       maxWidth="sm"
-      PaperProps={{ sx: { borderRadius: 3, boxShadow: "0 22px 60px rgba(15,23,42,0.24)", m: { xs: 1.5, sm: 4 }, width: { xs: "calc(100% - 24px)", sm: undefined } } }}
+      PaperProps={{ sx: { borderRadius: 3, boxShadow: dark ? "0 20px 30px -8px rgba(0,0,0,.7)" : "0 22px 60px rgba(15,23,42,0.24)", m: { xs: 1.5, sm: 4 }, width: { xs: "calc(100% - 24px)", sm: undefined } } }}
     >
       <DialogTitle sx={{ fontSize: { xs: 16, sm: 18 }, fontWeight: 800, pb: 1, px: { xs: 2, sm: 3 }, wordBreak: "break-word" }}>
         Create Zoho invoice — {orderId}
       </DialogTitle>
       <DialogContent sx={{ fontSize: 14, pt: 0, px: { xs: 2, sm: 3 } }}>
-        {!preview && !error && <Box sx={{ color: "#64748b", py: 2 }}>Loading…</Box>}
+        {!preview && !error && <Box sx={{ color: "text.secondary", py: 2 }}>Loading…</Box>}
         {preview && (
           <>
             <Table size="small" sx={{ mb: 2, "& td, & th": { px: { xs: 0.75, sm: 2 } } }}>
@@ -136,7 +156,7 @@ export default function InvoiceDialog({ orderId, loading, onClose, onCreate }) {
               </TableBody>
             </Table>
             {isAdmin && (
-              <Box sx={{ fontSize: 12, color: "#64748b", mt: -1, mb: 2 }}>
+              <Box sx={{ fontSize: 12, color: "text.secondary", mt: -1, mb: 2 }}>
                 A changed rate is what Zoho bills (GST is added on top). The order's own price is not changed.
               </Box>
             )}
@@ -159,12 +179,12 @@ export default function InvoiceDialog({ orderId, loading, onClose, onCreate }) {
                 </Button>
               )}
             </Box>
-            <Box sx={{ fontSize: 12, color: "#64748b", mt: 1.5 }}>
+            <Box sx={{ fontSize: 12, color: "text.secondary", mt: 1.5 }}>
               Dispatched through: <strong>{preview.dispatched_via || "— (no courier / AWB yet)"}</strong>
             </Box>
           </>
         )}
-        {error && <Box sx={{ color: "#dc2626", mt: 1.5 }}>{error}</Box>}
+        {error && <Box sx={{ color: "error.main", mt: 1.5 }}>{error}</Box>}
       </DialogContent>
       <Box sx={{ display: "flex", justifyContent: "flex-end", gap: 1, p: 2, pt: 1 }}>
         <Button variant="outlined" onClick={onClose} sx={{ borderRadius: 2 }}>Cancel</Button>
@@ -178,5 +198,6 @@ export default function InvoiceDialog({ orderId, loading, onClose, onCreate }) {
         </Button>
       </Box>
     </Dialog>
+    </ThemeProvider>
   );
 }
