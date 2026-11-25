@@ -9,6 +9,6 @@ def test_dispatched_via():
     assert dispatched_via("slf", "delhivery") == "Self Pickup"
     assert dispatched_via("PORTER", "delhivery") == "Porter"
     assert dispatched_via("DTDC", None) == "DTDC"
-    assert dispatched_via("By Hand Pankaj Roy", "delhivery") is None
+    assert dispatched_via("By Hand Pankaj Roy", "delhivery") == "By Hand Pankaj Roy"
     assert dispatched_via("To be assigned", None) is None
     assert dispatched_via(None, "ekart") is None

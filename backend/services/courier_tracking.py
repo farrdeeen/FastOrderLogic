@@ -65,13 +65,14 @@ def tracking_for(order) -> dict:
 
 
 # ── Zoho invoice "Dispatched Through" ────────────────────────────────────────
-# cf_dispatched_through is a DROPDOWN in Zoho, so free text is rejected — the
-# value must be one of its option names. Real waybills are recognised by shape
-# (same rule as services/shipment_tracker._COURIER_FROM_AWB_SQL): courier_partner
-# can't be trusted on its own, live rows carry 'delhivery' under "Self Collect".
-# Anything else is a staffer's typed note ("Self Collect", "PORTER", "slf") and
-# is mapped by keyword. "Porter" is not an option in Zoho yet; until it is added
-# there, create_invoice drops the field rather than fail the invoice.
+# Real waybills are recognised by shape (same rule as
+# services/shipment_tracker._COURIER_FROM_AWB_SQL): courier_partner can't be
+# trusted on its own, live rows carry 'delhivery' under "Self Collect". Anything
+# else is a staffer's typed note: a known spelling ("slf", "PORTER") is
+# normalised to the Zoho dropdown option, and anything unrecognised ("By Hand
+# Pankaj Roy") is sent as typed, so the field is never left empty. The field is
+# a dropdown in Zoho; if it refuses a value, create_invoice drops the field
+# rather than fail the invoice.
 ZOHO_DISPATCH_FIELD_ID = "657895000017900788"
 
 _DISPATCH_KEYWORDS = (
@@ -87,7 +88,8 @@ _DISPATCH_KEYWORDS = (
 
 
 def dispatched_via(awb_number, courier_partner=None):
-    """Zoho dropdown option for an order's dispatch, or None when nothing maps."""
+    """Courier / dropdown option for an order's dispatch, else the AWB text as
+    typed. None only when there is no AWB at all."""
     import re
 
     awb = str(awb_number or "").strip()
@@ -103,4 +105,4 @@ def dispatched_via(awb_number, courier_partner=None):
     for keys, option in _DISPATCH_KEYWORDS:
         if any(k in low for k in keys):
             return option
-    return None
+    return awb
