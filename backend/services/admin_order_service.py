@@ -43,6 +43,7 @@ Reply with ONLY JSON: {"items": [{"line": <line number>, "sku": "<sku>" or null,
 - One entry per item line, in order, same line numbers as given.
 - sku MUST be copied exactly from the CATALOGUE. Use null if no product clearly matches or two match equally well.
 - A short line is the product itself, not an accessory: "DaSh Antenna" is the DaSh antenna, not a cable or booster "for antenna". Brand words (DaSh, Raivens, Mantra, Morpho) must match.
+- "without X" on a line rules out every product whose name says "with X"; pick the variant that does not include X.
 - quantity is the number written on that line (e.g. "50pcs" -> 50). Never invent one; 1 only if the line has no number.
 - payment_type from the payment line ("Credit" -> credit, "COD"/"cash on delivery" -> cod, "online"/"paid" -> prepaid, "bank"/"NEFT"/"RTGS" -> bank_transfer)."""
 
@@ -50,6 +51,31 @@ Reply with ONLY JSON: {"items": [{"line": <line number>, "sku": "<sku>" or null,
 def is_admin_order(text_body: str) -> bool:
     lines = [l for l in (text_body or "").splitlines() if l.strip()]
     return len(lines) >= 4 and bool(_TRIGGER.match(lines[0]))
+
+
+_ID_LINE = re.compile(r"^\s*\d{1,6}\s*#")
+_PAY_LINE = re.compile(r"^\s*payment\b", re.I)
+
+
+def customer_order_text(text_body: str) -> Optional[str]:
+    """A whitelisted customer's order with or without the "Order" line. Without
+    it, line 1 must be "<customer id>#" and the last line "Payment ..." so a
+    normal chat message never reads as an order. Returns the text with the
+    trigger in place, else None."""
+    if is_admin_order(text_body):
+        return text_body
+    lines = [l for l in (text_body or "").splitlines() if l.strip()]
+    if len(lines) >= 3 and _ID_LINE.match(lines[0]) and _PAY_LINE.match(lines[-1]):
+        return "Order\n" + text_body
+    return None
+
+
+def _negation_clash(line: str, name: str) -> Optional[str]:
+    """'without antenna' on the line but 'with Antenna' in the product name."""
+    for word in re.findall(r"\bwithout\s+(\w+)", line, re.I):
+        if re.search(rf"\bwith\s+{re.escape(word[:5])}", name, re.I):
+            return word
+    return None
 
 
 def _catalogue(db) -> dict:
@@ -171,6 +197,8 @@ def check_items(parsed: dict, item_lines: list, catalogue: dict) -> tuple:
         written = [int(n) for n in re.findall(r"\d+", line)]
         if sku not in catalogue:
             errors.append(f"'{line}': product not recognised")
+        elif (word := _negation_clash(line, catalogue[sku])):
+            errors.append(f"'{line}': says without {word} but matched '{catalogue[sku]}'")
         elif qty < 1 or (marked and qty != marked[-1]) or (written and qty not in written) \
                 or (not written and qty != 1):
             errors.append(f"'{line}': quantity unclear")

@@ -2553,12 +2553,12 @@ async def handle_inbound_message(
         return ""
 
     # Whitelisted regular customers can order in the admin's typed format.
-    from services.admin_order_service import FORMAT_ORDER_PHONES, is_admin_order
-    if phone[-10:] in FORMAT_ORDER_PHONES and is_admin_order(text_body):
+    from services.admin_order_service import FORMAT_ORDER_PHONES, customer_order_text
+    if phone[-10:] in FORMAT_ORDER_PHONES and (order_text := customer_order_text(text_body)):
         from services.admin_order_service import place_admin_order
         from services.payment_receipt_service import _reply_to_accounts
         await _reply_to_accounts(db, session_id, phone,
-                                 await place_admin_order(db, text_body, sender_mobile=phone))
+                                 await place_admin_order(db, order_text, sender_mobile=phone))
         return ""
 
     # STOP to a review request: record the opt-out and acknowledge, even in human
