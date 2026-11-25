@@ -28,6 +28,7 @@ export const invalidateSalespersons = () => {
 };
 
 const LAST_SP_KEY = "fol:last-salesperson";
+const HIDE_ON_PHONE = { display: { xs: "none", sm: "table-cell" } };
 
 export default function InvoiceDialog({ orderId, loading, onClose, onCreate }) {
   const { isAdmin: adminTier, isManager, isSuperAdmin } = useAccess();
@@ -93,22 +94,22 @@ export default function InvoiceDialog({ orderId, loading, onClose, onCreate }) {
       onClose={onClose}
       fullWidth
       maxWidth="sm"
-      PaperProps={{ sx: { borderRadius: 3, boxShadow: "0 22px 60px rgba(15,23,42,0.24)" } }}
+      PaperProps={{ sx: { borderRadius: 3, boxShadow: "0 22px 60px rgba(15,23,42,0.24)", m: { xs: 1.5, sm: 4 }, width: { xs: "calc(100% - 24px)", sm: undefined } } }}
     >
-      <DialogTitle sx={{ fontSize: 18, fontWeight: 800, pb: 1 }}>
+      <DialogTitle sx={{ fontSize: { xs: 16, sm: 18 }, fontWeight: 800, pb: 1, px: { xs: 2, sm: 3 }, wordBreak: "break-word" }}>
         Create Zoho invoice — {orderId}
       </DialogTitle>
-      <DialogContent sx={{ fontSize: 14, pt: 0 }}>
+      <DialogContent sx={{ fontSize: 14, pt: 0, px: { xs: 2, sm: 3 } }}>
         {!preview && !error && <Box sx={{ color: "#64748b", py: 2 }}>Loading…</Box>}
         {preview && (
           <>
-            <Table size="small" sx={{ mb: 2 }}>
+            <Table size="small" sx={{ mb: 2, "& td, & th": { px: { xs: 0.75, sm: 2 } } }}>
               <TableHead>
                 <TableRow>
                   <TableCell>Product</TableCell>
                   <TableCell align="right">Qty</TableCell>
-                  <TableCell align="right">Order price</TableCell>
-                  <TableCell align="right">Rate excl. GST</TableCell>
+                  <TableCell align="right" sx={HIDE_ON_PHONE}>Order price</TableCell>
+                  <TableCell align="right">Excl. GST</TableCell>
                 </TableRow>
               </TableHead>
               <TableBody>
@@ -116,8 +117,8 @@ export default function InvoiceDialog({ orderId, loading, onClose, onCreate }) {
                   <TableRow key={l.product_id}>
                     <TableCell>{l.product_name}</TableCell>
                     <TableCell align="right">{l.quantity}</TableCell>
-                    <TableCell align="right">{fmtCurrency(l.unit_price)}</TableCell>
-                    <TableCell align="right" sx={{ width: 140 }}>
+                    <TableCell align="right" sx={HIDE_ON_PHONE}>{fmtCurrency(l.unit_price)}</TableCell>
+                    <TableCell align="right" sx={{ width: { xs: 96, sm: 140 } }}>
                       {isAdmin ? (
                         <TextField
                           size="small"
