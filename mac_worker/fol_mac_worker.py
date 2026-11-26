@@ -47,7 +47,8 @@ log = logging.getLogger("fol-mac-worker")
 # Anything that smells like an OTP / login message is dropped before a parser
 # ever sees it.
 _OTP = re.compile(r"\b(otp|one[\s-]?time|verification code|passcode|password|cvv|\bpin\b)", re.I)
-_DEBIT = re.compile(r"\b(debited|spent|withdrawn|sent|paid to|deducted)\b", re.I)
+# Not "sent": Axis credit SMS end their UPI remark with "/Sent" (verified 2026-11-26).
+_DEBIT = re.compile(r"\b(debited|spent|withdrawn|paid to|deducted)\b", re.I)
 _AMT = r"(?:INR|Rs\.?|₹)\s*(?P<amt>[\d,]+(?:\.\d{1,2})?)(?!\d|\.\d)"
 _ACCT = r"(?:A/?c|Acct|Account)\.?\s*(?:no\.?\s*)?[Xx*]+(?P<acct>\d{3,6})"
 # A reference that is shown masked (XXXX5678, **5678) is incomplete: never matched.
@@ -101,9 +102,11 @@ def _parse(pattern_credit, ref_patterns, bank):
 # listed in config "live_banks" — add it after its redacted samples pass in
 # tests/fixtures (see README "Verifying a bank").
 PARSERS = {
-    # "INR 5751.00 credited to A/c no. XX1234 on 25-11-26 at 14:22:10 IST. Info- UPI/P2A/432112345678/NAME/..."
+    # VERIFIED 2026-11-26 against a real UPI credit (multi-line, no "to"):
+    # "INR 2391.00 credited\nA/c no. XX1234\n26-11-26, 15:28:21 IST\nUPI/P2A/320037586657/NAME /SBIN/Sent - Axis Bank"
+    # Older public form: "INR 5751.00 credited to A/c no. XX1234 on 25-11-26 ... Info- UPI/P2A/<rrn>/NAME/..."
     "axis": _parse(
-        re.compile(_AMT + r"\s+credited\s+to\s+" + _ACCT, re.I),
+        re.compile(_AMT + r"\s+credited\s+(?:to\s+)?" + _ACCT, re.I),
         [re.compile(r"\bUPI/P2[AM]/(?P<ref>\d{12})/"), re.compile(r"\b(?:IMPS|NEFT)/(?:P2A/)?(?P<ref>[A-Z0-9]{12,22})/")],
         "axis",
     ),
@@ -145,7 +148,7 @@ def parse_sms(sender: str, body: str, epoch: float) -> Optional[Credit]:
 
 # ── matching ────────────────────────────────────────────────────────────────
 
-def decide(requests: list, credits: List[Credit], cfg: dict, now: float) -> list:
+def decide(requests: list, credits: List[Credit], cfg: dict, now: float, dry_run: bool = False) -> list:
     """For each pending request → ("propose", credit) or ("skip", reason).
     Arrival order does not matter: every cycle rescans the whole SMS window
     against every pending request."""
@@ -163,7 +166,8 @@ def decide(requests: list, credits: List[Credit], cfg: dict, now: float) -> list
         c = hits[0]
         if c.account not in accounts.get(c.bank, set()):
             out.append((req, "skip", "account_not_configured"))
-        elif c.bank not in set(cfg.get("live_banks") or []):
+        elif c.bank not in set(cfg.get("live_banks") or []) and not dry_run:
+            # A dry run may still ask the server: it checks everything and writes nothing.
             out.append((req, "skip", f"parser_not_verified:{c.bank}"))
         else:
             # Amount equality is decided by the server (and parks a mismatch for
@@ -238,7 +242,7 @@ def run_cycle(server, cfg: dict, sms: list, dry_run: bool, now: float) -> dict:
              "proposed": 0, "approved": 0}
     if not pending.get("enabled") and not dry_run:
         return stats
-    for req, verdict, detail in decide(pending.get("requests", []), credits, cfg, now):
+    for req, verdict, detail in decide(pending.get("requests", []), credits, cfg, now, dry_run):
         if verdict == "skip":
             log.info("request %s: %s", req["id"], detail)
             continue

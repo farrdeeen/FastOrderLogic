@@ -31,6 +31,21 @@ def test_parsers_exact_paise():
     assert w.parse_sms("AX-AXISBK-S", AXIS.replace("2,451.05", "2451.005"), NOW) is None
 
 
+# Real Axis UPI credit, 2026-11-26 — name and account digits redacted, layout kept.
+AXIS_REAL = ("INR 2391.00 credited\nA/c no. XX1234\n26-11-26, 15:28:21 IST\n"
+             "UPI/P2A/320037586657/XXXXXXXX /SBIN/Sent - Axis Bank ")
+
+
+def test_axis_real_sms():
+    c = w.parse_sms("AXISBK-S", AXIS_REAL, NOW)
+    assert c is not None, "real Axis credit SMS not recognised"
+    assert (c.bank, c.utr, c.paise, c.account) == ("axis", "320037586657", 239100, "1234"), c
+    req = _req(1, "320037586657", 239100)
+    assert w.decide([req], [c], CFG, NOW)[0][1] == "propose"
+    # The same layout as a debit must still be refused.
+    assert w.parse_sms("AXISBK-S", AXIS_REAL.replace("credited", "debited"), NOW) is None
+
+
 def test_dropped():
     assert w.parse_sms("AX-AXISBK-S", "Your OTP is 123456 for credited txn - Axis Bank", NOW) is None
     assert w.parse_sms("AX-AXISBK-S", "INR 500.00 debited from A/c no. XX1234. Info- UPI/P2A/432112349999/X credited", NOW) is None
@@ -59,6 +74,7 @@ def test_matching_both_orders_and_skips():
     assert w.decide([req], [credit], CFG, NOW + 73 * 3600)[0][2] == "no_sms_yet"
     # Unverified bank / unknown receiving account.
     assert w.decide([req], [credit], {**CFG, "live_banks": []}, NOW)[0][2] == "parser_not_verified:axis"
+    assert w.decide([req], [credit], {**CFG, "live_banks": []}, NOW, dry_run=True)[0][1] == "propose"
     assert w.decide([req], [credit], {**CFG, "accounts": {"axis": ["9999"]}}, NOW)[0][2] == "account_not_configured"
     # Two different SMS carrying the same UTR → manual.
     other = w.parse_sms("AX-AXISBK-S", AXIS, NOW - 30)

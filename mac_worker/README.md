@@ -90,7 +90,7 @@ python3 ~/fol-mac-payments/fol_mac_worker.py --dry-run --once
 4. Check the sender id (`AX-AXISBK-S` and similar) against `SENDERS`.
 5. Only then add the bank to `live_banks`.
 
-The Axis, ICICI and HDFC patterns that ship here come from public examples and are **not yet verified**.
+**Axis UPI credits are verified** against a real SMS (2026-11-26, in `test_axis_real_sms`); its IMPS/NEFT forms are not. ICICI and HDFC come from public examples and are **not yet verified**.
 
 ## 6. LaunchAgent
 
