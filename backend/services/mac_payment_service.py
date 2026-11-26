@@ -364,18 +364,51 @@ async def deliver_receipt(db, request_id: int) -> dict:
     return {"receipt_status": status, "error": err}
 
 
-async def tell_accounts(db, order_id: str) -> None:
-    """Let the accountant know the Mac handled it, so nobody re-checks the bank.
-    Best effort; a later "received" on the same line is refused anyway."""
+async def tell_accounts(db, request_id: int) -> dict:
+    """Tell the accounts number (ACCOUNTS_PHONE, 9311886444) what the Mac
+    approved, so nobody re-checks the bank or replies "received" to the line.
+    Best effort: a later "received" on that line is refused anyway.
+
+    The note is a free-form WhatsApp text, so Meta only delivers it within 24h
+    of the accounts number's own last message. Outside that window the send
+    still returns 200 and dies later as 131047, so check first and flag it on
+    the dashboard instead of pretending it went."""
+    from services.chat_service import _wa_message_id, get_or_create_session, save_message
+    from services.payment_receipt_service import ACCOUNTS_PHONE, send_text_message, whatsapp_window_open
+
+    r = db.execute(
+        text("SELECT r.order_id, r.utr, r.amount_paise, r.receipt_status, r.receipt_error, o.receipt_number "
+             "FROM mac_payment_requests r LEFT JOIN orders o ON o.order_id = r.order_id WHERE r.id = :id"),
+        {"id": request_id},
+    ).mappings().first()
+    if not r:
+        return {"accounts_notified": False}
+    msg = (f"✅ Auto-approved by the Mac: {r['order_id']}, ₹{r['amount_paise'] / 100:,.2f} matched to the "
+           f"bank SMS (UTR …{r['utr'][-4:]}). Order marked PAID.")
+    if r["receipt_status"] == "sent":
+        msg += f" Receipt {r['receipt_number']} sent to the customer."
+    elif r["receipt_status"] == "skipped":
+        msg += f" No receipt sent: {(r['receipt_error'] or '').replace('_', ' ')}."
+    else:
+        msg += (f" ⚠️ Receipt NOT delivered ({r['receipt_error'] or 'unknown error'}); "
+                "retry from Dashboard → Payment Recon.")
+    msg += " No reply needed."
     try:
-        from services.chat_service import get_or_create_session
-        from services.payment_receipt_service import ACCOUNTS_PHONE, _reply_to_accounts
         session = get_or_create_session(db, ACCOUNTS_PHONE, "mTm Accounts")
-        await _reply_to_accounts(db, session["id"], ACCOUNTS_PHONE,
-                                 f"✅ {order_id}: full payment matched to the bank SMS and approved by the Mac. "
-                                 "No reply needed.")
-    except Exception:
-        logger.debug("accounts note failed", exc_info=True)
+        if not whatsapp_window_open(db, session["id"]):
+            _event(db, f"Approved {r['order_id']}; accounts note not sent (WhatsApp 24h window closed)")
+            return {"accounts_notified": False, "accounts_error": "window_closed"}
+        wa_id = _wa_message_id(await send_text_message(ACCOUNTS_PHONE, msg))
+        save_message(db, session["id"], "system", msg, wa_message_id=wa_id,
+                     meta={"flow": "mac_payment_approved", "mac_request": request_id})
+        if not wa_id:
+            raise RuntimeError("no WhatsApp message id")
+        return {"accounts_notified": True}
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Mac payment request %s: accounts note failed", request_id)
+        _event(db, f"Approved {r['order_id']}; accounts note failed ({type(exc).__name__})")
+        return {"accounts_notified": False, "accounts_error": type(exc).__name__}
 
 
 def recent(db, limit: int = 15) -> list:

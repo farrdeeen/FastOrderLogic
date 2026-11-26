@@ -343,6 +343,58 @@ def test_api_access():
     assert c.get("/mac-payments/worker/pending", headers={"Authorization": f"Bearer {token}"}).status_code == 401
 
 
+def test_accounts_number_told_about_auto_approval():
+    """The worker's approve endpoint records the payment, sends the receipt and
+    tells the accounts number (9311886444) with amount, UTR tail and receipt."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import services.chat_service as cs
+    from database import get_db
+    from routes.mac_payments import worker_router
+
+    sent, texts = [], []
+    _mock_whatsapp(sent)
+    cs.get_or_create_session = lambda db, phone, name="": {"id": 568}
+    cs.save_message = lambda *a, **k: 1
+
+    async def fake_text(phone, message):
+        texts.append((phone, message))
+        return {"messages": [{"id": "wamid.acc"}]}
+    prs.send_text_message = fake_text
+
+    reset(); turn_on()
+    db = Session(); token = mps.rotate_token(db, "su"); db.close()
+    app = FastAPI(); app.include_router(worker_router)
+
+    def _db():
+        d = Session()
+        try:
+            yield d
+        finally:
+            d.close()
+    app.dependency_overrides[get_db] = _db
+    c = TestClient(app)
+    auth = {"Authorization": f"Bearer {token}"}
+
+    rid = new_request("A", "320037586657")
+    body = {"request_id": rid, "version": 1, "utr": "320037586657", "amount_paise": 245105,
+            "sms_epoch": time.time(), "sms_fingerprint": fp(1)}
+    res = c.post("/mac-payments/worker/approve", json=body, headers=auth).json()
+    assert res["outcome"] == "approved" and res["receipt_status"] == "sent" and res["accounts_notified"], res
+    assert len(texts) == 1 and texts[0][0] == prs.ACCOUNTS_PHONE == "919311886444", texts
+    msg = texts[0][1]
+    assert "A" in msg and "₹2,451.05" in msg and "…6657" in msg and f"Receipt {row('A')['receipt_number']}" in msg, msg
+
+    # Accounts number silent for 24h → no send that Meta would drop; flagged on the dashboard.
+    prs.whatsapp_window_open = lambda db, sid: False
+    rid = new_request("B", "320037586658")
+    res = c.post("/mac-payments/worker/approve", json={**body, "request_id": rid, "utr": "320037586658",
+                                                       "sms_fingerprint": fp(2)}, headers=auth).json()
+    assert res["outcome"] == "approved" and res["accounts_error"] == "window_closed", res
+    assert len(texts) == 1
+    db = Session(); assert "window closed" in mps.get_settings(db)["last_event"]; db.close()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

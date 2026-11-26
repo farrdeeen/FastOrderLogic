@@ -114,7 +114,7 @@ async def worker_approve(payload: ApproveIn, db: Session = Depends(get_db), _w=D
     )
     if result["outcome"] == "approved":
         result.update(await mps.deliver_receipt(db, payload.request_id))
-        await mps.tell_accounts(db, result["order_id"])
+        result.update(await mps.tell_accounts(db, payload.request_id))
     elif result["outcome"] == mps.REVIEW:
         mps._event(db, f"Request {payload.request_id} left for manual review: {result['reason']}")
     return result
