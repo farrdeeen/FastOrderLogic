@@ -244,9 +244,15 @@ async def send_payment_receipt(
     rejected = str(order.get("order_status") or "").strip().upper() == "REJECTED"
 
     ensure_receipt_columns(db)
+    # Adding money locks the order row until the commit below, so this and a
+    # Mac approval (mac_payment_service.approve) serialize: whichever lands
+    # second reads the other's amount_paid and refuses, instead of both
+    # crediting. A locking read also sees the latest committed row, not the
+    # session's older snapshot. SQLite (tests) has no FOR UPDATE.
+    lock = " FOR UPDATE" if amount is not None and db.get_bind().dialect.name == "mysql" else ""
     money = db.execute(
         text("SELECT total_amount, amount_paid, payment_status, utr_number, receipt_number, paid_at "
-             "FROM orders WHERE order_id = :oid"),
+             "FROM orders WHERE order_id = :oid" + lock),
         {"oid": order_id},
     ).mappings().first()
     total = float(money["total_amount"] or 0)
@@ -254,8 +260,10 @@ async def send_payment_receipt(
 
     if amount is not None:
         if amount <= 0:
+            db.rollback()  # release the row lock
             return {"success": False, "error": "amount_invalid"}
         if strict and amount > total - received + 0.5:
+            db.rollback()
             return {"success": False, "error": "amount_exceeds_balance", "balance": total - received}
         received += amount
     elif received <= 0:

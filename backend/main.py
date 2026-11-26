@@ -129,6 +129,11 @@ app.include_router(calling_router)
 # Separate router for the same reason marketing has one: a browser websocket
 # cannot satisfy require_page, and this socket carries only a version number.
 app.include_router(calling_ws_router)
+# Mac Payment Approvals — OFF by default (Super Admin switch). The worker router
+# authenticates with its own revocable credential, not Clerk.
+from routes.mac_payments import router as mac_payments_router, worker_router as mac_worker_router
+app.include_router(mac_worker_router)
+app.include_router(mac_payments_router)
 
 @app.get("/")
 def home():

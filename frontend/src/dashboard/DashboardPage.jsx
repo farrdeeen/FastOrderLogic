@@ -6,6 +6,7 @@ import PricingSection from "./PricingSection";
 import PaymentReconSection from "./PaymentReconSection";
 import RazorpaySettlementsSection from "./RazorpaySettlementsSection";
 import DraftInvoicesSection from "./DraftInvoicesSection";
+import MacPaymentApprovalsSection from "./MacPaymentApprovalsSection";
 import TodaysOrders from "./TodaysOrders";
 import {
   useThemeController,
@@ -1400,6 +1401,7 @@ export default function DashboardPage({ onOpenNav }) {
           <PaymentReconSection isMobile={isMobile} />
           <RazorpaySettlementsSection isMobile={isMobile} />
           <DraftInvoicesSection isMobile={isMobile} />
+          <MacPaymentApprovalsSection isMobile={isMobile} />
         </>
       )}
 

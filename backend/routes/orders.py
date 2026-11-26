@@ -1073,6 +1073,15 @@ async def update_utr_number(order_id: str, payload: UTRUpdate, db: Session = Dep
         check = await post_payment_check(db, order_id, utr, float(order.total_amount or 0))
         result["accounts_notified"] = check["notified"]
         result["accounts_error"] = check.get("error")
+        # Mac Payment Approvals: a structured request beside the WhatsApp line.
+        # Switch OFF → no-op. Any failure here leaves the manual flow intact.
+        try:
+            from services.mac_payment_service import create_request
+            result["mac_request_id"] = create_request(db, order_id, utr, order.total_amount)
+        except Exception:
+            db.rollback()
+            logger.exception("Mac payment request not created for %s", order_id)
+            result["mac_request_id"] = None
     return result
 
 

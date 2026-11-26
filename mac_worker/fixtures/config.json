@@ -1,0 +1,19 @@
+{
+ "accounts": {
+  "axis": [
+   "1234"
+  ],
+  "icici": [
+   "828"
+  ],
+  "hdfc": [
+   "8255"
+  ]
+ },
+ "live_banks": [
+  "axis",
+  "icici",
+  "hdfc"
+ ],
+ "max_age_hours": 72
+}
