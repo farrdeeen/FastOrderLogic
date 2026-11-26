@@ -508,8 +508,8 @@ def recent(db, limit: int = 15) -> list:
              "sms_at, sms_sender, sms_account "
              "FROM mac_payment_requests ORDER BY id DESC LIMIT :n"), {"n": limit},
     ).mappings().all()
-    # Last 4 of the UTR is enough to recognise it on the dashboard.
-    return [{**dict(r), "utr": "…" + (r["utr"] or "")[-4:]} for r in rows]
+    # Full UTR: this is Super Admin only, and staff match it against the bank statement.
+    return [dict(r) for r in rows]
 
 
 def audit(db, limit: int = 10) -> list:
