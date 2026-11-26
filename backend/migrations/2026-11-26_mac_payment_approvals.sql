@@ -12,6 +12,9 @@
 --   exactly one order, ever. receipt_status is tracked apart from the payment,
 --   so a failed WhatsApp send is retried without touching the money.
 --
+-- mac_worker_log: the worker's own log lines, shipped with each heartbeat
+--   (request ids, outcomes, banks, error types — never SMS text). Kept 14 days.
+--
 -- Rollback: UPDATE mac_payment_settings SET enabled = 0, token_hash = NULL;
 -- the tables can then be dropped at leisure — nothing else reads them.
 
@@ -53,3 +56,11 @@ CREATE TABLE IF NOT EXISTS mac_payment_requests (
     KEY idx_status (status, created_at),
     KEY idx_order (order_id),
     KEY idx_utr (utr));
+
+CREATE TABLE IF NOT EXISTS mac_worker_log (
+    id INTEGER PRIMARY KEY AUTO_INCREMENT,
+    at DATETIME NOT NULL,
+    level VARCHAR(8) NOT NULL,
+    msg VARCHAR(300) NOT NULL,
+    received_at DATETIME NOT NULL,
+    KEY idx_received (received_at));

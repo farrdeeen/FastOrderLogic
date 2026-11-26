@@ -50,6 +50,10 @@ def test_dropped():
     assert w.parse_sms("AX-AXISBK-S", "Your OTP is 123456 for credited txn - Axis Bank", NOW) is None
     assert w.parse_sms("AX-AXISBK-S", "INR 500.00 debited from A/c no. XX1234. Info- UPI/P2A/432112349999/X credited", NOW) is None
     assert w.parse_sms("+919999999999", AXIS, NOW) is None  # right text, not a bank sender
+    # Spoofing: an iMessage handle that merely CONTAINS the bank header.
+    assert w.parse_sms("axisbk@icloud.com", AXIS, NOW) is None
+    assert w.parse_sms("AXISBK-S.fake", AXIS, NOW) is None
+    assert all(w.bank_of(h) == "axis" for h in ("AXISBK-S", "AX-AXISBK-S", "AXISBK", "jd-axisbk-s"))
     assert w.parse_sms("AX-AXISBK-S", "Axis Bank: your statement is ready", NOW) is None  # unsupported
     masked = w.parse_sms("VM-ICICIT", "ICICI Bank Acct XX828 credited with Rs 700.00 on 25-Nov-26. UPI Ref XXXXXX5678.", NOW)
     assert masked is not None and masked.utr is None  # incomplete reference → never matched
@@ -87,14 +91,15 @@ def test_read_sms_readonly():
         conn = sqlite3.connect(db)
         conn.executescript("CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);"
                            "CREATE TABLE message (ROWID INTEGER PRIMARY KEY, text TEXT, attributedBody BLOB,"
-                           " date INTEGER, handle_id INT, is_from_me INT);")
+                           " date INTEGER, handle_id INT, is_from_me INT, service TEXT);")
         conn.execute("INSERT INTO handle VALUES (1, 'AX-AXISBK-S')")
         apple = lambda t: int((t - w.APPLE_EPOCH) * 1e9)
         body = AXIS.encode()
         blob = b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\x00\x84\x84\x08NSObject\x00\x85\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+" + bytes([0x81]) + len(body).to_bytes(2, "little") + body + b"\x86"
-        conn.execute("INSERT INTO message VALUES (1, NULL, ?, ?, 1, 0)", (blob, apple(NOW - 10)))
-        conn.execute("INSERT INTO message VALUES (2, 'mine', NULL, ?, 1, 1)", (apple(NOW - 5),))
-        conn.execute("INSERT INTO message VALUES (3, 'old', NULL, ?, 1, 0)", (apple(NOW - 99999),))
+        conn.execute("INSERT INTO message VALUES (1, NULL, ?, ?, 1, 0, 'SMS')", (blob, apple(NOW - 10)))
+        conn.execute("INSERT INTO message VALUES (2, 'mine', NULL, ?, 1, 1, 'SMS')", (apple(NOW - 5),))
+        conn.execute("INSERT INTO message VALUES (3, 'old', NULL, ?, 1, 0, 'SMS')", (apple(NOW - 99999),))
+        conn.execute("INSERT INTO message VALUES (4, ?, NULL, ?, 1, 0, 'iMessage')", (AXIS, apple(NOW - 8)))
         conn.commit(); conn.close()
         got = w.read_sms(NOW - 3600, db)
         assert len(got) == 1 and got[0][1] == AXIS and abs(got[0][2] - (NOW - 10)) < 1, got
@@ -103,6 +108,83 @@ def test_read_sms_readonly():
             raise AssertionError("read-only open allowed a write")
         except sqlite3.OperationalError:
             pass
+
+
+def test_unrecognised_format_reported_once_and_log_shipped():
+    import logging
+    ship = w.ShipHandler()
+    w.log.addHandler(ship); w.log.setLevel(logging.INFO)
+    try:
+        odd = "Axis Bank: Rs. 2391 has been credited into your account via new wording"
+        for _ in range(3):  # three cycles, one report
+            credits, unparsed = w._scan([("AXISBK-S", odd, NOW - 60), ("AXISBK-S", AXIS_REAL, NOW - 30)])
+            assert unparsed == 1 and len(credits) == 1
+        lines = [e["msg"] for e in ship.take()]
+        assert len(lines) == 1 and "not recognised" in lines[0], lines
+        assert "2391" not in lines[0] and "credited" not in lines[0]  # no SMS text leaves
+        # A skip reason is shipped once, not every cycle.
+        cfg = {**CFG, "_fixture_pending": {"enabled": True, "requests": [_req(42, "999999999999", 100)]}}
+        for _ in range(3):
+            w.run_cycle(None, cfg, [], False, NOW)
+        assert [e["msg"] for e in ship.take()] == ["request 42: no_sms_yet"]
+        ship.put_back([{"at": 1, "level": "INFO", "msg": "x"}])
+        assert ship.take() == [{"at": 1, "level": "INFO", "msg": "x"}]
+    finally:
+        w.log.removeHandler(ship)
+
+
+def test_main_loop_ships_log_and_survives_server_down():
+    import json as _json
+    calls, state = [], {"down": True}
+
+    class FakeServer:
+        def __init__(self, base, token):
+            assert base.startswith("https://") and token == "macw_x"
+
+        def call(self, method, path, body=None):
+            if state["down"]:
+                raise OSError("network down")
+            calls.append((path, body))
+            return {"enabled": True, "requests": []} if path.endswith("/pending") else {"ok": True}
+
+    with tempfile.TemporaryDirectory() as d:
+        cfg = Path(d) / "config.json"
+        cfg.write_text(_json.dumps({**CFG, "base_url": "https://example.test/api", "live_banks": ["axis"]}))
+        orig = (w.CONFIG, w.Server, w.keychain_token, w.read_sms)
+        w.CONFIG, w.Server, w.keychain_token = cfg, FakeServer, (lambda: "macw_x")
+        w.read_sms = lambda since: [("AXISBK-S", "Axis Bank: Rs 5 credited into your account via new wording", NOW)]
+        class Stop(Exception):
+            pass
+
+        sleeps = []
+
+        def fake_sleep(_s):             # one process, two cycles: down, then back up
+            sleeps.append(_s)
+            if len(sleeps) == 1:
+                assert calls == []      # nothing got through while down
+                state["down"] = False
+            else:
+                raise Stop
+
+        real_sleep = w.time.sleep
+        w.time.sleep = fake_sleep
+        try:
+            w.main([])
+        except Stop:
+            pass
+        finally:
+            w.time.sleep = real_sleep
+            w.CONFIG, w.Server, w.keychain_token, w.read_sms = orig
+            for h in [h for h in w.log.handlers if isinstance(h, w.ShipHandler)]:
+                w.log.removeHandler(h)
+    hb = [b for p, b in calls if p.endswith("/heartbeat")]
+    assert len(hb) == 1, calls
+    msgs = [e["msg"] for e in hb[0]["events"]]
+    assert any("started; live banks: axis" in m for m in msgs), msgs
+    assert any("cycle failed: OSError" in m for m in msgs), msgs
+    assert any("not recognised by the parser" in m for m in msgs), msgs
+    assert not any("new wording" in m for m in msgs)  # SMS text never shipped
+    assert hb[0]["info"].startswith("v2 sms=1") and "unparsed=1" in hb[0]["info"], hb[0]["info"]
 
 
 if __name__ == "__main__":

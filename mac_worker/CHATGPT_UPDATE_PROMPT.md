@@ -1,45 +1,44 @@
-You are helping me update a background worker that is ALREADY installed on this Mac (it was set up earlier: script at ~/fol-mac-payments/fol_mac_worker.py, LaunchAgent "com.mtm.fol-mac-payments", config at ~/Library/Application Support/FOLMacPayments/config.json, credential in Keychain). Give me ONE step at a time, wait for my pasted output, check it, then continue.
+You are helping me update a background worker that is ALREADY installed and running on this Mac: script at ~/fol-mac-payments/fol_mac_worker.py, LaunchAgent "com.mtm.fol-mac-payments", config at ~/Library/Application Support/FOLMacPayments/config.json (live_banks is currently ["axis"]), credential in Keychain. Give me ONE step at a time, wait for my pasted output, check it, then continue.
 
-Rules: never ask me to paste the credential, an OTP or a full SMS here. Do not edit the script. Use /usr/bin/python3 only. Do NOT change "live_banks" until step 6, and only exactly as step 6 says.
+Rules: never ask me to paste the credential, an OTP or a full SMS here. Do not edit the script or the config (except restoring a backup on rollback). Use /usr/bin/python3 only.
 
-What changed: the Axis Bank parser did not recognise the real Axis SMS layout ("INR … credited" on one line, "A/c no. XX…" on the next, and "/Sent" at the end of the UPI remark). This version fixes that, and a --dry-run now asks the server even for banks not yet in live_banks. The server records nothing on a dry run.
+What this version (v2) changes:
+- Security: it only reads real SMS (Messages service "SMS") whose sender is exactly a bank header such as "AXISBK-S". Before, an iMessage from an Apple ID like "axisbk…@icloud.com" could have posed as the bank.
+- Its log lines (request ids, outcomes, bank names, error types; never SMS text) are sent to the FastOrderLogic dashboard with every check-in, so problems can be diagnosed remotely.
+- Each credit-looking bank SMS that the parser can't read is reported once (bank, time and length only).
 
-1. Stop the worker:
+1. Check that the bank SMS are stored as "SMS" (the new filter relies on this). Paste this command:
+```
+/usr/bin/python3 -c "import sqlite3,os;c=sqlite3.connect('file:'+os.path.expanduser('~/Library/Messages/chat.db')+'?mode=ro',uri=True);print(c.execute(\"select h.id, m.service, count(*) from message m join handle h on h.ROWID=m.handle_id where upper(h.id) like '%AXISBK%' or upper(h.id) like '%ICICI%' or upper(h.id) like '%HDFCBK%' group by 1,2\").fetchall())"
+```
+   Expect rows like `('AXISBK-S', 'SMS', 40)`. If the Axis rows say anything other than 'SMS' (for example 'RCS' or 'iMessage'), STOP and tell me; do not install this version. Also tell me the exact handle names that appear.
+2. Stop the worker and back up the script:
    `launchctl bootout gui/$(id -u)/com.mtm.fol-mac-payments`
-   ("No such process" is fine.)
-2. Back up the old script, then replace it with EXACTLY the script at the bottom. Use a quoted heredoc so nothing gets expanded:
-   `cp ~/fol-mac-payments/fol_mac_worker.py ~/fol-mac-payments/fol_mac_worker.py.bak`
-   `cat > ~/fol-mac-payments/fol_mac_worker.py <<'EOF'` … script … `EOF`
-   Check it: `/usr/bin/python3 -m py_compile ~/fol-mac-payments/fol_mac_worker.py && grep -c "VERIFIED 2026-11-26" ~/fol-mac-payments/fol_mac_worker.py` must print 1.
-3. Check the receiving account: `grep -A1 '"axis"' "$HOME/Library/Application Support/FOLMacPayments/config.json"`. The Axis list must contain "2231" (my Axis SMS shows "A/c no. XX2231"). If it doesn't, fix only that value and validate with `/usr/bin/python3 -m json.tool "$HOME/Library/Application Support/FOLMacPayments/config.json"`.
+   `cp ~/fol-mac-payments/fol_mac_worker.py ~/fol-mac-payments/fol_mac_worker.v1.py`
+3. Replace the script with EXACTLY the one at the bottom, using a quoted heredoc so nothing gets expanded (`cat > ~/fol-mac-payments/fol_mac_worker.py <<'EOF'` … `EOF`). Check it:
+   `/usr/bin/python3 -m py_compile ~/fol-mac-payments/fol_mac_worker.py && grep -c 'VERSION = "2"' ~/fol-mac-payments/fol_mac_worker.py` must print 1.
 4. Local parse check (prints no SMS text):
 ```
 cd ~/fol-mac-payments && /usr/bin/python3 - <<'EOF'
 import time, fol_mac_worker as w
 for sender, body, ts in w.read_sms(time.time() - 3*86400):
-    bank = next((b for b, rx in w.SENDERS.items() if rx.search(sender)), None)
+    bank = w.bank_of(sender)
     if bank:
         c = w.parse_sms(sender, body, ts)
         print(time.strftime("%d-%b %H:%M", time.localtime(ts)), bank,
               "PARSED utr=...%s amount=%.2f acct=%s" % (c.utr[-4:] if c.utr else "MISSING", c.paise/100, c.account) if c else "not a credit / unparsed")
 EOF
 ```
-   Expect the 26-Nov 15:28 Axis line to read `PARSED utr=...6657 amount=2391.00 acct=2231`.
-5. Server dry run (records nothing, sends no WhatsApp):
-   `cd ~/fol-mac-payments && /usr/bin/python3 fol_mac_worker.py --dry-run --once`
-   Read the `request N: …` lines:
-   - `would_approve (dry run)` → the match is exact and the server would approve it.
-   - `review already_paid (dry run)` → the accountant already confirmed it manually. That's fine: it proves the double-credit guard.
-   - `no_sms_yet` → the SMS for that UTR wasn't found or parsed. Stop and tell me.
-   - `account_not_configured` → go back to step 3.
-   - Anything else → stop and tell me.
-6. ONLY if step 5 showed `would_approve` or `already_paid` for the Axis payment: set `"live_banks": ["axis"]` in config.json (leave icici/hdfc out) and validate the JSON. Otherwise leave it as `[]`.
-7. Start the worker again:
+   Expect the Axis credits to appear as PARSED (including 26-Nov 15:28, `utr=...6657 amount=2391.00 acct=2231`). If no Axis lines appear at all, roll back (step 7) and tell me.
+5. Dry run once (records nothing): `cd ~/fol-mac-payments && /usr/bin/python3 fol_mac_worker.py --dry-run --once`. The first line must read `worker v2 started (DRY RUN); live banks: axis`, and there must be no `cycle failed` or `cannot read Messages` lines.
+6. Start the worker again:
    `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mtm.fol-mac-payments.plist`
-   Check: `launchctl print gui/$(id -u)/com.mtm.fol-mac-payments | grep -E "state =|last exit"` shows running. Then wait about 70 seconds and run `tail -20 /tmp/fol-mac-payments.log`.
-8. Summarise: the step 4 and step 5 results, and whether live_banks is now ["axis"] or []. Rollback if anything looks wrong: bootout (step 1), `cp ~/fol-mac-payments/fol_mac_worker.py.bak ~/fol-mac-payments/fol_mac_worker.py`, set live_banks back to [], then bootstrap (step 7).
+   Then `launchctl print gui/$(id -u)/com.mtm.fol-mac-payments | grep -E "state =|last exit"` should show running. Wait about 70 seconds and run `tail -20 /tmp/fol-mac-payments.log`: expect `worker v2 started; live banks: axis`. On the dashboard (Payment Recon → Mac Payment Approvals), "Mac last check-in" should show v2, and a "Mac log" section should appear.
+7. Rollback, if anything above is wrong:
+   `launchctl bootout gui/$(id -u)/com.mtm.fol-mac-payments; cp ~/fol-mac-payments/fol_mac_worker.v1.py ~/fol-mac-payments/fol_mac_worker.py; launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mtm.fol-mac-payments.plist`
+8. Summarise: the step 1 rows, the step 4 Axis lines, the step 5 result, and whether the worker is running v2.
 
-## WORKER SCRIPT (fol_mac_worker.py) — copy exactly, do not modify
+## WORKER SCRIPT (fol_mac_worker.py, v2) — copy exactly, do not modify
 ```python
 #!/usr/bin/env python3
 """Mac Payment Approvals worker — runs on ONE designated Mac. Stdlib only.
@@ -62,6 +61,7 @@ Credential: Keychain, service "fol-mac-payments", account "worker".
 """
 
 import argparse
+import collections
 import hashlib
 import json
 import logging
@@ -78,7 +78,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import List, Optional
 
-VERSION = "1"
+VERSION = "2"
 CHAT_DB = Path.home() / "Library" / "Messages" / "chat.db"
 CONFIG = Path.home() / "Library" / "Application Support" / "FOLMacPayments" / "config.json"
 KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT = "fol-mac-payments", "worker"
@@ -167,16 +167,24 @@ PARSERS = {
         "hdfc",
     ),
 }
-# SMS sender ids (the Messages "handle"), e.g. "AX-AXISBK-S", "VM-ICICIT", "JD-HDFCBK".
-SENDERS = {"axis": re.compile(r"AXISBK", re.I), "icici": re.compile(r"ICICI[TB]", re.I),
-           "hdfc": re.compile(r"HDFCBK", re.I)}
+# SMS sender ids (the Messages "handle"): the WHOLE handle must be a bank
+# header — "AXISBK-S" (verified), "AX-AXISBK-S", "VM-ICICIT", "JD-HDFCBK". A
+# substring match would let an iMessage from e.g. axisbk@icloud.com pose as the
+# bank; read_sms() also keeps only service = 'SMS'.
+SENDERS = {"axis": re.compile(r"(?:[A-Z]{2}-)?AXISBK(?:-[A-Z])?", re.I),
+           "icici": re.compile(r"(?:[A-Z]{2}-)?ICICI[TB](?:-[A-Z])?", re.I),
+           "hdfc": re.compile(r"(?:[A-Z]{2}-)?HDFCBK(?:-[A-Z])?", re.I)}
+
+
+def bank_of(sender: str) -> Optional[str]:
+    return next((b for b, rx in SENDERS.items() if rx.fullmatch((sender or "").strip())), None)
 
 
 def parse_sms(sender: str, body: str, epoch: float) -> Optional[Credit]:
     """A recognised incoming credit, or None (not a bank, OTP, debit, unsupported)."""
     if not body or _OTP.search(body):
         return None
-    bank = next((b for b, rx in SENDERS.items() if rx.search(sender or "")), None)
+    bank = bank_of(sender)
     if not bank or not any(w in body.lower() for w in ("credited", "received", "deposited")):
         return None
     if _DEBIT.search(body):
@@ -245,7 +253,7 @@ def read_sms(since_epoch: float, db_path: Path = CHAT_DB) -> list:
         rows = conn.execute(
             "SELECT h.id, m.text, m.attributedBody, m.date FROM message m "
             "LEFT JOIN handle h ON h.ROWID = m.handle_id "
-            "WHERE m.is_from_me = 0 AND m.date > ? ORDER BY m.date", (apple_ns,),
+            "WHERE m.is_from_me = 0 AND m.service = 'SMS' AND m.date > ? ORDER BY m.date", (apple_ns,),
         ).fetchall()
     finally:
         conn.close()
@@ -278,17 +286,50 @@ class Server:
             return json.loads(resp.read() or b"{}")
 
 
+# Per process: what was already reported, so the shipped log says each thing once.
+_reported_sms = set()
+_last_reason = {}
+
+
+def _scan(sms: list) -> tuple:
+    """Parse everything; log (once) each bank SMS that LOOKS like a credit but
+    no parser understood, or that has no full reference — a format change shows
+    up here first. Only bank, time and length are logged, never the text."""
+    credits, unparsed = [], 0
+    for sender, body, epoch in sms:
+        c = parse_sms(sender, body, epoch)
+        bank = bank_of(sender)
+        if c:
+            credits.append(c)
+            problem = None if c.utr else "credit without a full reference"
+        elif (bank and body and not _OTP.search(body) and not _DEBIT.search(body)
+              and any(w in body.lower() for w in ("credited", "received", "deposited"))):
+            unparsed += 1
+            problem = "credit-like SMS not recognised by the parser"
+        else:
+            continue
+        key = hashlib.sha256(f"{sender}|{epoch}|{body}".encode()).hexdigest()
+        if problem and key not in _reported_sms:
+            _reported_sms.add(key)
+            log.warning("%s %s at %s (%d chars)", bank, problem,
+                        time.strftime("%d-%b %H:%M", time.localtime(epoch)), len(body))
+    return credits, unparsed
+
+
 def run_cycle(server, cfg: dict, sms: list, dry_run: bool, now: float) -> dict:
-    credits = [c for c in (parse_sms(s, b, e) for s, b, e in sms) if c]
+    credits, unparsed = _scan(sms)
     pending = server.call("GET", "/mac-payments/worker/pending") if server else cfg["_fixture_pending"]
-    stats = {"sms": len(sms), "credits": len(credits), "pending": len(pending.get("requests", [])),
-             "proposed": 0, "approved": 0}
+    stats = {"sms": len(sms), "credits": len(credits), "unparsed": unparsed,
+             "pending": len(pending.get("requests", [])), "proposed": 0, "approved": 0}
     if not pending.get("enabled") and not dry_run:
         return stats
     for req, verdict, detail in decide(pending.get("requests", []), credits, cfg, now, dry_run):
         if verdict == "skip":
-            log.info("request %s: %s", req["id"], detail)
+            if _last_reason.get(req["id"]) != detail:  # say it once, not every minute
+                _last_reason[req["id"]] = detail
+                log.info("request %s: %s", req["id"], detail)
             continue
+        _last_reason.pop(req["id"], None)
         stats["proposed"] += 1
         if not server:
             log.info("request %s: WOULD PROPOSE (%s, offline fixtures)", req["id"], detail.bank)
@@ -308,6 +349,26 @@ def run_cycle(server, cfg: dict, sms: list, dry_run: bool, now: float) -> dict:
     return stats
 
 
+class ShipHandler(logging.Handler):
+    """Keeps log lines for the next heartbeat, so they can be read in
+    production (dashboard card). Lines carry request ids, outcomes, banks and
+    error types only — the same as the local log. Survives a down server."""
+
+    def __init__(self):
+        super().__init__(logging.INFO)
+        self.buf = collections.deque(maxlen=500)
+
+    def emit(self, record):
+        self.buf.append({"at": record.created, "level": record.levelname[:8], "msg": record.getMessage()[:300]})
+
+    def take(self, n=200):
+        return [self.buf.popleft() for _ in range(min(n, len(self.buf)))]
+
+    def put_back(self, events):
+        for e in reversed(events):
+            self.buf.appendleft(e)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="match only; the server records nothing")
@@ -325,18 +386,30 @@ def main(argv=None):
         sms = [(s, b, e if e > 0 else now + e) for s, b, e in json.loads((args.fixtures / "sms.json").read_text())]
         print(json.dumps(run_cycle(None, cfg, sms, True, now)))
         return
+    ship = ShipHandler()
+    log.addHandler(ship)
     server = Server(cfg["base_url"], keychain_token())
     window = float(cfg.get("max_age_hours", 72)) * 3600
+    log.info("worker v%s started%s; live banks: %s", VERSION, " (DRY RUN)" if args.dry_run else "",
+             ", ".join(cfg.get("live_banks") or []) or "none")
     while True:
         now = time.time()
+        stats = None
         try:
             stats = run_cycle(server, cfg, read_sms(now - window), args.dry_run, now)
-            server.call("POST", "/mac-payments/worker/heartbeat", {
-                "info": f"v{VERSION} {'dry ' if args.dry_run else ''}" + " ".join(f"{k}={v}" for k, v in stats.items())})
         except sqlite3.OperationalError as exc:
             log.error("cannot read Messages (Full Disk Access?): %s", exc)
         except Exception as exc:  # keep running; launchd restarts us on a crash anyway
             log.error("cycle failed: %s", type(exc).__name__)
+        # Heartbeat even after a failed cycle, so the error itself reaches the dashboard.
+        events = ship.take()
+        try:
+            info = (" ".join(f"{k}={v}" for k, v in stats.items()) if stats else "cycle failed")
+            server.call("POST", "/mac-payments/worker/heartbeat", {
+                "info": f"v{VERSION} {'dry ' if args.dry_run else ''}{info}", "events": events})
+        except Exception as exc:
+            ship.put_back(events)
+            logging.getLogger("fol-mac-worker-local").warning("heartbeat failed: %s", type(exc).__name__)
         if args.once:
             return
         time.sleep(int(cfg.get("poll_seconds", 60)))

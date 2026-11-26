@@ -199,6 +199,23 @@ export default function MacPaymentApprovalsSection({ isMobile }) {
         </div>
       )}
 
+      {st?.worker_log?.length > 0 && (
+        <details style={{ marginTop: 12 }}>
+          <summary style={{ cursor: "pointer", fontSize: 12.5, fontWeight: 700 }}>
+            Mac log (latest {st.worker_log.length})
+            {st.worker_log.some((l) => l.level !== "INFO") ? " ⚠️" : ""}
+          </summary>
+          <div style={S.log}>
+            {st.worker_log.map((l, i) => (
+              <div key={i} style={l.level === "INFO" ? undefined : { color: "#B42318" }}>
+                {when(l.at)} {l.level === "INFO" ? "" : `${l.level} `}
+                {l.msg}
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+
       {st?.audit?.length > 0 && (
         <div style={{ ...S.sub, marginTop: 10 }}>
           Audit:{" "}
@@ -241,6 +258,11 @@ const S = {
   tokenBox: {
     marginTop: 12, padding: 10, borderRadius: 8, border: "1px dashed var(--dt-accent)",
     display: "flex", flexDirection: "column", gap: 6, fontSize: 12,
+  },
+  log: {
+    fontFamily: "'DM Mono', monospace", fontSize: 11.5, lineHeight: 1.6, marginTop: 6,
+    maxHeight: 260, overflowY: "auto", padding: 8, borderRadius: 8,
+    background: "var(--dt-surface2)", border: "1px solid var(--dt-border)", wordBreak: "break-word",
   },
   code: { fontFamily: "'DM Mono', monospace", wordBreak: "break-all", userSelect: "all" },
   table: { width: "100%", borderCollapse: "collapse", fontSize: 12.5 },

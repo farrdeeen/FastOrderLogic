@@ -60,7 +60,7 @@ import time, fol_mac_worker as w
 rows = w.read_sms(time.time() - 7*86400)
 seen = 0
 for sender, body, ts in rows:
-    bank = next((b for b, rx in w.SENDERS.items() if rx.search(sender)), None)
+    bank = w.bank_of(sender)
     if not bank:
         continue
     seen += 1
@@ -151,6 +151,7 @@ Credential: Keychain, service "fol-mac-payments", account "worker".
 """
 
 import argparse
+import collections
 import hashlib
 import json
 import logging
@@ -167,7 +168,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import List, Optional
 
-VERSION = "1"
+VERSION = "2"
 CHAT_DB = Path.home() / "Library" / "Messages" / "chat.db"
 CONFIG = Path.home() / "Library" / "Application Support" / "FOLMacPayments" / "config.json"
 KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT = "fol-mac-payments", "worker"
@@ -256,16 +257,24 @@ PARSERS = {
         "hdfc",
     ),
 }
-# SMS sender ids (the Messages "handle"), e.g. "AX-AXISBK-S", "VM-ICICIT", "JD-HDFCBK".
-SENDERS = {"axis": re.compile(r"AXISBK", re.I), "icici": re.compile(r"ICICI[TB]", re.I),
-           "hdfc": re.compile(r"HDFCBK", re.I)}
+# SMS sender ids (the Messages "handle"): the WHOLE handle must be a bank
+# header — "AXISBK-S" (verified), "AX-AXISBK-S", "VM-ICICIT", "JD-HDFCBK". A
+# substring match would let an iMessage from e.g. axisbk@icloud.com pose as the
+# bank; read_sms() also keeps only service = 'SMS'.
+SENDERS = {"axis": re.compile(r"(?:[A-Z]{2}-)?AXISBK(?:-[A-Z])?", re.I),
+           "icici": re.compile(r"(?:[A-Z]{2}-)?ICICI[TB](?:-[A-Z])?", re.I),
+           "hdfc": re.compile(r"(?:[A-Z]{2}-)?HDFCBK(?:-[A-Z])?", re.I)}
+
+
+def bank_of(sender: str) -> Optional[str]:
+    return next((b for b, rx in SENDERS.items() if rx.fullmatch((sender or "").strip())), None)
 
 
 def parse_sms(sender: str, body: str, epoch: float) -> Optional[Credit]:
     """A recognised incoming credit, or None (not a bank, OTP, debit, unsupported)."""
     if not body or _OTP.search(body):
         return None
-    bank = next((b for b, rx in SENDERS.items() if rx.search(sender or "")), None)
+    bank = bank_of(sender)
     if not bank or not any(w in body.lower() for w in ("credited", "received", "deposited")):
         return None
     if _DEBIT.search(body):
@@ -334,7 +343,7 @@ def read_sms(since_epoch: float, db_path: Path = CHAT_DB) -> list:
         rows = conn.execute(
             "SELECT h.id, m.text, m.attributedBody, m.date FROM message m "
             "LEFT JOIN handle h ON h.ROWID = m.handle_id "
-            "WHERE m.is_from_me = 0 AND m.date > ? ORDER BY m.date", (apple_ns,),
+            "WHERE m.is_from_me = 0 AND m.service = 'SMS' AND m.date > ? ORDER BY m.date", (apple_ns,),
         ).fetchall()
     finally:
         conn.close()
@@ -367,17 +376,50 @@ class Server:
             return json.loads(resp.read() or b"{}")
 
 
+# Per process: what was already reported, so the shipped log says each thing once.
+_reported_sms = set()
+_last_reason = {}
+
+
+def _scan(sms: list) -> tuple:
+    """Parse everything; log (once) each bank SMS that LOOKS like a credit but
+    no parser understood, or that has no full reference — a format change shows
+    up here first. Only bank, time and length are logged, never the text."""
+    credits, unparsed = [], 0
+    for sender, body, epoch in sms:
+        c = parse_sms(sender, body, epoch)
+        bank = bank_of(sender)
+        if c:
+            credits.append(c)
+            problem = None if c.utr else "credit without a full reference"
+        elif (bank and body and not _OTP.search(body) and not _DEBIT.search(body)
+              and any(w in body.lower() for w in ("credited", "received", "deposited"))):
+            unparsed += 1
+            problem = "credit-like SMS not recognised by the parser"
+        else:
+            continue
+        key = hashlib.sha256(f"{sender}|{epoch}|{body}".encode()).hexdigest()
+        if problem and key not in _reported_sms:
+            _reported_sms.add(key)
+            log.warning("%s %s at %s (%d chars)", bank, problem,
+                        time.strftime("%d-%b %H:%M", time.localtime(epoch)), len(body))
+    return credits, unparsed
+
+
 def run_cycle(server, cfg: dict, sms: list, dry_run: bool, now: float) -> dict:
-    credits = [c for c in (parse_sms(s, b, e) for s, b, e in sms) if c]
+    credits, unparsed = _scan(sms)
     pending = server.call("GET", "/mac-payments/worker/pending") if server else cfg["_fixture_pending"]
-    stats = {"sms": len(sms), "credits": len(credits), "pending": len(pending.get("requests", [])),
-             "proposed": 0, "approved": 0}
+    stats = {"sms": len(sms), "credits": len(credits), "unparsed": unparsed,
+             "pending": len(pending.get("requests", [])), "proposed": 0, "approved": 0}
     if not pending.get("enabled") and not dry_run:
         return stats
     for req, verdict, detail in decide(pending.get("requests", []), credits, cfg, now, dry_run):
         if verdict == "skip":
-            log.info("request %s: %s", req["id"], detail)
+            if _last_reason.get(req["id"]) != detail:  # say it once, not every minute
+                _last_reason[req["id"]] = detail
+                log.info("request %s: %s", req["id"], detail)
             continue
+        _last_reason.pop(req["id"], None)
         stats["proposed"] += 1
         if not server:
             log.info("request %s: WOULD PROPOSE (%s, offline fixtures)", req["id"], detail.bank)
@@ -397,6 +439,26 @@ def run_cycle(server, cfg: dict, sms: list, dry_run: bool, now: float) -> dict:
     return stats
 
 
+class ShipHandler(logging.Handler):
+    """Keeps log lines for the next heartbeat, so they can be read in
+    production (dashboard card). Lines carry request ids, outcomes, banks and
+    error types only — the same as the local log. Survives a down server."""
+
+    def __init__(self):
+        super().__init__(logging.INFO)
+        self.buf = collections.deque(maxlen=500)
+
+    def emit(self, record):
+        self.buf.append({"at": record.created, "level": record.levelname[:8], "msg": record.getMessage()[:300]})
+
+    def take(self, n=200):
+        return [self.buf.popleft() for _ in range(min(n, len(self.buf)))]
+
+    def put_back(self, events):
+        for e in reversed(events):
+            self.buf.appendleft(e)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="match only; the server records nothing")
@@ -414,18 +476,30 @@ def main(argv=None):
         sms = [(s, b, e if e > 0 else now + e) for s, b, e in json.loads((args.fixtures / "sms.json").read_text())]
         print(json.dumps(run_cycle(None, cfg, sms, True, now)))
         return
+    ship = ShipHandler()
+    log.addHandler(ship)
     server = Server(cfg["base_url"], keychain_token())
     window = float(cfg.get("max_age_hours", 72)) * 3600
+    log.info("worker v%s started%s; live banks: %s", VERSION, " (DRY RUN)" if args.dry_run else "",
+             ", ".join(cfg.get("live_banks") or []) or "none")
     while True:
         now = time.time()
+        stats = None
         try:
             stats = run_cycle(server, cfg, read_sms(now - window), args.dry_run, now)
-            server.call("POST", "/mac-payments/worker/heartbeat", {
-                "info": f"v{VERSION} {'dry ' if args.dry_run else ''}" + " ".join(f"{k}={v}" for k, v in stats.items())})
         except sqlite3.OperationalError as exc:
             log.error("cannot read Messages (Full Disk Access?): %s", exc)
         except Exception as exc:  # keep running; launchd restarts us on a crash anyway
             log.error("cycle failed: %s", type(exc).__name__)
+        # Heartbeat even after a failed cycle, so the error itself reaches the dashboard.
+        events = ship.take()
+        try:
+            info = (" ".join(f"{k}={v}" for k, v in stats.items()) if stats else "cycle failed")
+            server.call("POST", "/mac-payments/worker/heartbeat", {
+                "info": f"v{VERSION} {'dry ' if args.dry_run else ''}{info}", "events": events})
+        except Exception as exc:
+            ship.put_back(events)
+            logging.getLogger("fol-mac-worker-local").warning("heartbeat failed: %s", type(exc).__name__)
         if args.once:
             return
         time.sleep(int(cfg.get("poll_seconds", 60)))

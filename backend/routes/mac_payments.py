@@ -6,7 +6,7 @@ Two audiences, two routers:
 """
 
 from datetime import datetime
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
@@ -44,6 +44,7 @@ def status(db: Session = Depends(get_db), _user=Depends(require_super_admin)):
         "last_event_at": s.get("last_event_at"),
         "recent": mps.recent(db),
         "audit": mps.audit(db),
+        "worker_log": mps.worker_log(db),
     }
 
 
@@ -79,8 +80,15 @@ def require_worker(authorization: Optional[str] = Header(None), db: Session = De
     return True
 
 
+class WorkerEvent(BaseModel):
+    at: float
+    level: str = Field("INFO", max_length=8)
+    msg: str = Field(..., max_length=300)
+
+
 class HeartbeatIn(BaseModel):
     info: str = Field("", max_length=255)  # counts / version only — never SMS text
+    events: List[WorkerEvent] = Field(default_factory=list, max_length=200)
 
 
 class ApproveIn(BaseModel):
@@ -102,6 +110,7 @@ def worker_pending(db: Session = Depends(get_db), _w=Depends(require_worker)):
 @worker_router.post("/heartbeat")
 def worker_heartbeat(payload: HeartbeatIn, db: Session = Depends(get_db), _w=Depends(require_worker)):
     mps.check_in(db, payload.info)
+    mps.record_worker_log(db, [e.model_dump() for e in payload.events])
     return {"ok": True}
 
 

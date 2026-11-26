@@ -45,7 +45,7 @@ def fp(n):
 
 def reset():
     with engine.begin() as c:
-        for t in ("mac_payment_requests", "mac_payment_audit", "mac_payment_settings", "orders"):
+        for t in ("mac_worker_log", "mac_payment_requests", "mac_payment_audit", "mac_payment_settings", "orders"):
             c.execute(text(f"DROP TABLE IF EXISTS {t}"))
         c.execute(text("""
             CREATE TABLE orders (order_id VARCHAR(64) PRIMARY KEY, utr_number VARCHAR(255),
@@ -339,6 +339,29 @@ def test_api_access():
     ok = c.get("/mac-payments/worker/pending", headers={"Authorization": f"Bearer {token}"})
     assert ok.status_code == 200 and ok.json()["enabled"] is True
     assert c.get("/mac-payments/status").json()["last_seen_at"]
+    # The Mac's own log lines arrive with the heartbeat and are readable here.
+    hb = {"info": "v2 sms=1", "events": [{"at": time.time() - 5, "level": "WARNING",
+                                         "msg": "axis credit-like SMS not recognised by the parser at 26-Nov 15:28 (140 chars)"},
+                                        {"at": time.time(), "level": "INFO", "msg": "request 7: no_sms_yet"}]}
+    assert c.post("/mac-payments/worker/heartbeat", json=hb, headers={"Authorization": f"Bearer {token}"}).json() == {"ok": True}
+    assert c.post("/mac-payments/worker/heartbeat", json=hb).status_code == 401  # no credential, nothing stored
+    log = c.get("/mac-payments/status").json()["worker_log"]
+    assert [l["msg"] for l in log] == ["request 7: no_sms_yet", hb["events"][0]["msg"]], log
+    # Oversized input is refused, not truncated into the DB.
+    too_long = {"events": [{"at": time.time(), "msg": "x" * 301}]}
+    assert c.post("/mac-payments/worker/heartbeat", json=too_long, headers={"Authorization": f"Bearer {token}"}).status_code == 422
+    too_many = {"events": [{"at": time.time(), "msg": "x"}] * 201}
+    assert c.post("/mac-payments/worker/heartbeat", json=too_many, headers={"Authorization": f"Bearer {token}"}).status_code == 422
+    # Old lines are pruned on the next heartbeat.
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE mac_worker_log SET received_at = NOW() - INTERVAL 15 DAY"))
+    c.post("/mac-payments/worker/heartbeat", json={"info": "v2"}, headers={"Authorization": f"Bearer {token}"})
+    assert c.get("/mac-payments/status").json()["worker_log"] == []
+    # A v1 worker (no events field) still works.
+    who.update({"fol_is_super_admin": False})
+    assert c.get("/mac-payments/status").status_code == 403  # the log is Super Admin only, like the rest
+    who.update({"fol_is_super_admin": True})
+
     c.delete("/mac-payments/token")
     assert c.get("/mac-payments/worker/pending", headers={"Authorization": f"Bearer {token}"}).status_code == 401
 

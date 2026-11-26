@@ -75,6 +75,13 @@ CREATE TABLE IF NOT EXISTS mac_payment_requests (
     KEY idx_status (status, created_at),
     KEY idx_order (order_id),
     KEY idx_utr (utr));
+CREATE TABLE IF NOT EXISTS mac_worker_log (
+    id INTEGER PRIMARY KEY AUTO_INCREMENT,
+    at DATETIME NOT NULL,
+    level VARCHAR(8) NOT NULL,
+    msg VARCHAR(300) NOT NULL,
+    received_at DATETIME NOT NULL,
+    KEY idx_received (received_at));
 """
 _SCHEMA_READY = False
 
@@ -165,6 +172,30 @@ def token_valid(db, token: Optional[str]) -> bool:
         return False
     stored = get_settings(db).get("token_hash")
     return bool(stored) and hmac.compare_digest(stored, hashlib.sha256(token.encode()).hexdigest())
+
+
+WORKER_LOG_DAYS = 14
+
+
+def record_worker_log(db, events: list) -> None:
+    """The Mac's own log lines (see ShipHandler in mac_worker/), so a problem on
+    that machine can be read here. Capped by the API model; pruned to 14 days."""
+    now = datetime.now()
+    if events:
+        db.execute(
+            text("INSERT INTO mac_worker_log (at, level, msg, received_at) VALUES (:at, :level, :msg, :now)"),
+            [{"at": datetime.fromtimestamp(e["at"]), "level": e["level"][:8], "msg": e["msg"][:300], "now": now}
+             for e in events],
+        )
+    db.execute(text("DELETE FROM mac_worker_log WHERE received_at < :cut"),
+               {"cut": now - timedelta(days=WORKER_LOG_DAYS)})
+    db.commit()
+
+
+def worker_log(db, limit: int = 50) -> list:
+    return [dict(r) for r in db.execute(
+        text("SELECT at, level, msg FROM mac_worker_log ORDER BY id DESC LIMIT :n"), {"n": limit},
+    ).mappings().all()]
 
 
 def check_in(db, info: str = "") -> None:
