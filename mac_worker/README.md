@@ -22,11 +22,11 @@ OTPs. OTP-like texts are dropped before any parser sees them.
 ## 2. Install
 
 ```bash
-mkdir -p ~/fol-mac-payments "$HOME/Library/Application Support/FOLMacPayments"
+mkdir -p ~/fol-mac-payments/current ~/fol-mac-payments/previous ~/fol-mac-payments/state "$HOME/Library/Application Support/FOLMacPayments"
 ```
 
 ```bash
-cp mac_worker/fol_mac_worker.py ~/fol-mac-payments/
+cp mac_worker/fol_mac_launcher.py mac_worker/release_pubkey.pem ~/fol-mac-payments/ && cp mac_worker/fol_mac_worker.py ~/fol-mac-payments/current/
 ```
 
 Create `~/Library/Application Support/FOLMacPayments/config.json`:
@@ -80,7 +80,7 @@ every check and then rolls back, so it records no payment, sends no WhatsApp
 message and does not even flag a request for review:
 
 ```bash
-python3 ~/fol-mac-payments/fol_mac_worker.py --dry-run --once
+python3 ~/fol-mac-payments/current/fol_mac_worker.py --dry-run --once
 ```
 
 **Verifying a bank** (required before adding it to `live_banks`):
@@ -95,7 +95,7 @@ python3 ~/fol-mac-payments/fol_mac_worker.py --dry-run --once
 ## 6. LaunchAgent
 
 ```bash
-sed -e "s#__PYTHON__#$(python3 -c 'import sys;print(sys.executable)')#" -e "s#__WORKER__#$HOME/fol-mac-payments/fol_mac_worker.py#" mac_worker/com.mtm.fol-mac-payments.plist > ~/Library/LaunchAgents/com.mtm.fol-mac-payments.plist
+sed -e "s#__PYTHON__#$(python3 -c 'import sys;print(sys.executable)')#" -e "s#__LAUNCHER__#$HOME/fol-mac-payments/fol_mac_launcher.py#" mac_worker/com.mtm.fol-mac-payments.plist > ~/Library/LaunchAgents/com.mtm.fol-mac-payments.plist
 ```
 
 ```bash
@@ -103,6 +103,34 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mtm.fol-mac-payments
 ```
 
 Then a Super Admin turns the switch **ON**. Only UTRs submitted after that moment are processed.
+
+## Automatic updates (no need to touch the Mac)
+
+The LaunchAgent runs `fol_mac_launcher.py`, which runs the worker in
+`current/` and every 15 minutes fetches `GET /mac-payments/worker/release`.
+It installs a new worker only if:
+- its signature verifies against `release_pubkey.pem`. The private key is only
+  on the developer Mac (`~/.config/fol-mac-worker/release_signing_key.pem`), so
+  the server cannot forge a release.
+- its `VERSION` is higher than the running one, so an old signed release can't be replayed.
+- it compiles.
+
+The old copy goes to `previous/`. If the new worker crashes 3 times or doesn't
+complete a cycle within 10 minutes, the launcher restores it and skips that
+version for 24 hours. Installs and rollbacks appear in the dashboard's
+**Mac log**.
+
+**Releasing a new worker version (developer):**
+1. Bump `VERSION` in `fol_mac_worker.py`.
+2. Run `mac_worker/sign_release.sh`.
+3. Run the tests (`test_fol_mac_launcher.py` fails if the signature is stale).
+4. Commit and push to `neworigin main`. The Mac picks it up within about 15 minutes of the deploy.
+
+**Back up the private key.** If it's lost, generate a new pair and replace
+`release_pubkey.pem` on the Mac by hand, once. If it leaks, do the same.
+
+Still manual: the launcher itself, Full Disk Access, Keychain, and the config
+(`accounts`, `live_banks`).
 
 ## Health
 

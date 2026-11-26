@@ -40,6 +40,7 @@ def test_axis_real_sms():
     c = w.parse_sms("AXISBK-S", AXIS_REAL, NOW)
     assert c is not None, "real Axis credit SMS not recognised"
     assert (c.bank, c.utr, c.paise, c.account) == ("axis", "320037586657", 239100, "1234"), c
+    assert c.sender == "AXISBK-S"  # reported to the backend for the accounts note
     req = _req(1, "320037586657", 239100)
     assert w.decide([req], [c], CFG, NOW)[0][1] == "propose"
     # The same layout as a debit must still be refused.
@@ -184,7 +185,7 @@ def test_main_loop_ships_log_and_survives_server_down():
     assert any("cycle failed: OSError" in m for m in msgs), msgs
     assert any("not recognised by the parser" in m for m in msgs), msgs
     assert not any("new wording" in m for m in msgs)  # SMS text never shipped
-    assert hb[0]["info"].startswith("v2 sms=1") and "unparsed=1" in hb[0]["info"], hb[0]["info"]
+    assert hb[0]["info"].startswith(f"v{w.VERSION} sms=1") and "unparsed=1" in hb[0]["info"], hb[0]["info"]
 
 
 if __name__ == "__main__":

@@ -1,25 +1,35 @@
-You are helping me update a background worker that is ALREADY installed and running on this Mac: script at ~/fol-mac-payments/fol_mac_worker.py, LaunchAgent "com.mtm.fol-mac-payments", config at ~/Library/Application Support/FOLMacPayments/config.json (live_banks is currently ["axis"]), credential in Keychain. Give me ONE step at a time, wait for my pasted output, check it, then continue.
+You are helping me do a ONE-TIME upgrade of a background worker that is already installed and running on this Mac. After this upgrade it updates itself, so this is the last manual change.
 
-Rules: never ask me to paste the credential, an OTP or a full SMS here. Do not edit the script or the config (except restoring a backup on rollback). Use /usr/bin/python3 only.
+Current install: script at ~/fol-mac-payments/fol_mac_worker.py, LaunchAgent "com.mtm.fol-mac-payments" (~/Library/LaunchAgents/com.mtm.fol-mac-payments.plist), config at ~/Library/Application Support/FOLMacPayments/config.json (live_banks is ["axis"]), credential in Keychain (service fol-mac-payments, account worker).
 
-What this version (v2) changes:
-- Security: it only reads real SMS (Messages service "SMS") whose sender is exactly a bank header such as "AXISBK-S". Before, an iMessage from an Apple ID like "axisbk…@icloud.com" could have posed as the bank.
-- Its log lines (request ids, outcomes, bank names, error types; never SMS text) are sent to the FastOrderLogic dashboard with every check-in, so problems can be diagnosed remotely.
-- Each credit-looking bank SMS that the parser can't read is reported once (bank, time and length only).
+Give me ONE step at a time, wait for my pasted output, check it, then continue. Rules: never ask me to paste the credential, an OTP or a full SMS here. Do not edit the scripts, the key or the config. Use /usr/bin/python3 only.
 
-1. Check that the bank SMS are stored as "SMS" (the new filter relies on this). Paste this command:
+What changes:
+- A small launcher becomes the LaunchAgent's program. It runs the worker, and every 15 minutes it fetches the latest worker from FastOrderLogic. It installs it only if it is signed with my developer's key (the public half is release_pubkey.pem) and has a higher version. If the new version crashes or doesn't complete a cycle within 10 minutes, it rolls back. Everything it does appears in the dashboard's "Mac log".
+- The worker becomes v3:
+  - It reads only real bank SMS: the sender must be exactly a bank header like AXISBK-S, and it ignores iMessages that pose as the bank.
+  - It sends its log lines (never SMS text) to the dashboard.
+  - Approval messages to the accounts number show "Received via" plus the SMS time.
+
+1. Check that the bank SMS are stored as "SMS" (v3 relies on this):
 ```
 /usr/bin/python3 -c "import sqlite3,os;c=sqlite3.connect('file:'+os.path.expanduser('~/Library/Messages/chat.db')+'?mode=ro',uri=True);print(c.execute(\"select h.id, m.service, count(*) from message m join handle h on h.ROWID=m.handle_id where upper(h.id) like '%AXISBK%' or upper(h.id) like '%ICICI%' or upper(h.id) like '%HDFCBK%' group by 1,2\").fetchall())"
 ```
-   Expect rows like `('AXISBK-S', 'SMS', 40)`. If the Axis rows say anything other than 'SMS' (for example 'RCS' or 'iMessage'), STOP and tell me; do not install this version. Also tell me the exact handle names that appear.
-2. Stop the worker and back up the script:
+   Expect rows like `('AXISBK-S', 'SMS', 40)`. If the Axis rows are not 'SMS', STOP and tell me (with the exact handle names).
+2. Find the Python that has Full Disk Access (I'll call it PYEXE): `/usr/bin/python3 -c "import sys;print(sys.executable)"`.
+3. Stop the worker and keep the old version:
    `launchctl bootout gui/$(id -u)/com.mtm.fol-mac-payments`
+   `mkdir -p ~/fol-mac-payments/current ~/fol-mac-payments/previous ~/fol-mac-payments/state`
    `cp ~/fol-mac-payments/fol_mac_worker.py ~/fol-mac-payments/fol_mac_worker.v1.py`
-3. Replace the script with EXACTLY the one at the bottom, using a quoted heredoc so nothing gets expanded (`cat > ~/fol-mac-payments/fol_mac_worker.py <<'EOF'` … `EOF`). Check it:
-   `/usr/bin/python3 -m py_compile ~/fol-mac-payments/fol_mac_worker.py && grep -c 'VERSION = "2"' ~/fol-mac-payments/fol_mac_worker.py` must print 1.
-4. Local parse check (prints no SMS text):
+   `cp ~/Library/LaunchAgents/com.mtm.fol-mac-payments.plist ~/fol-mac-payments/plist.v1.backup`
+4. Create three files with EXACTLY the contents of the sections at the bottom, using quoted heredocs (`cat > FILE <<'EOF'` … `EOF`):
+   - `~/fol-mac-payments/fol_mac_launcher.py` ← LAUNCHER
+   - `~/fol-mac-payments/release_pubkey.pem` ← RELEASE PUBLIC KEY
+   - `~/fol-mac-payments/current/fol_mac_worker.py` ← WORKER SCRIPT
+   Then check them: `shasum -a 256 ~/fol-mac-payments/fol_mac_launcher.py ~/fol-mac-payments/release_pubkey.pem ~/fol-mac-payments/current/fol_mac_worker.py` must match "Expected checksums" exactly, and `/usr/bin/python3 -m py_compile ~/fol-mac-payments/fol_mac_launcher.py ~/fol-mac-payments/current/fol_mac_worker.py && echo OK`.
+5. Local parse check (prints no SMS text):
 ```
-cd ~/fol-mac-payments && /usr/bin/python3 - <<'EOF'
+cd ~/fol-mac-payments/current && /usr/bin/python3 - <<'EOF'
 import time, fol_mac_worker as w
 for sender, body, ts in w.read_sms(time.time() - 3*86400):
     bank = w.bank_of(sender)
@@ -29,16 +39,316 @@ for sender, body, ts in w.read_sms(time.time() - 3*86400):
               "PARSED utr=...%s amount=%.2f acct=%s" % (c.utr[-4:] if c.utr else "MISSING", c.paise/100, c.account) if c else "not a credit / unparsed")
 EOF
 ```
-   Expect the Axis credits to appear as PARSED (including 26-Nov 15:28, `utr=...6657 amount=2391.00 acct=2231`). If no Axis lines appear at all, roll back (step 7) and tell me.
-5. Dry run once (records nothing): `cd ~/fol-mac-payments && /usr/bin/python3 fol_mac_worker.py --dry-run --once`. The first line must read `worker v2 started (DRY RUN); live banks: axis`, and there must be no `cycle failed` or `cannot read Messages` lines.
-6. Start the worker again:
+   Expect Axis credits as PARSED, e.g. 26-Nov 15:28 `utr=...6657 amount=2391.00 acct=2231`. If no Axis lines appear, roll back (step 9).
+6. Dry run (records nothing): `cd ~/fol-mac-payments/current && /usr/bin/python3 fol_mac_worker.py --dry-run --once`. The first line must be `worker v3 started (DRY RUN); live banks: axis`, with no `cycle failed` or `cannot read Messages`.
+7. Point the LaunchAgent at the launcher: write `~/Library/LaunchAgents/com.mtm.fol-mac-payments.plist` from the PLIST section, replacing `__PYTHON__` with PYEXE and `__LAUNCHER__` with the full path of `~/fol-mac-payments/fol_mac_launcher.py` (expand ~ using `echo $HOME`). Check it: `plutil -lint ~/Library/LaunchAgents/com.mtm.fol-mac-payments.plist`. Then:
    `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mtm.fol-mac-payments.plist`
-   Then `launchctl print gui/$(id -u)/com.mtm.fol-mac-payments | grep -E "state =|last exit"` should show running. Wait about 70 seconds and run `tail -20 /tmp/fol-mac-payments.log`: expect `worker v2 started; live banks: axis`. On the dashboard (Payment Recon → Mac Payment Approvals), "Mac last check-in" should show v2, and a "Mac log" section should appear.
-7. Rollback, if anything above is wrong:
-   `launchctl bootout gui/$(id -u)/com.mtm.fol-mac-payments; cp ~/fol-mac-payments/fol_mac_worker.v1.py ~/fol-mac-payments/fol_mac_worker.py; launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mtm.fol-mac-payments.plist`
-8. Summarise: the step 1 rows, the step 4 Axis lines, the step 5 result, and whether the worker is running v2.
+8. Verify: `launchctl print gui/$(id -u)/com.mtm.fol-mac-payments | grep -E "state =|last exit"` should show running. After about 70 seconds, `tail -30 /tmp/fol-mac-payments.log` should show `launcher: launcher v1 started; worker v3` and `worker v3 started; live banks: axis`. On the dashboard (Payment Recon → Mac Payment Approvals), "Mac last check-in" should show v3, and "Mac log" should list the launcher line.
+   If the log says it cannot read Messages, Full Disk Access is missing for PYEXE. Re-add it, then run `launchctl kickstart -k gui/$(id -u)/com.mtm.fol-mac-payments`.
+9. Rollback if anything above is wrong:
+   `launchctl bootout gui/$(id -u)/com.mtm.fol-mac-payments; cp ~/fol-mac-payments/plist.v1.backup ~/Library/LaunchAgents/com.mtm.fol-mac-payments.plist; cp ~/fol-mac-payments/fol_mac_worker.v1.py ~/fol-mac-payments/fol_mac_worker.py; launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mtm.fol-mac-payments.plist`
+10. Summarise: the step 1 rows, the step 5 Axis lines, the step 6 result, and the step 8 log lines. Remind me that from now on updates arrive automatically. The only reasons to touch this Mac again are Full Disk Access, Keychain, the config (accounts / live_banks), or the launcher itself.
 
-## WORKER SCRIPT (fol_mac_worker.py, v2) — copy exactly, do not modify
+---------------------------------------------------------------------
+## Expected checksums (verify with `shasum -a 256 <file>`)
+- ~/fol-mac-payments/fol_mac_launcher.py  28e7d3f5d6ed882f43749c9b5e099cf6504885fac375eb043e43be72c166f0cd
+- ~/fol-mac-payments/release_pubkey.pem    303b2b40b2e2dced4540c7f7f91165c255b4ae44fdca92768c9e42ddcbb5f7b9
+- ~/fol-mac-payments/current/fol_mac_worker.py  58b4805d647d2ee5e090ecb70218ceabfc760f2060f8f4f7b35b4d0d2672da47
+
+---------------------------------------------------------------------
+## PLIST (com.mtm.fol-mac-payments.plist)
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Install: see README.md. Replace __LAUNCHER__ with the absolute path of fol_mac_launcher.py
+     and __PYTHON__ with the python3 that was granted Full Disk Access. The launcher runs
+     the worker and keeps it updated (signed releases only). -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.mtm.fol-mac-payments</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PYTHON__</string>
+    <string>__LAUNCHER__</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>/tmp/fol-mac-payments.log</string>
+  <key>StandardErrorPath</key><string>/tmp/fol-mac-payments.log</string>
+</dict>
+</plist>
+```
+
+---------------------------------------------------------------------
+## RELEASE PUBLIC KEY (release_pubkey.pem) — copy exactly
+```
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEZJi66v17NkC45AWTrcJwZ4Z0SKva
+46jfUJLzUsaKmKMcGenTIYAgGndVNYefvGtdEJFS0PfYfAVzscbwugKYTg==
+-----END PUBLIC KEY-----
+```
+
+---------------------------------------------------------------------
+## LAUNCHER (fol_mac_launcher.py) — copy exactly, do not modify
+```python
+#!/usr/bin/env python3
+"""Mac Payment Approvals launcher — installed ONCE, never auto-updated. Stdlib only.
+
+The LaunchAgent runs this; it runs the worker (current/fol_mac_worker.py) and
+keeps it up to date so nobody has to touch this Mac again:
+
+  every CHECK_EVERY   GET /mac-payments/worker/release from FastOrderLogic
+                      → install it ONLY if the signature verifies against
+                        release_pubkey.pem (the private key never leaves the
+                        developer's Mac, so the server cannot forge a release)
+                        AND its VERSION is higher than the running one
+                        (an old signed release cannot be replayed).
+  after installing    the new worker must finish one full cycle (it writes
+                      state/ok) within HEALTH_WINDOW, and must not crash 3
+                      times — otherwise the previous version is restored and
+                      the bad one is skipped for BAD_RETRY.
+
+Everything it does goes to the dashboard's "Mac log" (POST /worker/log) and to
+stdout (the LaunchAgent log). Keep this file small and boring: changing it
+means another manual install.
+"""
+
+import base64
+import collections
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+LAUNCHER_VERSION = "1"
+HOME = Path(os.environ.get("FOL_HOME", Path.home() / "fol-mac-payments"))
+CURRENT = HOME / "current" / "fol_mac_worker.py"
+PREVIOUS = HOME / "previous" / "fol_mac_worker.py"
+PUBKEY = HOME / "release_pubkey.pem"
+STATE = HOME / "state"
+CONFIG = Path.home() / "Library" / "Application Support" / "FOLMacPayments" / "config.json"
+OPENSSL = "/usr/bin/openssl"
+CHECK_EVERY = 15 * 60
+HEALTH_WINDOW = 10 * 60
+BAD_RETRY = 24 * 3600
+RESTART_GAP = 30
+TICK = 10
+
+_outbox = collections.deque(maxlen=500)
+
+
+def log(level: str, msg: str) -> None:
+    line = f"launcher: {msg}"
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), level, line, flush=True)
+    _outbox.append({"at": time.time(), "level": level, "msg": line[:300]})
+
+
+def version_of(text: str):
+    m = re.search(r'^VERSION = "(\d+)"', text or "", re.M)
+    return int(m.group(1)) if m else None
+
+
+def verify(script: bytes, signature: bytes, pubkey: Path = None) -> bool:
+    """ECDSA P-256 / SHA-256 via macOS's own openssl. True only on 'Verified OK'."""
+    with tempfile.TemporaryDirectory() as d:
+        s, g = Path(d) / "s", Path(d) / "g"
+        s.write_bytes(script)
+        g.write_bytes(signature)
+        r = subprocess.run([OPENSSL, "dgst", "-sha256", "-verify", str(pubkey or PUBKEY), "-signature", str(g), str(s)],
+                           capture_output=True)
+        return r.returncode == 0 and b"Verified OK" in r.stdout
+
+
+def _bad() -> dict:
+    try:
+        return json.loads((STATE / "bad_versions.json").read_text())
+    except Exception:
+        return {}
+
+
+def _mark_bad(version: int) -> None:
+    bad = _bad()
+    bad[str(version)] = time.time()
+    STATE.mkdir(parents=True, exist_ok=True)
+    (STATE / "bad_versions.json").write_text(json.dumps(bad))
+
+
+def current_version():
+    return version_of(CURRENT.read_text()) if CURRENT.exists() else 0
+
+
+def try_update(release: dict, now: float):
+    """Install `release` if it is newer, signed and compiles. Returns the new
+    version, or None. Never raises on a bad release — it only refuses it."""
+    try:
+        script = base64.b64decode(release["script_b64"])
+        sig = base64.b64decode(release["signature_b64"])
+        new_v = version_of(script.decode("utf-8"))
+    except Exception:
+        log("WARNING", "release unreadable — ignored")
+        return None
+    cur_v = current_version()
+    if not new_v or new_v <= cur_v:
+        return None
+    if now - _bad().get(str(new_v), 0) < BAD_RETRY:
+        return None
+    if not verify(script, sig):
+        log("ERROR", f"release v{new_v} REJECTED: signature does not verify — not installed")
+        return None
+    try:
+        compile(script, "fol_mac_worker.py", "exec")  # syntax only; nothing is executed
+    except SyntaxError:
+        log("ERROR", f"release v{new_v} REJECTED: does not compile")
+        return None
+    PREVIOUS.parent.mkdir(parents=True, exist_ok=True)
+    if CURRENT.exists():
+        shutil.copy2(CURRENT, PREVIOUS)
+    tmp = CURRENT.with_suffix(".new")
+    tmp.write_bytes(script)
+    os.replace(tmp, CURRENT)
+    log("INFO", f"installed worker v{new_v} (was v{cur_v}); checking it is healthy")
+    return new_v
+
+
+def rollback(bad_version: int, why: str) -> None:
+    _mark_bad(bad_version)
+    if PREVIOUS.exists():
+        shutil.copy2(PREVIOUS, CURRENT)
+        log("ERROR", f"worker v{bad_version} {why} — rolled back to v{current_version()}")
+    else:
+        log("ERROR", f"worker v{bad_version} {why} — no previous version to roll back to")
+
+
+def read_ok():
+    """(version, epoch) the worker wrote after its last successful cycle."""
+    try:
+        v, t = (STATE / "ok").read_text().split()
+        return int(v), float(t)
+    except Exception:
+        return None, 0.0
+
+
+class Launcher:
+    def __init__(self, fetch, send_log, python=sys.executable):
+        self.fetch, self.send_log, self.python = fetch, send_log, python
+        self.child = None
+        self.started_at = 0.0
+        self.pending = None      # (version, since, crashes)
+        self.next_check = 0.0
+        self.next_flush = 0.0
+
+    def start(self, now):
+        STATE.mkdir(parents=True, exist_ok=True)
+        env = {**os.environ, "FOL_STATE_DIR": str(STATE)}
+        self.child = subprocess.Popen([self.python, str(CURRENT)], env=env)
+        self.started_at = now
+
+    def stop(self):
+        if self.child and self.child.poll() is None:
+            self.child.terminate()
+            try:
+                self.child.wait(20)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+        self.child = None
+
+    def restart(self, now):
+        self.stop()
+        self.start(now)
+
+    def tick(self, now):
+        # 1. keep the worker running (with a gap, so a crash loop doesn't spin)
+        if self.child is not None and self.child.poll() is not None:
+            log("WARNING", f"worker v{current_version()} exited with code {self.child.returncode}")
+            self.child = None
+            if self.pending:
+                v, since, crashes = self.pending
+                self.pending = (v, since, crashes + 1)
+                if crashes + 1 >= 3:
+                    rollback(v, "crashed 3 times")
+                    self.pending = None
+        if self.child is None and now - self.started_at >= RESTART_GAP:
+            self.start(now)
+
+        # 2. judge a fresh install
+        if self.pending:
+            v, since, _ = self.pending
+            ok_v, ok_t = read_ok()
+            if ok_v == v and ok_t >= since:
+                log("INFO", f"worker v{v} is healthy")
+                self.pending = None
+            elif now - since > HEALTH_WINDOW:
+                rollback(v, f"did not complete a cycle within {HEALTH_WINDOW // 60} min")
+                self.pending = None
+                self.restart(now)
+
+        # 3. look for a new release
+        if not self.pending and now >= self.next_check:
+            self.next_check = now + CHECK_EVERY
+            try:
+                new_v = try_update(self.fetch(), now)
+            except Exception as exc:
+                new_v = None
+                print("release check failed:", type(exc).__name__, flush=True)
+            if new_v:
+                self.pending = (new_v, now, 0)
+                self.restart(now)
+
+        # 4. ship our own log lines
+        if _outbox and now >= self.next_flush:
+            batch = [_outbox.popleft() for _ in range(min(100, len(_outbox)))]
+            try:
+                self.send_log(batch)
+            except Exception:
+                for e in reversed(batch):
+                    _outbox.appendleft(e)
+                self.next_flush = now + 60
+
+
+def main():
+    cfg = json.loads(CONFIG.read_text())
+    base = cfg["base_url"].rstrip("/")
+    if not base.startswith("https://"):
+        raise SystemExit("base_url must be https://")
+
+    def call(method, path, body=None):
+        token = subprocess.run(["security", "find-generic-password", "-s", "fol-mac-payments", "-a", "worker", "-w"],
+                               check=True, capture_output=True, text=True).stdout.strip()
+        req = urllib.request.Request(base + path, method=method,
+                                     data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read() or b"{}")
+
+    launcher = Launcher(lambda: call("GET", "/mac-payments/worker/release"),
+                        lambda events: call("POST", "/mac-payments/worker/log", {"events": events}))
+
+    def shutdown(*_):
+        launcher.stop()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+
+    log("INFO", f"launcher v{LAUNCHER_VERSION} started; worker v{current_version()}")
+    while True:
+        launcher.tick(time.time())
+        time.sleep(TICK)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---------------------------------------------------------------------
+## WORKER SCRIPT (fol_mac_worker.py) — copy exactly, do not modify
 ```python
 #!/usr/bin/env python3
 """Mac Payment Approvals worker — runs on ONE designated Mac. Stdlib only.
@@ -78,7 +388,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import List, Optional
 
-VERSION = "2"
+VERSION = "3"
 CHAT_DB = Path.home() / "Library" / "Messages" / "chat.db"
 CONFIG = Path.home() / "Library" / "Application Support" / "FOLMacPayments" / "config.json"
 KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT = "fol-mac-payments", "worker"
@@ -106,6 +416,7 @@ class Credit:
     account: str            # account digits exactly as printed, e.g. "828"
     epoch: float
     fingerprint: str
+    sender: str = ""        # the Messages handle, e.g. "AXISBK-S" — shown to accounts
 
 
 def _to_paise(text: str) -> Optional[int]:
@@ -194,7 +505,7 @@ def parse_sms(sender: str, body: str, epoch: float) -> Optional[Credit]:
         return None
     paise, acct, ref = got
     return Credit(bank, ref, paise, acct, epoch,
-                  hashlib.sha256(f"{sender}|{epoch}|{body}".encode()).hexdigest())
+                  hashlib.sha256(f"{sender}|{epoch}|{body}".encode()).hexdigest(), sender.strip())
 
 
 # ── matching ────────────────────────────────────────────────────────────────
@@ -339,6 +650,8 @@ def run_cycle(server, cfg: dict, sms: list, dry_run: bool, now: float) -> dict:
                 "request_id": req["id"], "version": req["version"], "utr": detail.utr,
                 "amount_paise": detail.paise, "sms_epoch": detail.epoch,
                 "sms_fingerprint": detail.fingerprint, "dry_run": dry_run,
+                # Where it came from, so the accounts note can show it (fraud check).
+                "sms_sender": detail.sender, "sms_bank": detail.bank, "sms_account": detail.account,
             })
         except urllib.error.HTTPError as exc:
             log.warning("request %s: server said %s", req["id"], exc.code)
@@ -397,6 +710,9 @@ def main(argv=None):
         stats = None
         try:
             stats = run_cycle(server, cfg, read_sms(now - window), args.dry_run, now)
+            # Tells the launcher this version works (see fol_mac_launcher.py).
+            if os.environ.get("FOL_STATE_DIR") and not args.dry_run:
+                (Path(os.environ["FOL_STATE_DIR"]) / "ok").write_text(f"{VERSION} {time.time()}")
         except sqlite3.OperationalError as exc:
             log.error("cannot read Messages (Full Disk Access?): %s", exc)
         except Exception as exc:  # keep running; launchd restarts us on a crash anyway

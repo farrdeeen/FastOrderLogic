@@ -1,14 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Install: see README.md. Replace __WORKER__ with the absolute path of fol_mac_worker.py
-     and __PYTHON__ with the python3 that was granted Full Disk Access. -->
+<!-- Install: see README.md. Replace __LAUNCHER__ with the absolute path of fol_mac_launcher.py
+     and __PYTHON__ with the python3 that was granted Full Disk Access. The launcher runs
+     the worker and keeps it updated (signed releases only). -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.mtm.fol-mac-payments</string>
   <key>ProgramArguments</key>
   <array>
     <string>__PYTHON__</string>
-    <string>__WORKER__</string>
+    <string>__LAUNCHER__</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>

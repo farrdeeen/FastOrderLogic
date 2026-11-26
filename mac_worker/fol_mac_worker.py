@@ -36,7 +36,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import List, Optional
 
-VERSION = "2"
+VERSION = "3"
 CHAT_DB = Path.home() / "Library" / "Messages" / "chat.db"
 CONFIG = Path.home() / "Library" / "Application Support" / "FOLMacPayments" / "config.json"
 KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT = "fol-mac-payments", "worker"
@@ -64,6 +64,7 @@ class Credit:
     account: str            # account digits exactly as printed, e.g. "828"
     epoch: float
     fingerprint: str
+    sender: str = ""        # the Messages handle, e.g. "AXISBK-S" — shown to accounts
 
 
 def _to_paise(text: str) -> Optional[int]:
@@ -152,7 +153,7 @@ def parse_sms(sender: str, body: str, epoch: float) -> Optional[Credit]:
         return None
     paise, acct, ref = got
     return Credit(bank, ref, paise, acct, epoch,
-                  hashlib.sha256(f"{sender}|{epoch}|{body}".encode()).hexdigest())
+                  hashlib.sha256(f"{sender}|{epoch}|{body}".encode()).hexdigest(), sender.strip())
 
 
 # ── matching ────────────────────────────────────────────────────────────────
@@ -297,6 +298,8 @@ def run_cycle(server, cfg: dict, sms: list, dry_run: bool, now: float) -> dict:
                 "request_id": req["id"], "version": req["version"], "utr": detail.utr,
                 "amount_paise": detail.paise, "sms_epoch": detail.epoch,
                 "sms_fingerprint": detail.fingerprint, "dry_run": dry_run,
+                # Where it came from, so the accounts note can show it (fraud check).
+                "sms_sender": detail.sender, "sms_bank": detail.bank, "sms_account": detail.account,
             })
         except urllib.error.HTTPError as exc:
             log.warning("request %s: server said %s", req["id"], exc.code)
@@ -355,6 +358,9 @@ def main(argv=None):
         stats = None
         try:
             stats = run_cycle(server, cfg, read_sms(now - window), args.dry_run, now)
+            # Tells the launcher this version works (see fol_mac_launcher.py).
+            if os.environ.get("FOL_STATE_DIR") and not args.dry_run:
+                (Path(os.environ["FOL_STATE_DIR"]) / "ok").write_text(f"{VERSION} {time.time()}")
         except sqlite3.OperationalError as exc:
             log.error("cannot read Messages (Full Disk Access?): %s", exc)
         except Exception as exc:  # keep running; launchd restarts us on a crash anyway

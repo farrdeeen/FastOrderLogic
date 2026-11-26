@@ -104,6 +104,19 @@ def approve(rid, utr, paise, sms_at=None, fingerprint=FP, **kw):
 
 # ── tests ───────────────────────────────────────────────────────────────────
 
+def test_old_table_gains_sms_columns():
+    """The first deploy created mac_payment_requests without the sms_* columns."""
+    reset()
+    with engine.begin() as c:
+        for col in ("sms_at", "sms_sender", "sms_bank", "sms_account"):
+            c.execute(text(f"ALTER TABLE mac_payment_requests DROP COLUMN {col}"))
+    mps._SCHEMA_READY = False
+    db = Session(); mps.ensure_schema(db); db.close()
+    with engine.connect() as c:
+        cols = {r[0] for r in c.execute(text("SHOW COLUMNS FROM mac_payment_requests"))}
+    assert {"sms_at", "sms_sender", "sms_bank", "sms_account"} <= cols
+
+
 def test_default_off():
     reset()
     db = Session()
@@ -295,11 +308,39 @@ def test_receipt_failure_after_payment_recorded():
     assert req(rid)["receipt_status"] == "failed" and float(row("A")["amount_paid"]) == 2451.05
     _mock_whatsapp(sent)  # back up → retry
     assert asyncio.run(mps.deliver_receipt(db, rid))["receipt_status"] == "sent"
-    assert asyncio.run(mps.deliver_receipt(db, rid))["receipt_status"] == "sent"  # re-send is harmless
+    # Already sent: further retries never reach the customer again.
+    again = asyncio.run(mps.deliver_receipt(db, rid))
+    assert again == {"receipt_status": "sent", "error": "already_sent"}, again
     db.close()
     r, o = req(rid), row("A")
-    assert r["receipt_attempts"] == 3 and float(o["amount_paid"]) == 2451.05 and o["receipt_number"]
-    assert len(sent) == 2
+    assert r["receipt_attempts"] == 2 and float(o["amount_paid"]) == 2451.05 and o["receipt_number"]
+    assert len(sent) == 1, sent  # the failed attempt never reached the customer; the retry did, once
+
+
+def test_receipt_sent_once_under_concurrent_retries():
+    """Approval delivery + several Retry clicks at the same moment: one receipt."""
+    sent = []
+    _mock_whatsapp(sent)
+    reset(); turn_on()
+    rid = new_request("A", "432112345678")
+    assert approve(rid, "432112345678", 245105)["outcome"] == "approved"
+    gate, results = threading.Barrier(5), []
+
+    def deliver():
+        db = Session()
+        gate.wait()
+        results.append(asyncio.run(mps.deliver_receipt(db, rid)))
+        db.close()
+    threads = [threading.Thread(target=deliver) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert len(sent) == 1, (sent, results)
+    assert sum(r.get("error") is None for r in results) == 1, results
+    assert req(rid)["receipt_status"] == "sent" and req(rid)["receipt_attempts"] == 1
+    # A Mac-approved order: the accountant's "received" adds nothing and sends nothing.
+    assert manual_received("A", 2451.05)["error"] == "amount_exceeds_balance" and len(sent) == 1
 
 
 def test_api_access():
@@ -357,6 +398,28 @@ def test_api_access():
         conn.execute(text("UPDATE mac_worker_log SET received_at = NOW() - INTERVAL 15 DAY"))
     c.post("/mac-payments/worker/heartbeat", json={"info": "v2"}, headers={"Authorization": f"Bearer {token}"})
     assert c.get("/mac-payments/status").json()["worker_log"] == []
+    # The signed release the launcher installs: relayed as-is, verifiable with the repo's public key.
+    import base64, subprocess, tempfile
+    rel = c.get("/mac-payments/worker/release", headers={"Authorization": f"Bearer {token}"}).json()
+    assert c.get("/mac-payments/worker/release").status_code == 401
+    repo = Path(__file__).resolve().parents[2] / "mac_worker"
+    assert base64.b64decode(rel["script_b64"]) == (repo / "fol_mac_worker.py").read_bytes()
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "s").write_bytes(base64.b64decode(rel["script_b64"]))
+        (Path(d) / "g").write_bytes(base64.b64decode(rel["signature_b64"]))
+        out = subprocess.run(["/usr/bin/openssl", "dgst", "-sha256", "-verify", str(repo / "release_pubkey.pem"),
+                              "-signature", str(Path(d) / "g"), str(Path(d) / "s")], capture_output=True)
+    assert b"Verified OK" in out.stdout, out
+    # Launcher lines are stored but are NOT a check-in (a dead worker must still look silent).
+    db = Session(); seen_before = mps.get_settings(db)["last_seen_at"]; db.close()
+    time.sleep(1.1)
+    ev = {"events": [{"at": time.time(), "level": "ERROR", "msg": "launcher: worker v9 crashed 3 times — rolled back to v3"}]}
+    assert c.post("/mac-payments/worker/log", json=ev, headers={"Authorization": f"Bearer {token}"}).json() == {"ok": True}
+    assert c.post("/mac-payments/worker/log", json=ev).status_code == 401
+    st = c.get("/mac-payments/status").json()
+    assert st["worker_log"][0]["msg"].startswith("launcher: worker v9") and st["last_seen_at"] == (
+        seen_before.isoformat() if seen_before else None), st["last_seen_at"]
+
     # A v1 worker (no events field) still works.
     who.update({"fol_is_super_admin": False})
     assert c.get("/mac-payments/status").status_code == 403  # the log is Super Admin only, like the rest
@@ -400,13 +463,39 @@ def test_accounts_number_told_about_auto_approval():
     auth = {"Authorization": f"Bearer {token}"}
 
     rid = new_request("A", "320037586657")
+    sms_at = datetime(2026, 11, 26, 15, 28, 21)
     body = {"request_id": rid, "version": 1, "utr": "320037586657", "amount_paise": 245105,
-            "sms_epoch": time.time(), "sms_fingerprint": fp(1)}
+            "sms_epoch": sms_at.timestamp(), "sms_fingerprint": fp(1),
+            "sms_sender": "AXISBK-S", "sms_bank": "axis", "sms_account": "2231"}
     res = c.post("/mac-payments/worker/approve", json=body, headers=auth).json()
     assert res["outcome"] == "approved" and res["receipt_status"] == "sent" and res["accounts_notified"], res
     assert len(texts) == 1 and texts[0][0] == prs.ACCOUNTS_PHONE == "919311886444", texts
     msg = texts[0][1]
-    assert "A" in msg and "₹2,451.05" in msg and "…6657" in msg and f"Receipt {row('A')['receipt_number']}" in msg, msg
+    assert "₹2,451.05" in msg and "…6657" in msg and f"Receipt {row('A')['receipt_number']}" in msg, msg
+    # Fraud-spotting details: where the money was seen, and when.
+    assert "Received via: bank SMS from AXISBK-S (AXIS A/c XX2231)" in msg, msg
+    assert "SMS time: 26-Nov 15:28:21" in msg and "Approved: " in msg and "Switch Mac Payment Approvals OFF" in msg, msg
+    assert req(rid)["sms_sender"] == "AXISBK-S" and req(rid)["sms_at"] == sms_at
+
+    # A credentialed Mac reporting a non-bank sender is refused.
+    rid_x = new_request("X", "320037586659")
+    spoof = {**body, "request_id": rid_x, "utr": "320037586659", "sms_fingerprint": fp(7)}
+    assert c.post("/mac-payments/worker/approve", json={**spoof, "sms_sender": "axisbk@icloud.com"},
+                  headers=auth).status_code == 422
+    res = c.post("/mac-payments/worker/approve", json={**spoof, "sms_sender": "9999999999"}, headers=auth).json()
+    assert res["reason"] == "sender_not_a_bank" and row("X")["amount_paid"] == 0, res
+    rid_y = new_request("Y", "320037586650")
+    res = c.post("/mac-payments/worker/approve", json={**spoof, "request_id": rid_y, "utr": "320037586650",
+                                                       "sms_sender": "VM-ICICIT"}, headers=auth).json()
+    assert res["reason"] == "sender_not_a_bank", res  # an ICICI header can't vouch for an "axis" SMS
+    # An old (v2) worker sends no sender: still approved, and the note says so.
+    rid_o = new_request("O", "320037586651")
+    old = {k: v for k, v in body.items() if not k.startswith("sms_") or k in ("sms_epoch", "sms_fingerprint")}
+    res = c.post("/mac-payments/worker/approve", json={**old, "request_id": rid_o, "utr": "320037586651",
+                                                       "sms_fingerprint": fp(8)}, headers=auth).json()
+    assert res["outcome"] == "approved", res
+    assert "sender not reported (old Mac worker)" in texts[-1][1], texts[-1]
+    texts.clear(); texts.append(("seed", ""))  # the closed-window case below counts sends from here
 
     # Accounts number silent for 24h → no send that Meta would drop; flagged on the dashboard.
     prs.whatsapp_window_open = lambda db, sid: False

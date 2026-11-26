@@ -5,7 +5,10 @@ Two audiences, two routers:
   worker_router  /mac-payments/worker/*  the one Mac, bearer credential only — no Clerk.
 """
 
+import base64
+import re
 from datetime import datetime
+from pathlib import Path
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -99,6 +102,10 @@ class ApproveIn(BaseModel):
     sms_epoch: float  # when the bank SMS arrived
     sms_fingerprint: str = Field(..., min_length=64, max_length=64)  # sha256 of the raw SMS, computed on the Mac
     dry_run: bool = False
+    # v3+: where the SMS came from — rechecked server-side and shown to accounts.
+    sms_sender: Optional[str] = Field(None, max_length=32, pattern=r"^[A-Za-z0-9-]+$")
+    sms_bank: Optional[str] = Field(None, max_length=16)
+    sms_account: Optional[str] = Field(None, max_length=8, pattern=r"^\d{3,6}$")
 
 
 @worker_router.get("/pending")
@@ -114,12 +121,45 @@ def worker_heartbeat(payload: HeartbeatIn, db: Session = Depends(get_db), _w=Dep
     return {"ok": True}
 
 
+# The worker release the Mac's launcher installs. The server only relays it: the
+# Mac verifies the signature (fol_mac_worker.py.sig, made with a key that is
+# never on the server) and refuses anything unsigned or not newer.
+RELEASE_DIR = Path(__file__).resolve().parents[2] / "mac_worker"
+
+
+class LogIn(BaseModel):
+    events: List[WorkerEvent] = Field(..., max_length=200)
+
+
+@worker_router.get("/release")
+def worker_release(_w=Depends(require_worker)):
+    try:
+        script = (RELEASE_DIR / "fol_mac_worker.py").read_bytes()
+        sig = (RELEASE_DIR / "fol_mac_worker.py.sig").read_bytes()
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="No worker release on this server")
+    m = re.search(rb'^VERSION = "(\d+)"', script, re.M)
+    return {"version": int(m.group(1)) if m else None,
+            "script_b64": base64.b64encode(script).decode(), "signature_b64": base64.b64encode(sig).decode()}
+
+
+@worker_router.post("/log")
+def worker_log(payload: LogIn, db: Session = Depends(get_db), _w=Depends(require_worker)):
+    """The launcher's own lines (installs, rollbacks). Unlike /heartbeat this
+    does not count as a check-in — a live launcher with a dead worker must
+    still show as silent on the dashboard."""
+    mps.ensure_schema(db)
+    mps.record_worker_log(db, [e.model_dump() for e in payload.events])
+    return {"ok": True}
+
+
 @worker_router.post("/approve")
 async def worker_approve(payload: ApproveIn, db: Session = Depends(get_db), _w=Depends(require_worker)):
     result = mps.approve(
         db, request_id=payload.request_id, version=payload.version, utr=payload.utr,
         amount_paise=payload.amount_paise, sms_at=datetime.fromtimestamp(payload.sms_epoch),
         sms_fingerprint=payload.sms_fingerprint, dry_run=payload.dry_run,
+        sms_sender=payload.sms_sender, sms_bank=payload.sms_bank, sms_account=payload.sms_account,
     )
     if result["outcome"] == "approved":
         result.update(await mps.deliver_receipt(db, payload.request_id))

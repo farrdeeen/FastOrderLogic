@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import secrets
 from datetime import datetime, timedelta
 from typing import Optional
@@ -72,6 +73,10 @@ CREATE TABLE IF NOT EXISTS mac_payment_requests (
     receipt_status VARCHAR(12) NULL,
     receipt_error VARCHAR(255) NULL,
     receipt_attempts INT NOT NULL DEFAULT 0,
+    sms_at DATETIME NULL,
+    sms_sender VARCHAR(32) NULL,
+    sms_bank VARCHAR(16) NULL,
+    sms_account VARCHAR(8) NULL,
     KEY idx_status (status, created_at),
     KEY idx_order (order_id),
     KEY idx_utr (utr));
@@ -97,6 +102,17 @@ def ensure_schema(db) -> None:
     for stmt in filter(None, (s.strip() for s in _SCHEMA_SQL.split(";"))):
         db.execute(text(stmt))
     db.commit()
+    # Columns added after the first deploy (2026-11-26). Both gunicorn workers
+    # race here; the loser's duplicate-column error is ignored.
+    have = {r[0] for r in db.execute(text("SHOW COLUMNS FROM mac_payment_requests")).fetchall()}
+    for col, ddl in (("sms_at", "DATETIME NULL"), ("sms_sender", "VARCHAR(32) NULL"),
+                     ("sms_bank", "VARCHAR(16) NULL"), ("sms_account", "VARCHAR(8) NULL")):
+        if col not in have:
+            try:
+                db.execute(text(f"ALTER TABLE mac_payment_requests ADD COLUMN {col} {ddl}"))
+                db.commit()
+            except Exception:
+                db.rollback()
     _SCHEMA_READY = True
 
 
@@ -256,8 +272,18 @@ def _park(db, request_id: int, reason: str) -> dict:
     return {"outcome": REVIEW, "reason": reason}
 
 
+# The whole SMS handle must be the bank's registered header — same rule as the
+# worker's SENDERS. A Mac that reports anything else (an iMessage address, a
+# phone number) is refused even with a valid credential.
+BANK_SENDERS = {"axis": re.compile(r"(?:[A-Z]{2}-)?AXISBK(?:-[A-Z])?", re.I),
+                "icici": re.compile(r"(?:[A-Z]{2}-)?ICICI[TB](?:-[A-Z])?", re.I),
+                "hdfc": re.compile(r"(?:[A-Z]{2}-)?HDFCBK(?:-[A-Z])?", re.I)}
+
+
 def approve(db, *, request_id: int, version: int, utr: str, amount_paise: int,
-            sms_at: datetime, sms_fingerprint: str, dry_run: bool = False) -> dict:
+            sms_at: datetime, sms_fingerprint: str, dry_run: bool = False,
+            sms_sender: Optional[str] = None, sms_bank: Optional[str] = None,
+            sms_account: Optional[str] = None) -> dict:
     """The only place the Mac can move money. Every check is re-run here under
     locks; the worker's own match is a hint, not a licence."""
     ensure_schema(db)
@@ -294,6 +320,11 @@ def approve(db, *, request_id: int, version: int, utr: str, amount_paise: int,
             return {"outcome": REVIEW, "reason": reason, "dry_run": True}
         return _park(db, request_id, reason)
 
+    # ponytail: sender is optional only while a v1/v2 worker may still be
+    # running; once the Mac reports v3 make it required.
+    if sms_sender is not None and not (sms_bank in BANK_SENDERS
+                                       and BANK_SENDERS[sms_bank].fullmatch(sms_sender.strip())):
+        return park("sender_not_a_bank")
     if now - r["created_at"] > MAX_AGE or not (r["created_at"] - MAX_AGE <= sms_at <= now + timedelta(minutes=10)):
         return park("stale")
     if (utr or "").strip() != r["utr"]:
@@ -345,8 +376,10 @@ def approve(db, *, request_id: int, version: int, utr: str, amount_paise: int,
         )
         db.execute(
             text("UPDATE mac_payment_requests SET status = 'approved', version = version + 1, decided_at = :now, "
-                 "credited_utr = :u, sms_fingerprint = :f, receipt_status = 'pending' WHERE id = :id"),
-            {"now": now, "u": r["utr"], "f": sms_fingerprint, "id": request_id},
+                 "credited_utr = :u, sms_fingerprint = :f, receipt_status = 'pending', "
+                 "sms_at = :sat, sms_sender = :ss, sms_bank = :sb, sms_account = :sa WHERE id = :id"),
+            {"now": now, "u": r["utr"], "f": sms_fingerprint, "id": request_id, "sat": sms_at,
+             "ss": sms_sender, "sb": sms_bank, "sa": sms_account},
         )
         db.commit()
     except IntegrityError:
@@ -364,14 +397,30 @@ def approve(db, *, request_id: int, version: int, utr: str, amount_paise: int,
 
 
 async def deliver_receipt(db, request_id: int) -> dict:
-    """Send (or re-send) the receipt for an approved request. Never adds money:
-    send_payment_receipt with no amount only re-sends what is recorded."""
+    """Send the receipt for an approved request — at most once. Never adds money:
+    send_payment_receipt with no amount only sends what is recorded.
+
+    The claim is one UPDATE: only a receipt that is 'pending' (just approved) or
+    'failed' moves to 'sending', so a retry click, a double click or a retry
+    racing the first delivery cannot send the customer a second copy. A
+    'sending' left behind by a crash mid-send is reclaimable after 15 minutes.
+    (The chat panel's "Send payment receipt" button stays a deliberate re-send.)"""
     from services.payment_receipt_service import send_payment_receipt
 
-    r = db.execute(text("SELECT order_id, status FROM mac_payment_requests WHERE id = :id"),
+    claimed = db.execute(
+        text("UPDATE mac_payment_requests SET receipt_status = 'sending' "
+             "WHERE id = :id AND status = 'approved' AND (receipt_status IN ('pending', 'failed') "
+             " OR (receipt_status = 'sending' AND decided_at < :stuck))"),
+        {"id": request_id, "stuck": datetime.now() - timedelta(minutes=15)},
+    ).rowcount
+    db.commit()
+    r = db.execute(text("SELECT order_id, status, receipt_status FROM mac_payment_requests WHERE id = :id"),
                    {"id": request_id}).mappings().first()
     if not r or r["status"] != "approved":
         return {"receipt_status": None, "error": "not_approved"}
+    if not claimed:
+        return {"receipt_status": r["receipt_status"],
+                "error": "already_sent" if r["receipt_status"] in ("sent", "skipped") else "in_progress"}
     try:
         res = await send_payment_receipt(db, r["order_id"], extra_meta={"mac_request": request_id})
         if not res.get("success"):
@@ -408,14 +457,24 @@ async def tell_accounts(db, request_id: int) -> dict:
     from services.payment_receipt_service import ACCOUNTS_PHONE, send_text_message, whatsapp_window_open
 
     r = db.execute(
-        text("SELECT r.order_id, r.utr, r.amount_paise, r.receipt_status, r.receipt_error, o.receipt_number "
+        text("SELECT r.order_id, r.utr, r.amount_paise, r.receipt_status, r.receipt_error, o.receipt_number, "
+             "r.sms_at, r.sms_sender, r.sms_bank, r.sms_account, r.decided_at "
              "FROM mac_payment_requests r LEFT JOIN orders o ON o.order_id = r.order_id WHERE r.id = :id"),
         {"id": request_id},
     ).mappings().first()
     if not r:
         return {"accounts_notified": False}
-    msg = (f"✅ Auto-approved by the Mac: {r['order_id']}, ₹{r['amount_paise'] / 100:,.2f} matched to the "
-           f"bank SMS (UTR …{r['utr'][-4:]}). Order marked PAID.")
+    # Where and when the money was seen, so the accountant can spot a payment
+    # that was never really received (wrong sender, odd time, wrong account).
+    via = (f"{r['sms_sender']} ({(r['sms_bank'] or '').upper()} A/c XX{r['sms_account']})"
+           if r["sms_sender"] else "sender not reported (old Mac worker)")
+    sms_time = f"{r['sms_at']:%d-%b %H:%M:%S}" if r["sms_at"] else "unknown"
+    approved = f"{r['decided_at']:%d-%b %H:%M:%S}" if r["decided_at"] else "unknown"
+    msg = (f"✅ Auto-approved by the Mac: {r['order_id']}, ₹{r['amount_paise'] / 100:,.2f} "
+           f"(UTR …{r['utr'][-4:]}).\n"
+           f"Received via: bank SMS from {via}\n"
+           f"SMS time: {sms_time} · Approved: {approved}\n"
+           "Order marked PAID.")
     if r["receipt_status"] == "sent":
         msg += f" Receipt {r['receipt_number']} sent to the customer."
     elif r["receipt_status"] == "skipped":
@@ -423,7 +482,8 @@ async def tell_accounts(db, request_id: int) -> dict:
     else:
         msg += (f" ⚠️ Receipt NOT delivered ({r['receipt_error'] or 'unknown error'}); "
                 "retry from Dashboard → Payment Recon.")
-    msg += " No reply needed."
+    msg += ("\nNo reply needed. Not in the bank statement? Switch Mac Payment Approvals OFF "
+            "(Dashboard → Payment Recon) and tell the admin.")
     try:
         session = get_or_create_session(db, ACCOUNTS_PHONE, "mTm Accounts")
         if not whatsapp_window_open(db, session["id"]):
@@ -444,7 +504,8 @@ async def tell_accounts(db, request_id: int) -> dict:
 
 def recent(db, limit: int = 15) -> list:
     rows = db.execute(
-        text("SELECT id, order_id, utr, status, reason, created_at, decided_at, receipt_status, receipt_error "
+        text("SELECT id, order_id, utr, status, reason, created_at, decided_at, receipt_status, receipt_error, "
+             "sms_at, sms_sender, sms_account "
              "FROM mac_payment_requests ORDER BY id DESC LIMIT :n"), {"n": limit},
     ).mappings().all()
     # Last 4 of the UTR is enough to recognise it on the dashboard.

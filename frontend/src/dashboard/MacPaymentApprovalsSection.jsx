@@ -162,7 +162,7 @@ export default function MacPaymentApprovalsSection({ isMobile }) {
           <table style={S.table}>
             <thead>
               <tr>
-                {["#", "Order", "UTR", "Status", "Receipt", "Created"].map((h) => (
+                {["#", "Order", "UTR", "Status", "Via (bank SMS)", "Receipt", "Created"].map((h) => (
                   <th key={h} style={S.th}>
                     {h}
                   </th>
@@ -178,6 +178,10 @@ export default function MacPaymentApprovalsSection({ isMobile }) {
                   <td style={S.td}>
                     {r.status}
                     {r.reason ? <div style={S.sub}>{r.reason.replaceAll("_", " ")}</div> : null}
+                  </td>
+                  <td style={S.td}>
+                    {r.sms_sender ? `${r.sms_sender} · XX${r.sms_account}` : "—"}
+                    {r.sms_at ? <div style={S.sub}>SMS {when(r.sms_at)}</div> : null}
                   </td>
                   <td style={S.td}>
                     {r.receipt_status || "—"}

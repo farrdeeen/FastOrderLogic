@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS mac_payment_requests (
     receipt_status VARCHAR(12) NULL,
     receipt_error VARCHAR(255) NULL,
     receipt_attempts INT NOT NULL DEFAULT 0,
+    sms_at DATETIME NULL,       -- when the bank SMS arrived; sms_* added 2026-11-26 (v3 worker),
+    sms_sender VARCHAR(32) NULL, -- the service ALTERs them onto an existing table
+    sms_bank VARCHAR(16) NULL,
+    sms_account VARCHAR(8) NULL,
     KEY idx_status (status, created_at),
     KEY idx_order (order_id),
     KEY idx_utr (utr));
