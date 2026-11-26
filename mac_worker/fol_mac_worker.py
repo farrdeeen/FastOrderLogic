@@ -36,7 +36,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import List, Optional
 
-VERSION = "3"
+VERSION = "4"
 CHAT_DB = Path.home() / "Library" / "Messages" / "chat.db"
 CONFIG = Path.home() / "Library" / "Application Support" / "FOLMacPayments" / "config.json"
 KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT = "fol-mac-payments", "worker"
@@ -245,6 +245,23 @@ class Server:
             return json.loads(resp.read() or b"{}")
 
 
+# Words a bank SMS template is made of. shape() keeps these and turns every
+# other word (names, UPI ids, places) into X and every digit into 9, so an
+# unrecognised format can be read in production without any customer data.
+_VOCAB = set("""a c ac acct account no on to by from in with is has been the of for your you
+dear customer inr rs credited debited received deposited transferred info upi imps neft rtgs
+ref rrn utr txn transaction id p2a p2m axis icici hdfc bank ist avl bal balance available
+sent not if call sms block via clear cleared amount fund funds total credit net mobile""".split())
+
+
+def shape(body: str) -> str:
+    """'INR 2391.00 credited\nA/c no. XX1234 ... UPI/P2A/3200.../NAME /SBIN' ->
+    'INR 9999.99 credited | A/c no. XX9999 ... UPI/P2A/999.../X /X'."""
+    out = re.sub(r"\d", "9", body.replace("\r", "").replace("\n", " | "))
+    return re.sub(r"[A-Za-z]+", lambda m: m.group() if m.group().lower() in _VOCAB
+                  or re.fullmatch(r"[Xx*]+", m.group()) else "X", out)
+
+
 # Per process: what was already reported, so the shipped log says each thing once.
 _reported_sms = set()
 _last_reason = {}
@@ -253,7 +270,8 @@ _last_reason = {}
 def _scan(sms: list) -> tuple:
     """Parse everything; log (once) each bank SMS that LOOKS like a credit but
     no parser understood, or that has no full reference — a format change shows
-    up here first. Only bank, time and length are logged, never the text."""
+    up here first. Logged: bank, time, length and, for an unrecognised one,
+    its shape() — never the text."""
     credits, unparsed = [], 0
     for sender, body, epoch in sms:
         c = parse_sms(sender, body, epoch)
@@ -270,8 +288,9 @@ def _scan(sms: list) -> tuple:
         key = hashlib.sha256(f"{sender}|{epoch}|{body}".encode()).hexdigest()
         if problem and key not in _reported_sms:
             _reported_sms.add(key)
-            log.warning("%s %s at %s (%d chars)", bank, problem,
-                        time.strftime("%d-%b %H:%M", time.localtime(epoch)), len(body))
+            log.warning("%s %s at %s (%d chars)%s", bank, problem,
+                        time.strftime("%d-%b %H:%M", time.localtime(epoch)), len(body),
+                        "" if c else ": " + shape(body))
     return credits, unparsed
 
 

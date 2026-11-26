@@ -116,13 +116,16 @@ def test_unrecognised_format_reported_once_and_log_shipped():
     ship = w.ShipHandler()
     w.log.addHandler(ship); w.log.setLevel(logging.INFO)
     try:
-        odd = "Axis Bank: Rs. 2391 has been credited into your account via new wording"
+        odd = "Axis Bank: Rs. 2391 has been credited into your account by Ramesh Kumar rk.77@okaxis"
         for _ in range(3):  # three cycles, one report
             credits, unparsed = w._scan([("AXISBK-S", odd, NOW - 60), ("AXISBK-S", AXIS_REAL, NOW - 30)])
             assert unparsed == 1 and len(credits) == 1
         lines = [e["msg"] for e in ship.take()]
         assert len(lines) == 1 and "not recognised" in lines[0], lines
-        assert "2391" not in lines[0] and "credited" not in lines[0]  # no SMS text leaves
+        # Only the shape leaves: template words stay, names / ids / digits don't.
+        assert lines[0].endswith("chars): Axis Bank: Rs. 9999 has been credited X your account by X X X.99@X"), lines
+        for secret in ("2391", "Ramesh", "Kumar", "rk", "77", "okaxis"):
+            assert secret not in lines[0].split("chars): ")[1], secret
         # A skip reason is shipped once, not every cycle.
         cfg = {**CFG, "_fixture_pending": {"enabled": True, "requests": [_req(42, "999999999999", 100)]}}
         for _ in range(3):

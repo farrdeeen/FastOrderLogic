@@ -12,6 +12,11 @@ Request id, UTR, amount in paise, SMS arrival time, and a sha256 of the SMS
 (used for duplicate detection). It never sends the SMS text, other messages or
 OTPs. OTP-like texts are dropped before any parser sees them.
 
+For a bank credit SMS that no parser recognises, the Mac log (v4+) carries its
+*shape*: every digit becomes 9 and every word outside a fixed bank-template
+vocabulary becomes X (`shape()` in the worker). For example, `INR 9999.99 credited | A/c no. XX9999 | … UPI/X9A/999999999999/X /X`.
+That is enough to write the parser, and it carries no name, UPI id, amount or reference.
+
 ## 1. Messages forwarding (iPhone → Mac)
 
 1. Sign in to the same Apple ID on the iPhone that receives the bank SMS and on the Mac.
