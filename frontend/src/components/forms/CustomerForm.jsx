@@ -33,8 +33,6 @@ const EMPTY_FORM = {
   email: "",
   gst_number: "",
   business_name: "",
-  csp_code: "",
-  customer_type: "offline",
   address_line: "",
   locality: "",
   city: "",
@@ -187,7 +185,6 @@ export default function CustomerForm({
         // With a GSTIN the backend files this as the customer's name — the
         // person above stays on the address as the delivery contact.
         business_name: form.business_name.trim() || null,
-        csp_code: form.csp_code.trim() || null,
         landmark: form.landmark.trim() || null,
         alternate_phone: form.alternate_phone.trim() || null,
         locality: form.locality.trim() || "",
@@ -254,31 +251,6 @@ export default function CustomerForm({
                 <span className="f-error-msg">{errors.mobile}</span>
               )}
             </div>
-
-            <div className="f-field">
-              <label className="f-label">Customer Type</label>
-              <select
-                className="f-select"
-                value={form.customer_type}
-                onChange={(e) => set("customer_type", e.target.value)}
-              >
-                <option value="offline">Offline</option>
-                <option value="online">Online</option>
-              </select>
-            </div>
-
-            {form.customer_type === "offline" && (
-              <div className="f-field">
-                <label className="f-label">CSP Code</label>
-                <input
-                  className="f-input mono"
-                  placeholder="optional"
-                  value={form.csp_code}
-                  maxLength={100}
-                  onChange={(e) => set("csp_code", e.target.value.toUpperCase())}
-                />
-              </div>
-            )}
 
             <div className="f-field">
               <label className="f-label">Email</label>

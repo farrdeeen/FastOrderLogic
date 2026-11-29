@@ -724,7 +724,11 @@ export default function OrderLightbox({
           notify_accounts: utrNotifyAccounts && !!utrFieldVal.trim(),
         },
       );
-      if (res.data?.accounts_notified) {
+      if (res.data?.mac_request_id) {
+        toast.success(
+          `UTR sent for verification — the Mac will match ${fmtCurrency(localOrderTotal)} against the bank SMS`,
+        );
+      } else if (res.data?.accounts_notified) {
         toast.success(
           `UTR saved — accounts asked to confirm ${fmtCurrency(localOrderTotal)}`,
         );
@@ -1754,8 +1758,10 @@ export default function OrderLightbox({
                           />
                           <span>
                             Full amount <strong>{fmtCurrency(localOrderTotal)}</strong>{" "}
-                            received — ask accounts to confirm on WhatsApp.
-                            Part payment? Type it in the accounts chat instead.
+                            received — send this UTR for verification. The Mac
+                            matches it against the bank SMS (accounts can still
+                            confirm on WhatsApp). Part payment? Type it in the
+                            accounts chat instead.
                           </span>
                         </label>
                       )

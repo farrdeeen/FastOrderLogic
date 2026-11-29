@@ -206,26 +206,8 @@ function CreateCustomerModal({ open, onClose, states, onCreated }) {
   if (!open) return null;
 
   /**
-   * FIX: CustomerForm calls onSuccess(res.data) where res.data is the direct
-   * API response: { success: true, customer_id: <number> }.
-   * We also need the customer_type the form used — CustomerForm always posts
-   * `customer_type` in its payload so the created record is in either
-   * `customer` (online) or `offline_customer` (offline) table.
-   *
-   * Previous approach: re-fetched /dropdowns/customers/list?limit=1&order=desc
-   * which is unreliable (endpoint may not support ordering, race conditions,
-   * wrong item returned) → always selected the first customer, not the new one.
-   *
-   * New approach: CustomerForm passes the full form state alongside res.data
-   * via a wrapper. We thread `customerType` and `customerName`/`customerMobile`
-   * through a closure so onCreated gets the exact new customer's data.
-   *
-   * Since we can't change CustomerForm's onSuccess signature (it just calls
-   * onSuccess(res.data)), we use a ref-closure pattern: the modal renders
-   * CustomerForm with an onSuccess that closes over the form values we need.
-   * We extract name/mobile/type from the data the backend echoes back or fall
-   * back to fetching just that one customer by id — which IS reliable because
-   * we have the exact id.
+   * CustomerForm calls onSuccess(res.data) = { success, customer_id }. Every new
+   * customer lands in the `customer` table, so the pick is `online:<id>`.
    */
   const handleSuccess = async (resData) => {
     // resData = { success: true, customer_id: <number> } from POST /customers/create
@@ -236,9 +218,6 @@ function CreateCustomerModal({ open, onClose, states, onCreated }) {
       return;
     }
 
-    // CustomerForm always defaults customer_type to "offline" unless changed.
-    // The backend inserts into offline_customer for "offline", customer for "online".
-    // We try offline first (most common for in-store use), then online.
     // A single targeted fetch by id is reliable — no ordering issues.
     const tryType = async (type) => {
       try {
@@ -255,16 +234,16 @@ function CreateCustomerModal({ open, onClose, states, onCreated }) {
       return null;
     };
 
-    let found = await tryType("offline");
-    if (!found) found = await tryType("online");
+    // /customers/create always writes the `customer` (online) table now.
+    const found = await tryType("online");
 
     if (found) {
       onCreated(`${found.type}:${newId}`, found.name, found.mobile);
     } else {
       // Absolute fallback: we have the id but couldn't load details yet.
-      // Pass offline as the default type — the customer details effect in the
-      // parent will load the real data once selectedCustomer is set.
-      onCreated(`offline:${newId}`, "", "");
+      // The customer details effect in the parent loads the real data once
+      // selectedCustomer is set.
+      onCreated(`online:${newId}`, "", "");
     }
   };
 

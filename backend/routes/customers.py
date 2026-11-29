@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from database import SessionLocal
 import logging
 
@@ -27,8 +28,6 @@ def create_customer(data: dict, db: Session = Depends(get_db)):
     email           = (data.get("email") or "").strip() or None
     gst_number      = (data.get("gst_number") or "").strip() or None
     business_name   = (data.get("business_name") or "").strip() or None
-    csp_code        = (data.get("csp_code") or "").strip() or None
-    customer_type   = (data.get("customer_type") or "offline").strip()
 
     if not name:
         raise HTTPException(400, "Missing required field: name")
@@ -78,22 +77,18 @@ def create_customer(data: dict, db: Session = Depends(get_db)):
             )
 
     try:
-        # ── insert customer ─────────────────────────────────────────────────
-        if customer_type == "online":
-            sql = text("""
+        # ── one customer table ──────────────────────────────────────────────
+        # Every new buyer goes into `customer`; offline_customer is legacy and
+        # only read now. A mobile already on file is reused, not duplicated
+        # (customer.mobile is UNIQUE).
+        customer_id = db.execute(text("SELECT customer_id FROM customer WHERE mobile = :m"),
+                                 {"m": mobile}).scalar()
+        if customer_id is None:
+            customer_id = db.execute(text("""
                 INSERT INTO customer (name, mobile, email, gst_number)
                 VALUES (:name, :mobile, :email, :gst)
-            """)
-        else:
-            sql = text("""
-                INSERT INTO offline_customer (name, mobile, email, gst_number, csp_code)
-                VALUES (:name, :mobile, :email, :gst, :csp_code)
-            """)
-
-        result      = db.execute(sql, {"name": customer_name, "mobile": mobile,
-                                       "email": email, "gst": gst_number,
-                                       "csp_code": csp_code})
-        customer_id = result.lastrowid
+            """), {"name": customer_name, "mobile": mobile, "email": email,
+                   "gst": gst_number}).lastrowid
 
         # ── insert address (only when address data supplied) ────────────────
         if has_address:
@@ -110,8 +105,8 @@ def create_customer(data: dict, db: Session = Depends(get_db)):
                     :alternate_phone, :address_type
                 )
             """), {
-                "cust_id":         customer_id if customer_type == "online"   else None,
-                "offline_id":      customer_id if customer_type == "offline"  else None,
+                "cust_id":         customer_id,
+                "offline_id":      None,
                 "name":            name,
                 "mobile":          mobile,
                 "pincode":         pincode,
@@ -129,6 +124,9 @@ def create_customer(data: dict, db: Session = Depends(get_db)):
 
     except HTTPException:
         raise
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "That email already belongs to another customer")
     except Exception as e:
         db.rollback()
         print(f"[create_customer] DB error: {e}")
