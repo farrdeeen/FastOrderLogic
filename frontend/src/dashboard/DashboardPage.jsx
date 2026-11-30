@@ -1400,6 +1400,7 @@ export default function DashboardPage({ onOpenNav }) {
         <>
           <PaymentReconSection isMobile={isMobile} />
           <RazorpaySettlementsSection isMobile={isMobile} />
+          <RazorpaySettlementsSection isMobile={isMobile} gateway="icici" />
           <DraftInvoicesSection isMobile={isMobile} />
           <MacPaymentApprovalsSection isMobile={isMobile} />
         </>

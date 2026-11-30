@@ -17,7 +17,7 @@ from auth.clerk_auth import get_current_user as require_user
 from database import get_db
 from models import Order
 from routes.orders import notify_order_change
-from services import razorpay_settlements, zoho_reconciliation
+from services import icici_settlements, razorpay_settlements, zoho_reconciliation
 from services.courier_tracking import ZOHO_DISPATCH_FIELD_ID, dispatched_via
 
 load_dotenv()
@@ -1695,6 +1695,8 @@ class RazorpaySelection(BaseModel):
     credited: float
     settled_on: Optional[str] = None
     settlement_utr: Optional[str] = None
+    # ICICI only: what the gateway kept, booked as Zoho bank charges.
+    bank_charges: float = 0
 
 
 class RazorpayApplyRequest(BaseModel):
@@ -1814,4 +1816,57 @@ def razorpay_apply(
             zoho_headers(),
             [s.model_dump() for s in body.selections],
             mark_sent=body.mark_sent,
+        )
+
+
+# --------------------------------------------------
+# ICICI SETTLEMENTS — same scan/apply shape as Razorpay above, posting into the
+# Zoho "ICICI mTm Store" account. See services/icici_settlements.py.
+# --------------------------------------------------
+def _icici_creds() -> dict:
+    creds = icici_settlements.credentials()
+    if not creds:
+        raise HTTPException(500, "ICICI gateway credentials are not configured")
+    return creds
+
+
+@router.post("/icici/scan")
+def icici_scan(
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    db: Session = Depends(get_db),
+    user=Depends(require_user),
+):
+    _require_super_admin(user)
+
+    with requests.Session() as session:
+        return icici_settlements.scan(
+            db, session, _icici_creds(), zoho_headers(),
+            from_date=(from_date or None), to_date=(to_date or None),
+        )
+
+
+@router.post("/icici/apply")
+def icici_apply(
+    body: RazorpayApplyRequest,
+    user=Depends(require_user),
+):
+    _require_super_admin(user)
+
+    if not body.selections:
+        raise HTTPException(400, "No settlements selected")
+
+    logger.info(
+        "ICICI settlement apply by %s: %d selection(s), mark_sent=%s",
+        user.get("sub") or user.get("email"), len(body.selections), body.mark_sent,
+    )
+
+    with requests.Session() as session:
+        return razorpay_settlements.apply_payments(
+            session,
+            zoho_headers(),
+            [s.model_dump() for s in body.selections],
+            mark_sent=body.mark_sent,
+            account_id=icici_settlements.ICICI_ZOHO_ACCOUNT_ID,
+            label="ICICI PG",
         )

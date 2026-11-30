@@ -12,6 +12,7 @@
 import { useMemo, useState } from "react";
 import api from "../api/axiosInstance";
 import InvoiceEditLightbox from "./InvoiceEditLightbox";
+import useOrderLightbox from "./useOrderLightbox";
 import { groupSettlementsByDay } from "./settlementDays";
 
 const BLOCK_LABEL = {
@@ -22,13 +23,51 @@ const BLOCK_LABEL = {
   invoice_missing: "Invoice gone from Zoho",
 };
 
+// Same scan → tick → post flow for both gateways; only the source, the Zoho
+// account and the wording differ. ICICI's fee (when it keeps one) is sent as
+// bank_charges so the invoice still closes at what the customer paid.
+const GATEWAYS = {
+  razorpay: {
+    api: "/zoho/razorpay",
+    title: "Razorpay Settlements",
+    reading: "Reading Razorpay…",
+    idHeader: "Razorpay payment",
+    empty: "Press “Scan settlements” to read Razorpay.",
+    blurb:
+      "Reads Razorpay's settlement report directly and matches on the payment id " +
+      "stored against each order — no spreadsheet, no guessing from mobile " +
+      "numbers. Applying posts a customer payment into the Zoho Razorpay " +
+      "(Gateway) account, which is what matching an imported row does today.",
+    warn:
+      "Stop uploading the settlement Excel into Zoho for any period you apply " +
+      "here — both create a customer payment, so running both counts every " +
+      "settlement twice.",
+  },
+  icici: {
+    api: "/zoho/icici",
+    title: "ICICI PG Settlements",
+    reading: "Reading ICICI…",
+    idHeader: "ICICI transaction",
+    empty: "Press “Scan settlements” to read ICICI's settlement report.",
+    blurb:
+      "Reads ICICI Orange PG's settlement report and matches each payment to its " +
+      "mtm-store order by the ICICI transaction. Applying posts a customer " +
+      "payment into the Zoho “ICICI mTm Store” account; any charge ICICI kept is " +
+      "booked as bank charges, so the invoice still closes in full.",
+    warn:
+      "Don't also match these ICICI credits by hand or by statement import in " +
+      "Zoho — both create a customer payment, so doing both counts it twice.",
+  },
+};
+
 const fmtMoney = (n) =>
   `₹${Number(n || 0).toLocaleString("en-IN", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
 
-export default function RazorpaySettlementsSection({ isMobile }) {
+export default function RazorpaySettlementsSection({ isMobile, gateway = "razorpay" }) {
+  const G = GATEWAYS[gateway];
   const [data, setData] = useState(null);
   const [scanning, setScanning] = useState(false);
   const [applying, setApplying] = useState(false);
@@ -38,6 +77,7 @@ export default function RazorpaySettlementsSection({ isMobile }) {
   const [result, setResult] = useState(null);
   const [showUnmatched, setShowUnmatched] = useState(false);
   const [editing, setEditing] = useState(null);
+  const { showOrder, lightbox } = useOrderLightbox(setError);
   // Cutover date: everything settled before this was reconciled from the
   // spreadsheet. Defaults to today, which is the day the Excel upload stops.
   const [fromDate, setFromDate] = useState(() =>
@@ -60,7 +100,7 @@ export default function RazorpaySettlementsSection({ isMobile }) {
     setError("");
     setResult(null);
     try {
-      const res = await api.post("/zoho/razorpay/scan", null, {
+      const res = await api.post(`${G.api}/scan`, null, {
         params: fromDate ? { from_date: fromDate } : {},
       });
       setData(res.data);
@@ -88,13 +128,14 @@ export default function RazorpaySettlementsSection({ isMobile }) {
     setApplying(true);
     setError("");
     try {
-      const res = await api.post("/zoho/razorpay/apply", {
+      const res = await api.post(`${G.api}/apply`, {
         selections: picked.map((p) => ({
           payment_id: p.payment_id,
           invoice_id: p.invoice_id,
           credited: p.credited,
           settled_on: p.settled_on,
           settlement_utr: p.settlement_utr,
+          bank_charges: p.bank_charges || 0,
         })),
         mark_sent: markSent,
       });
@@ -153,27 +194,20 @@ export default function RazorpaySettlementsSection({ isMobile }) {
   return (
     <div style={isMobile ? { ...S.card, ...S.cardMobile } : S.card}>
       <div style={S.sectionHeader}>
-        <span style={S.sectionTitle}>Razorpay Settlements</span>
+        <span style={S.sectionTitle}>{G.title}</span>
         {data && (
           <span style={S.sectionMeta}>
             {data.summary.recon_rows} settled payments over{" "}
-            {data.months_covered} month{data.months_covered === 1 ? "" : "s"}
+            {data.months_covered != null
+              ? `${data.months_covered} month${data.months_covered === 1 ? "" : "s"}`
+              : `${data.days_covered} day${data.days_covered === 1 ? "" : "s"}`}
           </span>
         )}
       </div>
 
-      <p style={S.blurb}>
-        Reads Razorpay's settlement report directly and matches on the payment id
-        stored against each order — no spreadsheet, no guessing from mobile
-        numbers. Applying posts a customer payment into the Zoho Razorpay
-        (Gateway) account, which is what matching an imported row does today.
-      </p>
+      <p style={S.blurb}>{G.blurb}</p>
 
-      <div style={S.warnBox}>
-        Stop uploading the settlement Excel into Zoho for any period you apply
-        here — both create a customer payment, so running both counts every
-        settlement twice.
-      </div>
+      <div style={S.warnBox}>{G.warn}</div>
 
       <div style={isMobile ? { ...S.toolbar, ...S.toolbarMobile } : S.toolbar}>
         <label style={S.checkLabel}>
@@ -184,7 +218,7 @@ export default function RazorpaySettlementsSection({ isMobile }) {
             value={fromDate}
             onChange={(e) => setFromDate(e.target.value)}
             disabled={scanning || applying}
-            title="Settlements before this date were reconciled from the spreadsheet"
+            title="Settlements before this date are hidden — they were reconciled some other way"
           />
         </label>
         <button
@@ -192,7 +226,7 @@ export default function RazorpaySettlementsSection({ isMobile }) {
           onClick={runScan}
           disabled={scanning || applying}
         >
-          {scanning ? "Reading Razorpay…" : "⟳ Scan settlements"}
+          {scanning ? G.reading : "⟳ Scan settlements"}
         </button>
 
         {proposals.length > 0 && (
@@ -290,7 +324,7 @@ export default function RazorpaySettlementsSection({ isMobile }) {
 
       {!data && !scanning && (
         <div style={S.emptyState}>
-          Press “Scan settlements” to read Razorpay.
+          {G.empty}
         </div>
       )}
       {data && proposals.length === 0 && (
@@ -322,7 +356,9 @@ export default function RazorpaySettlementsSection({ isMobile }) {
                 <div style={S.cardSplit}>
                   <div>
                     <div style={S.cardLabel}>Order / Invoice</div>
-                    <div style={S.mono}>{p.order_id}</div>
+                    <button style={S.orderLink} onClick={() => showOrder(p.order_id)}>
+                      {p.order_id}
+                    </button>
                     <div style={S.subtle}>{p.invoice_number}</div>
                     {(p.invoice_items || []).map((li, i) => (
                       <div key={i} style={S.lineItem}>{li.quantity}× {li.name}</div>
@@ -360,7 +396,7 @@ export default function RazorpaySettlementsSection({ isMobile }) {
                 <th style={{ ...S.th, width: 34 }} />
                 <th style={S.th}>Settled</th>
                 <th style={{ ...S.th, textAlign: "right" }}>Credited</th>
-                <th style={S.th}>Razorpay payment</th>
+                <th style={S.th}>{G.idHeader}</th>
                 <th style={S.th}>Customer</th>
                 <th style={S.th}>Order / Invoice</th>
                 <th style={{ ...S.th, textAlign: "right" }}>Outstanding</th>
@@ -400,7 +436,9 @@ export default function RazorpaySettlementsSection({ isMobile }) {
                     </td>
                     <td style={S.td}>{p.customer_name || "—"}</td>
                     <td style={S.td}>
-                      <div style={S.mono}>{p.order_id}</div>
+                      <button style={S.orderLink} onClick={() => showOrder(p.order_id)}>
+                        {p.order_id}
+                      </button>
                       <div style={S.subtle}>{p.invoice_number}</div>
                       {(p.invoice_items || []).map((li, i) => (
                         <div key={i} style={S.lineItem}>
@@ -451,7 +489,14 @@ export default function RazorpaySettlementsSection({ isMobile }) {
                   <div style={{ ...S.mono, ...S.cardDesc }}>{u.payment_id}</div>
                   <div style={S.subtle}>
                     {u.reason}
-                    {u.order_id ? ` — ${u.order_id}` : ""}
+                    {u.order_id && (
+                      <>
+                        {" — "}
+                        <button style={S.orderLink} onClick={() => showOrder(u.order_id)}>
+                          {u.order_id}
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
               ))}
@@ -459,6 +504,7 @@ export default function RazorpaySettlementsSection({ isMobile }) {
           )}
         </div>
       )}
+      {lightbox}
       {editing && (
         <InvoiceEditLightbox
           invoiceId={editing.invoiceId}
@@ -510,13 +556,18 @@ const S = {
     background: "var(--dt-accent)", color: "#fff", border: "none", borderRadius: 8,
     padding: "8px 14px", fontSize: 12.5, fontWeight: 700, cursor: "pointer",
   },
+  orderLink: {
+    background: "none", border: "none", padding: 0, cursor: "pointer",
+    color: "var(--dt-accent)", textDecoration: "underline", textAlign: "left",
+    fontFamily: "'DM Mono', monospace", fontSize: 11.5, wordBreak: "break-word",
+  },
   secondaryBtn: {
     background: "var(--dt-surface2)", color: "var(--dt-text)",
     border: "1px solid var(--dt-border)", borderRadius: 8, padding: "8px 12px",
     fontSize: 12.5, fontWeight: 600, cursor: "pointer",
   },
   applyBtn: {
-    background: "#0f9d58", color: "#fff", border: "none", borderRadius: 8,
+    background: "var(--dt-green)", color: "#fff", border: "none", borderRadius: 8,
     padding: "8px 14px", fontSize: 12.5, fontWeight: 700, cursor: "pointer", marginLeft: "auto",
   },
   disabledBtn: { opacity: 0.45, cursor: "not-allowed" },
@@ -544,8 +595,8 @@ const S = {
   statValue: { fontSize: 18, fontWeight: 800, lineHeight: 1.1 },
   statLabel: { fontSize: 11, color: "var(--dt-text4)", fontWeight: 600, marginTop: 2 },
   tone: {
-    green: { color: "#0f9d58" }, amber: { color: "#b26a00" },
-    red: { color: "#c5221f" }, gray: { color: "var(--dt-text4)" },
+    green: { color: "var(--dt-successFg)" }, amber: { color: "var(--dt-warnFg)" },
+    red: { color: "var(--dt-danger)" }, gray: { color: "var(--dt-text4)" },
   },
   dayBlock: { margin: "0 0 12px" },
   dayHeading: {
@@ -563,7 +614,7 @@ const S = {
     color: "var(--dt-text)", marginTop: 2,
   },
   dayMeta: { fontSize: 11, color: "var(--dt-text4)", marginTop: 2 },
-  dayUnmatched: { fontSize: 11, fontWeight: 700, color: "#b26a00", marginTop: 2 },
+  dayUnmatched: { fontSize: 11, fontWeight: 700, color: "var(--dt-warnFg)", marginTop: 2 },
   cardList: { display: "flex", flexDirection: "column", gap: 10, marginTop: 8 },
   propCard: {
     border: "1px solid var(--dt-border)", borderRadius: 12, padding: 12,
@@ -588,6 +639,9 @@ const S = {
     textAlign: "left", padding: "8px 10px", fontSize: 11, fontWeight: 700,
     color: "var(--dt-text4)", textTransform: "uppercase", letterSpacing: "0.04em",
     borderBottom: "1px solid var(--dt-border)", whiteSpace: "nowrap",
+    // index.css paints every th light grey; without this the header row
+    // glows white in dark mode.
+    background: "var(--dt-surface2)",
   },
   td: {
     padding: "9px 10px", borderBottom: "1px solid var(--dt-border)",
@@ -612,23 +666,23 @@ const S = {
     display: "inline-block", fontSize: 10.5, fontWeight: 700,
     borderRadius: 999, padding: "2px 8px", whiteSpace: "nowrap",
   },
-  pillGreen: { background: "rgba(15,157,88,0.13)", color: "#0f9d58" },
-  pillAmber: { background: "rgba(178,106,0,0.13)", color: "#b26a00" },
-  pillRed: { background: "rgba(197,34,31,0.12)", color: "#c5221f" },
+  pillGreen: { background: "var(--dt-okBg)", color: "var(--dt-successFg)" },
+  pillAmber: { background: "var(--dt-warnBg)", color: "var(--dt-warnFg)" },
+  pillRed: { background: "var(--dt-dangerBg)", color: "var(--dt-dangerFg)" },
   emptyState: { padding: "22px 6px", textAlign: "center", color: "var(--dt-text4)", fontSize: 12.5 },
   errorBox: {
-    background: "rgba(197,34,31,0.1)", color: "#c5221f",
-    border: "1px solid rgba(197,34,31,0.25)", borderRadius: 8,
+    background: "var(--dt-errBg)", color: "var(--dt-dangerFg)",
+    border: "1px solid var(--dt-dangerBorder)", borderRadius: 8,
     padding: "8px 12px", fontSize: 12.5, marginBottom: 10,
   },
   warnBox: {
-    background: "rgba(178,106,0,0.1)", color: "#b26a00",
-    border: "1px solid rgba(178,106,0,0.25)", borderRadius: 8,
+    background: "var(--dt-warnBg)", color: "var(--dt-warnFg)",
+    border: "1px solid var(--dt-warnBorder)", borderRadius: 8,
     padding: "8px 12px", fontSize: 12.5, marginBottom: 10,
   },
   okBox: {
-    background: "rgba(15,157,88,0.1)", color: "#0f9d58",
-    border: "1px solid rgba(15,157,88,0.25)", borderRadius: 8,
+    background: "var(--dt-okBg)", color: "var(--dt-successFg)",
+    border: "1px solid var(--dt-successBorder)", borderRadius: 8,
     padding: "8px 12px", fontSize: 12.5, marginBottom: 10,
   },
   failLine: { fontSize: 11.5, marginTop: 4, opacity: 0.9 },

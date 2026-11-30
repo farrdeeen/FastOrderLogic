@@ -468,95 +468,113 @@ def scan(db: Session, session, auth, headers: dict, months: int = 2,
             })
             continue
 
-        # Already-posted settlements need no invoice lookup at all, which is what
-        # keeps the whole scan inside Zoho's rate limit: most rows in any given
-        # window were reconciled long ago.
-        already = pay_id in posted_refs
-        invoice, lookup_ok = (None, True) if already else fetch_invoice(
-            session, headers, order["invoice_id"], invoice_cache
+        proposals.append(build_proposal(
+            base, order, matched_by, pay_id in posted_refs,
+            session, headers, invoice_cache,
+        ))
+
+    return finish_scan(proposals, unmatched, warnings, len(seen_pay_ids),
+                       months_covered=months, from_date=from_date)
+
+
+def build_proposal(base: dict, order: dict, matched_by: str, already: bool,
+                   session, headers: dict, invoice_cache: dict) -> dict:
+    """
+    One matched settlement → a proposal row, with every reason it cannot be
+    posted. Shared by every gateway: `base` carries `credited` and, where the
+    gateway kept its fee, `bank_charges` — the invoice is settled by the two
+    together, so that sum is what is compared against the balance.
+    """
+    # Already-posted settlements need no invoice lookup at all, which is what
+    # keeps the whole scan inside Zoho's rate limit: most rows in any given
+    # window were reconciled long ago.
+    invoice, lookup_ok = (None, True) if already else fetch_invoice(
+        session, headers, order["invoice_id"], invoice_cache
+    )
+    settles = round(base["credited"] + float(base.get("bank_charges") or 0), 2)
+
+    p = {
+        **base,
+        "matched_by": matched_by,
+        "order_id": order["order_id"],
+        "invoice_id": order["invoice_id"],
+        "invoice_number": order["invoice_number"],
+        "order_total": order["order_total"],
+        "blocked": None,
+        "notes": [],
+    }
+
+    if already:
+        p["blocked"] = "already_posted"
+        p["notes"].append("Already posted to Zoho against this payment id.")
+    elif not lookup_ok:
+        p["blocked"] = "lookup_failed"
+        p["notes"].append(
+            "Could not read the invoice from Zoho just now — likely rate limited. "
+            "Scan again in a minute."
         )
+    elif not invoice:
+        p["blocked"] = "invoice_missing"
+        p["notes"].append("The order's invoice no longer exists in Zoho.")
+    else:
+        p["invoice_status"] = invoice.get("status")
+        p["invoice_balance"] = float(invoice.get("balance") or 0)
+        p["customer_id"] = invoice.get("customer_id")
+        p["customer_name"] = invoice.get("customer_name")
+        # Same as the bank recon rows: the invoice is already fetched, so
+        # showing its lines here costs nothing and saves opening the editor
+        # just to check whether the items are right.
+        p["invoice_items"] = [
+            {
+                "name": li.get("name"),
+                "quantity": li.get("quantity"),
+                "amount": round(
+                    float(li.get("rate") or 0) * float(li.get("quantity") or 0)
+                    * (1 + float(li.get("tax_percentage") or 0) / 100), 2
+                ),
+            }
+            for li in (invoice.get("line_items") or [])
+        ]
 
-        p = {
-            **base,
-            "matched_by": matched_by,
-            "order_id": order["order_id"],
-            "invoice_id": order["invoice_id"],
-            "invoice_number": order["invoice_number"],
-            "order_total": order["order_total"],
-            "blocked": None,
-            "notes": [],
-        }
-
-        if already:
-            p["blocked"] = "already_posted"
-            p["notes"].append("Already posted to Zoho against this payment id.")
-        elif not lookup_ok:
-            p["blocked"] = "lookup_failed"
+        if invoice.get("status") in INVOICE_UNPAYABLE:
+            p["blocked"] = "draft"
             p["notes"].append(
-                "Could not read the invoice from Zoho just now — likely rate limited. "
-                "Scan again in a minute."
+                f"Invoice is {invoice.get('status')} — mark it sent before a payment can be applied."
             )
-        elif not invoice:
-            p["blocked"] = "invoice_missing"
-            p["notes"].append("The order's invoice no longer exists in Zoho.")
-        else:
-            p["invoice_status"] = invoice.get("status")
-            p["invoice_balance"] = float(invoice.get("balance") or 0)
-            p["customer_id"] = invoice.get("customer_id")
-            p["customer_name"] = invoice.get("customer_name")
-            # Same as the bank recon rows: the invoice is already fetched, so
-            # showing its lines here costs nothing and saves opening the editor
-            # just to check whether the items are right.
-            p["invoice_items"] = [
-                {
-                    "name": li.get("name"),
-                    "quantity": li.get("quantity"),
-                    "amount": round(
-                        float(li.get("rate") or 0) * float(li.get("quantity") or 0)
-                        * (1 + float(li.get("tax_percentage") or 0) / 100), 2
-                    ),
-                }
-                for li in (invoice.get("line_items") or [])
-            ]
+        elif p["invoice_balance"] <= 0:
+            p["blocked"] = "already_paid"
+            p["notes"].append("Invoice already has a zero balance.")
 
-            if invoice.get("status") in INVOICE_UNPAYABLE:
-                p["blocked"] = "draft"
-                p["notes"].append(
-                    f"Invoice is {invoice.get('status')} — mark it sent before a payment can be applied."
-                )
-            elif p["invoice_balance"] <= 0:
-                p["blocked"] = "already_paid"
-                p["notes"].append("Invoice already has a zero balance.")
+        delta = round(settles - p["invoice_balance"], 2)
+        p["balance_delta"] = delta
+        if not p["blocked"] and abs(delta) > AMOUNT_TOLERANCE:
+            p["notes"].append(
+                f"Credited amount differs from the invoice balance by ₹{abs(delta):,.2f} — "
+                f"only ₹{min(settles, p['invoice_balance']):,.2f} will be applied."
+            )
 
-            delta = round(credited - p["invoice_balance"], 2)
-            p["balance_delta"] = delta
-            if not p["blocked"] and abs(delta) > AMOUNT_TOLERANCE:
-                p["notes"].append(
-                    f"Credited amount differs from the invoice balance by ₹{abs(delta):,.2f} — "
-                    f"only ₹{min(credited, p['invoice_balance']):,.2f} will be applied."
-                )
+    # The gateway's own id is stored verbatim on the order, so a hit is
+    # exact. Amount only downgrades it when it disagrees.
+    p["confidence"] = (
+        "high"
+        if not p["blocked"] and abs(p.get("balance_delta") or 0) <= AMOUNT_TOLERANCE
+        else "review"
+    )
+    return p
 
-        # The pay_ id is issued by Razorpay and stored verbatim on the order, so
-        # a hit is exact. Amount only downgrades it when it disagrees.
-        p["confidence"] = (
-            "high"
-            if not p["blocked"] and abs(p.get("balance_delta") or 0) <= AMOUNT_TOLERANCE
-            else "review"
-        )
-        proposals.append(p)
 
+def finish_scan(proposals: list, unmatched: list, warnings: list, recon_rows: int,
+                **extra) -> dict:
     proposals.sort(key=lambda p: (bool(p["blocked"]), p["confidence"] != "high",
                                   p["settled_on"] or ""))
-
     return {
         "scanned_at": datetime.now().isoformat(timespec="seconds"),
-        "months_covered": months,
-        "from_date": from_date,
+        **extra,
         "proposals": proposals,
         "unmatched": unmatched,
         "warnings": warnings,
         "summary": {
-            "recon_rows": len(seen_pay_ids),
+            "recon_rows": recon_rows,
             "proposed": len(proposals),
             "ready": sum(1 for p in proposals if p["confidence"] == "high" and not p["blocked"]),
             "needs_review": sum(1 for p in proposals if p["confidence"] == "review" and not p["blocked"]),
@@ -571,7 +589,9 @@ def scan(db: Session, session, auth, headers: dict, months: int = 2,
 # APPLY — the only path that writes
 # --------------------------------------------------
 def apply_payments(session, headers: dict, selections: Iterable[dict],
-                   mark_sent: bool = False) -> dict:
+                   mark_sent: bool = False,
+                   account_id: str = RAZORPAY_ZOHO_ACCOUNT_ID,
+                   label: str = "Razorpay") -> dict:
     """
     Post each selected settlement as a customer payment into the gateway account.
 
@@ -591,6 +611,10 @@ def apply_payments(session, headers: dict, selections: Iterable[dict],
         pay_id = sel.get("payment_id")
         invoice_id = sel.get("invoice_id")
         credited = float(sel.get("credited") or 0)
+        # A gateway that keeps its fee settles less than the customer paid. The
+        # invoice is still settled in full: the fee goes to Zoho's bank_charges,
+        # so the deposit itself still equals what reached the bank.
+        bank_charges = round(max(float(sel.get("bank_charges") or 0), 0), 2)
 
         if not pay_id or not invoice_id or credited <= 0:
             results.append({"payment_id": pay_id, "ok": False,
@@ -633,18 +657,21 @@ def apply_payments(session, headers: dict, selections: Iterable[dict],
                             "error": "Invoice already has a zero balance"})
             continue
 
-        applied = round(min(credited, balance), 2)
+        applied = round(min(credited + bank_charges, balance), 2)
 
         payload = {
             "customer_id": invoice.get("customer_id"),
             "payment_mode": PAYMENT_MODE,
             "amount": applied,
             "date": sel.get("settled_on") or date.today().strftime("%Y-%m-%d"),
-            "account_id": RAZORPAY_ZOHO_ACCOUNT_ID,
+            "account_id": account_id,
             "reference_number": pay_id,
-            "description": f"Razorpay settlement {sel.get('settlement_utr') or ''}".strip(),
+            "description": f"{label} settlement {sel.get('settlement_utr') or ''}".strip(),
             "invoices": [{"invoice_id": invoice_id, "amount_applied": applied}],
         }
+        # Clamped with the payment: never more fee than the amount applied.
+        if bank_charges and applied > bank_charges:
+            payload["bank_charges"] = bank_charges
 
         res = session.post(f"{ZOHO_API_BASE}/customerpayments", headers=headers,
                            json=payload, timeout=30)
@@ -657,7 +684,7 @@ def apply_payments(session, headers: dict, selections: Iterable[dict],
         if ok:
             paid_ok.add(invoice_id)
         else:
-            logger.error("Razorpay payment post failed for %s: %s", pay_id, body)
+            logger.error("%s payment post failed for %s: %s", label, pay_id, body)
 
         results.append({
             "payment_id": pay_id,
