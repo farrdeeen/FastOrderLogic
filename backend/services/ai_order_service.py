@@ -591,7 +591,7 @@ def place_ai_order(order_data: dict, db: Session, wholesale: Optional[dict] = No
                 # Staff (admin WhatsApp) orders are done deals, like the order
                 # form's offline orders. Wholesaler orders stay pending: they
                 # really are unpaid until Razorpay confirms.
-                "payment_status":      "paid" if staff_order else "pending",
+                "payment_status":      "paid" if staff_order and (payment_type or "").lower() != "pending" else "pending",
                 "total_items":         total_items_count,
                 "subtotal":            float(subtotal),
                 "delivery_charge":     float(delivery_charge),

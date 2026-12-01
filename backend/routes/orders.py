@@ -491,10 +491,14 @@ def initial_payment_status(channel: str, payment_type: str) -> str:
     """Status a staff-created order starts with. Offline orders are counter/B2B
     sales staff enter after the deal is done — paid whatever the type (UPI,
     online, credit…). Only prepaid used to count, which left every UPI/credit
-    offline order 'pending' forever and sank the dashboard's offline conversion."""
+    offline order 'pending' forever and sank the dashboard's offline conversion.
+    Except an explicit "pending" type: staff chose it because the money isn't in."""
+    pt = (payment_type or "").strip().lower()
+    if pt == "pending":
+        return "pending"
     if (channel or "").strip().lower() == "offline":
         return "paid"
-    return "paid" if (payment_type or "").strip().lower() == "prepaid" else "pending"
+    return "paid" if pt == "prepaid" else "pending"
 
 
 # ================================

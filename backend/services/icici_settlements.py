@@ -106,6 +106,7 @@ def fetch_settled_rows(session, creds: dict, start: date, end: date) -> tuple[li
     """Every transaction settled between start and end, one dict per payment."""
     ids = {"merchantId": creds["merchant_id"], "aggregatorID": creds["aggregator_id"]}
     rows, warnings = [], []
+    internal_errors = 0
 
     day = start
     while day <= end:
@@ -114,6 +115,8 @@ def fetch_settled_rows(session, creds: dict, start: date, end: date) -> tuple[li
         })
         code = _code(summary)
         if code not in OK:
+            if "internal error" in str(summary.get("error_desc") or "").lower():
+                internal_errors += 1
             if code not in NOT_FOUND:
                 warnings.append(f"ICICI settlement summary for {day} failed: "
                                 f"{code} {summary.get('error_desc') or summary.get('respDescription') or ''}".strip())
@@ -146,6 +149,12 @@ def fetch_settled_rows(session, creds: dict, start: date, end: date) -> tuple[li
                 last = nxt
         day += timedelta(days=1)
 
+    # ICICI answers 039 "Internal error" both for a day with no payout and when
+    # its settlement service is broken — so a payout the portal shows can vanish.
+    if internal_errors and not rows:
+        warnings.append(f"ICICI's settlement API replied 039 'Internal error' for {internal_errors} "
+                        "day(s) and returned no payouts. If the ICICI portal shows a settlement in "
+                        "this range, ICICI's API is not returning it — raise it with ICICI support.")
     return rows, warnings
 
 
