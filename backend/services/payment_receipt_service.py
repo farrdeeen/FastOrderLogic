@@ -401,7 +401,10 @@ async def autosend_gateway_receipts(db, limit: int = 10) -> int:
             WHERE payment_status = 'paid'
               AND receipt_number IS NULL
               AND COALESCE(amount_paid, 0) = 0
-              AND utr_number LIKE 'pay!_%' ESCAPE '!'
+              AND (utr_number LIKE 'pay!_%' ESCAPE '!'
+                   -- mtm-store's ICICI PG checkout writes ICICI's numeric txnID
+                   -- here and tags payment_type, so the pay_ shape never matches.
+                   OR (payment_type = 'icici' AND COALESCE(utr_number, '') <> ''))
               AND send_whatsapp = 1
               AND created_at > :cutoff
             ORDER BY created_at DESC
