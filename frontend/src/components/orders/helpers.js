@@ -59,12 +59,26 @@ export const downloadShipments = async (filter, attempts) => {
 
 /* The orders change socket (routes/orders.py /ws). Shared by the Orders table
    and the Shipments page, which listens on the same socket for tracker relays. */
-export function getOrdersWsUrl() {
+export function getOrdersWsUrl(since) {
   const base = api.defaults.baseURL || window.location.origin;
   const url = new URL(base, window.location.origin);
   const rootPath = url.pathname.replace(/\/$/, "");
   url.pathname = `${rootPath}/orders/ws`;
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.search = "";
+  // Last event this tab saw, so the server replays whatever moved while the
+  // socket was down (dropped connection, sleeping phone, worker restart).
+  url.search = since ? `?since=${since}` : "";
   return url.toString();
+}
+
+/* How a paid order's money came in, read off what each rail writes:
+   ICICI PG sets payment_type 'icici', Razorpay leaves a pay_ id, and anything
+   else with a UTR came to the account QR. Credit / unpaid stay blank. */
+export function paidVia(order) {
+  if ((order.payment_status || "").toLowerCase() !== "paid") return "";
+  if ((order.payment_type || "").toLowerCase() === "credit") return "";
+  if ((order.payment_type || "").toLowerCase() === "icici") return "ICICI";
+  const utr = (order.utr_number || "").trim();
+  if (utr.startsWith("pay_")) return "Razorpay";
+  return /\d{6,}/.test(utr) ? "Account QR" : "";
 }

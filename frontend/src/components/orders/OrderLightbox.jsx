@@ -8,7 +8,7 @@ import {
   InvoiceButton,
   QuoteButton,
 } from "./Badges";
-import { fmtCurrency, fmtDateTime, downloadOrderSerials } from "./helpers";
+import { fmtCurrency, fmtDateTime, downloadOrderSerials, paidVia } from "./helpers";
 import { toast } from "./ToastSystem";
 import AddAddressForm from "./AddAddressForm";
 import AddProductPanel from "./AddProductPanel";
@@ -1355,6 +1355,10 @@ export default function OrderLightbox({
                     <div className="lb-info-value">
                       {order.payment_type || "—"}
                     </div>
+                  </div>
+                  <div className="lb-info-card">
+                    <div className="lb-info-label">Paid via</div>
+                    <div className="lb-info-value">{paidVia(order)}</div>
                   </div>
                   {details?.fulfillment_status != null && (
                     <div className="lb-info-card">

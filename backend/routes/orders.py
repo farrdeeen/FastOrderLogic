@@ -90,7 +90,7 @@ class OrderChangeHub:
         # order in there for nothing.
         self.last_seen: Optional[int] = None
 
-    async def connect(self, websocket: WebSocket):
+    async def connect(self, websocket: WebSocket, since: Optional[int] = None):
         await websocket.accept()
         self.loop = asyncio.get_running_loop()
         # Re-anchor whenever this worker goes from idle to watched. While nobody
@@ -99,7 +99,15 @@ class OrderChangeHub:
         if not self.clients:
             self.last_seen = None
         self.clients.add(websocket)
-        await websocket.send_json({"type": "orders_connected"})
+        # A reconnecting tab says which event it saw last; the re-anchor above
+        # would otherwise drop everything that moved while its socket was down.
+        # The watcher may deliver some of these again — a refetch is idempotent.
+        # ponytail: bounded by EVENT_RETENTION_MINUTES; a tab offline longer
+        # than that needs a reload to catch up.
+        missed, last_id = await asyncio.to_thread(_events_since, since)
+        for payload in missed:
+            await websocket.send_json(payload)
+        await websocket.send_json({"type": "orders_connected", "last_id": last_id})
 
     def disconnect(self, websocket: WebSocket):
         self.clients.discard(websocket)
@@ -162,6 +170,48 @@ def notify_order_change(order_id: Optional[str] = None, action: str = "changed")
             db.close()
 
 
+def _event_payload(row) -> dict:
+    return {
+        "type": "orders_changed",
+        "id": int(row.id),
+        "action": row.action,
+        "order_id": row.order_id,
+        "updated_at": (
+            row.created_at.isoformat()
+            if hasattr(row.created_at, "isoformat")
+            else str(row.created_at)
+        ),
+    }
+
+
+def _events_since(since: Optional[int]):
+    """(payloads after `since`, newest event id). Never raises."""
+    db = None
+    try:
+        db = SessionLocal()
+        _ensure_event_table(db)
+        last_id = int(
+            db.execute(text("SELECT COALESCE(MAX(id), 0) FROM order_change_events")).scalar()
+            or 0
+        )
+        if not since:
+            return [], last_id
+        rows = db.execute(
+            text(
+                "SELECT id, order_id, action, created_at FROM order_change_events "
+                "WHERE id > :since ORDER BY id LIMIT 500"
+            ),
+            {"since": since},
+        ).fetchall()
+        return [_event_payload(r) for r in rows], last_id
+    except Exception as exc:
+        logger.warning("orders: could not replay change events: %s", exc)
+        return [], None
+    finally:
+        if db is not None:
+            db.close()
+
+
 async def _watch_order_events() -> None:
     """Deliver events written by ANY worker to the clients held by THIS one.
 
@@ -198,18 +248,7 @@ async def _watch_order_events() -> None:
                 # Advanced per row, so a send that fails midway is retried from
                 # the event it stopped on rather than skipping the rest.
                 order_change_hub.last_seen = int(row.id)
-                await order_change_hub.broadcast(
-                    {
-                        "type": "orders_changed",
-                        "action": row.action,
-                        "order_id": row.order_id,
-                        "updated_at": (
-                            row.created_at.isoformat()
-                            if hasattr(row.created_at, "isoformat")
-                            else str(row.created_at)
-                        ),
-                    }
-                )
+                await order_change_hub.broadcast(_event_payload(row))
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # pragma: no cover - the watcher must never die
@@ -232,10 +271,16 @@ def start_order_change_watcher() -> None:
 
 @router.websocket("/ws")
 async def orders_ws(websocket: WebSocket):
-    await order_change_hub.connect(websocket)
+    since = websocket.query_params.get("since")
+    await order_change_hub.connect(
+        websocket, int(since) if since and since.isdigit() else None
+    )
     try:
         while True:
-            await websocket.receive_text()
+            # The client pings so it can tell a silently dead socket from a
+            # quiet one; answering is all the heartbeat needs.
+            if await websocket.receive_text() == "ping":
+                await websocket.send_json({"type": "pong"})
     except WebSocketDisconnect:
         order_change_hub.disconnect(websocket)
     except Exception:

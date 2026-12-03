@@ -462,6 +462,7 @@ export default function OrdersTable({
   const [lastSync, setLastSync] = useState(null);
   const wsRef = useRef(null);
   const wsReconnectRef = useRef(null);
+  const lastEventIdRef = useRef(null);
 
   const isBusy = isInitialLoading || isLoadingMore;
 
@@ -505,14 +506,24 @@ export default function OrdersTable({
     const connect = () => {
       if (stopped) return;
 
-      const ws = new WebSocket(getOrdersWsUrl());
+      const ws = new WebSocket(getOrdersWsUrl(lastEventIdRef.current));
       wsRef.current = ws;
+      let lastHeard = Date.now();
+      let heartbeat = null;
 
       ws.onopen = () => {
         setLastSync("live");
+        // A socket killed by a proxy, NAT or a sleeping laptop often never
+        // fires onclose, and the table just stops updating. Ping, and treat
+        // 60s of silence as dead so onclose reconnects (and replays the gap).
+        heartbeat = window.setInterval(() => {
+          if (Date.now() - lastHeard > 60000) ws.close();
+          else if (ws.readyState === WebSocket.OPEN) ws.send("ping");
+        }, 25000);
       };
 
       ws.onmessage = (event) => {
+        lastHeard = Date.now();
         let payload;
         try {
           payload = JSON.parse(event.data);
@@ -520,7 +531,13 @@ export default function OrdersTable({
           return;
         }
 
+        if (payload.type === "orders_connected" && payload.last_id != null) {
+          lastEventIdRef.current = Math.max(lastEventIdRef.current || 0, payload.last_id);
+        }
         if (payload.type !== "orders_changed") return;
+        if (payload.id) {
+          lastEventIdRef.current = Math.max(lastEventIdRef.current || 0, payload.id);
+        }
         // Tracking-only changes (services/shipment_tracker) touch nothing this
         // table shows; the Shipments page listens for them on the same socket.
         if (payload.action === "shipment") return;
@@ -543,15 +560,29 @@ export default function OrdersTable({
       };
 
       ws.onclose = () => {
-        if (stopped) return;
+        window.clearInterval(heartbeat);
+        if (stopped || wsRef.current !== ws) return;
         wsReconnectRef.current = window.setTimeout(connect, 5000);
       };
     };
+
+    // Coming back to the tab/app: don't wait out the heartbeat to notice a
+    // socket the OS closed while it was in the background.
+    const onVisible = () => {
+      const ws = wsRef.current;
+      if (document.visibilityState !== "visible" || stopped) return;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        window.clearTimeout(wsReconnectRef.current);
+        connect();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
 
     connect();
 
     return () => {
       stopped = true;
+      document.removeEventListener("visibilitychange", onVisible);
       if (wsReconnectRef.current) {
         window.clearTimeout(wsReconnectRef.current);
         wsReconnectRef.current = null;

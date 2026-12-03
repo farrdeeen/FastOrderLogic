@@ -28,8 +28,13 @@ class _StubWS:
         self.sent.append(payload)
 
 
-def _connect(hub, ws):
-    asyncio.run(hub.connect(ws))
+# The log read is stubbed: these tests are about the cursor, not the SQL.
+_REPLAY = {}
+orders._events_since = lambda since: (_REPLAY.get(since, []), 42)
+
+
+def _connect(hub, ws, since=None):
+    asyncio.run(hub.connect(ws, since))
 
 
 def test_first_client_reanchors_the_cursor():
@@ -72,7 +77,17 @@ def test_connect_greets_the_client():
     hub = orders.OrderChangeHub()
     ws = _StubWS()
     _connect(hub, ws)
-    assert ws.sent == [{"type": "orders_connected"}]
+    assert ws.sent == [{"type": "orders_connected", "last_id": 42}]
+
+
+def test_reconnect_replays_what_moved_while_the_socket_was_down():
+    # The re-anchor above skips the gap for the watcher; without this replay a
+    # tab whose socket dropped never hears about orders changed meanwhile.
+    missed = [{"type": "orders_changed", "id": 8, "order_id": "1#2"}]
+    _REPLAY[7] = missed
+    ws = _StubWS()
+    _connect(orders.OrderChangeHub(), ws, since=7)
+    assert ws.sent[:-1] == missed and ws.sent[-1]["type"] == "orders_connected"
 
 
 def test_notify_never_raises_when_the_log_is_unreachable():
