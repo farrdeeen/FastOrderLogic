@@ -73,10 +73,11 @@ function runEmbeddedSignup({ appId, version, configId }) {
             const code = resp?.authResponse?.code;
             const started = Date.now();
             const wait = () => {
-              if (session.phone_number_id || session.cancelled || Date.now() - started > 6000) {
+              if (session.waba_id || session.cancelled || Date.now() - started > 6000) {
                 window.removeEventListener("message", onMessage);
                 if (!code) return reject(new Error(session.cancelled ? `Signup cancelled (${session.cancelled})` : "Signup was closed before finishing"));
-                if (!session.phone_number_id) return reject(new Error("Meta did not report the connected number. Try again."));
+                // Business-app (coexistence) onboarding reports only waba_id; the server finds the number.
+                if (!session.waba_id) return reject(new Error("Meta did not report the connected account. Try again."));
                 resolve({ code, ...session });
               } else setTimeout(wait, 200);
             };

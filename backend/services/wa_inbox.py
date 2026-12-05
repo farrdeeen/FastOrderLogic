@@ -186,8 +186,8 @@ def connect(db, user: str, code: str, waba_id: str, phone_number_id: str) -> dic
     if not (app_id and secret):
         raise ValueError("FACEBOOK_APP_ID / FACEBOOK_APP_SECRET are not set on the server")
     pid, waba = _digits(phone_number_id), _digits(waba_id)
-    if not (code and pid and waba):
-        raise ValueError("Meta did not return the phone number and account — finish the popup and try again")
+    if not (code and waba):
+        raise ValueError("Meta did not return the WhatsApp account — finish the popup and try again")
     r = httpx.get(_graph("oauth/access_token"), timeout=20,
                   params={"client_id": app_id, "client_secret": secret, "code": code})
     if r.status_code != 200:
@@ -196,6 +196,13 @@ def connect(db, user: str, code: str, waba_id: str, phone_number_id: str) -> dic
     if not token:
         raise ValueError("Meta returned no access token")
     auth = {"Authorization": f"Bearer {token}"}
+    if not pid:  # business-app onboarding's FINISH event carries only waba_id
+        nums = httpx.get(_graph(f"{waba}/phone_numbers"), headers=auth, timeout=20)
+        pid = _digits(((nums.json().get("data") or [{}])[0] if nums.status_code == 200 else {}).get("id"))
+        if not pid:
+            raise ValueError(f"Could not find the phone number on that WhatsApp account: {nums.text[:300]}")
+    if pid == _digits(os.getenv("WHATSAPP_PHONE_ID")):
+        raise ValueError("That is the bot's own number — the Inbox can't take it over")
     sub = httpx.post(_graph(f"{waba}/subscribed_apps"), headers=auth, timeout=20)
     if sub.status_code != 200:
         raise ValueError(f"Could not subscribe the app to the WhatsApp account: {sub.text[:300]}")

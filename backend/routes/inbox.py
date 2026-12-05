@@ -450,7 +450,7 @@ def wa_es_config(body: EsConfigIn, db: Session = Depends(get_db), user=Depends(r
 class ConnectIn(BaseModel):
     code: str
     waba_id: str
-    phone_number_id: str
+    phone_number_id: Optional[str] = ""
 
 
 @router.post("/wa/connect")
