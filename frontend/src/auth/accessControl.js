@@ -8,6 +8,7 @@ export const ALL_PAGE_IDS = [
   "knowledge",
   "marketing",
   "calling",
+  "inbox",
 ];
 
 // Feature-level permissions. Pages answer "which screens?"; features answer
@@ -27,7 +28,7 @@ export const ALL_FEATURE_IDS = [
 ];
 
 // The only features a demo account loses. Everything else matches super admin.
-export const DEMO_DENIED_FEATURES = ["stock-recon", "invoice-pending", "sql-query"];
+export const DEMO_DENIED_FEATURES = ["stock-recon", "invoice-pending", "sql-query", "inbox"];
 
 const FEATURE_ALIASES = {
   "dashboard:history": [
@@ -100,7 +101,9 @@ const ALIAS_TO_FEATURE = Object.entries(FEATURE_ALIASES).reduce(
 // customer. Marketing moved down to manager — its agents still spend from a
 // shared AI wallet and can publish in the store's name, so `manager` is a real
 // delegation of authority, not a view-only role.
-export const SUPER_ADMIN_ONLY_PAGE_IDS = ["knowledge"];
+// The Inbox reads the store's real mail and WhatsApp — super admin only, and not
+// even a demo account.
+export const SUPER_ADMIN_ONLY_PAGE_IDS = ["knowledge", "inbox"];
 
 // Bulk Device In/Out writes serial-number stock movements nothing else in the
 // app can undo, so it is manager-and-above.
@@ -159,6 +162,7 @@ const PAGE_ALIASES = {
     "reels",
   ],
   calling: ["calling", "calls", "voice", "telephony", "phone"],
+  inbox: ["inbox", "mail", "email"],
 };
 
 const ALIAS_TO_PAGE = Object.entries(PAGE_ALIASES).reduce((acc, [page, aliases]) => {
@@ -277,7 +281,7 @@ export function accessFromMetadata(metadata = {}, defaultAllowed = false) {
 
   if (isDemo) {
     return {
-      allowedPages: [...ALL_PAGE_IDS],
+      allowedPages: ALL_PAGE_IDS.filter((p) => p !== "inbox"),
       features: ALL_FEATURE_IDS.filter((f) => !DEMO_DENIED_FEATURES.includes(f)),
       isAdmin: true,
       isManager: true,

@@ -134,6 +134,8 @@ app.include_router(calling_ws_router)
 from routes.mac_payments import router as mac_payments_router, worker_router as mac_worker_router
 app.include_router(mac_worker_router)
 app.include_router(mac_payments_router)
+from routes.inbox import router as inbox_router
+app.include_router(inbox_router)
 
 @app.get("/")
 def home():
@@ -177,6 +179,15 @@ async def on_startup():
     except Exception as exc:
         import logging
         logging.getLogger(__name__).warning("Freight sync failed to start: %s", exc)
+
+    # Inbox mail automation (undo/scheduled send, snooze, filters, vacation).
+    # Runs in every worker; a MySQL GET_LOCK keeps each pass to one of them.
+    try:
+        from services import mail_automation
+        mail_automation.start()
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Mail automation start failed: %s", exc)
 
     # Shipments board: polls both couriers for every in-flight parcel, flags
     # delayed / NDR and pushes to staff. Behind its own GET_LOCK, so one worker

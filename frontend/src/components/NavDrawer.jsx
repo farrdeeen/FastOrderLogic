@@ -25,6 +25,7 @@ import {
   Psychology as PsychologyIcon,
   Campaign as CampaignIcon,
   PhoneInTalk as PhoneInTalkIcon,
+  AllInbox as AllInboxIcon,
   Logout as LogoutIcon,
 } from "@mui/icons-material";
 import { useThemeController } from "../dashboard/theme";
@@ -94,9 +95,12 @@ export default function NavDrawer({
     { text: "Marketing", icon: <CampaignIcon />, id: "marketing" },
     // Calling is its own top-level module, deliberately not a tab inside Chat.
     { text: "Calling", icon: <PhoneInTalkIcon />, id: "calling" },
+    // sales@ mail + the official WhatsApp number. Super admin only — and the page
+    // grant still has to be there, which is what keeps a demo account out.
+    { text: "Inbox", icon: <AllInboxIcon />, id: "inbox", superAdminOnly: true },
   ].filter((item) =>
     item.superAdminOnly
-      ? isSuperAdmin
+      ? isSuperAdmin && (!allowedSet || allowedSet.has(item.id))
       : !allowedSet || allowedSet.has(item.id),
   );
 

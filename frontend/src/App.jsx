@@ -31,6 +31,7 @@ const MarketingPage = lazy(() => import("./marketing/MarketingPage"));
 // Lazy for the same reason: a separate top-level module that most users never
 // open, and it pulls in its own voice/audio layer.
 const CallingPage = lazy(() => import("./calling/CallingPage"));
+const InboxPage = lazy(() => import("./inbox/InboxPage"));
 // Sitewide: the WhatsApp-style ringing card. Lazy, because it drags in the
 // softphone, the ringtone and the presence heartbeat, and every byte of that in
 // the entry chunk slows the FIRST paint of every page for everyone. It is
@@ -339,8 +340,10 @@ function AppInner() {
   // those pages. A page missing from this list renders its own dark cards on a
   // #f7f6f3 shell — which is exactly how Bulk Orders looked wrong long after its
   // own stylesheet had been themed. Add the page here when you theme it.
-  const shellDark = dark && ["dashboard", "orders", "chat", "knowledge", "marketing", "calling", "bulk-orders", "shipments"].includes(activePage);
+  const shellDark = dark && ["dashboard", "orders", "chat", "knowledge", "marketing", "calling", "bulk-orders", "shipments", "inbox"].includes(activePage);
   const shellBg = shellDark ? "#070b16" : "#f7f6f3";
+  // Pages that own their own scrolling and must fill exactly one screen.
+  const fullHeightPage = activePage === "chat" || activePage === "inbox";
 
   // Drive the global theme attribute that the Orders + Chat stylesheets key off
   // (their CSS variables flip under :root[data-fol-theme="dark"]).
@@ -426,6 +429,10 @@ function AppInner() {
     [access],
   );
   const hasAnyAccess = access.allowedPages.length > 0;
+  // The Inbox reads the store's real mail and WhatsApp: super admin only, never
+  // a demo account (which otherwise mirrors super admin). The API enforces the
+  // same rule; this only decides what is drawn.
+  const canInbox = canAccess("inbox") && access.isSuperAdmin && !access.isDemo;
 
   useEffect(() => {
     const handleStockReconStatus = (event) => {
@@ -524,6 +531,7 @@ function AppInner() {
     knowledge: "🧠 AI Knowledge Base",
     marketing: "📣 Marketing Agents",
     calling: "📞 Calling",
+    inbox: "📥 Inbox",
   }[activePage];
 
   // ── Core fetch: parallel count + page-0, then concurrent batches ──────────
@@ -872,7 +880,7 @@ function AppInner() {
             width: "100%",
             maxWidth: "100vw",
             background: shellBg,
-            overflow: activePage === "chat" ? "hidden" : "hidden auto",
+            overflow: fullHeightPage ? "hidden" : "hidden auto",
           }}
         >
           <NavDrawer
@@ -896,15 +904,16 @@ function AppInner() {
               boxSizing: "border-box",
               display: "flex",
               flexDirection: "column",
-              height: activePage === "chat" ? "100dvh" : "auto",
+              height: fullHeightPage ? "100dvh" : "auto",
               minHeight: "100dvh",
               minWidth: 0,
               width: "100%",
               maxWidth: "100vw",
-              overflow: activePage === "chat" ? "hidden" : "hidden auto",
+              overflow: fullHeightPage ? "hidden" : "hidden auto",
               ...(activePage === "chat" && {
                 "@media (min-width: 769px)": { p: 2 },
               }),
+              ...(activePage === "inbox" && { p: { xs: 1, sm: 2 } }),
             }}
           >
             {/* TOP BAR — hidden on the dashboard (it renders its own header row
@@ -1224,6 +1233,24 @@ function AppInner() {
                 </Suspense>
               </div>
             </Fade>
+
+            {/* ═══════════ INBOX (super admin only: sales@ mail + WhatsApp) ═══════════ */}
+            <div
+              style={{
+                display: activePage === "inbox" && canInbox ? "flex" : "none",
+                flex: 1,
+                minHeight: 0,
+                width: "100%",
+                maxWidth: "100vw",
+                overflow: "hidden",
+              }}
+            >
+              {activePage === "inbox" && canInbox && (
+                <Suspense fallback={<PageBoot />}>
+                  <InboxPage />
+                </Suspense>
+              )}
+            </div>
 
             {/* ═══════════ CALLING (manager and above) ═══════════ */}
             <Fade

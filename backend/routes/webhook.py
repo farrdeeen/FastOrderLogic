@@ -27,6 +27,7 @@ from services.whatsapp_service import (
     mark_message_read,
 )
 from services.chat_service import handle_inbound_message, save_message
+from services import wa_inbox
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,13 @@ async def receive_webhook(
         return {"status": "ok"}
 
     logger.debug("WA webhook payload: %s", body)
+
+    # The super-admin Inbox's coexistence number shares this webhook. It must
+    # never reach the bot: no AI reply, no orders, no read receipts. Checked
+    # before anything else so no extractor below ever sees it.
+    if wa_inbox.claims(body):
+        background.add_task(wa_inbox.ingest, body)
+        return {"status": "ok"}
 
     incoming = extract_incoming_message(body)
  

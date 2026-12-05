@@ -14,6 +14,7 @@ ALL_PAGE_IDS = [
     "knowledge",
     "marketing",
     "calling",
+    "inbox",
 ]
 
 PAGE_ALIASES = {
@@ -35,6 +36,8 @@ PAGE_ALIASES = {
     # is unreachable, because canAccessPage() rejects anything normalizePage()
     # does not recognise.
     "calling": {"calling", "calls", "voice", "telephony", "phone"},
+    # Super-admin Inbox: the store's sales@ mailbox + its official WhatsApp number.
+    "inbox": {"inbox", "mail", "email"},
 }
 
 ALIAS_TO_PAGE = {
@@ -64,7 +67,7 @@ ALL_FEATURE_IDS = [
 
 # The only features a demo account loses. Everything else matches super admin.
 # Twin of DEMO_DENIED_FEATURES in frontend/src/auth/accessControl.js.
-DEMO_DENIED_FEATURES = {"stock-recon", "invoice-pending", "sql-query"}
+DEMO_DENIED_FEATURES = {"stock-recon", "invoice-pending", "sql-query", "inbox"}
 
 FEATURE_ALIASES = {
     "dashboard:history": {"dashboard:history", "dashboard_history", "history", "reports"},
@@ -116,7 +119,9 @@ ALIAS_TO_FEATURE = {
 # every customer. Marketing moved down to manager — its agents still spend from a
 # shared AI wallet and can publish in the store's name, so granting `manager` is
 # a real delegation of authority, not a view-only role.
-SUPER_ADMIN_ONLY_PAGE_IDS = {"knowledge"}
+# The Inbox reads the store's real mail and WhatsApp — super admin only, and
+# not even a demo account (which otherwise mirrors super admin).
+SUPER_ADMIN_ONLY_PAGE_IDS = {"knowledge", "inbox"}
 
 # Bulk Device In/Out writes serial-number stock movements that nothing else in
 # the app can undo, so it is a manager-and-above action.
@@ -229,7 +234,7 @@ def access_from_metadata(metadata: Optional[dict], default_allowed: Optional[boo
 
     if is_demo:
         return {
-            "allowed_pages": list(ALL_PAGE_IDS),
+            "allowed_pages": [p for p in ALL_PAGE_IDS if p != "inbox"],
             "features": [f for f in ALL_FEATURE_IDS if f not in DEMO_DENIED_FEATURES],
             "is_admin": True,
             "is_manager": True,
