@@ -81,8 +81,9 @@ def test_sales_gets_the_dash_format():
     assert to == [email_service._ADMIN_EMAIL]
     # Same shape the store app sends for website orders, so sales sees one kind
     # of mail no matter which channel the order came from.
-    assert subject == "You have got new DaSh order 00179#06049 — KHOKAN SK"
-    assert "[PAYMENT PENDING" not in subject
+    assert subject == "Unpaid: New DaSh order 00179#06049 — KHOKAN SK"
+    paid = _capture(dict(ORDER, payment_status="paid"))[0][1]
+    assert paid == "Paid: New DaSh order 00179#06049 — KHOKAN SK"
     # The detail sales acts on still has to be in the body.
     assert "KHOKAN SK" in body and "13,393" in body and "Morena" in body
     assert "PAYMENT PENDING" in body          # status kept where it doesn't shout

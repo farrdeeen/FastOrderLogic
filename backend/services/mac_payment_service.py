@@ -222,6 +222,20 @@ def check_in(db, info: str = "") -> None:
 
 # ── requests ────────────────────────────────────────────────────────────────
 
+# Offline orders are created 'paid' on trust (routes/orders.initial_payment_status)
+# with amount_paid 0, so for them only amount_paid proves the money arrived.
+# Every recorded payment (receipt, gateway, Mac) sets amount_paid.
+def awaiting_money(payment_status, channel, amount_paid) -> bool:
+    if float(amount_paid or 0) > 0:
+        return False
+    return (str(payment_status or "").lower() != "paid"
+            or str(channel or "").strip().lower() == "offline")
+
+
+_AWAITING_MONEY_SQL = ("COALESCE(o.amount_paid, 0) = 0 AND (LOWER(COALESCE(o.payment_status, '')) <> 'paid' "
+                       "OR LOWER(TRIM(COALESCE(o.channel, ''))) = 'offline')")
+
+
 def create_request(db, order_id: str, utr: str, total_amount) -> Optional[int]:
     """Called from update_utr_number on "Full amount received". OFF → nothing.
     A new UTR on the same order supersedes the older pending request."""
@@ -249,11 +263,11 @@ def pending_for_worker(db) -> dict:
     if not int(s.get("enabled") or 0) or not s.get("enabled_at"):
         return {"enabled": False, "requests": []}
     rows = db.execute(
-        text("""
+        text(f"""
             SELECT r.id, r.version, r.utr, r.amount_paise, r.created_at
             FROM mac_payment_requests r JOIN orders o ON o.order_id = r.order_id
             WHERE r.status = 'pending' AND r.created_at >= :since AND r.created_at >= :fresh
-              AND LOWER(COALESCE(o.payment_status, '')) <> 'paid' AND COALESCE(o.amount_paid, 0) = 0
+              AND {_AWAITING_MONEY_SQL}
             ORDER BY r.id LIMIT 200
         """),
         {"since": s["enabled_at"], "fresh": datetime.now() - MAX_AGE},
@@ -333,7 +347,7 @@ def approve(db, *, request_id: int, version: int, utr: str, amount_paise: int,
         return park("amount_mismatch")
 
     o = db.execute(
-        text("SELECT order_id, utr_number, total_amount, amount_paid, payment_status, order_status "
+        text("SELECT order_id, utr_number, total_amount, amount_paid, payment_status, order_status, channel "
              "FROM orders WHERE order_id = :o" + lock_upd),
         {"o": r["order_id"]},
     ).mappings().first()
@@ -343,7 +357,7 @@ def approve(db, *, request_id: int, version: int, utr: str, amount_paise: int,
         return park("utr_changed_on_order")
     if _paise(o["total_amount"]) != int(r["amount_paise"]):
         return park("order_total_changed")
-    if float(o["amount_paid"] or 0) > 0 or str(o["payment_status"] or "").lower() == "paid":
+    if not awaiting_money(o["payment_status"], o["channel"], o["amount_paid"]):
         return park("already_paid")
     if str(o["order_status"] or "").strip().upper() in {"REJECTED", "CANCELLED", "CANCELED"}:
         return park("order_not_eligible")

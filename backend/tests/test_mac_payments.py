@@ -52,7 +52,8 @@ def reset():
               total_amount DECIMAL(10,2), amount_paid DECIMAL(10,2) NOT NULL DEFAULT 0,
               payment_status VARCHAR(20) DEFAULT 'pending', payment_type VARCHAR(20),
               order_status VARCHAR(20) DEFAULT 'PEND', paid_at DATETIME, updated_at DATETIME,
-              receipt_number VARCHAR(12) UNIQUE, created_at DATETIME, send_whatsapp INT DEFAULT 1)
+              receipt_number VARCHAR(12) UNIQUE, created_at DATETIME, send_whatsapp INT DEFAULT 1,
+              channel VARCHAR(20) DEFAULT 'online')
         """))
     mps._SCHEMA_READY = False
     prs._COLUMNS_READY = False
@@ -192,6 +193,28 @@ def test_rechecks_and_versions():
         c.execute(text("UPDATE orders SET amount_paid=1000 WHERE order_id='C'"))
     assert approve(rid4, "888888888888", 245105)["reason"] == "already_paid"
     assert float(row("C")["amount_paid"]) == 1000
+
+
+def test_offline_paid_on_trust_still_verified():
+    # Offline orders are created 'paid' with no money recorded; the Mac must
+    # still verify them. An online order marked paid stays out.
+    assert mps.awaiting_money("paid", "offline", 0) and mps.awaiting_money("pending", "online", None)
+    assert not mps.awaiting_money("paid", "online", 0) and not mps.awaiting_money("paid", "offline", 10)
+    reset(); turn_on()
+    rid = new_request("OFF", "432112345601")
+    rid_on = new_request("ON", "432112345602")
+    with engine.begin() as c:
+        c.execute(text("UPDATE orders SET payment_status='paid', payment_type='upi', "
+                       "channel=IF(order_id='OFF','offline','online')"))
+    db = Session()
+    assert [r["id"] for r in mps.pending_for_worker(db)["requests"]] == [rid]
+    db.close()
+    assert approve(rid_on, "432112345602", 245105, fingerprint=fp(2))["reason"] == "already_paid"
+    assert approve(rid, "432112345601", 245105, fingerprint=fp(1))["outcome"] == "approved"
+    assert float(row("OFF")["amount_paid"]) == 2451.05
+    # Once recorded, a second request on it is refused.
+    db = Session(); rid2 = mps.create_request(db, "OFF", "432112345601", "2451.05"); db.close()
+    assert approve(rid2, "432112345601", 245105, fingerprint=fp(3))["reason"] == "already_paid"
 
 
 def test_dry_run_writes_nothing():

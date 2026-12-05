@@ -1741,7 +1741,10 @@ export default function OrderLightbox({
                     mono
                     placeholder="Transaction reference…"
                     extra={
-                      localPayStatus !== "paid" && (
+                      // Offline orders are created "paid" before any money is
+                      // seen, so they still need the Mac/accounts check. The
+                      // server skips it if a payment is already recorded.
+                      (localPayStatus !== "paid" || isOfflineOrder) && (
                         <label
                           style={{
                             display: "flex",

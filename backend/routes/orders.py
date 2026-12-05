@@ -1117,7 +1117,19 @@ async def update_utr_number(order_id: str, payload: UTRUpdate, db: Session = Dep
         "order_status": order.order_status,
         "accounts_notified": False,
     }
-    if utr and payload.notify_accounts and str(order.payment_status or "").lower() != "paid":
+    awaiting = False
+    if utr and payload.notify_accounts:
+        # Offline orders start 'paid' with no money recorded; they still need
+        # verifying, so ask amount_paid rather than payment_status.
+        from services.mac_payment_service import awaiting_money
+        from services.payment_receipt_service import ensure_receipt_columns
+        ensure_receipt_columns(db)
+        money = db.execute(
+            text("SELECT payment_status, channel, amount_paid FROM orders WHERE order_id = :o"),
+            {"o": order_id},
+        ).first()
+        awaiting = bool(money) and awaiting_money(*money)
+    if awaiting:
         from services.payment_receipt_service import post_payment_check
         check = await post_payment_check(db, order_id, utr, float(order.total_amount or 0))
         result["accounts_notified"] = check["notified"]

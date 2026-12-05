@@ -181,7 +181,7 @@ def send_order_email(db: Session, order_id: str) -> bool:
         # in one format, with nothing left unannounced.
         # _one_line: the customer name now reaches a Subject: header, and a CR/LF
         # in it is header injection.
-        admin_subject = f"You have got new DaSh order {order_id} — {_one_line(name, 120)}"
+        admin_subject = f"{'Paid' if paid else 'Unpaid'}: New DaSh order {order_id} — {_one_line(name, 120)}"
         admin_body = (
             f"You have got new DaSh order {order_id} from {name} "
             f"({cust_email or 'no email'}).\n\n{body}"
