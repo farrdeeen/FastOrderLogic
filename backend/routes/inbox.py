@@ -451,11 +451,12 @@ class ConnectIn(BaseModel):
     code: str
     waba_id: Optional[str] = ""
     phone_number_id: Optional[str] = ""
+    page_url: Optional[str] = ""
 
 
 @router.post("/wa/connect")
 def wa_connect(body: ConnectIn, db: Session = Depends(get_db), user=Depends(require_inbox)):
-    return _wa(wa_inbox.connect, db, _who(user), body.code, body.waba_id, body.phone_number_id)
+    return _wa(wa_inbox.connect, db, _who(user), body.code, body.waba_id, body.phone_number_id, body.page_url)
 
 
 class ManualIn(BaseModel):

@@ -114,7 +114,7 @@ function ConnectGuide({ t, status, onStatus }) {
       let s = status;
       if (configId && configId !== status?.es_config_id) s = await waSetEsConfig(configId);
       const r = await runEmbeddedSignup({ appId: s.app_id, version: s.graph_version, configId: configId || s.es_config_id });
-      onStatus(await waConnect({ code: r.code, waba_id: r.waba_id, phone_number_id: r.phone_number_id }));
+      onStatus(await waConnect({ code: r.code, waba_id: r.waba_id, phone_number_id: r.phone_number_id, page_url: window.location.href.split("#")[0] }));
     } catch (e) {
       setErr(errText(e, "Could not connect"));
     } finally {

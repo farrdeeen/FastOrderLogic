@@ -179,7 +179,7 @@ def _request_sync(pid: str, token: str) -> None:
             logger.warning("wa_inbox %s sync request failed: %s", kind, exc)
 
 
-def connect(db, user: str, code: str, waba_id: str, phone_number_id: str) -> dict:
+def connect(db, user: str, code: str, waba_id: str, phone_number_id: str, page_url: str = "") -> dict:
     """Finish Embedded Signup: code → business token, subscribe our app to the
     WABA (that is what routes its webhooks to us), read the number, request sync."""
     app_id, secret = os.getenv("FACEBOOK_APP_ID"), os.getenv("FACEBOOK_APP_SECRET")
@@ -188,8 +188,19 @@ def connect(db, user: str, code: str, waba_id: str, phone_number_id: str) -> dic
     pid, waba = _digits(phone_number_id), _digits(waba_id)
     if not code:
         raise ValueError("Meta did not return a signup code — finish the popup and try again")
-    r = httpx.get(_graph("oauth/access_token"), timeout=20,
-                  params={"client_id": app_id, "client_secret": secret, "code": code})
+    # The exchange must name the redirect_uri the popup used (else 36008). With
+    # the JS SDK that is the calling page, so try none, the page, its origin; a
+    # mismatch does not burn the code.
+    origin = "/".join(page_url.split("/")[:3]) + "/" if page_url.startswith("https://") else ""
+    tries = list(dict.fromkeys([None] + [u for u in (page_url, origin) if u.startswith("https://")]))
+    for redirect in tries:
+        params = {"client_id": app_id, "client_secret": secret, "code": code}
+        if redirect is not None:
+            params["redirect_uri"] = redirect
+        r = httpx.get(_graph("oauth/access_token"), timeout=20, params=params)
+        logger.info("wa_inbox connect: code exchange redirect_uri=%r -> %s", redirect, r.status_code)
+        if r.status_code == 200 or "36008" not in r.text:
+            break
     if r.status_code != 200:
         raise ValueError(f"Meta refused the signup code: {r.text[:300]}")
     token = r.json().get("access_token")
