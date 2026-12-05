@@ -414,13 +414,23 @@ def _kind_of(conn, folder: str) -> str:
 def list_folders() -> List[dict]:
     def work(conn):
         folders = _folders(conn)
-        for f in folders:
+        # Pipelined: send every STATUS, then read the replies. One round trip
+        # (~0.3s to Gmail) instead of one per label, all under the shared lock.
+        # ponytail: uses imaplib's private _command/_command_complete.
+        tags = [conn._command("STATUS", _q(f["id"]), "(MESSAGES UNSEEN)") for f in folders]
+        for t in tags:
             try:
-                typ, data = conn.status(_q(f["id"]), "(MESSAGES UNSEEN)")
-                m = re.search(rb"MESSAGES (\d+).*?UNSEEN (\d+)", data[0] or b"") if typ == "OK" else None
-                f["total"], f["unread"] = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+                conn._command_complete("STATUS", t)
             except imaplib.IMAP4.error:
-                f["total"], f["unread"] = 0, 0
+                pass
+        _, lines = conn._untagged_response("OK", [None], "STATUS")
+        counts = {}
+        for line in lines or []:
+            m = re.match(rb'"?(.*?)"? \(MESSAGES (\d+) UNSEEN (\d+)\)', line) if isinstance(line, bytes) else None
+            if m:
+                counts[m.group(1).replace(b'\\"', b'"').replace(b"\\\\", b"\\").decode()] = (int(m.group(2)), int(m.group(3)))
+        for f in folders:
+            f["total"], f["unread"] = counts.get(f["id"], (0, 0))
         return folders
 
     return _run(work)
@@ -640,7 +650,9 @@ def _thread_ids(conn, uids: List[int]) -> Dict[int, str]:
 
 def build_query(q: str = "", category: str = "") -> str:
     parts = [q.strip()] if q and q.strip() else []
-    if category in CATEGORIES:
+    if category == "primary":  # X-GM-RAW category:primary matches nothing; Primary = not another tab
+        parts.append(" ".join(f"-category:{c}" for c in CATEGORIES[1:]))
+    elif category in CATEGORIES:
         parts.append(f"category:{category}")
     return " ".join(parts)
 
@@ -1331,4 +1343,5 @@ if __name__ == "__main__":
     assert "Hi there" in m.get_body(("plain",)).get_content()
     assert sorted(recipients(m)) == ["a@x.com", "b@y.com"]
     assert build_query("from:x", "promotions") == "from:x category:promotions" and build_query("", "bogus") == ""
+    assert build_query("", "primary") == "-category:promotions -category:social -category:updates -category:forums"
     print("mail_inbox self-check OK")
