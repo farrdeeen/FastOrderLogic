@@ -3,34 +3,28 @@
 Settle ICICI Orange PG payments against Zoho invoices — the ICICI twin of
 razorpay_settlements, sharing its proposal and apply code.
 
-Payments come from mtm-store's checkout, which keeps `icici_txn`
-(merchant_txn_no → order_id) and writes ICICI's txnID into orders.utr_number.
-Either key resolves a settled row to its order exactly; no table of our own.
+PAYOUT FIRST. ICICI's settlement APIs (summary, details, SETTLSTATUS) are not
+live for our MID — every call answers 039 "Internal error", and ICICI confirmed
+it (2026-12). So the source of truth is the money itself: each ICICI payout
+lands in Zoho's "ICICI BANK 828" feed narrated
+    EZY/MESOPG_SET_<merchantId>_<DDMMYYYY>
+and equals the sum of the previous day's paid ICICI payments (verified live:
+02-12 ₹15,221 = 5,562 + 6,378 + 3,281). A payment is proposed only when a
+payout it belongs to has actually reached the bank and the totals agree — a
+payment ICICI never paid out can never be marked paid here.
 
-Applying posts a customer payment into Zoho's "ICICI mTm Store" account, with
-reference_number = ICICI txnID, which is the idempotency guard.
-
-FEES: if ICICI keeps its charges, settledAmount < txnAmount. The difference goes
-to Zoho's bank_charges so the invoice still closes at the amount the customer
-paid, and the deposit equals what reached the bank.
-
-API facts verified against the LIVE gateway (2026-11-30), where the PDF spec is
-wrong or vague:
-  - SETTLEMENTSUMMARY (POST /command, JSON) wants settlementDate as yyyy-MM-dd,
-    not the YYYYMMDD the spec says. merchantId + aggregatorID.
-  - settlementDetails only reads a FORM post; as JSON it says "merchant Id is
-    empty".
-  - error_code 039 is how both say "nothing found" — a day with no payout is
-    not an error.
-  - Signing is HMAC-SHA256 over the sorted non-empty values (same as mtm-store).
+Payments come from mtm-store's `icici_txn` (merchant_txn_no → order_id, with
+ICICI's txnID). Applying posts a customer payment into Zoho's "ICICI mTm Store"
+account with reference_number = txnID (the idempotency guard); staff already
+book each payout as a transfer ICICI mTm Store → ICICI BANK 828, so the books
+balance. If ICICI ever keeps a fee, payout < payments: the gap is spread over
+the payout's payments as bank_charges so each invoice still closes in full.
 """
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import logging
-import os
+import re
 from datetime import date, datetime, timedelta
 from typing import Optional
 
@@ -38,213 +32,188 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from services.razorpay_settlements import (
-    build_proposal, finish_scan, load_payment_index, posted_references_for,
+    build_proposal, finish_scan, posted_references_for,
 )
-from services.zoho_reconciliation import prefetch_invoices
+from services.zoho_reconciliation import ZOHO_API_BASE, _get, prefetch_invoices
 
 logger = logging.getLogger(__name__)
 
-# Zoho's "ICICI mTm Store" bank account.
+# Zoho's "ICICI mTm Store" account — where invoice payments are posted.
 ICICI_ZOHO_ACCOUNT_ID = "657895000018045002"
+# Zoho's "ICICI BANK 828" — the real bank feed the payouts land in.
+ICICI_BANK_ACCOUNT_ID = "657895000000023071"
 
+PAYOUT_RE = re.compile(r"MESOPG_SET_\d+_(\d{8})")
 MAX_DAYS = 31
-DETAIL_PAGE = 100          # ICICI's fixed page size for settlementDetails
-NOT_FOUND = {"039"}
-OK = {"0", "00", "000", "0000"}
-
-
-def credentials() -> Optional[dict]:
-    """Same env names as mtm-store, so the values can be copied across as-is."""
-    c = {k: os.getenv(f"ICICI_{k.upper()}") for k in
-         ("base_url", "merchant_id", "aggregator_id", "secure_key")}
-    return c if all(c.values()) else None
-
-
-def secure_hash(fields: dict, key: str) -> str:
-    msg = "".join(str(fields[k]) for k in sorted(fields) if fields[k] not in (None, ""))
-    return hmac.new(key.encode(), msg.encode(), hashlib.sha256).hexdigest()
-
-
-def _post(session, creds: dict, path: str, fields: dict, form: bool = False) -> dict:
-    fields = {k: v for k, v in fields.items() if v not in (None, "")}
-    fields["secureHash"] = secure_hash(fields, creds["secure_key"])
-    url = creds["base_url"].rstrip("/") + path
-    res = (session.post(url, data=fields, timeout=45) if form
-           else session.post(url, json=fields, timeout=45))
-    try:
-        return res.json()
-    except ValueError:
-        return {"error_code": f"HTTP{res.status_code}", "error_desc": res.text[:200]}
-
-
-def _code(j: dict) -> str:
-    return str(j.get("error_code") or j.get("responseCode") or "")
-
-
-def _iso(value) -> Optional[str]:
-    """ICICI dates come as 28-07-2025, 20250728 or 2025-07-28 depending on the API."""
-    s = str(value or "").strip()[:10]
-    for fmt in ("%d-%m-%Y", "%Y%m%d", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
-        except ValueError:
-            continue
-    return None
-
-
-def _amt(value) -> float:
-    try:
-        return round(float(value or 0), 2)
-    except (TypeError, ValueError):
-        return 0.0
+LOOKBACK_DAYS = 7          # a payout may sweep up this many unsettled days (weekends, holidays)
+MAX_FEE_RATE = 0.03        # payout may be short of its payments by at most this (gateway fee)
 
 
 # --------------------------------------------------
-# ICICI
+# MATCHING — pure, see __main__
 # --------------------------------------------------
-def fetch_settled_rows(session, creds: dict, start: date, end: date) -> tuple[list[dict], list[str]]:
-    """Every transaction settled between start and end, one dict per payment."""
-    ids = {"merchantId": creds["merchant_id"], "aggregatorID": creds["aggregator_id"]}
-    rows, warnings = [], []
-    internal_errors = 0
+def match_payouts(payouts: list[dict], payments: list[dict]) -> tuple[list[tuple], list[dict]]:
+    """
+    payouts:  [{"ref", "date": date, "amount"}]
+    payments: [{"txn_id", "paid_on": date, "amount", ...}]
+    → ([(payout, [payments], fee)], [unmatched payout + reason])
 
-    day = start
-    while day <= end:
-        summary = _post(session, creds, "/command", {
-            **ids, "settlementDate": day.isoformat(), "transactionType": "SETTLEMENTSUMMARY",
+    Payouts are walked oldest first. Each takes the unsettled payments from the
+    days before it, newest day first, widening one day at a time (up to
+    LOOKBACK_DAYS) until the total covers the payout. It matches only when the
+    payout equals that total, or falls short of it by no more than a gateway fee.
+    """
+    left = sorted(payments, key=lambda p: p["paid_on"])
+    matched, unmatched = [], []
+    for po in sorted(payouts, key=lambda p: p["date"]):
+        days = sorted({p["paid_on"] for p in left
+                       if po["date"] - timedelta(days=LOOKBACK_DAYS) <= p["paid_on"] < po["date"]},
+                      reverse=True)
+        group, total, hit = [], 0.0, None
+        for d in days:
+            group += [p for p in left if p["paid_on"] == d]
+            total = round(sum(p["amount"] for p in group), 2)
+            fee = round(total - po["amount"], 2)
+            if 0 <= fee <= total * MAX_FEE_RATE:
+                hit = (po, list(group), fee)
+                break
+            if total > po["amount"]:
+                break
+        if hit:
+            matched.append(hit)
+            used = {p["txn_id"] for p in hit[1]}
+            left = [p for p in left if p["txn_id"] not in used]
+        else:
+            unmatched.append({**po, "closest": total})
+    return matched, unmatched
+
+
+def spread_fee(amounts: list[float], fee: float) -> list[float]:
+    """Fee shared in proportion to each payment; the rounding remainder lands on the last."""
+    total = sum(amounts)
+    if not fee or not total:
+        return [0.0] * len(amounts)
+    shares = [round(fee * a / total, 2) for a in amounts]
+    shares[-1] = round(fee - sum(shares[:-1]), 2)
+    return shares
+
+
+# --------------------------------------------------
+# SOURCES
+# --------------------------------------------------
+def fetch_payouts(session, headers: dict, start: date, end: date) -> list[dict]:
+    """ICICI payout credits in the bank feed, whatever their Zoho status."""
+    out, page = [], 1
+    while page <= 10:
+        j = _get(session, f"{ZOHO_API_BASE}/banktransactions", headers, {
+            "account_id": ICICI_BANK_ACCOUNT_ID, "date_start": start.isoformat(),
+            "date_end": end.isoformat(), "per_page": 200, "page": page,
         })
-        code = _code(summary)
-        if code not in OK:
-            if "internal error" in str(summary.get("error_desc") or "").lower():
-                internal_errors += 1
-            if code not in NOT_FOUND:
-                warnings.append(f"ICICI settlement summary for {day} failed: "
-                                f"{code} {summary.get('error_desc') or summary.get('respDescription') or ''}".strip())
-            day += timedelta(days=1)
-            continue
-
-        for payout in summary.get("Payouts") or summary.get("payouts") or []:
-            sid = payout.get("settlementID")
-            if not sid:
-                continue
-            last = ""
-            while True:
-                detail = _post(session, creds, "/settlementDetails", {
-                    **ids, "settlementID": sid, "lastTxnID": last,
-                }, form=True)
-                if _code(detail) not in OK:
-                    if _code(detail) not in NOT_FOUND:
-                        warnings.append(f"ICICI settlement {sid} details failed: "
-                                        f"{_code(detail)} {detail.get('error_desc') or ''}".strip())
-                    break
-                page = detail.get("Payouts") or detail.get("payouts") or []
-                for r in page:
-                    rows.append({**r, "_payout_utr": payout.get("utr_no"), "_settlement_id": sid,
-                                 "_day": day.isoformat()})
-                if len(page) < DETAIL_PAGE:
-                    break
-                nxt = detail.get("lasttxnID") or detail.get("lastTxnID") or page[-1].get("txnID")
-                if not nxt or nxt == last:
-                    break
-                last = nxt
-        day += timedelta(days=1)
-
-    # ICICI answers 039 "Internal error" both for a day with no payout and when
-    # its settlement service is broken — so a payout the portal shows can vanish.
-    if internal_errors and not rows:
-        warnings.append(f"ICICI's settlement API replied 039 'Internal error' for {internal_errors} "
-                        "day(s) and returned no payouts. If the ICICI portal shows a settlement in "
-                        "this range, ICICI's API is not returning it — raise it with ICICI support.")
-    return rows, warnings
+        if j.get("code") != 0:
+            raise RuntimeError(f"Could not read the ICICI BANK 828 feed from Zoho: {j.get('message')}")
+        for t in j.get("banktransactions") or []:
+            m = PAYOUT_RE.search(t.get("description") or "")
+            if m and float(t.get("amount") or 0) > 0:
+                out.append({
+                    "ref": t.get("reference_number") or t.get("transaction_id"),
+                    "narration": t.get("description"),
+                    "date": datetime.strptime(t["date"], "%Y-%m-%d").date(),
+                    "amount": round(float(t["amount"]), 2),
+                })
+        if not (j.get("page_context") or {}).get("has_more_page"):
+            break
+        page += 1
+    return out
 
 
-# --------------------------------------------------
-# OUR SIDE
-# --------------------------------------------------
-def load_txn_index(db: Session) -> dict:
-    """merchant_txn_no → order, from mtm-store's icici_txn."""
+def load_payments(db: Session, since: date) -> list[dict]:
+    """Paid ICICI payments from mtm-store, with their order and invoice."""
     rows = db.execute(text("""
-        SELECT t.merchant_txn_no, o.order_id, o.invoice_id, o.invoice_number, o.total_amount
+        SELECT t.icici_txn_id, t.merchant_txn_no, t.amount, t.created_at,
+               o.order_id, o.invoice_id, o.invoice_number, o.total_amount
         FROM icici_txn t
-        JOIN orders o ON o.order_id = t.order_id
-        WHERE t.order_id IS NOT NULL
-    """)).fetchall()
-    return {
-        r.merchant_txn_no: {
+        LEFT JOIN orders o ON o.order_id = t.order_id
+        WHERE t.status = 'paid' AND t.icici_txn_id IS NOT NULL AND t.created_at >= :since
+    """), {"since": since}).fetchall()
+    return [{
+        "txn_id": r.icici_txn_id, "merchant_txn_no": r.merchant_txn_no,
+        "amount": round(float(r.amount or 0), 2), "paid_on": r.created_at.date(),
+        "order": r.order_id and {
             "order_id": r.order_id, "invoice_id": r.invoice_id,
             "invoice_number": r.invoice_number, "order_total": float(r.total_amount or 0),
-        }
-        for r in rows
-    }
+        },
+    } for r in rows]
 
 
 # --------------------------------------------------
 # SCAN — read only
 # --------------------------------------------------
-def scan(db: Session, session, creds: dict, headers: dict,
+def scan(db: Session, session, headers: dict,
          from_date: Optional[str] = None, to_date: Optional[str] = None) -> dict:
-    today = date.today()
-    end = _parse(to_date) or today
-    start = _parse(from_date) or end
+    end = _parse(to_date) or date.today()
+    start = _parse(from_date) or end - timedelta(days=6)
     if start > end:
         start, end = end, start
     if (end - start).days >= MAX_DAYS:
         start = end - timedelta(days=MAX_DAYS - 1)
 
-    raw, warnings = fetch_settled_rows(session, creds, start, end)
-    by_txn_no = load_txn_index(db)
-    by_utr = load_payment_index(db)["by_utr"]
+    # Read a lookback before the window too, so payouts just before it consume
+    # their own payments instead of leaving them to be mis-grouped here.
+    lead = start - timedelta(days=LOOKBACK_DAYS)
+    payouts = fetch_payouts(session, headers, lead, end)
+    payments = load_payments(db, lead - timedelta(days=LOOKBACK_DAYS))
+    groups, short = match_payouts(payouts, payments)
 
-    rows, seen = [], set()
-    for r in raw:
-        txn_id = str(r.get("txnID") or "").strip()
-        status = str(r.get("txnStatus") or "SUC").upper()
-        credited = _amt(r.get("settledAmount"))
-        if not txn_id or txn_id in seen or status != "SUC" or credited <= 0:
+    rows, unmatched, warnings = [], [], []
+    for po, group, fee in groups:
+        if po["date"] < start:
             continue
-        seen.add(txn_id)
-        gross = _amt(r.get("txnAmount")) or credited
-        rows.append({
-            "payment_id": txn_id,
-            "merchant_txn_no": r.get("merchantTxnNo"),
-            "settlement_utr": r.get("utr_no") or r.get("_payout_utr"),
-            "settlement_id": r.get("_settlement_id"),
-            "settled_on": _iso(r.get("settlementDate")) or r.get("_day"),
-            "credited": credited,
-            "gross": gross,
-            # What ICICI kept: the gap between paid and settled, whatever the
-            # charge fields say — they are only sent to "certified" merchants.
-            "fee": round(max(gross - credited, 0), 2),
-            "bank_charges": round(max(gross - credited, 0), 2),
-            "method": r.get("paymentMode"),
+        for p, charge in zip(group, spread_fee([p["amount"] for p in group], fee)):
+            rows.append(({
+                "payment_id": p["txn_id"],
+                "merchant_txn_no": p["merchant_txn_no"],
+                "settlement_utr": po["narration"],
+                "settled_on": po["date"].isoformat(),
+                "credited": round(p["amount"] - charge, 2),
+                "gross": p["amount"],
+                "fee": charge,
+                "bank_charges": charge,
+                "method": None,
+            }, p["order"]))
+
+    for po in short:
+        if po["date"] < start:
+            continue
+        unmatched.append({
+            "payment_id": po["ref"], "settlement_utr": po["narration"],
+            "settled_on": po["date"].isoformat(), "credited": po["amount"], "gross": po["amount"],
+            "reason": (f"Payout ₹{po['amount']:,.2f} doesn't equal any run of unsettled ICICI "
+                       f"payments before it (closest ₹{po['closest']:,.2f}) — e.g. a payment "
+                       "made outside the store checkout. Nothing will be posted for it."),
         })
 
-    def _order(row):
-        o = by_txn_no.get(row["merchant_txn_no"])
-        if o:
-            return o, "merchant_txn_no"
-        o = by_utr.get(row["payment_id"])
-        return (o, "txn_id") if o else (None, None)
-
+    with_invoice = [(b, o) for b, o in rows if o and o["invoice_id"]]
     invoice_cache: dict = {}
-    matched = [(row, *_order(row)) for row in rows]
-    prefetch_invoices(session, headers,
-                      [o["invoice_id"] for _, o, _ in matched if o and o["invoice_id"]],
-                      invoice_cache)
-    posted = posted_references_for(
-        headers, [row["payment_id"] for row, o, _ in matched if o and o["invoice_id"]]
-    )
+    prefetch_invoices(session, headers, [o["invoice_id"] for _, o in with_invoice], invoice_cache)
+    posted = posted_references_for(headers, [b["payment_id"] for b, _ in with_invoice])
 
-    proposals, unmatched = [], []
-    for row, order, how in matched:
+    proposals = []
+    for base, order in rows:
         if not order:
-            unmatched.append({**row, "reason": "No order carries this ICICI transaction"})
+            unmatched.append({**base, "reason": "Paid out, but no order carries this ICICI transaction"})
         elif not order["invoice_id"]:
-            unmatched.append({**row, "order_id": order["order_id"],
-                              "reason": "Order has no Zoho invoice yet"})
+            unmatched.append({**base, "order_id": order["order_id"],
+                              "reason": "Paid out, but the order has no Zoho invoice yet"})
         else:
-            proposals.append(build_proposal(row, order, how, row["payment_id"] in posted,
+            proposals.append(build_proposal(base, order, "payout", base["payment_id"] in posted,
                                             session, headers, invoice_cache))
+
+    waiting = [p for p in payments if start <= p["paid_on"] <= end
+               and not any(p["txn_id"] == q["txn_id"] for _, g, _ in groups for q in g)]
+    if waiting:
+        warnings.append(f"{len(waiting)} paid ICICI payment(s) in this range have no payout in the "
+                        "bank yet (₹{:,.2f}) — they appear once ICICI pays them out."
+                        .format(sum(p["amount"] for p in waiting)))
 
     return finish_scan(proposals, unmatched, warnings, len(rows),
                        from_date=start.isoformat(), to_date=end.isoformat(),
@@ -259,9 +228,25 @@ def _parse(value: Optional[str]) -> Optional[date]:
 
 
 if __name__ == "__main__":
-    # ponytail: self-check of the pure bits; the HTTP path is verified live.
-    assert _iso("28-07-2025") == _iso("20250728") == _iso("2025-07-28 12:00") == "2025-07-28"
-    assert _iso("junk") is None
-    key = "k"
-    assert secure_hash({"b": "2", "a": "1", "c": ""}, key) == hmac.new(b"k", b"12", hashlib.sha256).hexdigest()
+    # ponytail: self-check of the matcher on the live 1–4 Dec 2026 shape.
+    D = lambda d: date(2026, 12, d)
+    pay = lambda t, d, a: {"txn_id": t, "paid_on": D(d), "amount": a}
+    payments = [pay("a", 1, 5562), pay("b", 1, 6378), pay("c", 1, 3281), pay("d", 2, 2751),
+                pay("e", 3, 2781), pay("f", 3, 1941), pay("g", 4, 999)]
+    payouts = [{"ref": "x", "date": D(1), "amount": 50001},          # test UPI, no order
+               {"ref": "p2", "date": D(2), "amount": 15221},
+               {"ref": "p3", "date": D(3), "amount": 2751},
+               {"ref": "p4", "date": D(4), "amount": 4722}]
+    m, u = match_payouts(payouts, payments)
+    assert [(po["ref"], sorted(p["txn_id"] for p in g), fee) for po, g, fee in m] == [
+        ("p2", ["a", "b", "c"], 0), ("p3", ["d"], 0), ("p4", ["e", "f"], 0)]
+    assert [x["ref"] for x in u] == ["x"]
+    # weekend: one payout sweeps two days, with a 1% fee
+    m, u = match_payouts([{"ref": "w", "date": D(8), "amount": 99.0}],
+                         [pay("s", 6, 60), pay("t", 7, 40)])
+    assert m[0][2] == 1.0 and len(m[0][1]) == 2 and not u
+    # a payout short by more than a fee never matches
+    m, u = match_payouts([{"ref": "z", "date": D(8), "amount": 50}], [pay("s", 7, 100)])
+    assert not m and u[0]["closest"] == 100
+    assert spread_fee([60, 40], 1.0) == [0.6, 0.4] and round(sum(spread_fee([1, 1, 1], 0.1)), 2) == 0.1
     print("ok")

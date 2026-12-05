@@ -48,12 +48,13 @@ const GATEWAYS = {
     title: "ICICI PG Settlements",
     reading: "Reading ICICI…",
     idHeader: "ICICI transaction",
-    empty: "Press “Scan settlements” to read ICICI's settlement report.",
+    empty: "Press “Scan settlements” to read ICICI payouts from the ICICI BANK 828 feed.",
     blurb:
-      "Reads ICICI Orange PG's settlement report and matches each payment to its " +
-      "mtm-store order by the ICICI transaction. Applying posts a customer " +
-      "payment into the Zoho “ICICI mTm Store” account; any charge ICICI kept is " +
-      "booked as bank charges, so the invoice still closes in full.",
+      "Starts from each ICICI payout credited to ICICI BANK 828 and matches it to " +
+      "the paid store orders it covers, only when their total equals the credit — " +
+      "so nothing is marked paid before the money arrives. Applying posts a " +
+      "customer payment per invoice into the Zoho “ICICI mTm Store” account; any " +
+      "charge ICICI kept is booked as bank charges, so the invoice still closes in full.",
     warn:
       "Don't also match these ICICI credits by hand or by statement import in " +
       "Zoho — both create a customer payment, so doing both counts it twice.",

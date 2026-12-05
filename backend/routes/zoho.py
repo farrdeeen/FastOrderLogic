@@ -1823,13 +1823,6 @@ def razorpay_apply(
 # ICICI SETTLEMENTS — same scan/apply shape as Razorpay above, posting into the
 # Zoho "ICICI mTm Store" account. See services/icici_settlements.py.
 # --------------------------------------------------
-def _icici_creds() -> dict:
-    creds = icici_settlements.credentials()
-    if not creds:
-        raise HTTPException(500, "ICICI gateway credentials are not configured")
-    return creds
-
-
 @router.post("/icici/scan")
 def icici_scan(
     from_date: Optional[str] = None,
@@ -1840,10 +1833,13 @@ def icici_scan(
     _require_super_admin(user)
 
     with requests.Session() as session:
-        return icici_settlements.scan(
-            db, session, _icici_creds(), zoho_headers(),
-            from_date=(from_date or None), to_date=(to_date or None),
-        )
+        try:
+            return icici_settlements.scan(
+                db, session, zoho_headers(),
+                from_date=(from_date or None), to_date=(to_date or None),
+            )
+        except RuntimeError as exc:
+            raise HTTPException(502, str(exc))
 
 
 @router.post("/icici/apply")
