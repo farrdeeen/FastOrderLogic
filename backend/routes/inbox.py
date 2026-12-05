@@ -449,7 +449,7 @@ def wa_es_config(body: EsConfigIn, db: Session = Depends(get_db), user=Depends(r
 
 class ConnectIn(BaseModel):
     code: str
-    waba_id: str
+    waba_id: Optional[str] = ""
     phone_number_id: Optional[str] = ""
 
 

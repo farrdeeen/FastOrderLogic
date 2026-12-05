@@ -54,6 +54,7 @@ function runEmbeddedSignup({ appId, version, configId }) {
       try {
         const d = typeof e.data === "string" ? JSON.parse(e.data) : e.data;
         if (d?.type !== "WA_EMBEDDED_SIGNUP") return;
+        console.info("WA embedded signup event", d);
         if (String(d.event || "").startsWith("FINISH")) {
           session.phone_number_id = d.data?.phone_number_id;
           session.waba_id = d.data?.waba_id;
@@ -73,11 +74,11 @@ function runEmbeddedSignup({ appId, version, configId }) {
             const code = resp?.authResponse?.code;
             const started = Date.now();
             const wait = () => {
-              if (session.waba_id || session.cancelled || Date.now() - started > 6000) {
+              if (session.waba_id || session.cancelled || Date.now() - started > 3000) {
                 window.removeEventListener("message", onMessage);
                 if (!code) return reject(new Error(session.cancelled ? `Signup cancelled (${session.cancelled})` : "Signup was closed before finishing"));
-                // Business-app (coexistence) onboarding reports only waba_id; the server finds the number.
-                if (!session.waba_id) return reject(new Error("Meta did not report the connected account. Try again."));
+                // The FINISH event is optional: with only the code the server finds the
+                // WABA (debug_token) and the number itself.
                 resolve({ code, ...session });
               } else setTimeout(wait, 200);
             };

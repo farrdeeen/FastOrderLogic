@@ -186,8 +186,8 @@ def connect(db, user: str, code: str, waba_id: str, phone_number_id: str) -> dic
     if not (app_id and secret):
         raise ValueError("FACEBOOK_APP_ID / FACEBOOK_APP_SECRET are not set on the server")
     pid, waba = _digits(phone_number_id), _digits(waba_id)
-    if not (code and waba):
-        raise ValueError("Meta did not return the WhatsApp account — finish the popup and try again")
+    if not code:
+        raise ValueError("Meta did not return a signup code — finish the popup and try again")
     r = httpx.get(_graph("oauth/access_token"), timeout=20,
                   params={"client_id": app_id, "client_secret": secret, "code": code})
     if r.status_code != 200:
@@ -196,6 +196,15 @@ def connect(db, user: str, code: str, waba_id: str, phone_number_id: str) -> dic
     if not token:
         raise ValueError("Meta returned no access token")
     auth = {"Authorization": f"Bearer {token}"}
+    if not waba:  # the browser never got the FINISH event: ask Meta what the token was granted
+        dbg = httpx.get(_graph("debug_token"), timeout=20,
+                        params={"input_token": token, "access_token": f"{app_id}|{secret}"})
+        scopes = (dbg.json().get("data") or {}).get("granular_scopes") or [] if dbg.status_code == 200 else []
+        waba = next((_digits(t) for sc in scopes if sc.get("scope") == "whatsapp_business_management"
+                     for t in sc.get("target_ids") or []), "")
+        logger.info("wa_inbox connect: no FINISH event, debug_token gave waba=%s", waba or "none")
+        if not waba:
+            raise ValueError(f"Meta granted no WhatsApp account to this app: {dbg.text[:300]}")
     if not pid:  # business-app onboarding's FINISH event carries only waba_id
         nums = httpx.get(_graph(f"{waba}/phone_numbers"), headers=auth, timeout=20)
         pid = _digits(((nums.json().get("data") or [{}])[0] if nums.status_code == 200 else {}).get("id"))
