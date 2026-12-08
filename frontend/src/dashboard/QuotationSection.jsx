@@ -37,10 +37,11 @@ const SHIPPING_MODES = [
   ["per_set", "Multiple addresses (charge per set)"],
 ];
 const EMPTY = {
-  id: null, subject: "", valid_until: "", client: {}, items: [],
+  id: null, heading: "Quotation", subject: "", valid_until: "", client: {}, items: [],
   notes: "Prices are inclusive of GST.\nDelivery within 7-10 working days from the date of confirmed order.",
   shipping: { mode: "", charge: "", method: "" },
 };
+const HEADINGS = ["Quotation", "Price List", "Proforma Invoice", "Estimate", "Rate Card"];
 const fmtDate = (iso) =>
   iso ? new Date(`${iso}T00:00:00`).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : "";
 
@@ -127,7 +128,7 @@ export default function QuotationSection({ isMobile }) {
   };
 
   const payload = () => ({
-    subject: q.subject.trim(), notes: q.notes, client: q.client,
+    heading: q.heading.trim() || "Quotation", subject: q.subject.trim(), notes: q.notes, client: q.client,
     ref: q.id ? `MTM/Q/${q.id}` : "",
     valid_until: fmtDate(q.valid_until), valid_until_iso: q.valid_until,
     shipping: { ...q.shipping, charge: Number(q.shipping.charge) || 0 },
@@ -169,7 +170,7 @@ export default function QuotationSection({ isMobile }) {
       const r = await fetchSavedQuote(id);
       const p = r.payload;
       setQ({
-        ...EMPTY, id: r.id, subject: p.subject || r.name, notes: p.notes ?? EMPTY.notes,
+        ...EMPTY, id: r.id, heading: p.heading || "Quotation", subject: p.subject || r.name, notes: p.notes ?? EMPTY.notes,
         client: p.client || {}, items: (p.items || []).map((it) => ({ ...it, addons: it.addons || [] })),
         valid_until: p.valid_until_iso || "", shipping: { ...EMPTY.shipping, ...(p.shipping || {}) },
       });
@@ -213,6 +214,11 @@ export default function QuotationSection({ isMobile }) {
         <div style={card}>
           <div style={st.title}>Quotation details</div>
           <div style={st.grid}>
+            <label style={st.label}>Document heading
+              <input style={st.input} list="quote-headings" value={q.heading} placeholder="Quotation"
+                onChange={(e) => setQ({ ...q, heading: e.target.value })} />
+              <datalist id="quote-headings">{HEADINGS.map((h) => <option key={h} value={h} />)}</datalist>
+            </label>
             <label style={{ ...st.label, gridColumn: isMobile ? "1 / -1" : "span 2" }}>Subject
               <input style={st.input} value={q.subject} placeholder="e.g. SBI Kit"
                 onChange={(e) => setQ({ ...q, subject: e.target.value })} />

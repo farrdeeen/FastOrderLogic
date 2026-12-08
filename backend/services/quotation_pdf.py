@@ -180,6 +180,11 @@ def grouped_items(quote: dict) -> list:
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
+def heading(quote: dict) -> str:
+    """The document's title — 'Quotation' unless the user typed another (e.g. 'Price List')."""
+    return " ".join(str(quote.get("heading") or "").split()) or "Quotation"
+
+
 def _p(text, style="body") -> Paragraph:
     return Paragraph(escape(str(text or "")).replace("\n", "<br/>"), S[style])
 
@@ -291,7 +296,10 @@ def _header(quote: dict) -> list:
         ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
     ]))
     meta.hAlign = "RIGHT"
-    right = [_p("QUOTATION", "doc"), Spacer(1, 6), meta]
+    title = heading(quote).upper()
+    # Long headings ("PROFORMA INVOICE") step down a size instead of wrapping.
+    doc_style = S["doc"] if len(title) <= 10 else ParagraphStyle("docs", parent=S["doc"], fontSize=15, leading=18)
+    right = [Paragraph(escape(title), doc_style), Spacer(1, 6), meta]
 
     logo = _logo(23 * mm) or ""
     t = Table([[logo, co, right]], colWidths=[27 * mm, CONTENT_W - 27 * mm - 54 * mm, 54 * mm])
@@ -307,16 +315,16 @@ def _header(quote: dict) -> list:
 
 def _info_boxes(quote: dict) -> list:
     """'Quotation for' (only with client details) beside the quotation details box."""
-    details = [_p("QUOTATION DETAILS", "label"), Spacer(1, 4)]
+    details = [_p(f"{heading(quote).upper()} DETAILS", "label"), Spacer(1, 4)]
     if str(quote.get("subject") or "").strip():
         details.append(Paragraph(f"<b>Subject:</b> {escape(quote['subject'].strip())}", S["body"]))
-    details.append(Paragraph(f"<b>Items quoted:</b> {len(quote.get('items') or [])}", S["body"]))
+    details.append(Paragraph(f"<b>Items:</b> {len(quote.get('items') or [])}", S["body"]))
     if shipping_short(quote):
         details.append(Paragraph(f"<b>Shipping &amp; Packaging:</b> {escape(shipping_short(quote))}", S["body"]))
 
     lines = client_lines(quote.get("client"))
     if lines:
-        client = [_p("QUOTATION FOR", "label"), Spacer(1, 4)]
+        client = [_p("PREPARED FOR", "label"), Spacer(1, 4)]
         for i, (label, value) in enumerate(lines):
             client.append(_p(value, "bold") if i == 0 and label is None
                           else _p(value if label is None else f"{label}: {value}"))
@@ -518,7 +526,7 @@ def _footer(c, doc):
 
 
 def _later_header(quote: dict):
-    label = " · ".join(x for x in ("Quotation", quote.get("subject"), quote.get("ref")) if x)
+    label = " · ".join(x for x in (heading(quote), quote.get("subject"), quote.get("ref")) if x)
 
     def draw(c, doc):
         c.saveState()
@@ -557,7 +565,7 @@ def render_quotation(quote: dict) -> bytes:
 
     buf = io.BytesIO()
     doc = BaseDocTemplate(buf, pagesize=A4, leftMargin=MARGIN, rightMargin=MARGIN,
-                          title=str(quote.get("subject") or "").strip() or "Quotation", author=COMPANY["name"])
+                          title=str(quote.get("subject") or "").strip() or heading(quote), author=COMPANY["name"])
     first = Frame(MARGIN, 17 * mm, CONTENT_W, PAGE_H - 17 * mm - 12 * mm, id="first", showBoundary=0,
                   leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
     later = Frame(MARGIN, 17 * mm, CONTENT_W, PAGE_H - 17 * mm - 26 * mm, id="later", showBoundary=0,

@@ -144,6 +144,7 @@ def product_detail(product_id: int, _=Depends(require_quote)):
 
 # ─── PDF ─────────────────────────────────────────────────────────────────────
 class Quote(BaseModel):
+    heading: str = ""  # document title; blank = "Quotation"
     subject: str = ""
     ref: str = ""
     date: str = ""

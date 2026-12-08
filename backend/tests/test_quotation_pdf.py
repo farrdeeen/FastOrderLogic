@@ -8,7 +8,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from routes.quotation import _json_list
-from services.quotation_pdf import client_lines, grouped_items, render_quotation, set_price, shipping_text
+from services.quotation_pdf import client_lines, heading, grouped_items, render_quotation, set_price, shipping_text
 
 assert client_lines({"name": "JC Ventures", "phone": "  ", "email": None, "gstin": "23AAE"}) == [
     (None, "JC Ventures"), ("GSTIN", "23AAE")]
@@ -34,4 +34,6 @@ for mode in ("", "single", "per_set"):
 
 assert _json_list('"[{\\"name\\": \\"Bank\\", \\"options\\": [\\"SBI\\"]}]"') == [{"name": "Bank", "options": ["SBI"]}]
 assert _json_list('"[]"') == [] and _json_list(None) == [] and _json_list("not json") == []
+assert heading({}) == "Quotation" and heading({"heading": "  Price   List "}) == "Price List"
+assert render_quotation({**quote, "heading": "Proforma Invoice"})[:5] == b"%PDF-"
 print("ok")
