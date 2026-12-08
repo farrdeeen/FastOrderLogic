@@ -206,6 +206,42 @@ export async function exportSqlXlsx({ columns, rows, name }) {
   return res.data;
 }
 
+// Quotation tab (`quotation`) — corporate PDF from store products, saved by kit + bank.
+export async function searchQuoteProducts(q) {
+  const res = await api.get("/quotation/products", { params: { q } });
+  return res.data || [];
+}
+
+export async function fetchQuoteProduct(productId) {
+  const res = await api.get(`/quotation/products/${productId}`);
+  return res.data;
+}
+
+export async function downloadQuotePdf(quote) {
+  const res = await api.post("/quotation/pdf", quote, { responseType: "blob" });
+  return res.data;
+}
+
+export async function fetchSavedQuotes(q = "") {
+  const res = await api.get("/quotation/saved", { params: { q } });
+  return res.data || [];
+}
+
+export async function fetchSavedQuote(id) {
+  const res = await api.get(`/quotation/saved/${id}`);
+  return res.data;
+}
+
+// `id` present overwrites; returns {id}.
+export async function saveQuote(body) {
+  const res = await api.post("/quotation/saved", body);
+  return res.data;
+}
+
+export async function deleteSavedQuote(id) {
+  await api.delete(`/quotation/saved/${id}`);
+}
+
 // Reviews tab (`review-moderation`) — approve / reject before mtm-store shows them.
 export async function fetchReviews(status = "pending") {
   const res = await api.get("/reviews/moderation", { params: { status } });

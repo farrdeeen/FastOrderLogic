@@ -39,6 +39,7 @@ const STOCK_RECON_STORAGE_KEY = "fol_stock_recon_in_progress";
 const IndiaMartSection = lazy(() => import("./IndiaMartSection"));
 // Super-admin only and rarely opened — keep it out of the landing bundle too.
 const SqlQuerySection = lazy(() => import("./SqlQuerySection"));
+const QuotationSection = lazy(() => import("./QuotationSection"));
 const ReviewsSection = lazy(() => import("./ReviewsSection"));
 
 // ─── Tiny sparkline SVG ───────────────────────────────────────────────────────
@@ -636,6 +637,7 @@ export default function DashboardPage({ onOpenNav }) {
   const canSeeStockRecon = useFeature("stock-recon");
   const canSeePaymentRecon = useFeature("payment-recon");
   const canSeeSqlQuery = useFeature("sql-query");
+  const canSeeQuotation = useFeature("quotation");
   const canSeeReviews = useFeature("review-moderation");
   const { isAdmin } = useAccess();
   const { mode, setMode, dark } = useThemeController();
@@ -1006,6 +1008,7 @@ export default function DashboardPage({ onOpenNav }) {
         },
         { id: "reviews", label: "Reviews", show: canSeeReviews },
         { id: "sql_query", label: "SQL Query", show: canSeeSqlQuery },
+        { id: "quotation", label: "Quotation", show: canSeeQuotation },
       ].filter((tab) => tab.show),
     [
       failures.length,
@@ -1016,6 +1019,7 @@ export default function DashboardPage({ onOpenNav }) {
       canSeeStockRecon,
       canSeePaymentRecon,
       canSeeSqlQuery,
+      canSeeQuotation,
       canSeeReviews,
       isAdmin,
     ],
@@ -1417,6 +1421,13 @@ export default function DashboardPage({ onOpenNav }) {
       {activeTab === "sql_query" && canSeeSqlQuery && (
         <Suspense fallback={<div style={styles.emptyState}>Loading SQL console…</div>}>
           <SqlQuerySection isMobile={isMobile} />
+        </Suspense>
+      )}
+
+      {/* ══════════ QUOTATION TAB ══════════ */}
+      {activeTab === "quotation" && canSeeQuotation && (
+        <Suspense fallback={<div style={styles.emptyState}>Loading quotations…</div>}>
+          <QuotationSection isMobile={isMobile} />
         </Suspense>
       )}
 

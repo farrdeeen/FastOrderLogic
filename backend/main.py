@@ -121,6 +121,8 @@ app.include_router(indiamart_router)
 app.include_router(bulk_orders_router)
 from routes.sql_console import router as sql_console_router
 app.include_router(sql_console_router)
+from routes.quotation import router as quotation_router
+app.include_router(quotation_router)
 from routes.review_moderation import router as review_moderation_router
 app.include_router(review_moderation_router)
 # Calling module. Entirely additive: remove these two lines and drop its four

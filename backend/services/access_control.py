@@ -63,6 +63,8 @@ ALL_FEATURE_IDS = [
     "sql-query",
     # Approve / reject buyer reviews before mtm-store shows them.
     "review-moderation",
+    # Corporate quotation PDFs from store products — super admin by default.
+    "quotation",
 ]
 
 # The only features a demo account loses. Everything else matches super admin.
@@ -98,6 +100,7 @@ FEATURE_ALIASES = {
     },
     "sql-query": {"sql-query", "sql_query", "sqlquery", "sql"},
     "review-moderation": {"review-moderation", "review_moderation", "reviewmoderation", "reviews"},
+    "quotation": {"quotation", "quotations", "quote"},
 }
 
 ALIAS_TO_FEATURE = {
