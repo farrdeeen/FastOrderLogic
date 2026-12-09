@@ -46,14 +46,21 @@ def require_profit(user=Depends(get_current_user)):
     return user
 
 
-# Report scope — the same filter everywhere.
-_SCOPE = """
-    o.payment_status = 'paid'
-    AND COALESCE(o.order_status, '') <> 'REJECTED'
-    AND o.channel IN ('mtm-store', 'website', 'affiliate', 'AI_ASSISTANT')
+# Report scope — the dashboard's Approved rule (routes/dashboard.py _converted +
+# replacement + >100), on the online channels. One filter for every query here.
+_BASE = """
+    o.channel IN ('mtm-store', 'website', 'affiliate', 'AI_ASSISTANT')
     AND COALESCE(o.bulk_po, '') = ''
     AND o.created_at >= :start AND o.created_at < :end_excl
 """
+_APPROVED = """
+    LOWER(o.payment_status) IN ('paid', 'success', 'accepted')
+    AND o.awb_number IS NOT NULL AND TRIM(o.awb_number) <> ''
+    AND LEFT(UPPER(COALESCE(o.order_status, '')), 3) <> 'REJ'
+    AND INSTR(LOWER(COALESCE(o.invoice_number, '')), 'replace') = 0
+    AND o.total_amount > 100
+"""
+_SCOPE = f"{_BASE} AND {_APPROVED}"
 
 _PRICE_LOG_DDL = """
 CREATE TABLE IF NOT EXISTS purchase_price_log (
@@ -348,6 +355,30 @@ _SPEND_SQL = """
 """
 
 
+# Ad-attributed orders that did NOT make the Approved rule, with why. Info only:
+# their spend is already carried by the paid orders (build_report).
+_NOT_PAID_SQL = f"""
+    SELECT o.order_id, o.created_at, o.channel, o.total_amount, o.payment_status,
+           o.order_status, o.awb_number, LOWER(a.ad_platform) AS ad_platform,
+           a.ad_campaign_id, a.ad_id,
+           CASE
+             WHEN LEFT(UPPER(COALESCE(o.order_status, '')), 3) = 'REJ'
+                  AND LOWER(COALESCE(o.payment_status, '')) = 'cancelled' THEN 'Cancelled (no COD / not paid)'
+             WHEN LEFT(UPPER(COALESCE(o.order_status, '')), 3) = 'REJ' THEN 'Rejected'
+             WHEN LOWER(COALESCE(o.payment_status, '')) = 'cancelled' THEN 'Cancelled (no COD / not paid)'
+             WHEN LOWER(COALESCE(o.payment_status, '')) NOT IN ('paid', 'success', 'accepted') THEN 'Payment pending'
+             WHEN o.awb_number IS NULL OR TRIM(o.awb_number) = '' THEN 'Paid, not shipped'
+             ELSE 'Replacement / under 100'
+           END AS reason
+    FROM orders o
+    JOIN order_attribution a ON a.order_id = o.order_id
+    WHERE {_BASE}
+      AND COALESCE(a.ad_platform, '') <> '' AND o.channel <> 'AI_ASSISTANT'
+      AND NOT ({_APPROVED})
+    ORDER BY o.created_at
+"""
+
+
 def _iso(v):
     return v.isoformat(sep=" ") if isinstance(v, datetime) else v
 
@@ -364,6 +395,19 @@ def run_report(db, start: date, end: date) -> dict:
     report["totals"]["orders_total_amount"] = float(db.execute(
         text(f"SELECT COALESCE(SUM(o.total_amount), 0) FROM orders o WHERE {_SCOPE}"), p
     ).scalar())
+    np_rows = [dict(r) for r in db.execute(text(_NOT_PAID_SQL), p).mappings()]
+    by_reason = defaultdict(lambda: {"orders": 0, "amount": 0.0})
+    for r in np_rows:
+        r["created_at"] = _iso(r["created_at"])
+        r["total_amount"] = float(r["total_amount"] or 0)
+        g = by_reason[(r["ad_platform"], r["reason"])]
+        g["orders"] += 1
+        g["amount"] += r["total_amount"]
+    report["not_paid"] = {
+        "orders": np_rows,
+        "by_reason": [{"platform": k[0], "reason": k[1], "orders": v["orders"], "amount": _r(v["amount"])}
+                      for k, v in sorted(by_reason.items())],
+    }
     report["range"] = {"start": start.isoformat(), "end": end.isoformat()}
     return report
 

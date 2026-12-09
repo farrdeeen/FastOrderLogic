@@ -11,6 +11,7 @@ import {
   saveUnitCost,
 } from "./dashboardApi";
 import { saveBlob } from "../components/orders/helpers";
+import { BarRows, ChartCard, ColumnChart, ROLE, Waterfall, useChartTheme } from "./profitCharts";
 
 const VIEWS = [
   ["report", "Profit report"],
@@ -28,21 +29,21 @@ const inr = (v) =>
   v === null || v === undefined || v === ""
     ? "—"
     : Number(v).toLocaleString("en-IN", { maximumFractionDigits: 2, minimumFractionDigits: 0 });
+const rs = (v) => `₹${Math.round(Number(v) || 0).toLocaleString("en-IN")}`;
 const pct = (num, den) => (den ? `${((num / den) * 100).toFixed(1)}%` : "—");
 const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
-function monthPresets() {
+// Last 12 calendar months; the current one runs to today.
+function monthOptions() {
   const now = new Date();
-  return [0, 1, 2, 3, 4, 5].map((back) => {
+  return Array.from({ length: 12 }, (_, back) => {
     const first = new Date(now.getFullYear(), now.getMonth() - back, 1);
     const last = new Date(first.getFullYear(), first.getMonth() + 1, 0);
-    return {
-      label: first.toLocaleString("en-IN", { month: "short", year: "numeric" }),
-      start: iso(first),
-      end: iso(back === 0 ? now : last),
-    };
+    const name = first.toLocaleString("en-IN", { month: "long", year: "numeric" });
+    return { label: back === 0 ? `${name} (to date)` : name, start: iso(first), end: iso(back === 0 ? now : last) };
   });
 }
+const fmtDay = (s) => new Date(`${s}T00:00:00`).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
 
 // CSV + Excel of whatever table is on screen. Excel goes through the existing
 // /sql/export writer (super admins hold that grant), so no new export code.
@@ -70,9 +71,10 @@ const Flags = ({ flags }) =>
   ));
 
 export default function ProfitAdsSection({ isMobile }) {
-  const presets = useMemo(monthPresets, []);
+  const months = useMemo(monthOptions, []);
   const [view, setView] = useState("report");
-  const [range, setRange] = useState({ start: presets[1].start, end: presets[1].end });
+  const [month, setMonth] = useState(months[1].start);
+  const [range, setRange] = useState({ start: months[1].start, end: months[1].end });
   const [report, setReport] = useState(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -93,43 +95,73 @@ export default function ProfitAdsSection({ isMobile }) {
     if (view !== "prices") load();
   }, [load, view]);
 
+  const pickMonth = (v) => {
+    setMonth(v);
+    const m = months.find((x) => x.start === v);
+    if (m) setRange({ start: m.start, end: m.end });
+  };
+
   const card = isMobile ? { ...st.card, padding: 12 } : st.card;
 
   return (
     <div>
-      <div style={card}>
-        <div style={st.chips}>
+      <div style={{ ...card, padding: isMobile ? 14 : "20px 22px" }}>
+        <div style={st.hero}>
+          <div style={{ minWidth: 0 }}>
+            <div style={st.kicker}>Profit &amp; Ads</div>
+            <div style={st.h1}>
+              {view === "prices" ? "Purchase prices" : `${fmtDay(range.start)} – ${fmtDay(range.end)}`}
+            </div>
+            {view !== "prices" && (
+              <div style={st.meta}>
+                Approved orders only: paid, shipped (AWB), not rejected, not a replacement, over ₹100 ·
+                mtm-store, website, affiliate and AI assistant
+              </div>
+            )}
+          </div>
+          {view !== "prices" && (
+            <div style={st.rangeRow}>
+              <label style={st.fieldLabel}>
+                Month
+                <select style={st.select} value={month} onChange={(e) => pickMonth(e.target.value)}>
+                  {months.map((m) => <option key={m.start} value={m.start}>{m.label}</option>)}
+                  <option value="custom">Custom range…</option>
+                </select>
+              </label>
+              {month === "custom" && (
+                <>
+                  <label style={st.fieldLabel}>
+                    From
+                    <input type="date" style={st.select} value={range.start}
+                      onChange={(e) => setRange((r) => ({ ...r, start: e.target.value }))} />
+                  </label>
+                  <label style={st.fieldLabel}>
+                    To
+                    <input type="date" style={st.select} value={range.end}
+                      onChange={(e) => setRange((r) => ({ ...r, end: e.target.value }))} />
+                  </label>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+        <div style={st.tabs}>
           {VIEWS.map(([id, label]) => (
             <button key={id} type="button" onClick={() => setView(id)}
-              style={{ ...st.chip, ...(view === id ? st.chipActive : {}) }}>{label}</button>
+              style={{ ...st.tab, ...(view === id ? st.tabActive : {}) }}>{label}</button>
           ))}
+          {loading && <span style={{ ...st.meta, alignSelf: "center", marginLeft: "auto" }}>Loading…</span>}
         </div>
-        {view !== "prices" && (
-          <div style={st.rangeRow}>
-            {presets.map((p) => (
-              <button key={p.label} type="button" onClick={() => setRange({ start: p.start, end: p.end })}
-                style={{ ...st.chip, ...(range.start === p.start && range.end === p.end ? st.chipActive : {}) }}>
-                {p.label}
-              </button>
-            ))}
-            <input type="date" style={st.input} value={range.start}
-              onChange={(e) => setRange((r) => ({ ...r, start: e.target.value }))} />
-            <span style={st.meta}>to</span>
-            <input type="date" style={st.input} value={range.end}
-              onChange={(e) => setRange((r) => ({ ...r, end: e.target.value }))} />
-            {loading && <span style={st.meta}>Loading…</span>}
-          </div>
-        )}
         {error && <div style={st.err}>{error}</div>}
       </div>
 
       {view === "prices" && <PurchasePrices card={card} />}
       {view !== "prices" && report && (
-        <>
-          {view === "report" && <ProfitReport card={card} r={report} onReload={load} />}
-          {view === "ads" && <AdsPerformance card={card} r={report} />}
+        <div style={{ opacity: loading ? 0.55 : 1, transition: "opacity .2s" }}>
+          {view === "report" && <ProfitReport card={card} r={report} onReload={load} isMobile={isMobile} />}
+          {view === "ads" && <AdsPerformance card={card} r={report} isMobile={isMobile} />}
           {view === "usecases" && <UseCases card={card} r={report} />}
-        </>
+        </div>
       )}
     </div>
   );
@@ -250,13 +282,42 @@ function PurchasePrices({ card }) {
 }
 
 // ── Profit report ────────────────────────────────────────────────────────────
-function ProfitReport({ card, r, onReload }) {
+function ProfitReport({ card, r, onReload, isMobile }) {
   const [level, setLevel] = useState("items");
   const [costEdit, setCostEdit] = useState({});
   const [msg, setMsg] = useState("");
   const t = r.totals;
   const a = r.ad_spend;
   const gap = t.orders_total_amount - t.revenue;
+  const profitAfter = t.profit - a.unallocated;
+  const th = useChartTheme();
+
+  const daily = useMemo(() => {
+    const by = {};
+    for (const o of r.orders) {
+      const d = o.date.slice(0, 10);
+      by[d] = by[d] || { revenue: 0, profit: 0 };
+      by[d].revenue += o.revenue;
+      by[d].profit += o.profit;
+    }
+    const out = [];
+    for (let d = new Date(`${r.range.start}T00:00:00`); iso(d) <= r.range.end; d.setDate(d.getDate() + 1)) {
+      out.push({ day: iso(d), ...(by[iso(d)] || { revenue: 0, profit: 0 }) });
+    }
+    return out;
+  }, [r]);
+
+  const products = useMemo(() => {
+    const by = {};
+    for (const l of r.lines) {
+      const p = (by[l.product_id] = by[l.product_id] || { name: l.product || `#${l.product_id}`, revenue: 0, profit: 0, qty: 0, noCost: false });
+      p.revenue += l.revenue;
+      p.profit += l.profit;
+      p.qty += l.qty;
+      if (l.flags.includes("no_unit_cost")) p.noCost = true;
+    }
+    return Object.values(by).sort((x, y) => y.revenue - x.revenue).slice(0, 10);
+  }, [r]);
 
   const saveCost = async (line) => {
     const raw = costEdit[line.item_id];
@@ -288,28 +349,65 @@ function ProfitReport({ card, r, onReload }) {
 
   return (
     <>
-      <div style={card}>
-        <div style={st.statGrid}>
-          <Stat label="Revenue" value={inr(t.revenue)} sub={`${t.orders} orders · ${t.lines} lines`} />
-          <Stat label="Purchase cost" value={inr(t.line_cost)} sub={`${t.lines_missing_unit_cost} lines have no cost`} warn={t.lines_missing_unit_cost} />
-          <Stat label="Freight" value={inr(t.freight)} sub={`${t.orders_missing_freight} orders have no freight yet`} warn={t.orders_missing_freight} />
-          <Stat label="Ad cost (allocated)" value={inr(t.ad_cost)} sub={`bill ${inr(a.total)}`} />
-          <Stat label="Unallocated ad spend" value={inr(a.unallocated)} sub="spend with no attributed paid order" warn={a.unallocated} />
-          <Stat label="Profit after ads" value={inr(t.profit - a.unallocated)} sub={`margin ${pct(t.profit - a.unallocated, t.revenue)} · incl. unallocated`} />
-        </div>
-        {(t.lines_missing_unit_cost > 0 || t.orders_missing_freight > 0) && (
-          <div style={st.warn}>
-            Profit leaves out costs it does not have: {t.lines_missing_unit_cost} line(s) without a unit cost and{" "}
-            {t.orders_missing_freight} order(s) without courier freight. Those rows are flagged below, and the real profit is lower.
-          </div>
-        )}
-        {Math.abs(gap) > 0.01 && (
-          <div style={st.warn}>
-            Line revenue is ₹{inr(gap)} {gap > 0 ? "below" : "above"} the order totals (₹{inr(t.orders_total_amount)}): some orders
-            carry a delivery charge that isn&apos;t folded into their line prices.
-          </div>
-        )}
+      <div style={st.statGrid}>
+        <Stat label="Revenue" value={rs(t.revenue)} sub={`${t.orders} orders · ${t.qty} units`} />
+        <Stat label="Purchase cost" value={rs(t.line_cost)} sub={`${t.lines_missing_unit_cost} of ${t.lines} lines have no cost`} warn={t.lines_missing_unit_cost} />
+        <Stat label="Courier freight" value={rs(t.freight)} sub={`${t.orders_missing_freight} of ${t.orders} orders not billed yet`} warn={t.orders_missing_freight} />
+        <Stat label="Ad spend" value={rs(a.total)} sub={`₹${inr(a.allocated)} on paid orders · ₹${inr(a.unallocated)} unallocated`} />
+        <Stat label="Profit after ads" value={rs(profitAfter)} sub={`${pct(profitAfter, t.revenue)} margin`} tone={profitAfter < 0 ? "bad" : "good"} hero />
       </div>
+
+      {(t.lines_missing_unit_cost > 0 || t.orders_missing_freight > 0) && (
+        <div style={st.warn}>
+          <b>Profit is overstated until costs are complete.</b> {t.lines_missing_unit_cost} line(s) have no unit cost and{" "}
+          {t.orders_missing_freight} order(s) have no courier freight yet; those are left out, not counted as zero.
+          They are flagged in the table below.
+        </div>
+      )}
+      {Math.abs(gap) > 0.01 && (
+        <div style={st.note}>
+          Line revenue is ₹{inr(gap)} {gap > 0 ? "below" : "above"} the order totals (₹{inr(t.orders_total_amount)}): some orders
+          carry a delivery charge that isn&apos;t in their line prices.
+        </div>
+      )}
+
+      <div style={{ ...st.chartGrid, gridTemplateColumns: isMobile ? "1fr" : "minmax(0, 1fr) minmax(0, 1fr)" }}>
+        <ChartCard title="Where the revenue went"
+          note="Each bar takes its share out of revenue; the last bar is what is left."
+          legend={[
+            { label: "Revenue", color: th.c[ROLE.revenue] }, { label: "Purchase cost", color: th.c[ROLE.cost] },
+            { label: "Freight", color: th.c[ROLE.freight] }, { label: "Ads on paid orders", color: th.c[ROLE.ads] },
+            { label: "Unallocated ads", color: th.c[ROLE.unallocated] }, { label: "Profit after ads", color: th.c[ROLE.profit] },
+          ]}>
+          <Waterfall steps={[
+            { label: "Revenue", value: t.revenue, total: true, slot: ROLE.revenue },
+            { label: "Cost", value: t.line_cost, slot: ROLE.cost, sub: pct(t.line_cost, t.revenue) },
+            { label: "Freight", value: t.freight, slot: ROLE.freight, sub: pct(t.freight, t.revenue) },
+            { label: "Ads", value: t.ad_cost, slot: ROLE.ads, sub: pct(t.ad_cost, t.revenue) },
+            { label: "Unalloc.", value: a.unallocated, slot: ROLE.unallocated, sub: pct(a.unallocated, t.revenue) },
+            { label: "Profit", value: profitAfter, total: true, slot: ROLE.profit, sub: pct(profitAfter, t.revenue) },
+          ]} />
+        </ChartCard>
+        <ChartCard title="Revenue and profit by day"
+          note="Profit after the ad cost charged to each order. Unallocated spend is not split by day."
+          legend={[{ label: "Revenue", color: th.c[ROLE.revenue] }, { label: "Profit after ads", color: th.c[ROLE.profit] }]}>
+          <ColumnChart cats={daily.map((d) => ({ key: d.day, label: d.day.slice(8), full: fmtDay(d.day) }))}
+            series={[
+              { label: "Revenue", slot: ROLE.revenue, values: daily.map((d) => d.revenue) },
+              { label: "Profit after ads", slot: ROLE.profit, values: daily.map((d) => d.profit) },
+            ]} />
+        </ChartCard>
+      </div>
+
+      <ChartCard style={{ marginBottom: 16 }} title="Top 10 products by revenue"
+        note="Products marked “no cost” have lines without a purchase price, so their profit is overstated."
+        legend={[{ label: "Revenue", color: th.c[ROLE.revenue] }, { label: "Profit after ads", color: th.c[ROLE.profit] }]}>
+        <BarRows labelWidth={isMobile ? 120 : 260}
+          series={[{ label: "Revenue", slot: ROLE.revenue }, { label: "Profit after ads", slot: ROLE.profit }]}
+          rows={products.map((p) => ({
+            label: p.name, sub: `${p.qty} units${p.noCost ? " · no cost" : ""}`, values: [p.revenue, p.profit],
+          }))} />
+      </ChartCard>
 
       <div style={card}>
         <div style={st.head}>
@@ -428,11 +526,11 @@ function UnallocatedRow({ a, span }) {
   );
 }
 
-const Stat = ({ label, value, sub, warn }) => (
-  <div style={st.stat}>
+const Stat = ({ label, value, sub, warn, tone, hero }) => (
+  <div style={{ ...st.stat, ...(hero ? st.statHero : {}) }}>
     <div style={st.statLabel}>{label}</div>
-    <div style={st.statValue}>{value}</div>
-    <div style={{ ...st.meta, ...(warn ? { color: "var(--dt-amberText, #b45309)" } : {}) }}>{sub}</div>
+    <div style={{ ...st.statValue, ...(tone === "bad" ? { color: "var(--dt-redText)" } : tone === "good" ? { color: "var(--dt-successFg)" } : {}) }}>{value}</div>
+    <div style={{ ...st.meta, ...(warn ? { color: "var(--dt-warnFg)" } : {}) }}>{sub}</div>
   </div>
 );
 
@@ -440,8 +538,26 @@ const Stat = ({ label, value, sub, warn }) => (
 const ADS_COLS = ["Spend", "Impr.", "Clicks", "Paid orders", "Revenue", "Profit before ads", "Ad cost", "Profit after ads", "ROAS"];
 const adsCells = (x) => [x.spend, x.impressions, x.clicks, x.orders, x.revenue, x.profit_before_ads, x.ad_cost, x.profit_after_ads, x.roas];
 
-function AdsPerformance({ card, r }) {
+// Fixed order = fixed colour per outcome (palette slots 0..5).
+const OUTCOMES = ["Paid & shipped", "Cancelled (no COD / not paid)", "Rejected", "Payment pending", "Paid, not shipped", "Replacement / under 100"];
+
+function AdsPerformance({ card, r, isMobile }) {
   const [open, setOpen] = useState({});
+  const th = useChartTheme();
+  const np = r.not_paid || { by_reason: [] };
+  const platforms = [...new Set([...r.ads.map((p) => p.platform), ...np.by_reason.map((g) => g.platform)])].filter(Boolean);
+  const outcomeRows = platforms.map((pl) => {
+    const paid = r.ads.find((p) => p.platform === pl)?.orders || 0;
+    return {
+      label: pl[0].toUpperCase() + pl.slice(1),
+      values: OUTCOMES.map((o, i) => (i === 0 ? paid : np.by_reason.filter((g) => g.platform === pl && g.reason === o).reduce((x, g) => x + g.orders, 0))),
+    };
+  });
+  const usedOutcomes = OUTCOMES.map((o, i) => ({ label: o, slot: i })).filter((_, i) => outcomeRows.some((row) => row.values[i] > 0));
+  const allAdOrders = outcomeRows.reduce((x, row) => x + row.values.reduce((a2, b) => a2 + b, 0), 0);
+  const paidAdOrders = outcomeRows.reduce((x, row) => x + row.values[0], 0);
+  const spend = r.ad_spend.total || 0;
+  const adRevenue = r.ads.reduce((x, p) => x + (p.revenue || 0), 0);
   const flat = [];
   r.ads.forEach((p) => {
     flat.push([p.platform, "", "", ...adsCells(p)]);
@@ -456,6 +572,36 @@ function AdsPerformance({ card, r }) {
 
   return (
     <>
+      <div style={st.statGrid}>
+        <Stat label="Ad spend" value={rs(spend)} sub={`₹${inr(r.ad_spend.unallocated)} landed on no paid order`} warn={r.ad_spend.unallocated} />
+        <Stat label="Revenue from ad orders" value={rs(adRevenue)} sub={`${paidAdOrders} paid orders`} />
+        <Stat label="Return on ad spend" value={spend ? `${(adRevenue / spend).toFixed(1)}×` : "—"} sub="ad-order revenue ÷ spend" />
+        <Stat label="Ad orders that paid" value={pct(paidAdOrders, allAdOrders)} sub={`${paidAdOrders} of ${allAdOrders} orders from an ad click`}
+          tone={allAdOrders && paidAdOrders / allAdOrders < 0.5 ? "bad" : undefined} hero />
+        <Stat label="Spend per paid order" value={paidAdOrders ? rs(spend / paidAdOrders) : "—"} sub={`₹${allAdOrders ? inr(Math.round(spend / allAdOrders)) : "—"} per ad order of any kind`} />
+      </div>
+
+      <div style={{ ...st.chartGrid, gridTemplateColumns: isMobile ? "1fr" : "minmax(0, 1fr) minmax(0, 1fr)" }}>
+        <ChartCard title="What ad clicks turned into"
+          note="Orders from an ad click, by outcome. Only “Paid & shipped” counts toward profit; the spend behind the rest is carried by those."
+          legend={usedOutcomes.map((o) => ({ label: o.label, color: th.c[o.slot] }))}>
+          {outcomeRows.length ? (
+            <BarRows mode="stack" labelWidth={90} fmt={(v) => `${v} orders`}
+              series={OUTCOMES.map((o, i) => ({ label: o, slot: i }))} rows={outcomeRows} />
+          ) : <div style={st.empty}>No ad-attributed orders in this range.</div>}
+        </ChartCard>
+        <ChartCard title="Spend vs revenue by platform"
+          note="Revenue from paid orders attributed to the platform. Profit takes off product cost, freight and the platform's whole spend."
+          legend={[{ label: "Ad spend", color: th.c[ROLE.ads] }, { label: "Revenue", color: th.c[ROLE.revenue] }, { label: "Profit after its spend", color: th.c[ROLE.profit] }]}>
+          {r.ads.length ? (
+            <BarRows labelWidth={90}
+              series={[{ label: "Ad spend", slot: ROLE.ads }, { label: "Revenue", slot: ROLE.revenue }, { label: "Profit after its spend", slot: ROLE.profit }]}
+              rows={r.ads.map((p) => ({ label: p.platform[0].toUpperCase() + p.platform.slice(1), sub: p.roas ? `ROAS ${p.roas}×` : undefined,
+                values: [p.spend || 0, p.revenue || 0, (p.profit_before_ads || 0) - (p.spend || 0)] }))} />
+          ) : <div style={st.empty}>No ad spend in this range.</div>}
+        </ChartCard>
+      </div>
+
       <div style={card}>
         <div style={st.head}>
           <span style={st.title}>Platform → campaign → ad</span>
@@ -521,7 +667,58 @@ function AdsPerformance({ card, r }) {
           </table>
         </div>
       </div>
+
+      <NotPaidOrders card={card} r={r} />
     </>
+  );
+}
+
+function NotPaidOrders({ card, r }) {
+  const [open, setOpen] = useState(null);
+  const np = r.not_paid || { orders: [], by_reason: [] };
+  return (
+    <div style={card}>
+      <div style={st.head}>
+        <span style={st.title}>Ad orders that didn't count as paid</span>
+        <ExportButtons name={`ads-not-paid-${r.range.start}_${r.range.end}`}
+          columns={["Order", "Date", "Platform", "Campaign", "Ad", "Amount", "Payment", "Status", "AWB", "Reason"]}
+          rows={np.orders.map((o) => [o.order_id, o.created_at, o.ad_platform, o.ad_campaign_id, o.ad_id, o.total_amount,
+            o.payment_status, o.order_status, o.awb_number, o.reason])} />
+      </div>
+      <div style={st.meta}>
+        Orders from an ad click that fail the dashboard's Approved rule. Their spend is already carried by the paid
+        orders above; this shows what that spend also produced. Click a row for its orders.
+      </div>
+      {!np.by_reason.length && <div style={st.empty}>None in this range.</div>}
+      <div style={st.scroll}>
+        <table style={st.table}>
+          <thead><tr><th style={st.th}>Platform</th><th style={st.th}>Reason</th><th style={st.thR}>Orders</th><th style={st.thR}>Order value</th></tr></thead>
+          <tbody>
+            {np.by_reason.map((g) => {
+              const k = `${g.platform}|${g.reason}`;
+              return (
+                <Fragment key={k}>
+                  <tr style={{ cursor: "pointer" }} onClick={() => setOpen(open === k ? null : k)}>
+                    <td style={st.td}>{open === k ? "▾" : "▸"} {g.platform}</td>
+                    <td style={st.td}>{g.reason}</td>
+                    <td style={st.tdR}>{g.orders}</td>
+                    <td style={st.tdR}>{inr(g.amount)}</td>
+                  </tr>
+                  {open === k && np.orders.filter((o) => o.ad_platform === g.platform && o.reason === g.reason).map((o) => (
+                    <tr key={o.order_id}>
+                      <td style={{ ...st.td, paddingLeft: 20 }}>{o.order_id}</td>
+                      <td style={st.meta}>{o.created_at?.slice(0, 10)} · {o.payment_status}/{o.order_status} · {o.ad_campaign_id || "—"}</td>
+                      <td style={st.tdR} />
+                      <td style={st.tdR}>{inr(o.total_amount)}</td>
+                    </tr>
+                  ))}
+                </Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
   );
 }
 
@@ -536,6 +733,12 @@ function UseCases({ card, r }) {
           rows={r.use_cases.map((u) => [u.use_case || "(none given)", u.raw.join(" | "), u.count, u.revenue])} />
       </div>
       <div style={st.meta}>Grouped ignoring case and extra spaces. Click a row for its orders.</div>
+      {r.use_cases.some((u) => u.use_case) && (
+        <div style={{ margin: "14px 0 6px" }}>
+          <BarRows labelWidth={220} series={[{ label: "Revenue", slot: ROLE.revenue }]}
+            rows={r.use_cases.filter((u) => u.use_case).slice(0, 10).map((u) => ({ label: u.use_case, sub: `${u.count} orders`, values: [u.revenue] }))} />
+        </div>
+      )}
       <div style={st.scroll}>
         <table style={st.table}>
           <thead><tr><th style={st.th}>Use case</th><th style={st.th}>As typed</th><th style={st.thR}>Orders</th><th style={st.thR}>Revenue</th></tr></thead>
@@ -570,20 +773,29 @@ function UseCases({ card, r }) {
 
 const cellBase = { padding: "7px 10px", borderBottom: "1px solid var(--dt-border)", fontSize: 13, color: "var(--dt-text2)", verticalAlign: "top" };
 const st = {
-  card: { background: "var(--dt-surface)", border: "1px solid var(--dt-border)", borderRadius: 14, padding: 18, marginBottom: 16 },
+  card: { background: "var(--dt-surface)", border: "1px solid var(--dt-border2)", borderRadius: 14, padding: 18, marginBottom: 16 },
+  hero: { display: "flex", justifyContent: "space-between", alignItems: "flex-end", gap: 16, flexWrap: "wrap" },
+  kicker: { fontSize: 11.5, fontWeight: 800, letterSpacing: 1.2, textTransform: "uppercase", color: "var(--dt-accent)" },
+  h1: { fontSize: 22, fontWeight: 800, color: "var(--dt-text)", margin: "4px 0 4px", letterSpacing: -0.2 },
+  tabs: { display: "flex", gap: 2, flexWrap: "wrap", marginTop: 16, borderBottom: "1px solid var(--dt-border2)" },
+  tab: { padding: "9px 14px", border: "none", borderBottom: "2px solid transparent", marginBottom: -1, background: "transparent", color: "var(--dt-text4)", fontSize: 13.5, fontWeight: 700, cursor: "pointer" },
+  tabActive: { color: "var(--dt-text)", borderBottomColor: "var(--dt-accent)" },
+  fieldLabel: { display: "grid", gap: 4, fontSize: 11.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.6, color: "var(--dt-text4)" },
+  select: { fontSize: 14, fontWeight: 600, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--dt-border3)", background: "var(--dt-surface)", color: "var(--dt-text)", minWidth: 190, colorScheme: "light dark" },
   head: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap", marginBottom: 10 },
   title: { fontSize: 15, fontWeight: 800, color: "var(--dt-text)" },
   meta: { fontSize: 12.5, color: "var(--dt-text4)" },
   chips: { display: "flex", gap: 6, flexWrap: "wrap" },
   chip: { padding: "6px 12px", borderRadius: 999, border: "1px solid var(--dt-border2)", background: "var(--dt-surface)", color: "var(--dt-text2)", fontSize: 13, fontWeight: 700, cursor: "pointer" },
   chipActive: { background: "var(--dt-accent)", borderColor: "var(--dt-accent)", color: "#fff" },
-  rangeRow: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 12 },
+  rangeRow: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" },
   input: { fontSize: 14, padding: "6px 8px", borderRadius: 8, border: "1px solid var(--dt-border3)", background: "var(--dt-surface)", color: "var(--dt-text)" },
   btn: { padding: "6px 12px", borderRadius: 8, border: "1px solid var(--dt-border2)", background: "var(--dt-surface)", color: "var(--dt-text2)", fontSize: 12.5, fontWeight: 700, cursor: "pointer" },
   btnPrimary: { color: "#fff", border: "none", background: "linear-gradient(135deg, var(--dt-accent) 0%, var(--dt-accent2) 100%)" },
   err: { marginTop: 10, fontSize: 13, color: "var(--dt-redText)" },
   ok: { fontSize: 13, color: "var(--dt-infoFg)", background: "var(--dt-infoBg)", borderRadius: 10, padding: "8px 12px", margin: "8px 0" },
-  warn: { fontSize: 13, color: "#92400e", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 10, padding: "8px 12px", marginTop: 10 },
+  warn: { fontSize: 13, lineHeight: 1.5, color: "var(--dt-warnFg)", background: "var(--dt-warnBg)", border: "1px solid var(--dt-warnBorder)", borderRadius: 10, padding: "10px 14px", marginBottom: 12 },
+  note: { fontSize: 12.5, color: "var(--dt-text4)", marginBottom: 12 },
   empty: { padding: 16, textAlign: "center", color: "var(--dt-text4)", fontSize: 13 },
   scroll: { overflowX: "auto", maxHeight: 620, overflowY: "auto", marginTop: 8 },
   table: { width: "100%", borderCollapse: "collapse" },
@@ -593,12 +805,14 @@ const st = {
   tdNo: { ...cellBase, whiteSpace: "nowrap" },
   tdWrap: { ...cellBase, minWidth: 160, maxWidth: 320 },
   tdR: { ...cellBase, textAlign: "right", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" },
-  rowFlag: { background: "rgba(245, 158, 11, 0.07)" },
+  rowFlag: { background: "var(--dt-warnBg)" },
   totalRow: { fontWeight: 800, background: "var(--dt-surface2)" },
   sub: { background: "var(--dt-surface2)" },
-  flag: { display: "inline-block", fontSize: 11, fontWeight: 700, color: "#92400e", background: "#fef3c7", borderRadius: 6, padding: "1px 6px", marginRight: 4 },
-  statGrid: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 10 },
-  stat: { border: "1px solid var(--dt-border)", borderRadius: 12, padding: 12 },
-  statLabel: { fontSize: 11.5, fontWeight: 800, textTransform: "uppercase", color: "var(--dt-text4)" },
-  statValue: { fontSize: 22, fontWeight: 800, color: "var(--dt-text)", margin: "4px 0" },
+  flag: { display: "inline-block", fontSize: 11, fontWeight: 700, color: "var(--dt-warnFg)", background: "var(--dt-warnBg)", border: "1px solid var(--dt-warnBorder)", borderRadius: 6, padding: "0 6px", marginRight: 4 },
+  statGrid: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12, marginBottom: 12 },
+  stat: { background: "var(--dt-surface)", border: "1px solid var(--dt-border2)", borderRadius: 14, padding: "14px 16px" },
+  statHero: { borderColor: "var(--dt-accent)", boxShadow: "inset 0 3px 0 var(--dt-accent)" },
+  statLabel: { fontSize: 11.5, fontWeight: 800, letterSpacing: 0.6, textTransform: "uppercase", color: "var(--dt-text4)" },
+  statValue: { fontSize: 24, fontWeight: 800, color: "var(--dt-text)", margin: "6px 0 4px", letterSpacing: -0.3 },
+  chartGrid: { display: "grid", gap: 12, marginBottom: 16 },
 };
