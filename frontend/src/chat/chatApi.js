@@ -399,13 +399,18 @@ export async function fetchAppBrand() {
   return res.data;
 }
 
-export async function saveAppBrand({ name, mdLabel, staffLabel, logo = null, removeLogo = false }) {
+export async function saveAppBrand({ name, mdLabel, staffLabel, logo = null, removeLogo = false, photos = {} }) {
   const form = new FormData();
   form.append("name", name || "");
   form.append("md_label", mdLabel || "");
   form.append("staff_label", staffLabel || "");
   if (removeLogo) form.append("remove_logo", "true");
   if (logo) form.append("logo", logo);
+  for (const kind of ["md", "staff"]) {
+    const p = photos[kind];
+    if (p?.remove) form.append(`remove_${kind}_photo`, "true");
+    if (p?.file) form.append(`${kind}_photo`, p.file);
+  }
   const res = await api.post("/app-admin/brand", form);
   return res.data;
 }

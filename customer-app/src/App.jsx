@@ -364,8 +364,8 @@ function Login({ brand, onDone }) {
 // ── Chat list ────────────────────────────────────────────────────────────────
 
 function Avatar({ brand, kind, size = 49 }) {
-  if (kind === "md" && brand.logo_url)
-    return <img src={brand.logo_url} alt="" className="avatar" style={{ width: size, height: size }} />;
+  const photo = brand[`${kind}_photo`] || (kind === "md" ? brand.logo_url : "");
+  if (photo) return <img src={photo} alt="" className="avatar" style={{ width: size, height: size }} />;
   return (
     <div className={`avatar avatar-${kind}`} style={{ width: size, height: size, fontSize: size * 0.38 }}>
       {kind === "md" ? "MD" : <Icon name="contact" size={size * 0.6} color="#fff" />}

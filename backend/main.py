@@ -149,10 +149,46 @@ app.include_router(customer_app_admin_router)
 # config needs root to change. The host maps chat.dashproai.com/c/ here.
 from fastapi.staticfiles import StaticFiles as _CappStatic
 from pathlib import Path as _CappPath
+_CAPP_DIR = _CappPath(__file__).resolve().parent.parent / "frontend" / "dist" / "c"
+
+
+# index.html with the brand's name + logo as title / Open Graph tags, so a shared
+# install link previews as the app (WhatsApp etc. don't run JS). Registered
+# before the mount so it wins for the page itself; assets still come from the mount.
+@app.get("/capp/", include_in_schema=False)
+@app.get("/capp/index.html", include_in_schema=False)
+def _capp_index():
+    import html as _html
+    from fastapi.responses import HTMLResponse
+    from database import SessionLocal
+    from services import customer_app as _capp
+
+    page = (_CAPP_DIR / "index.html").read_text()
+    try:
+        with SessionLocal() as _d:
+            b = _capp.get_brand(_d)
+    except Exception:
+        b = {"name": "Chat", "icon_512": ""}
+    name = _html.escape(b["name"])
+    image = _html.escape(b.get("icon_512") or "https://chat.dashproai.com/c/icon-512.png")
+    desc = f"Chat with {name} — orders, payments and support."
+    tags = (
+        f'<meta name="description" content="{desc}" />'
+        f'<meta property="og:type" content="website" />'
+        f'<meta property="og:url" content="https://chat.dashproai.com/" />'
+        f'<meta property="og:title" content="{name}" />'
+        f'<meta property="og:description" content="{desc}" />'
+        f'<meta property="og:image" content="{image}" />'
+        f'<meta property="og:image:width" content="512" /><meta property="og:image:height" content="512" />'
+        f'<meta name="twitter:card" content="summary" />'
+    )
+    page = page.replace("<title>Chat</title>", f"<title>{name}</title>{tags}", 1)
+    return HTMLResponse(page, headers={"Cache-Control": "no-cache"})
+
+
 app.mount(
     "/capp",
-    _CappStatic(directory=str(_CappPath(__file__).resolve().parent.parent / "frontend" / "dist" / "c"),
-                html=True, check_dir=False),
+    _CappStatic(directory=str(_CAPP_DIR), html=True, check_dir=False),
     name="customer-app",
 )
 

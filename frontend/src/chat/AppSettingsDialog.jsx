@@ -1,9 +1,30 @@
 // src/chat/AppSettingsDialog.jsx
 // Super-admin settings for the customer chat app: its name, logo (which also
-// becomes the installed app's icon), thread labels and the install link.
+// becomes the installed app's icon), thread labels + profile photos and the install link.
 import { useEffect, useState } from "react";
 import { Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, TextField, Typography } from "@mui/material";
 import { fetchAppBrand, saveAppBrand } from "./chatApi";
+
+// One thread's profile photo: circle preview + change/remove. `value` = { file, remove }.
+// `fallbackSrc` = what the app shows with no photo (MD falls back to the logo).
+function ThreadPhoto({ current, value, onChange, fallback, fallbackSrc }) {
+  const src = value.file ? URL.createObjectURL(value.file) : value.remove ? "" : current;
+  const shown = src || fallbackSrc;
+  return (
+    <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+      <Box sx={{ width: 40, height: 40, borderRadius: "50%", background: "#dfe5e7", overflow: "hidden", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, color: "#667781" }}>
+        {shown ? <img src={shown} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : fallback}
+      </Box>
+      <Button component="label" size="small">
+        Photo
+        <input hidden type="file" accept="image/png,image/jpeg,image/webp" onChange={(e) => onChange({ file: e.target.files?.[0] || null, remove: false })} />
+      </Button>
+      {src && <Button size="small" color="error" onClick={() => onChange({ file: null, remove: true })}>Remove</Button>}
+    </Box>
+  );
+}
+
+const NO_PHOTOS = { md: { file: null, remove: false }, staff: { file: null, remove: false } };
 
 export const APP_INSTALL_URL = "https://chat.dashproai.com/";
 
@@ -14,6 +35,7 @@ export default function AppSettingsDialog({ open, onClose }) {
   const [staffLabel, setStaffLabel] = useState("");
   const [logo, setLogo] = useState(null);
   const [removeLogo, setRemoveLogo] = useState(false);
+  const [photos, setPhotos] = useState(NO_PHOTOS);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
 
@@ -22,6 +44,7 @@ export default function AppSettingsDialog({ open, onClose }) {
     setMsg("");
     setLogo(null);
     setRemoveLogo(false);
+    setPhotos(NO_PHOTOS);
     fetchAppBrand()
       .then((b) => {
         setBrand(b);
@@ -38,10 +61,11 @@ export default function AppSettingsDialog({ open, onClose }) {
     setBusy(true);
     setMsg("");
     try {
-      const b = await saveAppBrand({ name, mdLabel, staffLabel, logo, removeLogo });
+      const b = await saveAppBrand({ name, mdLabel, staffLabel, logo, removeLogo, photos });
       setBrand(b);
       setLogo(null);
       setRemoveLogo(false);
+      setPhotos(NO_PHOTOS);
       setMsg("Saved. Installed apps pick up the new name/icon on their next update.");
     } catch (e) {
       setMsg(e?.response?.data?.detail || "Save failed");
@@ -73,8 +97,14 @@ export default function AppSettingsDialog({ open, onClose }) {
           </Box>
         </Box>
         <Box sx={{ display: "flex", gap: 1 }}>
-          <TextField label="MD thread name" value={mdLabel} onChange={(e) => setMdLabel(e.target.value)} size="small" inputProps={{ maxLength: 24 }} />
-          <TextField label="Staff thread name" value={staffLabel} onChange={(e) => setStaffLabel(e.target.value)} size="small" inputProps={{ maxLength: 24 }} />
+          <Box sx={{ flex: 1, display: "flex", flexDirection: "column", gap: 1 }}>
+            <TextField label="MD thread name" value={mdLabel} onChange={(e) => setMdLabel(e.target.value)} size="small" inputProps={{ maxLength: 24 }} />
+            <ThreadPhoto current={brand?.md_photo} fallbackSrc={logo ? URL.createObjectURL(logo) : removeLogo ? "" : brand?.logo_url} value={photos.md} onChange={(v) => setPhotos((p) => ({ ...p, md: v }))} fallback="MD" />
+          </Box>
+          <Box sx={{ flex: 1, display: "flex", flexDirection: "column", gap: 1 }}>
+            <TextField label="Staff thread name" value={staffLabel} onChange={(e) => setStaffLabel(e.target.value)} size="small" inputProps={{ maxLength: 24 }} />
+            <ThreadPhoto current={brand?.staff_photo} value={photos.staff} onChange={(v) => setPhotos((p) => ({ ...p, staff: v }))} fallback="Staff" />
+          </Box>
         </Box>
         <Box sx={{ background: "#f0f2f5", borderRadius: 2, p: 1.5 }}>
           <Typography sx={{ fontSize: 12, color: "#667781", mb: 0.5 }}>Install link (share with customers)</Typography>

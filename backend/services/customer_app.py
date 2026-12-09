@@ -563,6 +563,8 @@ def get_brand(db: Session) -> dict:
         "icon_512": rows.get("brand_icon_512") or "",
         "md_label": (rows.get("brand_md_label") or "").strip() or "MD",
         "staff_label": (rows.get("brand_staff_label") or "").strip() or "Staff",
+        "md_photo": rows.get("brand_md_photo") or "",
+        "staff_photo": rows.get("brand_staff_photo") or "",
     }
 
 

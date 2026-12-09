@@ -460,6 +460,16 @@ def _png(data: bytes, size: int) -> bytes:
     return out.getvalue()
 
 
+def _avatar(data: bytes, size: int = 256) -> bytes:
+    """Center-crop to a square PNG — avatars render as circles, so no padding."""
+    from PIL import Image, ImageOps
+
+    img = ImageOps.fit(Image.open(io.BytesIO(data)).convert("RGB"), (size, size))
+    out = io.BytesIO()
+    img.save(out, "PNG")
+    return out.getvalue()
+
+
 @admin_router.get("/brand")
 def admin_brand(_=Depends(require_user), db: Session = Depends(get_db)):
     return svc.get_brand(db)
@@ -472,6 +482,10 @@ async def admin_brand_save(
     staff_label: Optional[str] = Form(None),
     remove_logo: bool = Form(False),
     logo: Optional[UploadFile] = File(None),
+    remove_md_photo: bool = Form(False),
+    md_photo: Optional[UploadFile] = File(None),
+    remove_staff_photo: bool = Form(False),
+    staff_photo: Optional[UploadFile] = File(None),
     _=Depends(require_super_admin),
     db: Session = Depends(get_db),
 ):
@@ -491,6 +505,15 @@ async def admin_brand_save(
         values["logo_url"] = save_media_bytes(data, logo.filename, "app/brand", logo.content_type)["public_url"]
         values["icon_192"] = save_media_bytes(icon192, "icon-192.png", "app/brand", "image/png")["public_url"]
         values["icon_512"] = save_media_bytes(icon512, "icon-512.png", "app/brand", "image/png")["public_url"]
+    for key, upload, remove in (("md_photo", md_photo, remove_md_photo), ("staff_photo", staff_photo, remove_staff_photo)):
+        if remove:
+            values[key] = ""
+        if upload is not None and upload.filename:
+            try:
+                png = _avatar(await upload.read())
+            except Exception:
+                raise HTTPException(status_code=400, detail="Profile photo must be an image (PNG/JPG/WebP)")
+            values[key] = save_media_bytes(png, f"{key}.png", "app/brand", "image/png")["public_url"]
     return svc.save_brand(db, values)
 
 
