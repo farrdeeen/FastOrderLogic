@@ -388,7 +388,12 @@ def list_conversations(
             (cs.lead_source = 'admin' AND NOT EXISTS (
                 SELECT 1 FROM chat_messages cm5
                 WHERE cm5.session_id = cs.id AND cm5.sender = 'user'
-            )) AS awaiting_reply
+            )) AS awaiting_reply,
+            EXISTS (
+                SELECT 1 FROM app_devices ad
+                WHERE ad.mobile = RIGHT(cs.phone_number, 10) COLLATE utf8mb4_unicode_ci
+                  AND ad.revoked_at IS NULL
+            ) AS on_app
             {match_select}
         FROM chat_sessions cs
         {extra_join}

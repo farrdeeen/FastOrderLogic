@@ -1,7 +1,7 @@
 // src/chat/ConversationsList.jsx
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Box, Typography, CircularProgress } from "@mui/material";
-import { Bell, Menu, Search, MessageCirclePlus, ExternalLink, Smartphone } from "lucide-react";
+import { Bell, Menu, Search, MessageCirclePlus, ExternalLink, Smartphone, BadgeCheck } from "lucide-react";
 import { fetchConversations } from "./chatApi";
 import NewMarketingMessageDialog from "./NewMarketingMessageDialog";
 import AppSettingsDialog from "./AppSettingsDialog";
@@ -457,6 +457,18 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
                     }}
                   >
                     {name}
+                    {Boolean(Number(conv.on_app)) && (
+                      <BadgeCheck
+                        size={15}
+                        strokeWidth={2.2}
+                        color="#fff"
+                        fill="#25D366"
+                        aria-label="On the app"
+                        style={{ marginLeft: 4, verticalAlign: "-2px", flexShrink: 0 }}
+                      >
+                        <title>On the app</title>
+                      </BadgeCheck>
+                    )}
                   </Typography>
                   <Typography
                     sx={{

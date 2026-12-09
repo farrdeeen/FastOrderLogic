@@ -467,8 +467,10 @@ async def tell_accounts(db, request_id: int) -> dict:
     of the accounts number's own last message. Outside that window the send
     still returns 200 and dies later as 131047, so check first and flag it on
     the dashboard instead of pretending it went."""
-    from services.chat_service import _wa_message_id, get_or_create_session, save_message
-    from services.payment_receipt_service import ACCOUNTS_PHONE, send_text_message, whatsapp_window_open
+    from services.chat_service import _wa_message_id, save_message
+    from services.payment_receipt_service import (
+        ACCOUNTS_PHONE, accounts_thread, send_text_message, whatsapp_window_open,
+    )
 
     r = db.execute(
         text("SELECT r.order_id, r.utr, r.amount_paise, r.receipt_status, r.receipt_error, o.receipt_number, "
@@ -499,12 +501,13 @@ async def tell_accounts(db, request_id: int) -> dict:
     msg += ("\nNo reply needed. Not in the bank statement? Switch Mac Payment Approvals OFF "
             "(Dashboard → Payment Recon) and tell the admin.")
     try:
-        session = get_or_create_session(db, ACCOUNTS_PHONE, "mTm Accounts")
-        if not whatsapp_window_open(db, session["id"]):
+        phone, session_id = accounts_thread(db)
+        # The app thread has no 24h window; only the WhatsApp fallback does.
+        if phone == ACCOUNTS_PHONE and not whatsapp_window_open(db, session_id):
             _event(db, f"Approved {r['order_id']}; accounts note not sent (WhatsApp 24h window closed)")
             return {"accounts_notified": False, "accounts_error": "window_closed"}
-        wa_id = _wa_message_id(await send_text_message(ACCOUNTS_PHONE, msg))
-        save_message(db, session["id"], "system", msg, wa_message_id=wa_id,
+        wa_id = _wa_message_id(await send_text_message(phone, msg))
+        save_message(db, session_id, "system", msg, wa_message_id=wa_id,
                      meta={"flow": "mac_payment_approved", "mac_request": request_id})
         if not wa_id:
             raise RuntimeError("no WhatsApp message id")

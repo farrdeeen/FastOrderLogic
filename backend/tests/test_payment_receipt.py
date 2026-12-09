@@ -86,6 +86,32 @@ def test_whatsapp_window():
         db.close()
 
 
+def test_accounts_thread():
+    """Notes go to the accountant's MD app thread while they are logged in to
+    the app, and fall back to WhatsApp when they are not (or no app tables)."""
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    db = sessionmaker(bind=create_engine("sqlite://"))()
+    wa = prs.get_or_create_session
+    prs.get_or_create_session = lambda _db, phone, name="": {"id": 568}
+    try:
+        assert prs.accounts_thread(db) == (prs.ACCOUNTS_PHONE, 568), "no app tables → WhatsApp"
+        db.execute(text("CREATE TABLE app_devices (mobile TEXT, revoked_at DATETIME)"))
+        db.execute(text("CREATE TABLE chat_sessions (id INT, phone_number TEXT)"))
+        md = f"md:{prs.ACCOUNTS_PHONE[-10:]}"
+        db.execute(text("INSERT INTO chat_sessions VALUES (8341, :p)"), {"p": md})
+        db.execute(text("INSERT INTO app_devices VALUES (:m, :r)"),
+                   {"m": prs.ACCOUNTS_PHONE[-10:], "r": datetime.now()})
+        assert prs.accounts_thread(db)[0] == prs.ACCOUNTS_PHONE, "revoked device → WhatsApp"
+        db.execute(text("INSERT INTO app_devices VALUES (:m, NULL)"), {"m": prs.ACCOUNTS_PHONE[-10:]})
+        assert prs.accounts_thread(db) == (md, 8341)
+        assert prs.is_accounts_app_thread(md) and not prs.is_accounts_app_thread("md:9999999999")
+    finally:
+        prs.get_or_create_session = wa
+        db.close()
+
+
 def test_gateway_autosend():
     """The production SELECT + claim of autosend_gateway_receipts, run against
     real SQLite. Only a Razorpay `pay_…` capture may be receipted on its own —

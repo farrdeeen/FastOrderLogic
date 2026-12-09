@@ -448,19 +448,59 @@ async def autosend_gateway_receipts(db, limit: int = 10) -> int:
     return sent
 
 
+def accounts_thread(db) -> tuple:
+    """(phone, session_id) to write to the accountant on. Their MD thread in the
+    customer app when they are logged in there (no 24h window, nothing dies as
+    131047); WhatsApp otherwise. Replies count from either one."""
+    mobile = ACCOUNTS_PHONE[-10:]
+    try:
+        on_app = db.execute(text(
+            "SELECT 1 FROM app_devices WHERE mobile = :m AND revoked_at IS NULL LIMIT 1"
+        ), {"m": mobile}).first()
+    except Exception:  # app tables not created (tests, fresh DB): WhatsApp it is
+        db.rollback()
+        on_app = None
+    if on_app:
+        from services.customer_app import session_id_for, thread_phone
+        return thread_phone("md", mobile), session_id_for(db, mobile, "md")
+    return ACCOUNTS_PHONE, get_or_create_session(db, ACCOUNTS_PHONE, "mTm Accounts")["id"]
+
+
+def is_accounts_app_thread(phone: str) -> bool:
+    return phone == f"md:{ACCOUNTS_PHONE[-10:]}"
+
+
+async def handle_accounts_message(db, session_id: int, phone: str, text_body: str,
+                                  quoted: Optional[dict], reply_to_wa_id: str) -> None:
+    """Everything the accounts number can type, from WhatsApp or its MD app
+    thread: an admin order, a bill card, a serial entry, or "received"."""
+    from services.admin_order_service import is_admin_order, place_admin_order
+    if is_admin_order(text_body):
+        await _reply_to_accounts(db, session_id, phone, await place_admin_order(db, text_body))
+        return
+    from services import admin_bill_service
+    if await admin_bill_service.handle_text(db, session_id, phone, text_body, reply_to_wa_id):
+        return
+    from services.admin_serial_service import is_serial_entry, place_serial_entry
+    if is_serial_entry(text_body):
+        await _reply_to_accounts(db, session_id, phone, place_serial_entry(db, text_body))
+        return
+    await handle_accounts_reply(db, session_id, phone, text_body, quoted)
+
+
 async def post_payment_check(db, order_id: str, utr: str, amount: float) -> dict:
     """Put the staff payment line into the accounts chat — the same message a
     staffer would type there — so the accountant can quote-reply "received".
     Called from the order lightbox when staff tick "full amount received"."""
     amount_text = f"{amount:.2f}".rstrip("0").rstrip(".")
     line = f"Order: {order_id}, UTR: {utr}, Amount: {amount_text}, Date: {datetime.now():%d/%m/%Y}"
-    session = get_or_create_session(db, ACCOUNTS_PHONE, "mTm Accounts")
+    phone, session_id = accounts_thread(db)
     message_id = save_message(
-        db, session["id"], "ai", line,
+        db, session_id, "ai", line,
         meta={"flow": "operator", "operator": True, "payment_check": order_id},
     )
     try:
-        wa_resp = await send_text_message(ACCOUNTS_PHONE, line)
+        wa_resp = await send_text_message(phone, line)
         wa_id = _wa_message_id(wa_resp)
         if not wa_id:
             raise RuntimeError(str((wa_resp or {}).get("error") or wa_resp or "no message id"))

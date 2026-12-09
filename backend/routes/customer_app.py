@@ -310,7 +310,39 @@ async def thread_send(
     if kind == "staff":
         background.add_task(_run_staff_ai, mobile, sid, message, client_id or f"app-{msg_id}",
                             (rmeta or {}).get("wa_id") or "", msg_id, app_media, caption)
+    elif _is_accounts_md(svc.thread_phone(kind, mobile)):
+        background.add_task(_run_accounts, sid, svc.thread_phone(kind, mobile), message, rmeta, app_media, caption)
     return svc.serialize(row)
+
+
+def _is_accounts_md(phone: str) -> bool:
+    from services.payment_receipt_service import is_accounts_app_thread
+    return is_accounts_app_thread(phone)
+
+
+async def _run_accounts(session_id: int, phone: str, message: str, rmeta: Optional[dict],
+                        media: Optional[dict], caption: str) -> None:
+    """The accounts number writing in its MD thread gets exactly what its
+    WhatsApp chat gets: "received" quote-replies, admin orders, serial entries
+    and bills. Its own DB session — the request's is closed by now."""
+    from services import admin_bill_service
+    from services.payment_receipt_service import handle_accounts_message
+
+    quoted_wa_id = (rmeta or {}).get("wa_id") or ""
+    db = SessionLocal()
+    try:
+        if media:
+            if admin_bill_service.is_bill_caption(caption) or admin_bill_service.is_bill_reply(db, quoted_wa_id):
+                await admin_bill_service.handle_media(
+                    db, session_id, phone, {"path": media["path"], "mime": media["mime"], "name": media["name"]},
+                    caption, quoted_wa_id,
+                )
+        else:
+            await handle_accounts_message(db, session_id, phone, message, rmeta, quoted_wa_id)
+    except Exception:
+        logger.exception("Accounts message in MD thread %s failed", session_id)
+    finally:
+        db.close()
 
 
 async def _run_staff_ai(mobile: str, session_id: int, message: str, turn_id: str, reply_to_wa_id: str,
