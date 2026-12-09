@@ -809,7 +809,7 @@ function AppInner() {
             <IncomingCallBar onOpenCall={() => setActivePage("calling")} />
           </Suspense>
         )}
-        {stockReconBanner?.active && canUseFeature(access, "stock-recon") && (
+        {stockReconBanner?.active && canUseFeature(access, "stock-recon") && !access.isSuperAdmin && (
           <Box
             role="button"
             tabIndex={0}

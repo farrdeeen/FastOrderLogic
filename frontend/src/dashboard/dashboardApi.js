@@ -267,3 +267,24 @@ export async function editReviewTemplate(language, body) {
   const res = await api.post("/reviews/flow/template", { language, body });
   return res.data;
 }
+
+// Profit & Ads tab (super admin only) — backend: routes/profit.py.
+export async function fetchProfitProducts() {
+  const res = await api.get("/profit/products");
+  return res.data || [];
+}
+
+export async function savePurchasePrice(productId, purchasePrice) {
+  const res = await api.put(`/profit/products/${productId}`, { purchase_price: purchasePrice });
+  return res.data;
+}
+
+export async function saveUnitCost(itemId, unitCost) {
+  const res = await api.put(`/profit/items/${itemId}/unit-cost`, { unit_cost: unitCost });
+  return res.data;
+}
+
+export async function fetchProfitReport(start, end) {
+  const res = await api.get("/profit/report", { params: { start, end } });
+  return res.data;
+}

@@ -123,6 +123,8 @@ from routes.sql_console import router as sql_console_router
 app.include_router(sql_console_router)
 from routes.quotation import router as quotation_router
 app.include_router(quotation_router)
+from routes.profit import router as profit_router, start_unit_cost_freezer
+app.include_router(profit_router)
 from routes.review_moderation import router as review_moderation_router
 app.include_router(review_moderation_router)
 # Calling module. Entirely additive: remove these two lines and drop its four
@@ -285,6 +287,13 @@ async def on_startup():
     except Exception as exc:
         import logging
         logging.getLogger(__name__).warning("Order watcher failed to start: %s", exc)
+
+    # Profit & Ads: nightly order_items.unit_cost freeze (idempotent UPDATE).
+    try:
+        start_unit_cost_freezer()
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Unit cost freezer failed to start: %s", exc)
 
     start_wix_auto_sync()
     start_order_notify_poller()

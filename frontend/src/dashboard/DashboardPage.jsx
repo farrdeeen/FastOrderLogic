@@ -41,6 +41,7 @@ const IndiaMartSection = lazy(() => import("./IndiaMartSection"));
 const SqlQuerySection = lazy(() => import("./SqlQuerySection"));
 const QuotationSection = lazy(() => import("./QuotationSection"));
 const ReviewsSection = lazy(() => import("./ReviewsSection"));
+const ProfitAdsSection = lazy(() => import("./ProfitAdsSection"));
 
 // ─── Tiny sparkline SVG ───────────────────────────────────────────────────────
 function Sparkline({ data, color = "#6ee7b7", height = 36 }) {
@@ -633,13 +634,16 @@ export default function DashboardPage({ onOpenNav }) {
   const canSeeAiFailures = useFeature("ai-failures");
   const canSeeInvoicePending = useFeature("invoice-pending");
   // Demo accounts are denied "stock-recon" inside canUseFeature — see
-  // DEMO_DENIED_FEATURES in auth/accessControl.js.
-  const canSeeStockRecon = useFeature("stock-recon");
+  // DEMO_DENIED_FEATURES in auth/accessControl.js. Removed from the super admin
+  // dashboard on request; managers/admins granted it via fol_features keep it.
+  const { isAdmin, isSuperAdmin, isDemo } = useAccess();
+  // Purchase prices and margins: super admin only, never demo (routes/profit.py enforces it).
+  const canSeeProfit = isSuperAdmin && !isDemo;
+  const canSeeStockRecon = useFeature("stock-recon") && !isSuperAdmin;
   const canSeePaymentRecon = useFeature("payment-recon");
   const canSeeSqlQuery = useFeature("sql-query");
   const canSeeQuotation = useFeature("quotation");
   const canSeeReviews = useFeature("review-moderation");
-  const { isAdmin } = useAccess();
   const { mode, setMode, dark } = useThemeController();
   const isMobile = useIsMobile();
   const isWide = !useIsMobile(1700); // large monitor (27") — use full screen width
@@ -1009,6 +1013,7 @@ export default function DashboardPage({ onOpenNav }) {
         { id: "reviews", label: "Reviews", show: canSeeReviews },
         { id: "sql_query", label: "SQL Query", show: canSeeSqlQuery },
         { id: "quotation", label: "Quotation", show: canSeeQuotation },
+        { id: "profit_ads", label: "Profit & Ads", show: canSeeProfit },
       ].filter((tab) => tab.show),
     [
       failures.length,
@@ -1021,6 +1026,7 @@ export default function DashboardPage({ onOpenNav }) {
       canSeeSqlQuery,
       canSeeQuotation,
       canSeeReviews,
+      canSeeProfit,
       isAdmin,
     ],
   );
@@ -1428,6 +1434,13 @@ export default function DashboardPage({ onOpenNav }) {
       {activeTab === "quotation" && canSeeQuotation && (
         <Suspense fallback={<div style={styles.emptyState}>Loading quotations…</div>}>
           <QuotationSection isMobile={isMobile} />
+        </Suspense>
+      )}
+
+      {/* ══════════ PROFIT & ADS TAB ══════════ */}
+      {activeTab === "profit_ads" && canSeeProfit && (
+        <Suspense fallback={<div style={styles.emptyState}>Loading profit report…</div>}>
+          <ProfitAdsSection isMobile={isMobile} />
         </Suspense>
       )}
 
