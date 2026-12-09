@@ -1228,10 +1228,11 @@ export default function ChatInfoPanel({
         )}
       </Box>
 
-      {/* ── AI / Human toggle (WhatsApp only: app threads are always human) ── */}
-      {appThreadKind(chat.phone) ? (
-        <AppDevicesSection sessionId={chat.id} />
-      ) : (
+      {/* ── App devices (customer-app threads) ── */}
+      {appThreadKind(chat.phone) && <AppDevicesSection sessionId={chat.id} />}
+
+      {/* ── AI / Human toggle (not on the MD's app thread: always human) ── */}
+      {appThreadKind(chat.phone) !== "md" && (
         <Box sx={chatStyles.infoPanelSection}>
           <HumanTogglePanel
             chat={chat}

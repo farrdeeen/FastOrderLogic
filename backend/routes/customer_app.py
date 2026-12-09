@@ -16,7 +16,7 @@ import os
 import time
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -234,6 +234,7 @@ async def thread_send(
     contact_name: str = Form(""),
     contact_phone: str = Form(""),
     file: Optional[UploadFile] = File(None),
+    background: BackgroundTasks = None,
     dev: dict = Depends(current_device),
     db: Session = Depends(get_db),
 ):
@@ -253,6 +254,7 @@ async def thread_send(
     if rmeta:
         meta["reply_to"] = rmeta
 
+    app_media = None
     if file is not None and file.filename:
         data = await file.read()
         if not data:
@@ -277,6 +279,7 @@ async def thread_send(
             "file_name": saved["filename"],
             "file_size": saved["size"],
         })
+        app_media = {"path": saved["path"], "url": saved["public_url"], "mime": ctype, "name": saved["filename"]}
         if voice:
             meta["voice"] = True
         if duration:
@@ -304,7 +307,52 @@ async def thread_send(
     row = db.execute(text(
         "SELECT id, wa_message_id, sender, message, meta, status, timestamp FROM chat_messages WHERE id = :id"
     ), {"id": msg_id}).mappings().first()
+    if kind == "staff":
+        background.add_task(_run_staff_ai, mobile, sid, message, client_id or f"app-{msg_id}",
+                            (rmeta or {}).get("wa_id") or "", msg_id, app_media, caption)
     return svc.serialize(row)
+
+
+async def _run_staff_ai(mobile: str, session_id: int, message: str, turn_id: str, reply_to_wa_id: str,
+                        msg_id: Optional[int] = None, media: Optional[dict] = None, caption: str = "") -> None:
+    """The Staff thread is AI-first: the same pipeline as a WhatsApp message
+    (brain, orders, payment links), on the app thread. Its own DB session — the
+    request's is closed by now. The pipeline itself stops when staff have taken
+    the chat over (is_human), exactly as on WhatsApp."""
+    from services import chat_service
+
+    db = SessionLocal()
+    try:
+        human = db.execute(text("SELECT is_human FROM chat_sessions WHERE id = :sid"), {"sid": session_id}).scalar()
+        if human:
+            return
+        svc.set_typing(db, session_id, "agent")  # customer sees "typing…" while the AI composes
+        phone = svc.thread_phone("staff", mobile)
+        if media:
+            # Photos get the WhatsApp photo pipeline: a vision reading, the
+            # payment-proof check, then product search. Voice/video/files get
+            # its "please type it" reply, as on WhatsApp.
+            await chat_service.handle_inbound_media(
+                db=db, phone=phone, media_url=media["url"], media_type=media["mime"],
+                filename=media["name"], wa_message_id=turn_id, reply_to_wa_id=reply_to_wa_id,
+                caption=caption, saved_message_id=msg_id, local_path=media["path"],
+            )
+        else:
+            await chat_service.handle_inbound_message(
+                db=db, phone=phone, text_body=message,
+                wa_message_id=turn_id, reply_to_wa_id=reply_to_wa_id, already_saved=True,
+            )
+    except Exception:
+        logger.exception("Staff-thread AI reply failed for session %s", session_id)
+    finally:
+        try:
+            db.execute(text(
+                "UPDATE chat_sessions SET typing_by = NULL, typing_until = NULL, updated_at = NOW() "
+                "WHERE id = :sid AND typing_by = 'agent'"), {"sid": session_id})
+            db.commit()
+        except Exception:
+            db.rollback()
+        db.close()
 
 
 class EditBody(BaseModel):

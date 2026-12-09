@@ -41,6 +41,9 @@ if TEST_DB:
 
 from services import customer_app as svc  # noqa: E402
 from services import whatsapp_service  # noqa: E402
+from services import chat_service as _cs  # noqa: E402
+
+_REAL_PIPELINE = _cs.handle_inbound_message  # the fixture stubs the module attribute
 
 
 # ── 1. pure ──────────────────────────────────────────────────────────────────
@@ -105,6 +108,16 @@ def client():
         return {"sub": f"user_{role}", "fol_name": role.title(), "fol_is_super_admin": role in ("sa", "demo"),
                 "fol_is_demo": role == "demo", "fol_access": ["chat"], "fol_features": []}
 
+    # Never reach the live LLM from tests: the Staff thread's bot runner gets
+    # no-op pipelines unless a test patches in a recorder.
+    from services import chat_service
+
+    async def _quiet(**_kw):
+        return ""
+
+    chat_service.handle_inbound_message = _quiet
+    chat_service.handle_inbound_media = _quiet
+
     app = FastAPI()
     app.include_router(router)
     app.include_router(admin_router)
@@ -114,6 +127,13 @@ def client():
 
 
 def _login(client):
+    from sqlalchemy import text
+    from database import SessionLocal
+
+    db = SessionLocal()  # each login starts under the 3-codes-per-15-min limit
+    db.execute(text("DELETE FROM app_otps WHERE mobile = :m"), {"m": MOBILE})
+    db.commit()
+    db.close()
     r = client.post("/app/otp/send", json={"mobile": "+91 " + MOBILE})
     assert r.status_code == 200, r.text
     code = r.json()["dev_code"]
@@ -144,7 +164,8 @@ def test_login_threads_and_linking(client):
     assert [r["phone_number"] for r in rows] == [f"md:{MOBILE}", f"st:{MOBILE}"]
     assert {r["channel"] for r in rows} == {"app_md", "app_staff"}
     assert all(r["customer_id"] and r["offline_customer_id"] for r in rows)  # both tables
-    assert all(r["is_human"] == 1 for r in rows)  # bot + follow-up poller stay off
+    # MD is the super admin's own line (never the bot); Staff starts AI-first.
+    assert {r["phone_number"]: r["is_human"] for r in rows} == {f"md:{MOBILE}": 1, f"st:{MOBILE}": 0}
     assert h["Authorization"][7:] not in token_hashes  # stored hashed only
 
 
@@ -224,3 +245,100 @@ def test_sync_returns_on_change_and_logout_revokes(client):
     assert nxt["changed"] and nxt["fp"] != fp
     assert client.post("/app/logout", headers=h).status_code == 200
     assert client.get("/app/me", headers=h).status_code == 401
+
+
+@needs_db
+def test_staff_thread_runs_the_bot_md_does_not(client, monkeypatch):
+    """Staff is AI-first: a customer message there goes through the same bot
+    pipeline as WhatsApp, keyed on the app thread ('st:<mobile>'), with the
+    already-saved message not saved twice. MD never reaches the bot, and a
+    staff takeover (is_human) stops it."""
+    import routes.customer_app as capp
+    from services import chat_service
+
+    calls = []
+
+    async def fake_pipeline(**kw):
+        calls.append(kw)
+        return ""
+
+    monkeypatch.setattr(chat_service, "handle_inbound_message", fake_pipeline)
+    h = _login(client)
+    client.post("/app/threads/md/messages", headers=h, data={"text": "for the MD", "client_id": "ai-md"})
+    assert calls == []
+    client.post("/app/threads/staff/messages", headers=h, data={"text": "price of 5kVA?", "client_id": "ai-st"})
+    assert len(calls) == 1
+    assert calls[0]["phone"] == f"st:{MOBILE}" and calls[0]["already_saved"] is True
+    assert calls[0]["text_body"] == "price of 5kVA?" and calls[0]["wa_message_id"] == "ai-st"
+
+    # Staff takes over -> the bot stays quiet.
+    sid = {t["kind"]: t["session_id"] for t in client.get("/app/threads", headers=h).json()}["staff"]
+    from sqlalchemy import text
+    from database import SessionLocal
+    db = SessionLocal()
+    db.execute(text("UPDATE chat_sessions SET is_human = 1 WHERE id = :s"), {"s": sid})
+    db.commit()
+    db.close()
+    client.post("/app/threads/staff/messages", headers=h, data={"text": "hello?", "client_id": "ai-st2"})
+    assert len(calls) == 1
+    assert capp  # imported for the monkeypatch target's module load
+
+
+@needs_db
+def test_pipeline_uses_app_thread_and_does_not_resave(client):
+    """The real pipeline, stopped at its human-mode gate (before any LLM call):
+    it must resolve the APP session from 'st:<mobile>' — not normalise it into
+    the customer's WhatsApp chat — and not store the message a second time."""
+    import asyncio
+    from sqlalchemy import text
+    from database import SessionLocal
+    handle_inbound_message = _REAL_PIPELINE
+
+    h = _login(client)
+    msg = client.post("/app/threads/staff/messages", headers=h, data={"text": "once only", "client_id": "pipe-1"}).json()
+    db = SessionLocal()
+    sid = db.execute(text("SELECT id FROM chat_sessions WHERE phone_number = :p"), {"p": f"st:{MOBILE}"}).scalar()
+    db.execute(text("UPDATE chat_sessions SET is_human = 1 WHERE id = :s"), {"s": sid})
+    db.commit()
+    before = db.execute(text("SELECT COUNT(*) FROM chat_sessions")).scalar()
+    asyncio.run(handle_inbound_message(db=db, phone=f"st:{MOBILE}", text_body="once only",
+                                       wa_message_id="pipe-1", already_saved=True))
+    after = db.execute(text("SELECT COUNT(*) FROM chat_sessions")).scalar()
+    copies = db.execute(text("SELECT COUNT(*) FROM chat_messages WHERE session_id = :s AND message = 'once only'"),
+                        {"s": sid}).scalar()
+    db.close()
+    assert after == before  # no WhatsApp session created for 9198...
+    assert copies == 1 and msg["text"] == "once only"
+
+
+def test_serialize_reads_bot_image_keys():
+    row = {"id": 1, "wa_message_id": None, "sender": "ai", "message": "UPI QR", "status": "sent",
+           "timestamp": None, "meta": '{"flow": "payment_qr", "qr_url": "https://x/qr.png"}'}
+    m = svc.serialize(row)
+    assert m["type"] == "image" and m["media_url"] == "https://x/qr.png"
+
+
+@needs_db
+def test_staff_photo_goes_to_the_photo_pipeline(client, monkeypatch):
+    from services import chat_service
+
+    calls = []
+
+    async def rec(**kw):
+        calls.append(kw)
+        return ""
+
+    monkeypatch.setattr(chat_service, "handle_inbound_media", rec)
+    h = _login(client)
+    from sqlalchemy import text
+    from database import SessionLocal
+    db = SessionLocal()  # an earlier test took the chat over; hand it back to the AI
+    db.execute(text("UPDATE chat_sessions SET is_human = 0 WHERE phone_number = :p"), {"p": f"st:{MOBILE}"})
+    db.commit()
+    db.close()
+    msg = client.post("/app/threads/staff/messages", headers=h, data={"text": "this one", "client_id": "ph-1"},
+                      files={"file": ("p.jpg", b"\xff\xd8 fake", "image/jpeg")}).json()
+    assert len(calls) == 1
+    c = calls[0]
+    assert c["phone"] == f"st:{MOBILE}" and c["saved_message_id"] == msg["id"]
+    assert c["caption"] == "this one" and os.path.exists(c["local_path"])

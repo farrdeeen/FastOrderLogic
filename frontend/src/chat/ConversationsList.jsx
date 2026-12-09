@@ -515,7 +515,7 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
                           : b}
                       </span>
                     ))}
-                    {isHuman && !String(conv.channel || "").startsWith("app") && (
+                    {isHuman && conv.channel !== "app_md" && (
                       <span style={chatStyles.badge("flagged")}>👨 human</span>
                     )}
                   </Box>

@@ -85,6 +85,13 @@ def ensure_schema(db: Session) -> None:
     db.commit()
     from services.chat_service import ensure_chat_session_columns
     ensure_chat_session_columns(db)
+    # 2026-12-09: the Staff thread became AI-first (it shipped human-only).
+    # One-time, marker-guarded, so a later staff takeover is never undone.
+    done = db.execute(text("SELECT v FROM app_settings WHERE k = 'migr_staff_ai'")).scalar()
+    if not done:
+        db.execute(text("UPDATE chat_sessions SET is_human = 0 WHERE channel = 'app_staff'"))
+        db.execute(text("INSERT IGNORE INTO app_settings (k, v) VALUES ('migr_staff_ai', '1')"))
+        db.commit()
     _READY = True
 
 
@@ -260,13 +267,14 @@ def ensure_threads(db: Session, mobile: str, name: str = "") -> Dict[str, int]:
     for kind, channel in KINDS.items():
         phone = thread_phone(kind, mobile)
         # INSERT IGNORE: two devices logging in at once must not 500 on the UNIQUE key.
-        # is_human = 1 keeps the bot and the follow-up poller off these threads.
+        # Staff starts AI-first (the bot answers until staff take over, as on
+        # WhatsApp); MD is the super admin's own line, so always human.
         db.execute(text(
             "INSERT IGNORE INTO chat_sessions "
             "(phone_number, wa_contact_name, status, channel, is_human, lead_source, "
             " customer_id, offline_customer_id, created_at, updated_at) "
-            "VALUES (:ph, :n, 'active', :ch, 1, 'app', :cid, :oid, NOW(), NOW())"
-        ), {"ph": phone, "n": display, "ch": channel,
+            "VALUES (:ph, :n, 'active', :ch, :human, 'app', :cid, :oid, NOW(), NOW())"
+        ), {"ph": phone, "n": display, "ch": channel, "human": 1 if kind == "md" else 0,
             "cid": link["customer_id"], "oid": link["offline_customer_id"]})
         db.execute(text(
             "UPDATE chat_sessions SET customer_id = :cid, offline_customer_id = :oid, "
@@ -338,6 +346,10 @@ def touch(db: Session, session_id: int) -> None:
 def serialize(row: Any) -> dict:
     m = dict(row)
     meta = _meta(m.get("meta"))
+    # The bot stores product photos as image_url and UPI QRs as qr_url; read
+    # them the way the dashboard's renderer does.
+    media_url = meta.get("media_url") or meta.get("image_url") or meta.get("qr_url") or meta.get("file_url")
+    mtype = meta.get("media_type") or meta.get("kind") or ("image" if (meta.get("image_url") or meta.get("qr_url")) else "text")
     return {
         "id": m["id"],
         "client_id": m.get("wa_message_id"),
@@ -346,8 +358,8 @@ def serialize(row: Any) -> dict:
         "status": m.get("status") or "sent",
         "ts": m.get("timestamp"),
         "agent": meta.get("agent_name") or None,
-        "type": meta.get("media_type") or meta.get("kind") or "text",
-        "media_url": meta.get("media_url"),
+        "type": mtype,
+        "media_url": media_url,
         "file_name": meta.get("file_name"),
         "file_size": meta.get("file_size"),
         "mime": meta.get("mime_type"),

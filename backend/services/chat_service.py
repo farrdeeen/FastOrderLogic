@@ -1628,12 +1628,20 @@ async def handle_inbound_media(
     wa_message_id: Optional[str] = None,
     reply_to_wa_id: str = "",
     caption: str = "",
+    saved_message_id: Optional[int] = None,
+    local_path: str = "",
 ) -> str:
-    phone      = normalize_phone(phone)
+    """A customer photo/file. From WhatsApp it is downloaded from Meta and saved
+    here. From the customer chat app's Staff thread it is already stored:
+    `saved_message_id` is its row and `local_path` the file, and `phone` is the
+    thread's 'st:<mobile>' key — the vision reading is added to that row instead
+    of saving a second one, and everything after that is the same pipeline."""
+    if not str(phone).startswith(("md:", "st:")):
+        phone = normalize_phone(phone)
     session    = get_or_create_session(db, phone, contact_name)
     session_id = session["id"]
 
-    if wa_message_id:
+    if wa_message_id and not saved_message_id:
         existing = db.execute(
             text("SELECT id FROM chat_messages WHERE wa_message_id = :wid"),
             {"wid": wa_message_id},
@@ -1647,7 +1655,12 @@ async def handle_inbound_media(
     local_file_name = filename or f"whatsapp-{local_mime_type.split('/')[0]}"
     local_file_size = None
     media_bytes = b""
-    local_path = ""
+    if saved_message_id and local_path:
+        try:
+            with open(local_path, "rb") as fh:
+                media_bytes = fh.read()
+        except OSError as exc:
+            logger.warning("Could not read app media %s: %s", local_path, exc)
 
     if media_id:
         try:
@@ -1722,14 +1735,29 @@ async def handle_inbound_media(
     quoted = _resolve_quoted_message(db, reply_to_wa_id, session_id=session_id)
     if quoted:
         meta["reply_to"] = quoted
-    save_message(
-        db,
-        session_id,
-        "user",
-        f"[media:{media_kind}] {description or local_file_name}",
-        wa_message_id=wa_message_id,
-        meta=meta,
-    )
+    if saved_message_id:
+        # App upload: keep its row (and its own meta) and attach what Aria saw.
+        if reading:
+            import json as _json
+            row = db.execute(text("SELECT meta FROM chat_messages WHERE id = :id"),
+                             {"id": saved_message_id}).scalar()
+            try:
+                existing_meta = _json.loads(row) if isinstance(row, str) else (row or {})
+            except Exception:
+                existing_meta = {}
+            existing_meta["vision"] = reading
+            db.execute(text("UPDATE chat_messages SET meta = :m WHERE id = :id"),
+                       {"m": _json.dumps(existing_meta), "id": saved_message_id})
+            db.commit()
+    else:
+        save_message(
+            db,
+            session_id,
+            "user",
+            f"[media:{media_kind}] {description or local_file_name}",
+            wa_message_id=wa_message_id,
+            meta=meta,
+        )
 
     # Payment screenshot? Acknowledge it and flag the chat so the team verifies —
     # don't let a payment proof fall through to a generic "thanks for the image".
@@ -2535,8 +2563,15 @@ async def handle_inbound_message(
     wa_message_id: Optional[str] = None,
     reply_to_wa_id: str = "",
     prior_turn_note: str = "",
+    already_saved: bool = False,
 ) -> str:
     """The whole inbound pipeline for one customer turn.
+
+    `already_saved` is the customer chat app's Staff thread: its route has
+    already stored the message (with media/reply meta) and `phone` is the
+    thread's 'st:<mobile>' key, kept as-is so the session lookup finds the app
+    thread rather than the customer's WhatsApp chat. Replies still go through
+    the normal send helpers, whose WhatsApp call is a no-op for 'st:' phones.
 
     `prior_turn_note` is set when this turn arrived as something richer than text
     — a PHOTO (handle_inbound_media) or a WhatsApp CATALOGUE ORDER
@@ -2545,12 +2580,13 @@ async def handle_inbound_message(
     the note is the directive telling the model what it is actually looking at.
     It also means "the message row already exists" — saving it again would put a
     duplicate text bubble in the transcript beside the image or the order card."""
-    phone      = normalize_phone(phone)
+    if not str(phone).startswith(("md:", "st:")):
+        phone = normalize_phone(phone)
     session    = get_or_create_session(db, phone, contact_name)
     session_id = session["id"]
 
     # ── Dedup ──────────────────────────────────────────────────────────────────
-    if wa_message_id:
+    if wa_message_id and not already_saved:
         existing = db.execute(
             text("SELECT id FROM chat_messages WHERE wa_message_id = :wid"),
             {"wid": wa_message_id},
@@ -2562,7 +2598,7 @@ async def handle_inbound_message(
     # If the customer quote-replied to an older message, record it on the user
     # message so the dashboard shows the tag and the AI knows the context.
     quoted = _resolve_quoted_message(db, reply_to_wa_id, session_id=session_id)
-    if not prior_turn_note:
+    if not prior_turn_note and not already_saved:
         save_message(
             db, session_id, "user", text_body, wa_message_id=wa_message_id,
             meta=({"reply_to": quoted} if quoted else None),
