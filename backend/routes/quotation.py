@@ -8,6 +8,7 @@ subject for re-use.
 GET    /quotation/products?q=      search the store catalogue
 GET    /quotation/products/{id}    one product, ready to drop into a quotation
 POST   /quotation/pdf              quotation payload → PDF
+GET    /quotation/order/{order_id} an order's lines as a quotation PDF (order lightbox)
 GET    /quotation/saved?q=         saved quotations (no payload)
 GET    /quotation/saved/{id}       one saved quotation, with payload
 POST   /quotation/saved            {id?, name, kit, bank, payload} — id = overwrite
@@ -26,7 +27,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy import bindparam, text
 
-from auth.clerk_auth import require_feature
+from auth.clerk_auth import get_current_user, require_feature
 from database import SessionLocal
 from services.product_catalogue import public_product_image_url
 from services.quotation_pdf import render_quotation
@@ -166,6 +167,46 @@ def quotation_pdf(body: Quote, _=Depends(require_quote)):
     pdf = render_quotation(body.model_dump())
     return Response(content=pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{_filename(body.subject)}.pdf"'})
+
+
+@router.get("/order/{order_id:path}")
+def order_quotation_pdf(order_id: str, _=Depends(get_current_user)):
+    """The order lightbox's Quote button: the order's own lines and prices as a
+    quotation, client from the order's customer + address. Any signed-in user,
+    like the Zoho quote it replaces."""
+    from routes.zoho import _load_order, _order_customer_row
+    with SessionLocal() as db:
+        order = _load_order(order_id, db)
+        cust = _order_customer_row(order, db)
+        addr = db.execute(text(
+            "SELECT a.name, a.mobile, a.address_line, a.city, a.pincode, s.name AS state "
+            "FROM address a LEFT JOIN state s ON s.state_id = a.state_id WHERE a.address_id = :aid"
+        ), {"aid": order.address_id}).mappings().first() or {}
+        lines = db.execute(text(
+            "SELECT product_id, quantity, unit_price FROM order_items WHERE order_id = :oid ORDER BY item_id"
+        ), {"oid": order_id}).mappings().all()
+    if not lines:
+        raise HTTPException(status_code=400, detail="Order has no items")
+
+    items = []
+    for line in lines:
+        try:
+            p = product_detail(int(line["product_id"]), None)
+        except HTTPException:
+            p = {"name": f"Product {line['product_id']}"}
+        items.append({**{k: p.get(k) for k in ("name", "category", "description", "image_url", "specs")},
+                      "qty": line["quantity"], "unit_price": float(line["unit_price"] or 0)})
+    place = ", ".join(str(x) for x in (addr.get("address_line"), addr.get("city"), addr.get("state"),
+                                       addr.get("pincode")) if x)
+    pdf = render_quotation({
+        "ref": order_id,
+        "client": {"name": cust.get("name") or addr.get("name"), "address": place,
+                   "phone": cust.get("mobile") or addr.get("mobile"), "email": cust.get("email"),
+                   "gstin": cust.get("gst_number")},
+        "items": items,
+    })
+    return Response(content=pdf, media_type="application/pdf",
+                    headers={"Content-Disposition": f'inline; filename="Quotation {_filename(order_id)}.pdf"'})
 
 
 # ─── Saved quotations ────────────────────────────────────────────────────────

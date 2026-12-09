@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import api from "../../api/axiosInstance";
 
 export function PaymentBadge({ status }) {
@@ -118,47 +118,32 @@ export function InvoiceButton({
 
 /*
   ── QUOTATION ──
-  A quotation is a Zoho estimate whose reference_number is the order_id, so
-  there is nothing about it on the order row — the component asks Zoho directly.
-  That is one request per opened lightbox, not one per row in the table.
-
-  "Sync" re-pushes the order's current lines onto the estimate, which is how a
-  quotation gets updated: edit the order, then sync. Zoho locks an estimate once
-  it is accepted or invoiced, and the backend reports that as `editable: false`.
+  The built-in quotation PDF (backend services/quotation_pdf.py) rendered from
+  the order's current lines — always up to date, nothing stored, no Zoho.
+  Fetched with the bearer token, then opened as a blob in a new tab.
 */
 export function QuoteButton({ orderId, orderStatus }) {
-  const [quote, setQuote] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  const refresh = useCallback(async () => {
-    try {
-      const res = await api.get(`/zoho/quote/${encodeURIComponent(orderId)}`);
-      setQuote(res.data?.exists ? res.data : null);
-    } catch {
-      // A missing quote is the normal case and must not shout at the user.
-      setQuote(null);
-    }
-  }, [orderId]);
-
-  useEffect(() => {
-    refresh();
-  }, [refresh]);
-
-  const run = async (verb) => {
+  const open = async () => {
+    // Open the tab inside the click, or popup blockers eat it after the await.
+    const tab = window.open("", "_blank");
     setBusy(true);
     setError("");
     try {
-      const url = `/zoho/quote/${encodeURIComponent(orderId)}`;
-      const res = verb === "create" ? await api.post(url) : await api.put(url);
-      setQuote(res.data);
+      const res = await api.get(`/quotation/order/${encodeURIComponent(orderId)}`, { responseType: "blob" });
+      const url = URL.createObjectURL(res.data);
+      if (tab) tab.location.href = url;
+      else window.open(url, "_blank");
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
     } catch (err) {
-      const detail = err?.response?.data?.detail;
-      setError(
-        typeof detail === "string"
-          ? detail
-          : detail?.message || "Quotation failed.",
-      );
+      tab?.close();
+      let detail = err?.response?.data;
+      if (detail instanceof Blob) {
+        try { detail = JSON.parse(await detail.text()); } catch { detail = null; }
+      }
+      setError(typeof detail?.detail === "string" ? detail.detail : "Quotation failed.");
     } finally {
       setBusy(false);
     }
@@ -166,58 +151,12 @@ export function QuoteButton({ orderId, orderStatus }) {
 
   if (orderStatus === "REJECTED") return null;
 
-  if (!quote) {
-    return (
-      <>
-        <button
-          className="lb-btn lb-btn-secondary"
-          onClick={() => run("create")}
-          disabled={busy}
-          title="Create a quotation in Zoho for this order"
-        >
-          {busy ? "Creating…" : "📄 Quote"}
-        </button>
-        {error && <QuoteError message={error} />}
-      </>
-    );
-  }
-
-  const printUrl = `${import.meta.env.VITE_API_URL}/zoho/orders/${encodeURIComponent(orderId)}/quote/print`;
-
   return (
     <>
-      <a
-        href={printUrl}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="lb-btn lb-btn-teal"
-        style={{ textDecoration: "none" }}
-        title={`Quotation ${quote.estimate_number} — ${quote.status}`}
-      >
-        🖨️ Print Quote
-        <span
-          style={{
-            fontFamily: "'DM Mono', monospace",
-            fontSize: 10.5,
-            opacity: 0.75,
-            marginLeft: 4,
-          }}
-        >
-          {quote.estimate_number}
-        </span>
-      </a>
-
-      {quote.editable !== false && (
-        <button
-          className="lb-btn lb-btn-secondary"
-          onClick={() => run("update")}
-          disabled={busy}
-          title="Push the order's current items and prices onto the quotation"
-        >
-          {busy ? "Syncing…" : "↻ Sync Quote"}
-        </button>
-      )}
-
+      <button className="lb-btn lb-btn-secondary" onClick={open} disabled={busy}
+        title="Open a quotation PDF for this order's current items">
+        {busy ? "Preparing…" : "📄 Quote"}
+      </button>
       {error && <QuoteError message={error} />}
     </>
   );

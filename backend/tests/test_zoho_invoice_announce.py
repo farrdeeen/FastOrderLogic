@@ -36,7 +36,6 @@ def _patch(monkeypatch, announced):
     monkeypatch.setattr(zoho, "_build_document_payload", lambda *a, **k: {})
     monkeypatch.setattr(zoho, "zoho_headers", lambda: {})
     monkeypatch.setattr(zoho.requests, "post", lambda *a, **k: _StubResponse())
-    monkeypatch.setattr(zoho, "find_estimate_for_order", lambda oid: None)
     monkeypatch.setattr(zoho, "notify_order_change",
                         lambda oid, action="changed": announced.append((oid, action)))
 

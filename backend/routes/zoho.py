@@ -354,9 +354,8 @@ DEFAULT_SALESPERSON_ID = "657895000001889087"
 # --------------------------------------------------
 # ORDER → ZOHO DOCUMENT PAYLOAD
 #
-# Invoices and estimates (quotations) take the same body in Zoho Books — same
-# contact resolution, same line items, same GST-exclusive rate maths. Only the
-# endpoint they get POSTed to differs, so both are built here.
+# The invoice body: contact resolution, line items, GST-exclusive rate maths.
+# (Quotations no longer go to Zoho — see routes/quotation.py order_quotation_pdf.)
 # --------------------------------------------------
 def _load_order(order_id: str, db: Session) -> Order:
     order_row = (
@@ -695,10 +694,6 @@ def _build_document_payload(
     # --------------------------------------------------
     payload = {
         "customer_id": contact_id,
-        # reference_number carries the order_id on both invoices and estimates.
-        # For quotations it is the only link back to the order — see
-        # find_estimate_for_order(), which looks a quote up by this field so no
-        # new column is needed on `orders`.
         "reference_number": order_id,
         "place_of_supply": addr["state_code"],
         "line_items": line_items,
@@ -820,20 +815,6 @@ def create_invoice(
     # table's live socket never hears about it and the Invoice column stays empty
     # until a reload.
     notify_order_change(order_id, "updated")
-
-    # If this order was quoted first, close the quotation off in Zoho so it does
-    # not sit in the open-estimates list forever. Best effort only — the invoice
-    # is already created and committed, and a stale estimate status must never
-    # turn a successful invoice into an error.
-    try:
-        est = find_estimate_for_order(order_id)
-        if est and est.get("status") not in ("accepted", "invoiced", "declined"):
-            requests.post(
-                f"{ZOHO_API_BASE}/estimates/{est['estimate_id']}/status/accepted",
-                headers=zoho_headers(),
-            )
-    except Exception as exc:
-        logger.warning("Could not close estimate for order %s: %s", order_id, exc)
 
     # Lifted out of res["invoice"] so the caller can patch its row immediately
     # rather than waiting for the change event to come back round.
@@ -1089,228 +1070,6 @@ def print_invoice(order_id: str, db: Session = Depends(get_db)):
         headers={
             "Content-Disposition":
                 f"inline; filename=invoice_{order.invoice_id}.pdf"
-        },
-    )
-
-
-# --------------------------------------------------
-# QUOTATIONS (Zoho estimates)
-#
-# Deliberately no new column on `orders`. A quotation is found by asking Zoho
-# for the estimate whose reference_number is the order_id — the same field
-# invoices already carry, and one Zoho honours as an exact filter. So the flow
-# is: raise an order (channel 'offline' is fine), quote it, edit it as the deal
-# moves, then press the existing Invoice button when it is won — which writes
-# into the invoice_id / invoice_number columns exactly as it does today.
-# --------------------------------------------------
-QUOTE_STATUSES = {"sent", "accepted", "declined"}
-
-# Zoho refuses edits to an estimate once it has been accepted or turned into an
-# invoice, so we reject those locally with a message staff can act on rather
-# than passing Zoho's raw error to the browser.
-QUOTE_LOCKED_STATUSES = {"accepted", "invoiced"}
-
-
-class QuoteRequest(BaseModel):
-    expiry_date: Optional[str] = None   # YYYY-MM-DD
-    notes: Optional[str] = None
-
-
-def find_estimate_for_order(order_id: str) -> Optional[dict]:
-    """The estimate whose reference_number is this order_id, or None."""
-    r = requests.get(
-        f"{ZOHO_API_BASE}/estimates",
-        headers=zoho_headers(),
-        params={"reference_number": order_id},
-    ).json()
-
-    if r.get("code") != 0:
-        raise HTTPException(400, r)
-
-    estimates = r.get("estimates") or []
-    return estimates[0] if estimates else None
-
-
-def _quote_summary(e: dict) -> dict:
-    return {
-        "estimate_id": e.get("estimate_id"),
-        "estimate_number": e.get("estimate_number"),
-        "reference_number": e.get("reference_number"),
-        "status": e.get("status"),
-        "customer_name": e.get("customer_name"),
-        "total": e.get("total"),
-        "date": e.get("date"),
-        "expiry_date": e.get("expiry_date"),
-    }
-
-
-def _quote_extras(body: Optional[QuoteRequest]) -> dict:
-    if not body:
-        return {}
-    extras = {}
-    if body.expiry_date:
-        extras["expiry_date"] = body.expiry_date
-    if body.notes:
-        extras["notes"] = body.notes
-    return extras
-
-
-@router.get("/quote/{order_id}")
-def get_quote(
-    order_id: str,
-    db: Session = Depends(get_db),
-    _=Depends(require_user),
-):
-    """Whether this order has a quotation, and its current state."""
-    _load_order(order_id, db)
-
-    est = find_estimate_for_order(order_id)
-    if not est:
-        return {"exists": False}
-
-    summary = _quote_summary(est)
-    summary["exists"] = True
-    summary["editable"] = est.get("status") not in QUOTE_LOCKED_STATUSES
-    return summary
-
-
-@router.post("/quote/{order_id}")
-def create_quote(
-    order_id: str,
-    body: Optional[QuoteRequest] = None,
-    db: Session = Depends(get_db),
-    _=Depends(require_user),
-):
-    order_row = _load_order(order_id, db)
-
-    existing = find_estimate_for_order(order_id)
-    if existing:
-        summary = _quote_summary(existing)
-        summary["message"] = "Quotation already created"
-        return summary
-
-    payload = _build_document_payload(order_id, order_row, db)
-    payload.update(_quote_extras(body))
-
-    res = requests.post(
-        f"{ZOHO_API_BASE}/estimates",
-        headers=zoho_headers(),
-        json=payload,
-    ).json()
-
-    if "estimate" not in res:
-        logger.error(
-            "Zoho quotation creation failed for order %s (code=%s): %s | payload=%s",
-            order_id, res.get("code"), res.get("message"), payload,
-        )
-        raise HTTPException(400, res)
-
-    return _quote_summary(res["estimate"])
-
-
-@router.put("/quote/{order_id}")
-def update_quote(
-    order_id: str,
-    body: Optional[QuoteRequest] = None,
-    db: Session = Depends(get_db),
-    _=Depends(require_user),
-):
-    """Re-sync the quotation from the order — edit the order, then press this."""
-    order_row = _load_order(order_id, db)
-
-    existing = find_estimate_for_order(order_id)
-    if not existing:
-        raise HTTPException(404, "No quotation exists for this order")
-
-    if existing.get("status") in QUOTE_LOCKED_STATUSES:
-        raise HTTPException(
-            409,
-            f"Quotation {existing.get('estimate_number')} is "
-            f"{existing.get('status')} and can no longer be edited in Zoho.",
-        )
-
-    payload = _build_document_payload(order_id, order_row, db)
-    payload.update(_quote_extras(body))
-
-    res = requests.put(
-        f"{ZOHO_API_BASE}/estimates/{existing['estimate_id']}",
-        headers=zoho_headers(),
-        json=payload,
-    ).json()
-
-    if "estimate" not in res:
-        logger.error(
-            "Zoho quotation update failed for order %s (code=%s): %s | payload=%s",
-            order_id, res.get("code"), res.get("message"), payload,
-        )
-        raise HTTPException(400, res)
-
-    return _quote_summary(res["estimate"])
-
-
-@router.post("/quote/{order_id}/status/{new_status}")
-def set_quote_status(
-    order_id: str,
-    new_status: str,
-    db: Session = Depends(get_db),
-    _=Depends(require_user),
-):
-    if new_status not in QUOTE_STATUSES:
-        raise HTTPException(
-            400,
-            f"Status must be one of {', '.join(sorted(QUOTE_STATUSES))}",
-        )
-
-    _load_order(order_id, db)
-
-    existing = find_estimate_for_order(order_id)
-    if not existing:
-        raise HTTPException(404, "No quotation exists for this order")
-
-    res = requests.post(
-        f"{ZOHO_API_BASE}/estimates/{existing['estimate_id']}/status/{new_status}",
-        headers=zoho_headers(),
-    ).json()
-
-    if res.get("code") != 0:
-        logger.error(
-            "Zoho quotation status change failed for order %s -> %s: %s",
-            order_id, new_status, res,
-        )
-        raise HTTPException(400, res)
-
-    return {"order_id": order_id, "status": new_status, "message": res.get("message")}
-
-
-@router.get("/orders/{order_id:path}/quote/print")
-def print_quote(order_id: str, db: Session = Depends(get_db)):
-    # Ungated like print_invoice — it is opened as a plain <a href> from the
-    # orders table, which carries no Clerk bearer token.
-    _load_order(order_id, db)
-
-    est = find_estimate_for_order(order_id)
-    if not est:
-        raise HTTPException(404, "No quotation exists for this order")
-
-    res = requests.get(
-        f"{ZOHO_API_BASE}/estimates/{est['estimate_id']}",
-        headers={
-            "Authorization": f"Zoho-oauthtoken {ensure_access_token()}",
-            "X-com-zoho-books-organizationid": ZOHO_ORG_ID,
-        },
-        params={"accept": "pdf"},
-    )
-
-    if res.status_code != 200:
-        logger.error("Failed to fetch quotation PDF for %s: %s", order_id, res.text)
-        raise HTTPException(400, "Failed to fetch quotation PDF")
-
-    return StreamingResponse(
-        BytesIO(res.content),
-        media_type="application/pdf",
-        headers={
-            "Content-Disposition":
-                f"inline; filename=quotation_{est['estimate_number']}.pdf"
         },
     )
 
