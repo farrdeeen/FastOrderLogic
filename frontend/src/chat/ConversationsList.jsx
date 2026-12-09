@@ -1,9 +1,11 @@
 // src/chat/ConversationsList.jsx
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Box, Typography, CircularProgress } from "@mui/material";
-import { Bell, Menu, Search, MessageCirclePlus, ExternalLink } from "lucide-react";
+import { Bell, Menu, Search, MessageCirclePlus, ExternalLink, Smartphone } from "lucide-react";
 import { fetchConversations } from "./chatApi";
 import NewMarketingMessageDialog from "./NewMarketingMessageDialog";
+import AppSettingsDialog from "./AppSettingsDialog";
+import { useAccess } from "../auth/AccessContext";
 import {
   ensureChatPushSubscription,
   isIosDevice,
@@ -72,6 +74,8 @@ function getBadges(conv) {
   if (conv.lead_source === "indiamart") badges.push("indiamart");
   if (conv.lead_source === "admin") badges.push("admin");
   if (conv.lead_source === "abandoned_cart") badges.push("cart");
+  if (conv.channel === "app_md") badges.push("app_md");
+  if (conv.channel === "app_staff") badges.push("app_staff");
   return badges;
 }
 
@@ -98,6 +102,8 @@ function matchesFilter(conv, filterId) {
   if (filterId === "wholesaler") return categoryOf(conv) === 1;
   if (filterId === "retailer") return categoryOf(conv) === 2;
   if (filterId === "consumer") return categoryOf(conv) === 3;
+  if (filterId === "app_staff") return conv.channel === "app_staff";
+  if (filterId === "app_md") return conv.channel === "app_md";
   return true;
 }
 
@@ -126,6 +132,9 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
   // typing a name doesn't fire one request per letter.
   const [query, setQuery] = useState("");
   const [activeFilter, setActiveFilter] = useState("all");
+  const access = useAccess();
+  const canSeeMd = access.isSuperAdmin && !access.isDemo;
+  const [appSettingsOpen, setAppSettingsOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   // Distinct from `loading`: that one also covers the 60s background poll and
   // push-triggered refreshes, which must NOT flash the search spinner.
@@ -330,8 +339,21 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
           >
             <MessageCirclePlus size={17} strokeWidth={2} />
           </Box>
+          {canSeeMd && (
+            <Box
+              component="button"
+              type="button"
+              onClick={() => setAppSettingsOpen(true)}
+              aria-label="Customer app settings"
+              title="Customer app: name, logo, install link"
+              sx={chatStyles.iconCircleBtn}
+            >
+              <Smartphone size={17} strokeWidth={2} />
+            </Box>
+          )}
         </Box>
       </Box>
+      <AppSettingsDialog open={appSettingsOpen} onClose={() => setAppSettingsOpen(false)} />
 
       {/* ── Search ── */}
       <Box sx={chatStyles.searchBox}>
@@ -355,7 +377,7 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
 
       {/* ── Filter pills ── */}
       <Box sx={chatStyles.filterRow}>
-        {CHAT_FILTERS.map((f) => {
+        {CHAT_FILTERS.filter((f) => !f.mdOnly || canSeeMd).map((f) => {
           const isActive = activeFilter === f.id;
           const active = isActive
             ? chatStyles.pillActive[f.activeVariant] ||
@@ -486,10 +508,14 @@ export default function ConversationsList({ onSelectChat, activeId, onOpenNav })
                           ? "Admin Lead"
                           : b === "cart"
                           ? "🛒 Abandoned Cart"
+                          : b === "app_staff"
+                          ? "📱 App · Staff"
+                          : b === "app_md"
+                          ? "📱 App · MD"
                           : b}
                       </span>
                     ))}
-                    {isHuman && (
+                    {isHuman && !String(conv.channel || "").startsWith("app") && (
                       <span style={chatStyles.badge("flagged")}>👨 human</span>
                     )}
                   </Box>

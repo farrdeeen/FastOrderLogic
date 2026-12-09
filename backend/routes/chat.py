@@ -81,8 +81,10 @@ def notify_chat_change(
     message_id: Optional[int] = None,
     sender: Optional[str] = None,
     message: Optional[str] = None,
+    private: bool = False,
 ):
-    """Fan out chat changes so the dashboard refreshes without manual reload."""
+    """Fan out chat changes so the dashboard refreshes without manual reload.
+    private=True marks the MD's customer-app thread: staff screens skip it."""
     if not chat_change_hub.clients:
         return
 
@@ -93,6 +95,7 @@ def notify_chat_change(
         "message_id": message_id,
         "sender": sender,
         "message": (message or "")[:240] if message else None,
+        "private": private,
         "updated_at": datetime.utcnow().isoformat(),
     }
     loop = chat_change_hub.loop
@@ -118,6 +121,26 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def _can_see_md(user: dict) -> bool:
+    """Customer-app MD threads are the super admin's private line (demo excluded)."""
+    return bool(user and user.get("fol_is_super_admin")) and not (user or {}).get("fol_is_demo")
+
+
+def _guard_session(db: Session, session_id: int, user: dict) -> Optional[str]:
+    """403 on an MD app thread for anyone but the super admin. Returns the
+    session's phone_number (None if the session does not exist)."""
+    phone = db.execute(
+        text("SELECT phone_number FROM chat_sessions WHERE id = :sid"), {"sid": session_id}
+    ).scalar()
+    if phone and str(phone).startswith("md:") and not _can_see_md(user):
+        raise HTTPException(status_code=403, detail="MD chats are private to the super admin")
+    return phone
+
+
+def _agent_meta(user: dict) -> dict:
+    return {"agent_id": (user or {}).get("sub"), "agent_name": (user or {}).get("fol_name") or ""}
 
 
 # ─── Pydantic models ─────────────────────────────────────────────────────────
@@ -244,7 +267,7 @@ def _absolute_media_url(url: str, request: Request) -> str:
 
 @router.get("/conversations")
 def list_conversations(
-    _=Depends(require_user),
+    user=Depends(require_user),
     search: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
     limit: int = Query(50, ge=1, le=200),
@@ -262,6 +285,8 @@ def list_conversations(
     ensure_category_columns(db)
     conditions = ["1=1"]
     params: dict = {"lim": limit, "off": offset}
+    if not _can_see_md(user):
+        conditions.append("cs.phone_number NOT LIKE 'md:%'")
 
     if status:
         conditions.append("cs.status = :status")
@@ -331,6 +356,7 @@ def list_conversations(
             cs.preferred_language,
             cs.lead_source,
             cs.affiliate_name,
+            cs.channel,
             cs.created_at,
             cs.updated_at,
             COALESCE(
@@ -377,10 +403,11 @@ def list_conversations(
 @router.get("/conversations/by-id/{session_id}")
 def get_conversation(
     session_id: int,
-    _=Depends(require_user),
+    user=Depends(require_user),
     db: Session = Depends(get_db),
 ):
     ensure_chat_session_columns(db)
+    _guard_session(db, session_id, user)
     row = db.execute(text("""
         SELECT
             cs.id,
@@ -394,6 +421,7 @@ def get_conversation(
             cs.preferred_language,
             cs.lead_source,
             cs.affiliate_name,
+            cs.channel,
             cs.created_at,
             cs.updated_at,
             (
@@ -567,7 +595,7 @@ def get_session_last_order(
 
 @router.get("/recent-user-messages")
 def recent_user_messages(
-    _=Depends(require_user),
+    user=Depends(require_user),
     since: Optional[str] = Query(None, description="ISO timestamp; user messages after this time"),
     after_id: Optional[int] = Query(None, ge=0, description="Return user messages with id greater than this"),
     latest: bool = Query(False, description="Return only the latest user message for bootstrapping"),
@@ -580,6 +608,8 @@ def recent_user_messages(
     this DB-backed check catches messages when they land on a different worker.
     """
     where = ["cm.sender = 'user'"]
+    if not _can_see_md(user):
+        where.append("cs.phone_number NOT LIKE 'md:%'")
     params: dict = {"lim": 1 if latest else limit}
     order_direction = "DESC" if latest else "ASC"
 
@@ -1850,12 +1880,17 @@ async def refine_message(
 @router.get("/messages/{session_id}")
 def get_messages(
     session_id: int,
-    _=Depends(require_user),
+    user=Depends(require_user),
     limit: int = Query(100, ge=1, le=500),
     before_id: Optional[int] = Query(None, description="Cursor for pagination"),
     db: Session = Depends(get_db),
 ):
     """Return messages for a session, oldest-first."""
+    phone = _guard_session(db, session_id, user)
+    if phone and str(phone).startswith(("md:", "st:")) and not before_id:
+        # Staff opened a customer-app thread: blue ticks on the customer's side.
+        from services.customer_app import mark_read
+        mark_read(db, session_id, "agent")
     params: dict = {"sid": session_id, "lim": limit}
     cursor_clause = ""
     if before_id:
@@ -1885,10 +1920,11 @@ def get_messages(
 async def send_message(
     payload: SendMessagePayload,
     background: BackgroundTasks,
-    _=Depends(require_user),
+    user=Depends(require_user),
     db: Session = Depends(get_db),
 ):
     """Dashboard agent manually sends a WhatsApp message to a customer."""
+    _guard_session(db, payload.session_id, user)
     session = db.execute(
         text("SELECT * FROM chat_sessions WHERE id = :sid"),
         {"sid": payload.session_id},
@@ -1920,7 +1956,7 @@ async def send_message(
     # Tag as an OPERATOR (human) message so it's distinguishable from the bot.
     # (The old auto-learn-from-operator into sales_learning was retired — knowledge
     # is now curated explicitly via the Knowledge page's gap-resolution flow.)
-    op_meta = {"flow": "operator", "operator": True}
+    op_meta = {"flow": "operator", "operator": True, **_agent_meta(user)}
     if reply_to_meta:
         op_meta["reply_to"] = reply_to_meta
     message_id = save_message(db, payload.session_id, "ai", msg, meta=op_meta)
@@ -1978,10 +2014,11 @@ async def send_media_message(
     session_id: int = Form(...),
     caption: str = Form(""),
     file: UploadFile = File(...),
-    _=Depends(require_user),
+    user=Depends(require_user),
     db: Session = Depends(get_db),
 ):
     """Dashboard agent sends an image or file to a WhatsApp chat."""
+    _guard_session(db, session_id, user)
     session = db.execute(
         text("SELECT id, phone_number FROM chat_sessions WHERE id = :sid"),
         {"sid": session_id},
@@ -2004,6 +2041,12 @@ async def send_media_message(
 
     phone = session["phone_number"]
     media_type = "image" if content_type.startswith("image/") else "document"
+    if str(phone).startswith(("md:", "st:")):
+        # App threads play video/voice inline, so keep the real kind there.
+        if content_type.startswith("video/"):
+            media_type = "video"
+        elif content_type.startswith("audio/"):
+            media_type = "audio"
     message = caption.strip() or (
         f"[image] {saved['filename']}" if media_type == "image" else f"[file] {saved['filename']}"
     )
@@ -2015,6 +2058,7 @@ async def send_media_message(
         "download_url": saved["download_url"],
         "file_name": saved["filename"],
         "file_size": saved["size"],
+        **_agent_meta(user),
     }
 
     try:

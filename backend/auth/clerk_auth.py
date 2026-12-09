@@ -141,6 +141,7 @@ def get_current_user(request: Request):
         payload["fol_is_super_admin"] = access["is_super_admin"]
         payload["fol_is_manager"] = access["is_manager"]
         payload["fol_is_demo"] = access["is_demo"]
+        payload["fol_name"] = metadata.get("fol_display_name") or ""
         return payload
 
     except HTTPException:

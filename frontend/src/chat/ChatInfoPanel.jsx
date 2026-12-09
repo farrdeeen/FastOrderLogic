@@ -20,6 +20,7 @@ import {
 } from "./chatApi";
 import { chatStyles, FLAG_ACTIONS, avatarColor, WA } from "./styles";
 import HumanTogglePanel from "./HumanTogglePanel";
+import { appThreadKind, fetchAppSession, revokeAppDevice } from "./chatApi";
 import { useAccess } from "../auth/AccessContext";
 import { demoVisibleOrders } from "../auth/accessControl";
 
@@ -1227,15 +1228,19 @@ export default function ChatInfoPanel({
         )}
       </Box>
 
-      {/* ── AI / Human toggle ── */}
-      <Box sx={chatStyles.infoPanelSection}>
-        <HumanTogglePanel
-          chat={chat}
-          onModeChange={(sessionId, isHuman) => {
-            if (onModeChange) onModeChange(sessionId, isHuman);
-          }}
-        />
-      </Box>
+      {/* ── AI / Human toggle (WhatsApp only: app threads are always human) ── */}
+      {appThreadKind(chat.phone) ? (
+        <AppDevicesSection sessionId={chat.id} />
+      ) : (
+        <Box sx={chatStyles.infoPanelSection}>
+          <HumanTogglePanel
+            chat={chat}
+            onModeChange={(sessionId, isHuman) => {
+              if (onModeChange) onModeChange(sessionId, isHuman);
+            }}
+          />
+        </Box>
+      )}
 
       {/* ── Flag ── */}
       <Box sx={chatStyles.infoPanelSection}>
@@ -1320,5 +1325,43 @@ export default function ChatInfoPanel({
         </Box>
       )}
     </>
+  );
+}
+
+
+// Customer-app devices logged in with this number (they never expire on their
+// own). Super admin can log one out; the server enforces that.
+function AppDevicesSection({ sessionId }) {
+  const { isSuperAdmin, isDemo } = useAccess();
+  const [info, setInfo] = useState(null);
+  const load = () => fetchAppSession(sessionId).then(setInfo).catch(() => setInfo(null));
+  useEffect(() => {
+    load();
+  }, [sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
+  return (
+    <Box sx={chatStyles.infoPanelSection}>
+      <Typography sx={{ fontSize: 12, fontWeight: 600, color: WA.textSub, mb: 1 }}>📱 APP DEVICES</Typography>
+      {!info?.devices?.length && <Typography sx={{ fontSize: 13, color: WA.textSub }}>No device logged in.</Typography>}
+      {(info?.devices || []).map((d) => (
+        <Box key={d.id} sx={{ display: "flex", alignItems: "center", gap: 1, py: 0.5 }}>
+          <Box sx={{ flex: 1, minWidth: 0 }}>
+            <Typography sx={{ fontSize: 12.5, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{d.label || "Device"}</Typography>
+            <Typography sx={{ fontSize: 11, color: WA.textSub }}>
+              Last active {d.last_seen_at ? new Date(String(d.last_seen_at).replace(" ", "T")).toLocaleString() : "—"}
+            </Typography>
+          </Box>
+          {isSuperAdmin && !isDemo && (
+            <Box
+              component="button"
+              type="button"
+              onClick={() => window.confirm("Log this device out?") && revokeAppDevice(d.id).then(load)}
+              sx={{ border: "1px solid #E53935", color: "#E53935", background: "none", borderRadius: "12px", fontSize: 11.5, px: 1, py: 0.25, cursor: "pointer" }}
+            >
+              Log out
+            </Box>
+          )}
+        </Box>
+      ))}
+    </Box>
   );
 }

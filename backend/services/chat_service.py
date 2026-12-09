@@ -313,6 +313,12 @@ def ensure_chat_session_columns(db: Session) -> None:
         "style_score": "INT NOT NULL DEFAULT 0",
         # The order being built in this chat — see services/order_cart.py.
         "order_cart": "TEXT NULL",
+        # Customer chat app (services/customer_app.py): 'wa' for WhatsApp, or
+        # 'app_md' / 'app_staff' for the two in-app threads, whose phone_number is
+        # 'md:<10 digits>' / 'st:<10 digits>' so no WhatsApp lookup ever hits them.
+        "channel": "VARCHAR(10) NOT NULL DEFAULT 'wa'",
+        "typing_by": "VARCHAR(10) NULL",
+        "typing_until": "DATETIME NULL",
     }
     for name, definition in columns.items():
         if name in existing:
@@ -1401,6 +1407,13 @@ def save_message(
     )
     db.commit()
     message_id = result.lastrowid
+    phone = ""
+    try:
+        phone = str(db.execute(
+            text("SELECT phone_number FROM chat_sessions WHERE id = :sid"), {"sid": session_id}
+        ).scalar() or "")
+    except Exception:
+        logger.debug("Session phone lookup failed for %s", session_id, exc_info=True)
     try:
         from routes.chat import notify_chat_change
         notify_chat_change(
@@ -1408,7 +1421,10 @@ def save_message(
             "message",
             message_id=message_id,
             sender=sender,
-            message=message,
+            # Every dashboard socket gets this preview; the MD's private app
+            # thread must not leak its text to staff screens.
+            message=None if phone.startswith("md:") else message,
+            private=phone.startswith("md:"),
         )
     except Exception:
         logger.debug("Chat websocket notify failed for session %s", session_id, exc_info=True)
@@ -1419,6 +1435,26 @@ def save_message(
             queue_chat_push_notification(session_id, message_id, message)
         except Exception:
             logger.debug("Chat web push queue failed for session %s", session_id, exc_info=True)
+    else:
+        # Staff/system message on a customer-app thread: the app is the only
+        # delivery channel, so notify the customer's own devices.
+        try:
+            if phone.startswith(("md:", "st:")):
+                import threading
+                from services.web_push_service import send_app_customer_push
+
+                agent = (meta or {}).get("agent_name") or ""
+                payload = {
+                    "type": "app_message",
+                    "title": "MD" if phone.startswith("md:") else (agent or "Staff"),
+                    "body": (message or "")[:200],
+                    "kind": "md" if phone.startswith("md:") else "staff",
+                    "tag": f"app-{session_id}",
+                    "url": f"/c/?t={'md' if phone.startswith('md:') else 'staff'}",
+                }
+                threading.Thread(target=send_app_customer_push, args=(phone[3:], payload), daemon=True).start()
+        except Exception:
+            logger.debug("App customer push failed for session %s", session_id, exc_info=True)
     return message_id
 
 

@@ -116,19 +116,52 @@ def disable_subscription(db: Session, endpoint: str, error: str = "") -> None:
     db.commit()
 
 
-def _active_subscriptions(db: Session) -> list[dict]:
+def _active_subscriptions(db: Session, super_admin_only: bool = False) -> list[dict]:
+    """Every STAFF device. Customer-app devices ('app:<mobile>') share the table
+    but must never receive staff traffic, so they are excluded here, the one
+    place every staff fan-out reads from."""
     rows = db.execute(
         text(
             """
-            SELECT id, endpoint, p256dh, auth
+            SELECT id, user_id, endpoint, p256dh, auth
             FROM notification_subscriptions
-            WHERE enabled = 1
+            WHERE enabled = 1 AND (user_id IS NULL OR user_id NOT LIKE 'app:%')
             ORDER BY updated_at DESC
             LIMIT 250
             """
         )
     ).mappings().all()
-    return [dict(row) for row in rows]
+    subs = [dict(row) for row in rows]
+    if super_admin_only:
+        # The MD thread is private to super admins — its pushes too.
+        from services.access_control import access_from_metadata, fetch_clerk_metadata
+
+        def _is_sa(uid: str) -> bool:
+            try:
+                return bool(access_from_metadata(fetch_clerk_metadata(uid), default_allowed=False)["is_super_admin"])
+            except Exception:
+                return False
+
+        verdict: dict = {}
+        subs = [s for s in subs if verdict.setdefault(s["user_id"], _is_sa(s["user_id"]))]
+    return subs
+
+
+def send_app_customer_push(mobile: str, payload: dict) -> int:
+    """Push to a customer-app user's own devices. Blocking; returns sent count."""
+    if not is_web_push_configured():
+        return 0
+    db = SessionLocal()
+    try:
+        return sum(
+            1 for sub in _subscriptions_for_user(db, f"app:{mobile}")
+            if _send_to_subscription(db, sub, payload).get("ok")
+        )
+    except Exception:
+        logger.exception("send_app_customer_push failed")
+        return 0
+    finally:
+        db.close()
 
 
 def _subscriptions_for_user(db: Session, user_id: str) -> list[dict]:
@@ -252,6 +285,10 @@ def send_chat_push_notification(session_id: int, message_id: int, message: str) 
             return {"success": False, "sent": 0, "error": "session_not_found"}
 
         title_name = session.get("wa_contact_name") or session.get("phone_number") or "Customer"
+        phone = str(session.get("phone_number") or "")
+        is_md = phone.startswith("md:")
+        if phone.startswith(("md:", "st:")):
+            title_name = f"{'MD' if is_md else 'App'} · {title_name}"
         payload = {
             "type": "chat_message",
             "title": f"New message from {title_name}",
@@ -263,7 +300,7 @@ def send_chat_push_notification(session_id: int, message_id: int, message: str) 
         }
 
         sent = 0
-        subscriptions = _active_subscriptions(db)
+        subscriptions = _active_subscriptions(db, super_admin_only=is_md)
         logger.info(
             "Sending chat web push session_id=%s message_id=%s subscriptions=%s",
             session_id,

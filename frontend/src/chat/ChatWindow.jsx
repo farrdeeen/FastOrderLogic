@@ -45,6 +45,9 @@ import {
   sendSavedReply,
   readImageText,
   uploadChatMedia,
+  appThreadKind,
+  fetchAppSession,
+  postAppTyping,
 } from "./chatApi";
 import { useUser } from "@clerk/clerk-react";
 import { chatStyles, avatarColor, WA } from "./styles";
@@ -2901,6 +2904,26 @@ export default function ChatWindow({
   onOpenInfo,
 }) {
   const { user } = useUser();
+  // Customer chat-app thread ('md:'/'st:' phone)? Then WhatsApp-only bits
+  // (24h window) don't apply, and typing/last-seen come from the app.
+  const appKind = appThreadKind(chat?.phone);
+  const [appInfo, setAppInfo] = useState(null);
+  const appTypingAt = useRef(0);
+  useEffect(() => {
+    setAppInfo(null);
+    if (!appKind || !chat?.id) return undefined;
+    let alive = true;
+    const poll = () =>
+      fetchAppSession(chat.id)
+        .then((d) => alive && setAppInfo(d))
+        .catch(() => {});
+    poll();
+    const t = setInterval(poll, 4000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [appKind, chat?.id]);
   const [messages, setMessages] = useState([]);
   const [typing, setTyping] = useState(false);
   const typingTimerRef = useRef(null);
@@ -3149,6 +3172,10 @@ export default function ChatWindow({
   // Auto-grow textarea
   const handleInput = (e) => {
     setInput(e.target.value);
+    if (appKind && chat?.id && Date.now() - appTypingAt.current > 4000) {
+      appTypingAt.current = Date.now();
+      postAppTyping(chat.id).catch(() => {});
+    }
     const el = textareaRef.current;
     if (el) {
       el.style.height = "24px";
@@ -3661,10 +3688,18 @@ export default function ChatWindow({
         </Box>
         <Box sx={chatStyles.chatHeaderInfo} onClick={onOpenInfo}>
           <p>{chat.name}</p>
-          <span>{chat.phone}</span>
+          <span>
+            {appKind
+              ? appInfo?.customer_typing
+                ? "typing…"
+                : `📱 App · ${appKind === "md" ? "MD" : "Staff"} · +91 ${String(chat.phone).slice(3)}${
+                    appInfo?.last_seen ? ` · last seen ${new Date(String(appInfo.last_seen).replace(" ", "T")).toLocaleString([], { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}` : ""
+                  }`
+              : chat.phone}
+          </span>
         </Box>
         <Box sx={chatStyles.headerActions}>
-          <ServiceWindowTimer lastUserTs={lastUserTs} />
+          {!appKind && <ServiceWindowTimer lastUserTs={lastUserTs} />}
           <Box
             component="button"
             type="button"

@@ -40,6 +40,13 @@ async def _post(payload: dict) -> dict:
     Internal: POST to WA messages endpoint.
     Logs the full response body on any non-200 so you can see Meta's error code.
     """
+    # Customer chat-app threads ('md:<mobile>' / 'st:<mobile>') live in
+    # chat_sessions too. The message row is already saved by the caller and the
+    # app reads it from there, so every inbox tool (send, media, saved replies,
+    # products...) works on an app thread by NOT calling Meta here.
+    if str(payload.get("to") or "").startswith(("md:", "st:")):
+        import uuid
+        return {"messages": [{"id": f"app.{uuid.uuid4().hex}"}], "channel": "app"}
     async with httpx.AsyncClient(timeout=15) as client:
         resp = await client.post(_WA_BASE, json=payload, headers=_HEADERS)
 

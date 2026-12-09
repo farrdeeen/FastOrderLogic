@@ -79,6 +79,7 @@ def _followup_candidates(db: Session, limit: int) -> list[dict]:
                 GROUP BY session_id
             ) lu ON lu.session_id = cs.id
             WHERE COALESCE(cs.is_human, 0) = 0
+              AND COALESCE(cs.channel, 'wa') = 'wa'
               AND cs.phone_number <> :staff
               AND (cs.status IS NULL OR cs.status <> 'resolved')
               AND lu.last_user_at >= NOW() - INTERVAL {window_hours} HOUR

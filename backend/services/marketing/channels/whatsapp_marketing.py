@@ -85,6 +85,7 @@ def opted_in_numbers(limit: int) -> List[str]:
                 "WHERE m.sender = 'user' "
                 "  AND m.timestamp >= DATE_SUB(NOW(), INTERVAL :days DAY) "
                 "  AND s.phone_number IS NOT NULL AND s.phone_number <> '' "
+                "  AND s.phone_number NOT LIKE 'md:%' AND s.phone_number NOT LIKE 'st:%' "
                 "ORDER BY s.phone_number "
                 "LIMIT :limit"
             ),

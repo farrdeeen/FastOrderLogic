@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef } from "react";
 import { fetchRecentUserMessages, getChatWsUrl } from "./chatApi";
+import { useAccess } from "../auth/AccessContext";
 import {
   ensureChatPushSubscription,
   registerChatNotificationWorker,
@@ -18,6 +19,9 @@ function claimNotificationKey(key) {
 }
 
 export default function ChatNotificationListener() {
+  const access = useAccess();
+  const canSeeMdRef = useRef(false);
+  canSeeMdRef.current = Boolean(access.isSuperAdmin && !access.isDemo);
   const wsRef = useRef(null);
   const wsReconnectRef = useRef(null);
   const lastUserMessageIdRef = useRef(null);
@@ -147,6 +151,8 @@ export default function ChatNotificationListener() {
           return;
         }
         if (payload.type !== "chat_changed") return;
+        // The MD's private customer-app thread: staff screens ignore it.
+        if (payload.private && !canSeeMdRef.current) return;
         window.dispatchEvent(
           new CustomEvent("chat:changed", { detail: payload }),
         );

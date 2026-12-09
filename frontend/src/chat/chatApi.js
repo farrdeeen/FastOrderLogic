@@ -371,3 +371,41 @@ export async function readImageText(imageUrl) {
   const res = await api.post("/chat/read-image-text", form, { timeout: 60000 });
   return res.data?.text || "";
 }
+
+// ── Customer chat app (threads 'md:<mobile>' / 'st:<mobile>') ────────────────
+// The inbox itself is shared; these are the few app-only extras.
+export function appThreadKind(phone) {
+  const p = String(phone || "");
+  if (p.startsWith("md:")) return "md";
+  if (p.startsWith("st:")) return "staff";
+  return null;
+}
+
+export async function postAppTyping(sessionId) {
+  await api.post(`/app-admin/typing/${sessionId}`);
+}
+
+export async function fetchAppSession(sessionId) {
+  const res = await api.get(`/app-admin/sessions/${sessionId}`);
+  return res.data;
+}
+
+export async function revokeAppDevice(deviceId) {
+  await api.delete(`/app-admin/devices/${deviceId}`);
+}
+
+export async function fetchAppBrand() {
+  const res = await api.get("/app-admin/brand");
+  return res.data;
+}
+
+export async function saveAppBrand({ name, mdLabel, staffLabel, logo = null, removeLogo = false }) {
+  const form = new FormData();
+  form.append("name", name || "");
+  form.append("md_label", mdLabel || "");
+  form.append("staff_label", staffLabel || "");
+  if (removeLogo) form.append("remove_logo", "true");
+  if (logo) form.append("logo", logo);
+  const res = await api.post("/app-admin/brand", form);
+  return res.data;
+}

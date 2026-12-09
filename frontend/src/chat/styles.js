@@ -96,6 +96,9 @@ export const FLAG_COLORS = {
   // Neither inbound lead nor staff outreach — an automated nudge to someone
   // already mid-purchase. Amber keeps it distinct from both.
   cart: { bg: "#FFF3E0", border: "#FB8C00", text: "#E65100" },
+  // Customer chat app threads (not WhatsApp).
+  app_staff: { bg: "#E0F7F1", border: "#00A884", text: "#00634F" },
+  app_md: { bg: "#E3F2FD", border: "#027EB5", text: "#01507A" },
   default: { bg: "#F5F5F5", border: "#BDBDBD", text: "#424242" },
 };
 
@@ -1018,6 +1021,10 @@ export const CHAT_FILTERS = [
   { id: "wholesaler", label: "🏭 Wholesalers", activeVariant: "urgent" },
   { id: "retailer", label: "🏪 Retailers", activeVariant: "orders" },
   { id: "consumer", label: "👤 Consumers", activeVariant: "all" },
+  // Customer chat app threads. The MD thread is the super admin's private line
+  // (the server never returns it to anyone else; the chip just isn't shown).
+  { id: "app_staff", label: "📱 App · Staff", activeVariant: "all" },
+  { id: "app_md", label: "📱 App · MD", activeVariant: "all", mdOnly: true },
 ];
 
 // ── Flag action config ────────────────────────────────────────────────────────

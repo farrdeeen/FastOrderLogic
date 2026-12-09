@@ -43,6 +43,14 @@ jobs:
 
                 echo 'Frontend built'
 
+                # CUSTOMER CHAT APP (PWA at /c/). Builds into frontend/dist/c, so
+                # it must run after the dashboard build, which empties dist.
+                cd ../customer-app
+                npm install
+                npm run build
+
+                echo 'Customer app built'
+
                 # BACKEND
                 cd ../backend
                 source venv/bin/activate

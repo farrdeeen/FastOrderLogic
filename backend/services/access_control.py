@@ -350,6 +350,10 @@ def fetch_clerk_metadata(user_id: str) -> dict:
         **(data.get("public_metadata") or {}),
         **(data.get("private_metadata") or {}),
     }
+    # Not an access key — the staffer's name, shown on their customer-app replies.
+    metadata["fol_display_name"] = " ".join(
+        p for p in ((data.get("first_name") or "").strip(), (data.get("last_name") or "").strip()) if p
+    ) or (data.get("username") or "")
     _USER_CACHE[user_id] = (now, metadata)
     return metadata
 

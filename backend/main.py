@@ -139,6 +139,11 @@ app.include_router(mac_payments_router)
 from routes.inbox import router as inbox_router
 app.include_router(inbox_router)
 
+# Customer chat app (PWA at /c/): /app for customers, /app-admin for the dashboard.
+from routes.customer_app import router as customer_app_router, admin_router as customer_app_admin_router
+app.include_router(customer_app_router)
+app.include_router(customer_app_admin_router)
+
 @app.get("/")
 def home():
     return {"message": "Backend running"}
@@ -146,6 +151,20 @@ def home():
 
 @app.on_event("startup")
 async def on_startup():
+    # Customer chat app: app_devices/app_otps/app_settings + chat_sessions.channel.
+    # Idempotent; provisioned at boot so the first login is not on the DDL path.
+    try:
+        from database import SessionLocal as _S
+        from services import customer_app as _capp
+        _d = _S()
+        try:
+            _capp.ensure_schema(_d)
+        finally:
+            _d.close()
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Customer app schema provisioning failed: %s", exc)
+
     # The brain's two MySQL tables provision themselves (idempotent). Doing it
     # here as well as lazily keeps the first customer message off the DDL path.
     try:

@@ -34,7 +34,7 @@ def _list_query(search):
     from routes.chat import list_conversations
 
     db = _StubDB()
-    list_conversations(_=None, search=search, status=None, limit=50, offset=0, db=db)
+    list_conversations(user=None, search=search, status=None, limit=50, offset=0, db=db)
     sql, params = next(
         c for c in reversed(db.calls) if "FROM chat_sessions cs" in c[0]
     )
