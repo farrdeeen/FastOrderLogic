@@ -7,187 +7,32 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Alert, Avatar, Box, Button, Chip, CircularProgress, Collapse, IconButton, InputBase,
-  LinearProgress, Menu, MenuItem, Snackbar, TextField, Tooltip, Typography,
+  Alert, Avatar, Box, Button, Chip, CircularProgress, IconButton, InputBase,
+  LinearProgress, Menu, MenuItem, Snackbar, Tooltip, Typography,
 } from "@mui/material";
 import {
   ArrowBack as ArrowBackIcon, AttachFile as AttachFileIcon, Close as CloseIcon,
   Description as DocIcon, DoneAll as DoneAllIcon, Done as DoneIcon, ErrorOutline as ErrorIcon,
-  Lock as LockIcon, MoreVert as MoreIcon, PhoneIphone as PhoneIcon, Search as SearchIcon,
+  MoreVert as MoreIcon, PhoneIphone as PhoneIcon, Search as SearchIcon,
   Send as SendIcon, WhatsApp as WhatsAppIcon, PlayCircleOutline as PlayIcon,
 } from "@mui/icons-material";
 import {
-  errText, waChats, waConnect, waDisconnect, waLink, waMediaBlob, waMediaDownload, waMessages,
-  waRead, waSend, waSetEsConfig, waStatus,
+  errText, waChats, waDisconnect, waMediaBlob, waMediaDownload, waMessages,
+  waRead, waSend, waStatus,
 } from "./inboxApi";
 import { fmtPhone, hue, initials, longDate, shortDate, useElementWidth, usePolling } from "./inboxUtils";
 
 const WA_GREEN = "#25D366";
 
-// ── Embedded Signup (Meta's official coexistence onboarding) ──────────────────
-function loadFacebookSdk(appId, version) {
-  return new Promise((resolve, reject) => {
-    if (window.FB) {
-      window.FB.init({ appId, autoLogAppEvents: true, xfbml: false, version });
-      resolve(window.FB);
-      return;
-    }
-    window.fbAsyncInit = () => {
-      window.FB.init({ appId, autoLogAppEvents: true, xfbml: false, version });
-      resolve(window.FB);
-    };
-    const s = document.createElement("script");
-    s.src = "https://connect.facebook.net/en_US/sdk.js";
-    s.async = true;
-    s.defer = true;
-    s.crossOrigin = "anonymous";
-    s.onerror = () => reject(new Error("Could not load Facebook's SDK (blocked by the browser or an extension?)"));
-    document.body.appendChild(s);
-  });
-}
-
-function runEmbeddedSignup({ appId, version, configId }) {
-  return new Promise((resolve, reject) => {
-    const session = {};
-    const onMessage = (e) => {
-      if (!/(^|\.)facebook\.com$/.test(new URL(e.origin).hostname)) return;
-      try {
-        const d = typeof e.data === "string" ? JSON.parse(e.data) : e.data;
-        if (d?.type !== "WA_EMBEDDED_SIGNUP") return;
-        console.info("WA embedded signup event", d);
-        if (String(d.event || "").startsWith("FINISH")) {
-          session.phone_number_id = d.data?.phone_number_id;
-          session.waba_id = d.data?.waba_id;
-        } else if (d.event === "CANCEL") {
-          session.cancelled = d.data?.current_step || d.data?.error_message || "cancelled";
-        }
-      } catch {
-        /* not ours */
-      }
-    };
-    window.addEventListener("message", onMessage);
-    loadFacebookSdk(appId, version)
-      .then((FB) => {
-        // FB.login's callback must not be async — the SDK rejects it.
-        FB.login(
-          (resp) => {
-            const code = resp?.authResponse?.code;
-            const started = Date.now();
-            const wait = () => {
-              if (session.waba_id || session.cancelled || Date.now() - started > 3000) {
-                window.removeEventListener("message", onMessage);
-                if (!code) return reject(new Error(session.cancelled ? `Signup cancelled (${session.cancelled})` : "Signup was closed before finishing"));
-                // The FINISH event is optional: with only the code the server finds the
-                // WABA (debug_token) and the number itself.
-                resolve({ code, ...session });
-              } else setTimeout(wait, 200);
-            };
-            wait();
-          },
-          {
-            config_id: configId,
-            response_type: "code",
-            override_default_response_type: true,
-            extras: { setup: {}, featureType: "whatsapp_business_app_onboarding", sessionInfoVersion: "3" },
-          },
-        );
-      })
-      .catch((err) => {
-        window.removeEventListener("message", onMessage);
-        reject(err);
-      });
-  });
-}
-
-function ConnectGuide({ t, status, onStatus }) {
-  const [configId, setConfigId] = useState(status?.es_config_id || "");
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState("");
-  const [manual, setManual] = useState(false);
-  const [pid, setPid] = useState("");
-  const origin = typeof window !== "undefined" ? window.location.hostname : "";
-
-  const connect = async () => {
-    setErr("");
-    setBusy(true);
-    try {
-      let s = status;
-      if (configId && configId !== status?.es_config_id) s = await waSetEsConfig(configId);
-      const r = await runEmbeddedSignup({ appId: s.app_id, version: s.graph_version, configId: configId || s.es_config_id });
-      onStatus(await waConnect({ code: r.code, waba_id: r.waba_id, phone_number_id: r.phone_number_id, page_url: window.location.href.split("#")[0] }));
-    } catch (e) {
-      setErr(errText(e, "Could not connect"));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const link = async () => {
-    setErr("");
-    setBusy(true);
-    try {
-      onStatus(await waLink(pid));
-    } catch (e) {
-      setErr(errText(e, "Could not link that number"));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const step = (n, title, body) => (
-    <Box sx={{ display: "flex", gap: 1.5, mb: 1.75 }}>
-      <Avatar sx={{ width: 26, height: 26, fontSize: 13, fontWeight: 700, bgcolor: t.okSoft, color: t.ok, flexShrink: 0 }}>{n}</Avatar>
-      <Box sx={{ minWidth: 0 }}>
-        <Typography sx={{ fontWeight: 650, fontSize: 14, color: t.text }}>{title}</Typography>
-        <Typography component="div" sx={{ fontSize: 13, color: t.sub, lineHeight: 1.55, "& code": { fontSize: 12, px: 0.5, borderRadius: 0.5, bgcolor: t.cardAlt, color: t.text, wordBreak: "break-all" } }}>{body}</Typography>
-      </Box>
-    </Box>
-  );
-
+function NotConnected({ t }) {
   return (
-    <Box sx={{ height: "100%", overflowY: "auto", p: { xs: 1.5, sm: 2.5 } }}>
-      <Box sx={{ maxWidth: 620, mx: "auto" }}>
-        <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, mb: 2 }}>
-          <Avatar sx={{ bgcolor: WA_GREEN, color: "#fff" }}><WhatsAppIcon /></Avatar>
-          <Box sx={{ minWidth: 0 }}>
-            <Typography sx={{ fontWeight: 700, color: t.text }}>Connect your WhatsApp Business app number</Typography>
-            <Typography variant="body2" sx={{ color: t.sub }}>Official Meta coexistence · your phone keeps working as before</Typography>
-          </Box>
-        </Box>
-        <Alert severity="info" icon={<LockIcon fontSize="inherit" />} sx={{ mb: 2 }}>
-          Messages on this number never reach the AI bot. Replies sent from here are free while the customer
-          wrote in the last 24 hours. After that, reply from the phone; it's still free.
-        </Alert>
-
-        {step(1, "Phone ready", <>The number (<b>93118 86444</b>) must be on the <b>WhatsApp Business app</b> (not regular WhatsApp), updated, and in use for at least a week. Keep the phone handy for a QR scan.</>)}
-        {step(2, "Create the signup configuration", <>In <b>developers.facebook.com</b> → app <code>{status?.app_id || "FACEBOOK_APP_ID"}</code> → <b>Facebook Login for Business → Configurations → Create</b>. Choose login variation <b>WhatsApp Embedded Signup</b>, assets <b>WhatsApp accounts</b>, permissions <code>whatsapp_business_management</code> and <code>whatsapp_business_messaging</code>. Copy the <b>Configuration ID</b> into the box below.</>)}
-        {step(3, "Allow this site", <>Same app → <b>Facebook Login for Business → Settings</b>: turn on <b>Login with the JavaScript SDK</b> and add <code>{origin}</code> to <b>Allowed domains for the JavaScript SDK</b>.</>)}
-        {step(4, "Subscribe the webhook fields", <>App → <b>WhatsApp → Configuration → Webhook fields</b>: subscribe <code>messages</code>, <code>smb_message_echoes</code>, <code>history</code> and <code>smb_app_state_sync</code>. Keep the same callback URL the bot already uses.</>)}
-        {step(5, "Connect", <>Click the button below. In Meta's popup pick your business, choose <b>Connect your existing WhatsApp Business app</b>, enter the number, then scan the QR code it shows from the phone (<b>WhatsApp Business → Settings → Account → Business Platform</b>, or follow the in-app prompt). Choose to <b>share chat history</b> to bring up to 6 months of chats here.</>)}
-        {step(6, "Re-link WhatsApp Web / Desktop", <>Meta logs out linked devices once during onboarding; link them again from the phone afterwards.</>)}
-
-        <Box sx={{ p: 2, borderRadius: 3, border: `1px solid ${t.border}`, bgcolor: t.cardAlt, mt: 1 }}>
-          <TextField size="small" fullWidth label="Embedded Signup configuration ID" value={configId}
-            onChange={(e) => setConfigId(e.target.value.replace(/\D/g, ""))} inputProps={{ inputMode: "numeric" }} sx={{ mb: 1.5 }} />
-          {!status?.has_app_secret && (
-            <Alert severity="warning" sx={{ mb: 1.5 }}>FACEBOOK_APP_SECRET is not set on the server, so Meta's signup code can't be exchanged.</Alert>
-          )}
-          {err && <Alert severity="error" sx={{ mb: 1.5 }} onClose={() => setErr("")}>{err}</Alert>}
-          <Button fullWidth variant="contained" size="large" disabled={busy || !configId || !status?.app_id}
-            onClick={connect} startIcon={busy ? <CircularProgress size={18} color="inherit" /> : <WhatsAppIcon />}
-            sx={{ bgcolor: WA_GREEN, color: "#fff", "&:hover": { bgcolor: "#1ebe5b" } }}>
-            Connect WhatsApp Business app
-          </Button>
-          <Button size="small" onClick={() => setManual((v) => !v)} sx={{ mt: 1, color: t.sub }}>
-            Already onboarded another way? Link by phone number ID
-          </Button>
-          <Collapse in={manual}>
-            <Box sx={{ display: "flex", gap: 1, mt: 1, flexWrap: "wrap" }}>
-              <TextField size="small" label="Phone number ID" value={pid} onChange={(e) => setPid(e.target.value.replace(/\D/g, ""))} sx={{ flex: "1 1 200px" }} />
-              <Button variant="outlined" disabled={busy || !pid} onClick={link}>Link</Button>
-            </Box>
-          </Collapse>
-        </Box>
+    <Box sx={{ height: "100%", display: "grid", placeItems: "center", p: 3, textAlign: "center" }}>
+      <Box sx={{ maxWidth: 420 }}>
+        <WhatsAppIcon sx={{ fontSize: 48, color: WA_GREEN, opacity: 0.8 }} />
+        <Typography sx={{ fontWeight: 700, color: t.text, mt: 1 }}>WhatsApp is not connected</Typography>
+        <Typography variant="body2" sx={{ color: t.sub, mt: 0.5 }}>
+          Linking the WhatsApp Business app number needs a Meta Business Solution Provider.
+        </Typography>
       </Box>
     </Box>
   );
@@ -462,7 +307,7 @@ export default function WhatsAppPane({ t, dark, onUnread }) {
 
   if (statusErr) return <Box sx={{ p: 2 }}><Alert severity="error">{statusErr}</Alert></Box>;
   if (!status) return <Box ref={paneRef} sx={{ height: "100%", display: "grid", placeItems: "center" }}><CircularProgress size={26} /></Box>;
-  if (!connected) return <Box ref={paneRef} sx={{ height: "100%", bgcolor: t.card }}><ConnectGuide t={t} status={status} onStatus={setStatus} /></Box>;
+  if (!connected) return <Box ref={paneRef} sx={{ height: "100%", bgcolor: t.card }}><NotConnected t={t} /></Box>;
 
   const list = (
     <Box sx={{ width: stacked ? "100%" : 320, flexShrink: 0, display: "flex", flexDirection: "column", minHeight: 0, height: "100%", borderRight: stacked ? 0 : `1px solid ${t.border}`, bgcolor: t.card }}>

@@ -437,37 +437,6 @@ def wa_status(db: Session = Depends(get_db)):
     return wa_inbox.status(db)
 
 
-class EsConfigIn(BaseModel):
-    es_config_id: str
-
-
-@router.post("/wa/es-config")
-def wa_es_config(body: EsConfigIn, db: Session = Depends(get_db), user=Depends(require_inbox)):
-    _wa(wa_inbox.set_es_config, db, _who(user), body.es_config_id)
-    return wa_inbox.status(db)
-
-
-class ConnectIn(BaseModel):
-    code: str
-    waba_id: Optional[str] = ""
-    phone_number_id: Optional[str] = ""
-    page_url: Optional[str] = ""
-
-
-@router.post("/wa/connect")
-def wa_connect(body: ConnectIn, db: Session = Depends(get_db), user=Depends(require_inbox)):
-    return _wa(wa_inbox.connect, db, _who(user), body.code, body.waba_id, body.phone_number_id, body.page_url)
-
-
-class ManualIn(BaseModel):
-    phone_number_id: str
-
-
-@router.post("/wa/link")
-def wa_link(body: ManualIn, db: Session = Depends(get_db), user=Depends(require_inbox)):
-    return _wa(wa_inbox.link_manual, db, _who(user), body.phone_number_id)
-
-
 @router.post("/wa/disconnect")
 def wa_disconnect(db: Session = Depends(get_db), user=Depends(require_inbox)):
     wa_inbox.disconnect(db, _who(user))

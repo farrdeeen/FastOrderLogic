@@ -79,9 +79,6 @@ export const mailDownloadEml = (folder, uid) =>
 
 // ── WhatsApp (coexistence) ────────────────────────────────────────────────────
 export const waStatus = () => data(api.get("/inbox/wa/status"));
-export const waSetEsConfig = (es_config_id) => data(api.post("/inbox/wa/es-config", { es_config_id }));
-export const waConnect = (body) => data(api.post("/inbox/wa/connect", body));
-export const waLink = (phone_number_id) => data(api.post("/inbox/wa/link", { phone_number_id }));
 export const waDisconnect = () => data(api.post("/inbox/wa/disconnect"));
 export const waChats = (q = "") => data(api.get("/inbox/wa/chats", { params: { q } }));
 export const waMessages = (contact, before) =>
