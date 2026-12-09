@@ -143,6 +143,18 @@ app.include_router(inbox_router)
 from routes.customer_app import router as customer_app_router, admin_router as customer_app_admin_router
 app.include_router(customer_app_router)
 app.include_router(customer_app_admin_router)
+# The PWA's built files. Served by FastAPI (reached as /api/capp/ through the VM
+# Apache) because the VM vhost's SPA fallback rewrites every unknown path —
+# including real files under /c/ — to the dashboard's index.html, and that
+# config needs root to change. The host maps chat.dashproai.com/c/ here.
+from fastapi.staticfiles import StaticFiles as _CappStatic
+from pathlib import Path as _CappPath
+app.mount(
+    "/capp",
+    _CappStatic(directory=str(_CappPath(__file__).resolve().parent.parent / "frontend" / "dist" / "c"),
+                html=True, check_dir=False),
+    name="customer-app",
+)
 
 @app.get("/")
 def home():
